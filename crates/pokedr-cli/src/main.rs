@@ -1,3 +1,5 @@
+mod agent_cli;
+
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -218,6 +220,26 @@ enum Command {
         tree_preset: Option<String>,
         #[arg(long)]
         chunk_mib: Option<u32>,
+    },
+    #[command(about = "Run the HUNL 200BB agent over JSON Lines stdin/stdout (for Slumbot/external harnesses)")]
+    AgentStdio {
+        #[arg(long, default_value = "fast")]
+        mode: String,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
+    #[command(about = "Run a local duplicate HUNL 200BB match arena with BB/100 and 95% CI")]
+    Arena {
+        #[arg(long, default_value_t = 50)]
+        pairs: usize,
+        #[arg(long, default_value = "fast")]
+        hero: String,
+        #[arg(long, default_value = "tag")]
+        villain: String,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long, default_value_t = 10)]
+        log_interval: usize,
     },
 }
 
@@ -547,6 +569,18 @@ fn main() -> Result<(), String> {
             }
             let plan = plan_hu_full_game(&full_game)?;
             print_full_game_plan(&full_game, &plan);
+        }
+        Command::AgentStdio { mode, seed } => {
+            agent_cli::run_agent_stdio(&mode, seed)?;
+        }
+        Command::Arena {
+            pairs,
+            hero,
+            villain,
+            seed,
+            log_interval,
+        } => {
+            agent_cli::run_duplicate_arena(pairs, &hero, &villain, seed, log_interval)?;
         }
     }
     Ok(())

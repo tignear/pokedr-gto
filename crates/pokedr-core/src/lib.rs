@@ -25,8 +25,9 @@ pub use isomorphism::{
     private_combo_permutation_indices, private_combo_swap_list, terminal_board_isomorphism,
 };
 pub use node_cfr::{
-    NodeLocalCfrSolver, NodeLocalCfrSummary, NodeLocalSolutionNode, NodeLocalSolutionNodeKind,
-    NodeLocalSolutionSnapshot, NodeLocalStrategyEv, NodeLocalStrategySnapshot,
+    LeafEvalContext, LeafValueEvaluator, NodeLocalCfrSolver, NodeLocalCfrSummary,
+    NodeLocalSolutionNode, NodeLocalSolutionNodeKind, NodeLocalSolutionSnapshot,
+    NodeLocalStrategyEv, NodeLocalStrategySnapshot, SafeSubgameConstraint,
 };
 pub use plan::{CfrStorageConfig, CfrWorkPlan, StreetWorkPlan, TerminalWorkPlan, plan_cfr_work};
 pub use range::{ComboWeight, RangeSpec};
@@ -35,7 +36,7 @@ pub use terminal_cfv::{
     terminal_cfv_batch_smoke, terminal_cfv_parallel_smoke, terminal_cfv_tree_pass,
 };
 pub use tree::{
-    ActionAbstraction, ActionKind, ChanceExpansion, ChanceSpec, Player, PublicNode, PublicNodeKind,
-    PublicTree, RaisePolicy, Spot, Street, StreetTemplate, TreeBuildError, TreeBuilder, TreeStats,
-    TreeTemplate,
+    ActionAbstraction, ActionKind, BetSizeSpec, ChanceExpansion, ChanceSpec, DepthLimit, Player,
+    PublicNode, PublicNodeKind, PublicState, PublicTree, RaisePolicy, RaiseSizeSpec, Spot, Street,
+    StreetTemplate, TerminalReason, TreeBuildError, TreeBuilder, TreeStats, TreeTemplate,
 };

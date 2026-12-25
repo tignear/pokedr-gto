@@ -90,7 +90,7 @@ pub fn plan_cfr_work(tree: &PublicTree, config: CfrStorageConfig) -> CfrWorkPlan
                         public_board_multiplicity(node.state.street)
                             * private_pair_count(node.state.street);
                 }
-                TerminalReason::AllIn => {
+                TerminalReason::AllIn | TerminalReason::Leaf => {
                     terminals.all_in_terminals += 1;
                     let boards = all_in_runout_multiplicity(node.state.street);
                     terminals.all_in_board_evals += boards;

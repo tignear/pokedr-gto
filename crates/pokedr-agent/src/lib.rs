@@ -1,3 +1,21 @@
+pub mod agent;
+pub mod belief;
+pub mod preflop;
+pub mod state;
+pub mod subgame;
+
+pub use agent::{AgentDecision, HunlAgent};
+pub use belief::{BeliefState, NUM_PRIVATE_COMBOS, all_1326_combos, combo_index_1326};
+pub use preflop::{HandClass169, PreflopDecision, preflop_strategy};
+pub use state::{
+    ActionEvent, HUNL_BIG_BLIND, HUNL_DEFAULT_STACK, HUNL_SMALL_BLIND, HandOutcome, HandStreet,
+    HunlAction, HunlState, Seat, parse_slumbot_action_string,
+};
+pub use subgame::{
+    AgentMode, SolvedSubgameRoot, SubgameConfig, postflop_abstraction_for_spot,
+    solve_postflop_subgame,
+};
+
 use pokedr_core::{
     ActionAbstraction, Board, Player, PublicTree, RangeSpec, Spot, TreeBuildError, TreeBuilder,
     TreeTemplate,

@@ -383,7 +383,9 @@ fn postflop_terminal_work(
         let calls = match reason {
             TerminalReason::Fold => 0,
             TerminalReason::Showdown => 1,
-            TerminalReason::AllIn => all_in_runout_upper_bound(node.state.street),
+            TerminalReason::AllIn | TerminalReason::Leaf => {
+                all_in_runout_upper_bound(node.state.street)
+            }
         };
         if calls == 0 {
             continue;

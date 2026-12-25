@@ -52,6 +52,18 @@ pub enum TerminalReason {
     Fold,
     Showdown,
     AllIn,
+    Leaf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DepthLimit {
+    /// Expand the tree all the way to river showdown.
+    #[default]
+    None,
+    /// Terminate at the end of `Street` before dealing the next chance card.
+    BeforeChance(Street),
+    /// Expand the chance card into `Street`, then terminate immediately at its root.
+    AfterChance(Street),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,6 +184,7 @@ pub struct TreeStats {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TreeBuildError {
     BoardMustStartOnFlop,
+    InvalidBoard,
     InvalidStack,
     InvalidSizing,
 }
@@ -318,14 +331,22 @@ impl TreeBuilder {
     }
 
     pub fn build(&self, spot: Spot) -> Result<PublicTree, TreeBuildError> {
-        if spot.board.cards().len() != 3 {
-            return Err(TreeBuildError::BoardMustStartOnFlop);
-        }
+        self.build_with_depth_limit(spot, DepthLimit::None)
+    }
+
+    pub fn build_with_depth_limit(
+        &self,
+        spot: Spot,
+        depth_limit: DepthLimit,
+    ) -> Result<PublicTree, TreeBuildError> {
+        let Some(street) = Street::from_board_len(spot.board.cards().len()) else {
+            return Err(TreeBuildError::InvalidBoard);
+        };
         if spot.pot == 0 || spot.effective_stack == 0 {
             return Err(TreeBuildError::InvalidStack);
         }
         let root = PublicState {
-            street: Street::Flop,
+            street,
             board: spot.board.clone(),
             pot: spot.pot,
             oop_stack: spot.effective_stack,
@@ -338,33 +359,60 @@ impl TreeBuilder {
             can_donk: false,
             player: spot.first_player,
         };
+        self.build_from_state(root, spot.oop_range, spot.ip_range, depth_limit)
+    }
+
+    pub fn build_from_state(
+        &self,
+        mut root: PublicState,
+        oop_range: RangeSpec,
+        ip_range: RangeSpec,
+        depth_limit: DepthLimit,
+    ) -> Result<PublicTree, TreeBuildError> {
+        let Some(expected_street) = Street::from_board_len(root.board.cards().len()) else {
+            return Err(TreeBuildError::InvalidBoard);
+        };
+        if root.street != expected_street {
+            return Err(TreeBuildError::InvalidBoard);
+        }
+        // Normalize effective stacks so that oop_stack + oop_street_commit == ip_stack + ip_street_commit.
+        let oop_eff_total = root.oop_stack.saturating_add(root.oop_street_commit);
+        let ip_eff_total = root.ip_stack.saturating_add(root.ip_street_commit);
+        let eff_total = oop_eff_total.min(ip_eff_total);
+        root.oop_stack = eff_total.saturating_sub(root.oop_street_commit);
+        root.ip_stack = eff_total.saturating_sub(root.ip_street_commit);
+        if root.pot == 0 || (root.oop_stack == 0 && root.ip_stack == 0) {
+            return Err(TreeBuildError::InvalidStack);
+        }
         let summary = SpotSummary {
-            board: spot.board,
-            pot: spot.pot,
-            effective_stack: spot.effective_stack,
-            first_player: spot.first_player,
-            oop_range_combos: spot.oop_range.combos().len(),
-            ip_range_combos: spot.ip_range.combos().len(),
+            board: root.board.clone(),
+            pot: root.pot,
+            effective_stack: root.oop_stack.max(root.ip_stack),
+            first_player: root.player,
+            oop_range_combos: oop_range.combos().len(),
+            ip_range_combos: ip_range.combos().len(),
         };
         let mut tree = PublicTree {
             spot: summary,
             nodes: Vec::new(),
         };
-        let oop_live_range = spot.oop_range.without_board_conflicts(&root.board);
-        let ip_live_range = spot.ip_range.without_board_conflicts(&root.board);
+        let oop_live_range = oop_range.without_board_conflicts(&root.board);
+        let ip_live_range = ip_range.without_board_conflicts(&root.board);
         let chance_permutations =
             suit_permutations_preserving_ranges(&oop_live_range, &ip_live_range);
         self.build_state(
             &mut tree,
             root,
             0,
-            &spot.oop_range,
-            &spot.ip_range,
+            &oop_range,
+            &ip_range,
             &chance_permutations,
+            depth_limit,
         );
         Ok(tree)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_state(
         &self,
         tree: &mut PublicTree,
@@ -373,6 +421,7 @@ impl TreeBuilder {
         oop_range: &RangeSpec,
         ip_range: &RangeSpec,
         chance_permutations: &[SuitPermutation],
+        depth_limit: DepthLimit,
     ) -> usize {
         let id = tree.nodes.len();
         tree.nodes.push(PublicNode {
@@ -396,7 +445,7 @@ impl TreeBuilder {
             actions: actions.clone(),
         };
         for action in actions {
-            match self.apply_action(&state, action) {
+            match self.apply_action(&state, action, depth_limit) {
                 Transition::State(next) => {
                     let child = self.build_state(
                         tree,
@@ -405,6 +454,7 @@ impl TreeBuilder {
                         oop_range,
                         ip_range,
                         chance_permutations,
+                        depth_limit,
                     );
                     tree.nodes[id].children.push(child);
                 }
@@ -420,6 +470,7 @@ impl TreeBuilder {
                         oop_range,
                         ip_range,
                         chance_permutations,
+                        depth_limit,
                     );
                     tree.nodes[id].children.push(child);
                 }
@@ -444,6 +495,7 @@ impl TreeBuilder {
         id
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_chance(
         &self,
         tree: &mut PublicTree,
@@ -452,6 +504,7 @@ impl TreeBuilder {
         oop_range: &RangeSpec,
         ip_range: &RangeSpec,
         chance_permutations: &[SuitPermutation],
+        depth_limit: DepthLimit,
     ) -> usize {
         let id = tree.nodes.len();
         let next_street = state.street;
@@ -513,14 +566,19 @@ impl TreeBuilder {
                 .board
                 .push(card)
                 .expect("chance card must not duplicate board");
-            let child = self.build_state(
-                tree,
-                child_state,
-                depth + 1,
-                oop_range,
-                ip_range,
-                chance_permutations,
-            );
+            let child = if depth_limit == DepthLimit::AfterChance(child_state.street) {
+                self.push_terminal(tree, child_state, TerminalReason::Leaf)
+            } else {
+                self.build_state(
+                    tree,
+                    child_state,
+                    depth + 1,
+                    oop_range,
+                    ip_range,
+                    chance_permutations,
+                    depth_limit,
+                )
+            };
             tree.nodes[id].children.push(child);
         }
         id
@@ -757,12 +815,17 @@ impl TreeBuilder {
         }
     }
 
-    fn apply_action(&self, state: &PublicState, action: ActionKind) -> Transition {
+    fn apply_action(
+        &self,
+        state: &PublicState,
+        action: ActionKind,
+        depth_limit: DepthLimit,
+    ) -> Transition {
         match action {
             ActionKind::Fold => Transition::Terminal(state.clone(), TerminalReason::Fold),
             ActionKind::Check => {
                 if state.checks_this_street >= 1 {
-                    return self.close_street(state, false);
+                    return self.close_street(state, false, depth_limit);
                 }
                 let mut next = state.clone();
                 next.checks_this_street += 1;
@@ -774,7 +837,7 @@ impl TreeBuilder {
                 let mut next = state.clone();
                 let can_donk_next_street = state.player == Player::Oop && to_call(state) > 0;
                 commit_chips(&mut next, state.player, amount);
-                self.close_street(&next, can_donk_next_street)
+                self.close_street(&next, can_donk_next_street, depth_limit)
             }
             ActionKind::Bet { amount } => {
                 let mut next = state.clone();
@@ -813,13 +876,21 @@ impl TreeBuilder {
         }
     }
 
-    fn close_street(&self, state: &PublicState, can_donk_next_street: bool) -> Transition {
+    fn close_street(
+        &self,
+        state: &PublicState,
+        can_donk_next_street: bool,
+        depth_limit: DepthLimit,
+    ) -> Transition {
         if state.oop_stack == 0 || state.ip_stack == 0 {
             return Transition::Terminal(state.clone(), TerminalReason::AllIn);
         }
         let Some(next_street) = state.street.next() else {
             return Transition::Terminal(state.clone(), TerminalReason::Showdown);
         };
+        if depth_limit == DepthLimit::BeforeChance(state.street) {
+            return Transition::Terminal(state.clone(), TerminalReason::Leaf);
+        }
         let mut next = state.clone();
         next.street = next_street;
         next.oop_street_commit = 0;
