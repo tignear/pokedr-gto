@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 """Evaluate pokedr-agent against the public Slumbot HUNL 200BB HTTP API.
 
-Starts `pokedr-cli agent-stdio` as a persistent JSONL subprocess and plays `N`
-hands against https://slumbot.com/api/{new_hand,act}, reporting BB/100 +/- 95% CI,
-mBB/hand, latency stats, and optional hand logs (outside target/).
+Supports multi-worker concurrent sessions (--workers), live BB/100 +/- 95% CI,
+mBB/hand, per-street latency stats, and a leak breakdown by position and
+terminal street.
 """
 
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import math
-import os
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -24,7 +25,7 @@ from typing import Any
 SLUMBOT_BASE = "https://slumbot.com"
 
 
-def post_json(url: str, payload: dict[str, Any], timeout: float = 30.0, retries: int = 5) -> dict[str, Any]:
+def post_json(url: str, payload: dict[str, Any], timeout: float = 30.0, retries: int = 6) -> dict[str, Any]:
     body = json.dumps(payload).encode("utf-8")
     last_err: Exception | None = None
     for attempt in range(retries):
@@ -33,7 +34,7 @@ def post_json(url: str, payload: dict[str, Any], timeout: float = 30.0, retries:
             data=body,
             headers={
                 "Content-Type": "application/json",
-                "User-Agent": "pokedr-gto-eval/0.1",
+                "User-Agent": "pokedr-gto-eval/0.2",
             },
             method="POST",
         )
@@ -43,7 +44,7 @@ def post_json(url: str, payload: dict[str, Any], timeout: float = 30.0, retries:
                 return json.loads(raw)
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
             last_err = exc
-            time.sleep(min(2.0 ** attempt * 0.5, 8.0))
+            time.sleep(min(2.0 ** attempt * 0.5, 10.0))
     raise RuntimeError(f"Slumbot request failed after {retries} retries ({url}): {last_err}")
 
 
@@ -60,10 +61,33 @@ def stats_bb100_ci95(winnings_chips: list[float]) -> tuple[float, float]:
     return mean * 100.0, 1.96 * se * 100.0
 
 
+def terminal_street(action: str, board: list[str]) -> str:
+    n = len(board)
+    if n == 0:
+        return "preflop"
+    if n == 3:
+        return "flop"
+    if n == 4:
+        return "turn"
+    if n == 5:
+        return "river"
+    slashes = action.count("/")
+    return ["preflop", "flop", "turn", "river"][min(slashes, 3)]
+
+
 class AgentClient:
-    def __init__(self, binary: Path, mode: str, seed: int) -> None:
+    def __init__(
+        self,
+        binary: Path,
+        mode: str,
+        seed: int,
+        extra_args: list[str] | None = None,
+    ) -> None:
+        cmd = [str(binary), "agent-stdio", "--mode", mode, "--seed", str(seed)]
+        if extra_args:
+            cmd.extend(extra_args)
         self.proc = subprocess.Popen(
-            [str(binary), "agent-stdio", "--mode", mode, "--seed", str(seed)],
+            cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=sys.stderr,
@@ -109,122 +133,197 @@ class AgentClient:
             self.proc.kill()
 
 
+def print_leak_report(records: list[dict[str, Any]]) -> None:
+    print("\n=== Slumbot Diagnostic & Leak Breakdown ===")
+    bb100, ci95 = stats_bb100_ci95([r["winnings"] for r in records])
+    print(
+        f"Overall: hands={len(records)} chips={sum(r['winnings'] for r in records):+.0f} "
+        f"bb/100={bb100:+.2f}±{ci95:.2f} mBB/hand={bb100 * 10.0:+.1f}"
+    )
+
+    for label, pos in [("SB (Button/IP, pos=1)", 1), ("BB (OOP, pos=0)", 0)]:
+        sub = [r["winnings"] for r in records if r["client_pos"] == pos]
+        b, c = stats_bb100_ci95(sub)
+        print(f"  {label:24s}: hands={len(sub):4d} chips={sum(sub):+8.0f} bb/100={b:+7.2f}±{c:6.2f}")
+
+    print("By terminal street:")
+    for st in ["preflop", "flop", "turn", "river"]:
+        sub = [r["winnings"] for r in records if r["terminal_street"] == st]
+        b, c = stats_bb100_ci95(sub)
+        pct = 100.0 * len(sub) / max(len(records), 1)
+        print(
+            f"  {st:8s}: hands={len(sub):4d} ({pct:4.1f}%) "
+            f"chips={sum(sub):+8.0f} bb/100={b:+7.2f}±{c:6.2f}"
+        )
+
+    by_dec_st: dict[str, list[float]] = {}
+    for r in records:
+        for d in r["decisions"]:
+            by_dec_st.setdefault(d["street"], []).append(d["ms"])
+    print("Decision latency (ms):")
+    for st in ["preflop", "flop", "turn", "river"]:
+        vals = by_dec_st.get(st, [])
+        if vals:
+            vals_sorted = sorted(vals)
+            p95 = vals_sorted[min(len(vals_sorted) - 1, int(len(vals_sorted) * 0.95))]
+            print(
+                f"  {st:8s}: n={len(vals):5d} avg={sum(vals)/len(vals):6.2f} "
+                f"p95={p95:6.2f} max={max(vals):6.2f}"
+            )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Evaluate pokedr-agent against Slumbot API")
-    parser.add_argument("--hands", type=int, default=50, help="Number of hands to play")
+    parser.add_argument("--hands", type=int, default=100, help="Total number of hands to play")
+    parser.add_argument("--workers", type=int, default=2, help="Concurrent Slumbot sessions (recommended 1-4)")
     parser.add_argument("--mode", choices=["fast", "match"], default="fast", help="Agent profile")
-    parser.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed")
+    parser.add_argument("--seed", type=int, default=42, help="Base deterministic RNG seed")
     parser.add_argument(
         "--binary",
         type=Path,
         default=Path(__file__).resolve().parent.parent / "target" / "release" / "pokedr-cli",
         help="Path to pokedr-cli binary",
     )
-    parser.add_argument("--log-interval", type=int, default=10, help="Print progress every N hands")
+    parser.add_argument("--log-interval", type=int, default=25, help="Print progress every N hands")
     parser.add_argument("--hand-log", type=Path, default=None, help="Optional JSONL hand log output path")
-    parser.add_argument("--token", type=str, default=None, help="Optional existing Slumbot session token")
+    parser.add_argument("--preflop-bp", type=str, default=None, help="Optional PreflopBlueprint (.pdrpf) path or 'auto'")
+    parser.add_argument("--turn-vnet", type=Path, default=None, help="Optional Turn->River ValueNet (.pdrvn)")
+    parser.add_argument("--flop-vnet", type=Path, default=None, help="Optional Flop->Turn ValueNet (.pdrvn)")
     args = parser.parse_args()
 
     if not args.binary.exists():
-        print(f"error: binary not found at {args.binary}; build with `mbx +stable build --release -p pokedr-cli`", file=sys.stderr)
+        print(
+            f"error: binary not found at {args.binary}; build with `mbx +stable build --release -p pokedr-cli`",
+            file=sys.stderr,
+        )
         return 1
+
+    extra_args: list[str] = []
+    if args.preflop_bp is not None:
+        extra_args.extend(["--preflop-bp", str(args.preflop_bp)])
+    if args.turn_vnet is not None:
+        extra_args.extend(["--turn-vnet", str(args.turn_vnet)])
+    if args.flop_vnet is not None:
+        extra_args.extend(["--flop-vnet", str(args.flop_vnet)])
 
     log_file = None
     if args.hand_log is not None:
         args.hand_log.parent.mkdir(parents=True, exist_ok=True)
         log_file = args.hand_log.open("a", encoding="utf-8")
 
-    agent = AgentClient(args.binary, args.mode, args.seed)
-    token = args.token
-    winnings_list: list[float] = []
+    workers = max(1, min(args.workers, args.hands))
+    base_per_worker = args.hands // workers
+    rem = args.hands % workers
+    counts = [base_per_worker + (1 if i < rem else 0) for i in range(workers)]
+
+    lock = threading.Lock()
+    records: list[dict[str, Any]] = []
     street_counts: dict[str, int] = {"preflop": 0, "flop": 0, "turn": 0, "river": 0}
-    total_agent_ms = 0.0
-    total_decisions = 0
+    total_agent_ms = [0.0]
+    total_decisions = [0]
     started = time.monotonic()
 
-    try:
-        for hand_num in range(1, args.hands + 1):
-            payload: dict[str, Any] = {}
-            if token:
-                payload["token"] = token
-            resp = post_json(f"{SLUMBOT_BASE}/api/new_hand", payload)
-            if "error_msg" in resp:
-                raise RuntimeError(f"Slumbot new_hand error: {resp['error_msg']}")
-            token = resp.get("token", token)
-            hand_id = f"slumbot-{hand_num}"
-            hand_decisions: list[dict[str, Any]] = []
+    def run_worker(worker_id: int, n_hands: int) -> None:
+        agent = AgentClient(args.binary, args.mode, args.seed + worker_id * 10_007, extra_args)
+        token: str | None = None
+        try:
+            for idx in range(1, n_hands + 1):
+                payload: dict[str, Any] = {}
+                if token:
+                    payload["token"] = token
+                resp = post_json(f"{SLUMBOT_BASE}/api/new_hand", payload)
+                if "error_msg" in resp:
+                    # Session expired or reset; start fresh token
+                    token = None
+                    resp = post_json(f"{SLUMBOT_BASE}/api/new_hand", {})
+                    if "error_msg" in resp:
+                        raise RuntimeError(f"Slumbot new_hand error: {resp['error_msg']}")
+                token = resp.get("token", token)
+                hand_id = f"w{worker_id}-h{idx}"
+                hand_decisions: list[dict[str, Any]] = []
 
-            while "winnings" not in resp:
-                client_pos = int(resp["client_pos"])
-                hole_cards = list(resp["hole_cards"])
-                board = list(resp.get("board", []))
-                action = str(resp.get("action", ""))
+                while "winnings" not in resp:
+                    client_pos = int(resp["client_pos"])
+                    hole_cards = list(resp["hole_cards"])
+                    board = list(resp.get("board", []))
+                    action = str(resp.get("action", ""))
 
-                t0 = time.monotonic()
-                decision = agent.decide(client_pos, hole_cards, board, action, hand_id)
-                wall_ms = (time.monotonic() - t0) * 1000.0
-                total_agent_ms += wall_ms
-                total_decisions += 1
-                st = decision.get("street", "unknown")
-                if st in street_counts:
-                    street_counts[st] += 1
-                incr = decision["incr"]
-                hand_decisions.append(
-                    {
-                        "action_before": action,
-                        "board": board,
-                        "incr": incr,
-                        "street": st,
-                        "ms": round(wall_ms, 2),
-                        "iters": decision.get("iterations", 0),
-                    }
-                )
-
-                act_resp = post_json(
-                    f"{SLUMBOT_BASE}/api/act",
-                    {"token": token, "incr": incr},
-                )
-                if "error_msg" in act_resp:
-                    raise RuntimeError(
-                        f"Slumbot /api/act rejected incr={incr!r} on action={action!r} "
-                        f"pos={client_pos} board={board!r}: {act_resp['error_msg']}"
+                    t0 = time.monotonic()
+                    decision = agent.decide(client_pos, hole_cards, board, action, hand_id)
+                    wall_ms = (time.monotonic() - t0) * 1000.0
+                    st = decision.get("street", "unknown")
+                    incr = decision["incr"]
+                    hand_decisions.append(
+                        {
+                            "action_before": action,
+                            "board": board,
+                            "incr": incr,
+                            "street": st,
+                            "ms": round(wall_ms, 2),
+                            "iters": decision.get("iterations", 0),
+                        }
                     )
-                token = act_resp.get("token", token)
-                resp = act_resp
+                    act_resp = post_json(
+                        f"{SLUMBOT_BASE}/api/act",
+                        {"token": token, "incr": incr},
+                    )
+                    if "error_msg" in act_resp:
+                        raise RuntimeError(
+                            f"Slumbot /api/act rejected incr={incr!r} on action={action!r} "
+                            f"pos={client_pos} board={board!r}: {act_resp['error_msg']}"
+                        )
+                    token = act_resp.get("token", token)
+                    resp = act_resp
 
-            winnings = float(resp["winnings"])
-            winnings_list.append(winnings)
-
-            if log_file is not None:
-                record = {
-                    "hand": hand_num,
-                    "client_pos": resp.get("client_pos"),
+                winnings = float(resp["winnings"])
+                final_action = str(resp.get("action", ""))
+                final_board = list(resp.get("board", []))
+                rec = {
+                    "hand": hand_id,
+                    "client_pos": int(resp.get("client_pos", -1)),
                     "hole_cards": resp.get("hole_cards"),
                     "bot_hole_cards": resp.get("bot_hole_cards"),
-                    "board": resp.get("board"),
-                    "action": resp.get("action"),
+                    "board": final_board,
+                    "action": final_action,
+                    "terminal_street": terminal_street(final_action, final_board),
                     "winnings": winnings,
                     "decisions": hand_decisions,
                 }
-                log_file.write(json.dumps(record) + "\n")
-                log_file.flush()
+                with lock:
+                    records.append(rec)
+                    for d in hand_decisions:
+                        total_agent_ms[0] += d["ms"]
+                        total_decisions[0] += 1
+                        if d["street"] in street_counts:
+                            street_counts[d["street"]] += 1
+                    if log_file is not None:
+                        log_file.write(json.dumps(rec) + "\n")
+                        log_file.flush()
+                    done = len(records)
+                    if done % args.log_interval == 0 or done == args.hands:
+                        bb100, ci95 = stats_bb100_ci95([r["winnings"] for r in records])
+                        avg_ms = total_agent_ms[0] / max(total_decisions[0], 1)
+                        elapsed = time.monotonic() - started
+                        print(
+                            f"slumbot hands={done}/{args.hands} mode={args.mode} workers={workers} "
+                            f"chips={sum(r['winnings'] for r in records):+.0f} "
+                            f"bb_per_100={bb100:+.2f}±{ci95:.2f} mbb_per_hand={bb100 * 10.0:+.1f} "
+                            f"avg_agent_ms={avg_ms:.2f} streets={street_counts} elapsed_s={elapsed:.1f}",
+                            flush=True,
+                        )
+        finally:
+            agent.close()
 
-            if hand_num % args.log_interval == 0 or hand_num == args.hands:
-                bb100, ci95 = stats_bb100_ci95(winnings_list)
-                avg_ms = total_agent_ms / max(total_decisions, 1)
-                elapsed = time.monotonic() - started
-                print(
-                    f"slumbot hands={hand_num}/{args.hands} mode={args.mode} "
-                    f"chips={sum(winnings_list):+.0f} bb_per_100={bb100:+.2f}±{ci95:.2f} "
-                    f"mbb_per_hand={bb100 * 10.0:+.1f} decisions={total_decisions} "
-                    f"avg_agent_ms={avg_ms:.2f} streets={street_counts} elapsed_s={elapsed:.1f}",
-                    flush=True,
-                )
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+            futures = [ex.submit(run_worker, wid, n) for wid, n in enumerate(counts) if n > 0]
+            for fut in futures:
+                fut.result()
     finally:
-        agent.close()
         if log_file is not None:
             log_file.close()
 
+    print_leak_report(records)
     return 0
 
 

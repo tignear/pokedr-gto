@@ -1,8 +1,10 @@
-use crate::belief::BeliefState;
-use crate::preflop::preflop_strategy;
+use crate::belief::{BeliefState, NUM_PRIVATE_COMBOS, combo_index_1326};
+use crate::preflop::preflop_strategy_with_blueprint;
 use crate::state::{HandOutcome, HandStreet, HunlAction, HunlState, Seat, parse_slumbot_action_string};
-use crate::subgame::{AgentMode, SolvedSubgameRoot, SubgameConfig, solve_postflop_subgame};
-use pokedr_core::Card;
+use crate::subgame::{
+    AgentMode, SolvedSubgameRoot, SubgameConfig, solve_postflop_subgame_with_constraint,
+};
+use pokedr_core::{Card, Player};
 use std::collections::HashMap;
 
 /// Deterministic fast PRNG (SplitMix64) so agent evaluation and duplicate arenas are 100% reproducible.
@@ -57,6 +59,8 @@ pub struct HunlAgent {
     solved_cache: HashMap<BeliefCacheKey, SolvedSubgameRoot>,
     /// Cached belief state at the latest seen prefix within a hand.
     last_hand_key: Option<String>,
+    /// Tracked opponent alternative values over 1326 combos for continual safe re-solving.
+    last_villain_cfv_1326: Option<(Player, u32, Vec<f32>)>,
 }
 
 impl HunlAgent {
@@ -70,12 +74,14 @@ impl HunlAgent {
             rng: SplitMix64::new(seed),
             solved_cache: HashMap::new(),
             last_hand_key: None,
+            last_villain_cfv_1326: None,
         }
     }
 
     pub fn clear_hand_cache(&mut self) {
         self.solved_cache.clear();
         self.last_hand_key = None;
+        self.last_villain_cfv_1326 = None;
     }
 
     /// Decide an action directly from Slumbot-style inputs.
@@ -95,6 +101,7 @@ impl HunlAgent {
         };
         if reset {
             self.solved_cache.clear();
+            self.last_villain_cfv_1326 = None;
             self.last_hand_key = hand_id.map(str::to_string);
         }
 
@@ -121,7 +128,14 @@ impl HunlAgent {
         action_key: &str,
     ) -> Result<AgentDecision, String> {
         if state.street == HandStreet::Preflop {
-            let decision = preflop_strategy(state, hole_cards.0, hole_cards.1);
+            let preflop_prefix = action_key.split('/').next().unwrap_or("");
+            let decision = preflop_strategy_with_blueprint(
+                state,
+                preflop_prefix,
+                hole_cards.0,
+                hole_cards.1,
+                self.config.preflop_blueprint.as_deref(),
+            );
             let chosen = self.sample_action(&decision.actions, state);
             return Ok(AgentDecision {
                 action: chosen,
@@ -139,14 +153,31 @@ impl HunlAgent {
         let solved = if let Some(cached) = self.solved_cache.get(&cache_key) {
             cached.clone()
         } else {
-            let s = solve_postflop_subgame(
+            let villain_player = hero_seat.other().postflop_player();
+            let shifted_alt: Option<Vec<f32>> = self
+                .last_villain_cfv_1326
+                .as_ref()
+                .filter(|(p, _, _)| *p == villain_player)
+                .map(|(_, prev_pot, prev_vals)| {
+                    // Scale alternative CFV proportionally to current pot if pot grew since prior root.
+                    let scale = if *prev_pot > 0 {
+                        (state.pot as f32 / *prev_pot as f32).clamp(0.5, 4.0)
+                    } else {
+                        1.0
+                    };
+                    prev_vals.iter().map(|&v| v * scale).collect()
+                });
+            let safe_arg = shifted_alt.as_deref().map(|v| (villain_player, v));
+            let s = solve_postflop_subgame_with_constraint(
                 state,
                 belief,
                 Some(hero_seat),
                 Some(hole_cards),
                 &self.config,
                 None,
+                safe_arg,
             )?;
+            self.record_villain_cfv(villain_player, &s);
             self.solved_cache.insert(cache_key, s.clone());
             s
         };
@@ -194,7 +225,12 @@ impl HunlAgent {
 
             for &act in street_actions {
                 if state.street == HandStreet::Preflop {
-                    belief.update_preflop_action(&state, act);
+                    belief.update_preflop_action_with_blueprint(
+                        &state,
+                        &prefix,
+                        act,
+                        self.config.preflop_blueprint.as_deref(),
+                    );
                 } else {
                     let key = BeliefCacheKey {
                         board_cards: state.board.cards().iter().map(|c| c.index() as u8).collect(),
@@ -203,14 +239,15 @@ impl HunlAgent {
                     let solved = if let Some(cached) = self.solved_cache.get(&key) {
                         cached.clone()
                     } else {
-                        // Lightweight replay solve for unseen opponent action nodes (16 iters)
-                        let s = solve_postflop_subgame(
+                        // Replay solve for unseen opponent action nodes (32 iters, cached per hand)
+                        let s = solve_postflop_subgame_with_constraint(
                             &state,
                             &belief,
                             Some(hero_seat),
                             Some(hero_hand),
                             &self.config,
-                            Some(16),
+                            Some(32),
+                            None,
                         )?;
                         self.solved_cache.insert(key, s.clone());
                         s
@@ -234,6 +271,26 @@ impl HunlAgent {
             belief.remove_board_conflicts(&state.board);
         }
         Ok((state, belief))
+    }
+
+    fn record_villain_cfv(&mut self, villain_player: Player, solved: &SolvedSubgameRoot) {
+        if !self.config.enable_safe_resolving {
+            return;
+        }
+        let (combos, vals) = match villain_player {
+            Player::Oop => (&solved.oop_combos, &solved.root_oop_cfv),
+            Player::Ip => (&solved.ip_combos, &solved.root_ip_cfv),
+        };
+        if combos.len() != vals.len() || vals.is_empty() {
+            return;
+        }
+        let mut table = vec![0.0f32; NUM_PRIVATE_COMBOS];
+        for (cw, &v) in combos.iter().zip(vals) {
+            if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                table[idx] = v;
+            }
+        }
+        self.last_villain_cfv_1326 = Some((villain_player, solved.pot_at_root, table));
     }
 
     fn sample_action(&mut self, dist: &[(HunlAction, f32)], state: &HunlState) -> HunlAction {
@@ -297,6 +354,33 @@ mod tests {
             p_fold < 0.05,
             "AK top pair top kicker folded too often on river: {:?}",
             riv.distribution
+        );
+
+        // Regression test: K-high facing triple-barrel pot-sized bets on double-paired board must mostly fold!
+        let kh_js = (
+            Card::from_str("Kh").unwrap(),
+            Card::from_str("Js").unwrap(),
+        );
+        let board3 = vec![
+            Card::from_str("8d").unwrap(),
+            Card::from_str("4d").unwrap(),
+            Card::from_str("2c").unwrap(),
+            Card::from_str("4s").unwrap(),
+            Card::from_str("2s").unwrap(),
+        ];
+        let riv3 = agent
+            .act_slumbot(1, kh_js, &board3, "b250c/b250c/b1000c/b3000", Some("h3"))
+            .unwrap();
+        let p_fold_khigh = riv3
+            .distribution
+            .iter()
+            .find(|(a, _)| *a == HunlAction::Fold)
+            .map(|(_, p)| *p)
+            .unwrap_or(0.0);
+        assert!(
+            p_fold_khigh > 0.50,
+            "K-high facing triple-barrel pot river bet should fold mostly: {:?}",
+            riv3.distribution
         );
     }
 }

@@ -7,3 +7,4 @@ repository.workspace = true
 
 [dependencies]
 pokedr-core = { path = "../pokedr-core" }
+rayon = "1.12.0"

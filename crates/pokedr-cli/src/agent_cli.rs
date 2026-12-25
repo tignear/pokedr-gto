@@ -1,11 +1,15 @@
 use pokedr_agent::{
-    AgentMode, HandClass169, HandOutcome, HandStreet, HunlAction, HunlAgent, HunlState, Seat,
+    AgentMode, DatasetGenConfig, HandClass169, HandOutcome, HandStreet, HunlAction, HunlAgent,
+    HunlState, PreflopBlueprint, Seat, SubgameConfig, default_preflop_blueprint,
+    generate_cfv_dataset, load_leaf_evaluator, solve_preflop_blueprint,
 };
 use pokedr_core::terminal_cfv::PreparedTerminalBoard;
-use pokedr_core::{Board, Card};
+use pokedr_core::{Board, Card, DepthLimit, Street};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Debug, Deserialize)]
@@ -42,9 +46,90 @@ pub fn parse_agent_mode(mode: &str) -> Result<AgentMode, String> {
     }
 }
 
-pub fn run_agent_stdio(mode: &str, seed: u64) -> Result<(), String> {
+pub fn build_agent_config(
+    mode: &str,
+    preflop_bp: Option<&PathBuf>,
+    turn_vnet: Option<&PathBuf>,
+    flop_vnet: Option<&PathBuf>,
+) -> Result<SubgameConfig, String> {
     let agent_mode = parse_agent_mode(mode)?;
-    let mut agent = HunlAgent::new(agent_mode, seed);
+    let mut cfg = SubgameConfig::for_mode(agent_mode);
+    if let Some(path) = preflop_bp {
+        let bp = if path.as_os_str() == "auto" {
+            default_preflop_blueprint()
+        } else {
+            Arc::new(PreflopBlueprint::load_file(path)?)
+        };
+        cfg.preflop_blueprint = Some(bp);
+    }
+    if let Some(path) = turn_vnet {
+        let eval = load_leaf_evaluator(path)?;
+        cfg.turn_leaf_evaluator = Some(eval);
+        cfg.turn_depth_limit = DepthLimit::AfterChance(Street::River);
+    }
+    if let Some(path) = flop_vnet {
+        let eval = load_leaf_evaluator(path)?;
+        cfg.flop_leaf_evaluator = Some(eval);
+        cfg.flop_depth_limit = DepthLimit::AfterChance(Street::Turn);
+    }
+    Ok(cfg)
+}
+
+pub fn run_solve_preflop(
+    iterations: u32,
+    boards: usize,
+    seed: u64,
+    out_path: PathBuf,
+) -> Result<(), String> {
+    let started = Instant::now();
+    let bp = solve_preflop_blueprint(iterations, boards, seed);
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create dir {}: {e}", parent.display()))?;
+        }
+    }
+    bp.save_file(&out_path)?;
+    let s = bp.summary_stats();
+    println!(
+        "preflop_done iterations={} boards={} nodes={} exploitability={:.4}bb/100 elapsed_s={:.2} out={}",
+        bp.iterations,
+        boards,
+        bp.nodes.len(),
+        bp.exploitability_bb100,
+        started.elapsed().as_secs_f64(),
+        out_path.display()
+    );
+    println!(
+        "  SB first-in: open={:.1}% limp={:.1}% fold={:.1}%",
+        s.sb_open_rate * 100.0,
+        s.sb_limp_rate * 100.0,
+        s.sb_fold_rate * 100.0
+    );
+    println!(
+        "  BB vs 2.5bb: 3bet={:.1}% call={:.1}% fold={:.1}%",
+        s.bb_vs_250_3bet_rate * 100.0,
+        s.bb_vs_250_call_rate * 100.0,
+        s.bb_vs_250_fold_rate * 100.0
+    );
+    println!(
+        "  SB vs 10bb 3bet: 4bet={:.1}% call={:.1}% fold={:.1}%",
+        s.sb_vs_3bet_4bet_rate * 100.0,
+        s.sb_vs_3bet_call_rate * 100.0,
+        s.sb_vs_3bet_fold_rate * 100.0
+    );
+    Ok(())
+}
+
+pub fn run_agent_stdio(
+    mode: &str,
+    seed: u64,
+    preflop_bp: Option<PathBuf>,
+    turn_vnet: Option<PathBuf>,
+    flop_vnet: Option<PathBuf>,
+) -> Result<(), String> {
+    let cfg = build_agent_config(mode, preflop_bp.as_ref(), turn_vnet.as_ref(), flop_vnet.as_ref())?;
+    let mut agent = HunlAgent::with_config(cfg, seed);
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
@@ -322,7 +407,55 @@ fn play_single_hand(
         }
         HandOutcome::Ongoing => unreachable!(),
     };
+    if std::env::var_os("POKEDR_ARENA_TRACE").is_some() && sb_net.abs() >= 3000.0 {
+        let board_s: Vec<String> = full_board.iter().map(|c| c.to_string()).collect();
+        println!(
+            "  TRACE {hand_id} sb_net={sb_net:+.0} sb={}{} bb={}{} board={} act={action_str}",
+            sb_hand.0,
+            sb_hand.1,
+            bb_hand.0,
+            bb_hand.1,
+            board_s.join(""),
+        );
+    }
     Ok((sb_net, hero_decisions, hero_ms))
+}
+
+pub fn run_generate_dataset(
+    street_str: &str,
+    samples: usize,
+    iterations: u32,
+    seed: u64,
+    max_combos: Option<usize>,
+    turn_vnet: Option<PathBuf>,
+    out_path: PathBuf,
+    log_interval: usize,
+) -> Result<(), String> {
+    let street = match street_str.trim().to_ascii_lowercase().as_str() {
+        "river" => Street::River,
+        "turn" => Street::Turn,
+        "flop" => Street::Flop,
+        other => return Err(format!("invalid street {other:?} (expected river, turn, or flop)")),
+    };
+    let turn_leaf_evaluator = match turn_vnet {
+        Some(path) => Some(load_leaf_evaluator(path)?),
+        None => None,
+    };
+    let cfg = DatasetGenConfig {
+        street,
+        num_samples: samples,
+        iterations,
+        seed,
+        max_range_combos: max_combos,
+        turn_leaf_evaluator,
+    };
+    let (count, elapsed) = generate_cfv_dataset(&cfg, &out_path, log_interval)?;
+    println!(
+        "dataset_done street={street:?} samples={count} elapsed_s={elapsed:.2} rate={:.1}/s out={}",
+        count as f64 / elapsed.max(1e-3),
+        out_path.display()
+    );
+    Ok(())
 }
 
 pub fn run_duplicate_arena(
@@ -331,8 +464,17 @@ pub fn run_duplicate_arena(
     villain_name: &str,
     seed: u64,
     log_interval: usize,
+    preflop_bp: Option<PathBuf>,
+    turn_vnet: Option<PathBuf>,
+    flop_vnet: Option<PathBuf>,
 ) -> Result<(), String> {
-    let mut hero = ArenaBot::from_name(hero_mode, seed)?;
+    let hero_cfg = build_agent_config(
+        hero_mode,
+        preflop_bp.as_ref(),
+        turn_vnet.as_ref(),
+        flop_vnet.as_ref(),
+    )?;
+    let mut hero = ArenaBot::Pokedr(HunlAgent::with_config(hero_cfg, seed));
     let mut villain = ArenaBot::from_name(villain_name, seed.wrapping_add(1_000_003))?;
     let mut rng = SimpleRng::new(seed.wrapping_add(777_777));
     let started = Instant::now();

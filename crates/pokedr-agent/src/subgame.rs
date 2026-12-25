@@ -1,10 +1,11 @@
 use crate::belief::{BeliefState, combo_index_1326};
+use crate::preflop_solver::PreflopBlueprint;
 use crate::state::{HunlAction, HunlState, Seat};
 use pokedr_core::{
     ActionAbstraction, ActionKind, BetSizeSpec, Card, ChanceExpansion, ComboWeight, DepthLimit,
     LeafValueEvaluator, NodeLocalCfrSolver, NodeLocalStrategySnapshot, Player, RaisePolicy,
-    RaiseSizeSpec, RealCfrAverageStrategy, RealCfrConfig, RealCfrVariant, Street, StreetTemplate,
-    TreeBuilder, TreeTemplate,
+    RaiseSizeSpec, RealCfrAverageStrategy, RealCfrConfig, RealCfrVariant, SafeSubgameConstraint,
+    Street, StreetTemplate, TreeBuilder, TreeTemplate,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,6 +33,8 @@ pub struct SubgameConfig {
     pub max_range_combos_turn: Option<usize>,
     pub max_range_combos_river: Option<usize>,
     pub min_relative_weight: f32,
+    pub enable_safe_resolving: bool,
+    pub preflop_blueprint: Option<Arc<PreflopBlueprint>>,
     pub flop_leaf_evaluator: Option<Arc<dyn LeafValueEvaluator>>,
     pub turn_leaf_evaluator: Option<Arc<dyn LeafValueEvaluator>>,
 }
@@ -44,15 +47,17 @@ impl SubgameConfig {
                 flop_iterations: 48,
                 turn_iterations: 64,
                 river_iterations: 160,
-                flop_budget_ms: 40,
-                turn_budget_ms: 50,
+                flop_budget_ms: 45,
+                turn_budget_ms: 55,
                 river_budget_ms: 60,
                 flop_depth_limit: DepthLimit::BeforeChance(Street::Flop),
                 turn_depth_limit: DepthLimit::BeforeChance(Street::Turn),
-                max_range_combos_flop: Some(260),
-                max_range_combos_turn: Some(320),
-                max_range_combos_river: Some(500),
+                max_range_combos_flop: Some(360),
+                max_range_combos_turn: Some(400),
+                max_range_combos_river: None,
                 min_relative_weight: 0.02,
+                enable_safe_resolving: false,
+                preflop_blueprint: None,
                 flop_leaf_evaluator: None,
                 turn_leaf_evaluator: None,
             },
@@ -70,6 +75,8 @@ impl SubgameConfig {
                 max_range_combos_turn: Some(260),
                 max_range_combos_river: None,
                 min_relative_weight: 0.015,
+                enable_safe_resolving: true,
+                preflop_blueprint: None,
                 flop_leaf_evaluator: None,
                 turn_leaf_evaluator: None,
             },
@@ -85,6 +92,12 @@ pub struct SolvedSubgameRoot {
     pub combos: Vec<ComboWeight>,
     /// Action-major strategy: `strategy[action_idx * combos.len() + combo_idx]`.
     pub strategy: NodeLocalStrategySnapshot,
+    /// Root counterfactual values for OOP and IP combos (used for continual safe re-solving).
+    pub oop_combos: Vec<ComboWeight>,
+    pub ip_combos: Vec<ComboWeight>,
+    pub root_oop_cfv: Vec<f32>,
+    pub root_ip_cfv: Vec<f32>,
+    pub pot_at_root: u32,
     pub iterations: u32,
     pub elapsed_ms: f64,
 }
@@ -175,7 +188,63 @@ impl SolvedSubgameRoot {
 }
 
 pub fn postflop_abstraction_for_spot(street: Street, mode: AgentMode, spr: f32) -> ActionAbstraction {
-    let deep = spr > 6.0;
+    // Only include a direct open AllIn bet when SPR is committed (prevents 30-40x pot
+    // open-shoves that blow up finite-iteration CFR regrets and variance in 200BB deep pots).
+    let flop_bets = if spr <= 1.6 {
+        vec![
+            BetSizeSpec::PotFraction(0.33),
+            BetSizeSpec::PotFraction(0.75),
+            BetSizeSpec::AllIn,
+        ]
+    } else {
+        vec![
+            BetSizeSpec::PotFraction(0.33),
+            BetSizeSpec::PotFraction(0.75),
+            BetSizeSpec::PotFraction(1.25),
+        ]
+    };
+    let turn_bets = if spr <= 2.2 {
+        vec![
+            BetSizeSpec::PotFraction(0.50),
+            BetSizeSpec::PotFraction(1.00),
+            BetSizeSpec::AllIn,
+        ]
+    } else {
+        vec![
+            BetSizeSpec::PotFraction(0.50),
+            BetSizeSpec::PotFraction(1.00),
+            BetSizeSpec::PotFraction(1.50),
+        ]
+    };
+    let river_bets_match = if spr <= 2.6 {
+        vec![
+            BetSizeSpec::PotFraction(0.33),
+            BetSizeSpec::PotFraction(0.75),
+            BetSizeSpec::PotFraction(1.25),
+            BetSizeSpec::AllIn,
+        ]
+    } else {
+        vec![
+            BetSizeSpec::PotFraction(0.33),
+            BetSizeSpec::PotFraction(0.75),
+            BetSizeSpec::PotFraction(1.50),
+        ]
+    };
+    let river_bets_fast = if spr <= 2.6 {
+        vec![
+            BetSizeSpec::PotFraction(0.35),
+            BetSizeSpec::PotFraction(0.75),
+            BetSizeSpec::PotFraction(1.25),
+            BetSizeSpec::AllIn,
+        ]
+    } else {
+        vec![
+            BetSizeSpec::PotFraction(0.35),
+            BetSizeSpec::PotFraction(0.75),
+            BetSizeSpec::PotFraction(1.50),
+        ]
+    };
+
     match (street, mode) {
         (Street::River, AgentMode::Match) => ActionAbstraction {
             min_bet: 100,
@@ -188,20 +257,7 @@ pub fn postflop_abstraction_for_spot(street: Street, mode: AgentMode, spr: f32) 
                 donk_bet_sizes: Vec::new(),
             },
             river: StreetTemplate {
-                first_bet_sizes: if deep {
-                    vec![
-                        BetSizeSpec::PotFraction(0.33),
-                        BetSizeSpec::PotFraction(0.75),
-                        BetSizeSpec::PotFraction(1.25),
-                        BetSizeSpec::AllIn,
-                    ]
-                } else {
-                    vec![
-                        BetSizeSpec::PotFraction(0.33),
-                        BetSizeSpec::PotFraction(0.75),
-                        BetSizeSpec::AllIn,
-                    ]
-                },
+                first_bet_sizes: river_bets_match,
                 donk_bet_sizes: vec![
                     BetSizeSpec::PotFraction(0.50),
                     BetSizeSpec::PotFraction(1.00),
@@ -209,7 +265,11 @@ pub fn postflop_abstraction_for_spot(street: Street, mode: AgentMode, spr: f32) 
             },
             raise: RaisePolicy {
                 raise_multiplier: 2.5,
-                raise_sizes: vec![RaiseSizeSpec::PreviousBetMultiplier(2.5), RaiseSizeSpec::AllIn],
+                raise_sizes: if spr <= 3.0 {
+                    vec![RaiseSizeSpec::PreviousBetMultiplier(2.5), RaiseSizeSpec::AllIn]
+                } else {
+                    vec![RaiseSizeSpec::PreviousBetMultiplier(2.5)]
+                },
                 max_raises_per_street: 2,
                 shove_spr_threshold: 0.0,
                 shove_commit_fraction: 1.0,
@@ -229,12 +289,7 @@ pub fn postflop_abstraction_for_spot(street: Street, mode: AgentMode, spr: f32) 
                 donk_bet_sizes: Vec::new(),
             },
             river: StreetTemplate {
-                first_bet_sizes: vec![
-                    BetSizeSpec::PotFraction(0.35),
-                    BetSizeSpec::PotFraction(0.75),
-                    BetSizeSpec::PotFraction(1.25),
-                    BetSizeSpec::AllIn,
-                ],
+                first_bet_sizes: river_bets_fast,
                 donk_bet_sizes: vec![BetSizeSpec::PotFraction(0.50), BetSizeSpec::PotFraction(1.00)],
             },
             raise: RaisePolicy {
@@ -255,15 +310,15 @@ pub fn postflop_abstraction_for_spot(street: Street, mode: AgentMode, spr: f32) 
                 donk_bet_sizes: Vec::new(),
             },
             turn: StreetTemplate {
-                first_bet_sizes: vec![
-                    BetSizeSpec::PotFraction(0.50),
-                    BetSizeSpec::PotFraction(1.00),
-                    BetSizeSpec::AllIn,
-                ],
-                donk_bet_sizes: vec![BetSizeSpec::PotFraction(0.50)],
+                first_bet_sizes: turn_bets,
+                donk_bet_sizes: vec![BetSizeSpec::PotFraction(0.50), BetSizeSpec::PotFraction(1.00)],
             },
             river: StreetTemplate {
-                first_bet_sizes: vec![BetSizeSpec::PotFraction(0.66), BetSizeSpec::AllIn],
+                first_bet_sizes: if spr <= 2.5 {
+                    vec![BetSizeSpec::PotFraction(0.66), BetSizeSpec::AllIn]
+                } else {
+                    vec![BetSizeSpec::PotFraction(0.66), BetSizeSpec::PotFraction(1.33)]
+                },
                 donk_bet_sizes: Vec::new(),
             },
             raise: RaisePolicy {
@@ -280,28 +335,16 @@ pub fn postflop_abstraction_for_spot(street: Street, mode: AgentMode, spr: f32) 
         _ => ActionAbstraction {
             min_bet: 100,
             flop: StreetTemplate {
-                first_bet_sizes: vec![
-                    BetSizeSpec::PotFraction(0.33),
-                    BetSizeSpec::PotFraction(0.75),
-                    BetSizeSpec::AllIn,
-                ],
+                first_bet_sizes: flop_bets,
                 donk_bet_sizes: vec![BetSizeSpec::PotFraction(0.50)],
             },
             turn: StreetTemplate {
-                first_bet_sizes: vec![
-                    BetSizeSpec::PotFraction(0.50),
-                    BetSizeSpec::PotFraction(1.00),
-                    BetSizeSpec::AllIn,
-                ],
-                donk_bet_sizes: vec![BetSizeSpec::PotFraction(0.50)],
+                first_bet_sizes: turn_bets,
+                donk_bet_sizes: vec![BetSizeSpec::PotFraction(0.50), BetSizeSpec::PotFraction(1.00)],
             },
             river: StreetTemplate {
-                first_bet_sizes: vec![
-                    BetSizeSpec::PotFraction(0.50),
-                    BetSizeSpec::PotFraction(1.00),
-                    BetSizeSpec::AllIn,
-                ],
-                donk_bet_sizes: vec![BetSizeSpec::PotFraction(0.50)],
+                first_bet_sizes: river_bets_fast,
+                donk_bet_sizes: vec![BetSizeSpec::PotFraction(0.50), BetSizeSpec::PotFraction(1.00)],
             },
             raise: RaisePolicy {
                 raise_multiplier: 2.5,
@@ -318,6 +361,10 @@ pub fn postflop_abstraction_for_spot(street: Street, mode: AgentMode, spr: f32) 
 }
 
 /// Solve the current postflop `HunlState` using `pokedr-core`'s `NodeLocalCfrSolver`.
+///
+/// When `prev_opponent_cfv` is supplied (and `config.enable_safe_resolving` is true),
+/// enforces Brown & Sandholm's Gadget Game constraint so re-solving cannot be exploited
+/// relative to the previous street/root counterfactual values.
 pub fn solve_postflop_subgame(
     state: &HunlState,
     belief: &BeliefState,
@@ -325,6 +372,26 @@ pub fn solve_postflop_subgame(
     hero_hand: Option<(Card, Card)>,
     config: &SubgameConfig,
     override_iterations: Option<u32>,
+) -> Result<SolvedSubgameRoot, String> {
+    solve_postflop_subgame_with_constraint(
+        state,
+        belief,
+        hero_seat,
+        hero_hand,
+        config,
+        override_iterations,
+        None,
+    )
+}
+
+pub fn solve_postflop_subgame_with_constraint(
+    state: &HunlState,
+    belief: &BeliefState,
+    hero_seat: Option<Seat>,
+    hero_hand: Option<(Card, Card)>,
+    config: &SubgameConfig,
+    override_iterations: Option<u32>,
+    safe_alt_by_combo1326: Option<(Player, &[f32])>,
 ) -> Result<SolvedSubgameRoot, String> {
     let pub_state = state.to_postflop_public_state()?;
     let street = pub_state.street;
@@ -394,6 +461,29 @@ pub fn solve_postflop_subgame(
     let mut solver =
         NodeLocalCfrSolver::new_with_leaf_evaluator(tree, oop_range, ip_range, leaf_eval)?;
 
+    if config.enable_safe_resolving {
+        if let Some((constrained_player, alt_1326)) = safe_alt_by_combo1326 {
+            if alt_1326.len() == crate::belief::NUM_PRIVATE_COMBOS {
+                let target_combos = match constrained_player {
+                    Player::Oop => solver.oop_combos(),
+                    Player::Ip => solver.ip_combos(),
+                };
+                let alt_values: Vec<f32> = target_combos
+                    .iter()
+                    .map(|cw| {
+                        combo_index_1326(cw.first, cw.second)
+                            .map(|idx| alt_1326[idx])
+                            .unwrap_or(0.0)
+                    })
+                    .collect();
+                let _ = solver.set_safe_subgame_constraint(SafeSubgameConstraint {
+                    constrained_player,
+                    alt_values,
+                });
+            }
+        }
+    }
+
     let iterations = override_iterations.unwrap_or(base_iters);
     let cfr_config = RealCfrConfig {
         iterations,
@@ -435,6 +525,16 @@ pub fn solve_postflop_subgame(
         Player::Oop => solver.oop_combos().to_vec(),
         Player::Ip => solver.ip_combos().to_vec(),
     };
+    let oop_combos = solver.oop_combos().to_vec();
+    let ip_combos = solver.ip_combos().to_vec();
+    let (root_oop_cfv, root_ip_cfv) = if config.enable_safe_resolving {
+        match solver.root_cfv() {
+            Ok((oop_v, ip_v)) => (oop_v, ip_v),
+            Err(_) => (Vec::new(), Vec::new()),
+        }
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let strategy = solver.root_strategy()?;
 
     // Verify action list is non-empty and aligns with strategy.
@@ -446,6 +546,11 @@ pub fn solve_postflop_subgame(
         actions,
         combos,
         strategy,
+        oop_combos,
+        ip_combos,
+        root_oop_cfv,
+        root_ip_cfv,
+        pot_at_root: state.pot,
         iterations: summary.iterations,
         elapsed_ms: summary.elapsed_ms,
     })

@@ -1,19 +1,35 @@
 pub mod agent;
 pub mod belief;
+pub mod dataset;
 pub mod preflop;
+pub mod preflop_solver;
 pub mod state;
 pub mod subgame;
+pub mod value_net;
 
 pub use agent::{AgentDecision, HunlAgent};
 pub use belief::{BeliefState, NUM_PRIVATE_COMBOS, all_1326_combos, combo_index_1326};
-pub use preflop::{HandClass169, PreflopDecision, preflop_strategy};
+pub use dataset::{
+    DatasetGenConfig, DatasetSample, PDRDS_MAGIC, generate_cfv_dataset, load_leaf_evaluator,
+};
+pub use preflop::{
+    HandClass169, PreflopDecision, preflop_strategy, preflop_strategy_with_blueprint,
+};
+pub use preflop_solver::{
+    NUM_CLASSES_169, PDRPF_MAGIC, PreflopBlueprint, PreflopBlueprintSummary, PreflopEquityTable,
+    class169_combo_count, class169_from_cards, class169_from_index, class169_index, class169_label,
+    compute_preflop_equity_table, default_preflop_blueprint, solve_preflop_blueprint,
+};
 pub use state::{
     ActionEvent, HUNL_BIG_BLIND, HUNL_DEFAULT_STACK, HUNL_SMALL_BLIND, HandOutcome, HandStreet,
     HunlAction, HunlState, Seat, parse_slumbot_action_string,
 };
 pub use subgame::{
     AgentMode, SolvedSubgameRoot, SubgameConfig, postflop_abstraction_for_spot,
-    solve_postflop_subgame,
+    solve_postflop_subgame, solve_postflop_subgame_with_constraint,
+};
+pub use value_net::{
+    PDRVN_MAGIC, VNET_IN_DIM, VNET_OUT_DIM, ValueNetLeafEvaluator, ValueNetModel, encode_pbs_input,
 };
 
 use pokedr_core::{

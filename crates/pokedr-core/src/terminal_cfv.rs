@@ -3,7 +3,8 @@ use crate::range::RangeSpec;
 use crate::tree::{PublicNodeKind, PublicTree, TerminalReason};
 use rayon::prelude::*;
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,9 +29,23 @@ pub struct TerminalCfvOutput {
 #[derive(Debug, Clone)]
 pub struct PreparedTerminalBoard {
     combos: Vec<PrivateCombo>,
-    combo_index_by_key: BTreeMap<u64, usize>,
+    combo_index_lut: Box<[u16; 52 * 52]>,
     strengths: Vec<u64>,
     order: Vec<usize>,
+}
+
+const MAX_CACHED_TERMINAL_BOARDS: usize = 16_384;
+
+fn board_cache() -> &'static RwLock<HashMap<u64, Arc<PreparedTerminalBoard>>> {
+    static CACHE: OnceLock<RwLock<HashMap<u64, Arc<PreparedTerminalBoard>>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::with_capacity(2048)))
+}
+
+fn unordered_five_card_key(board: &Board) -> u64 {
+    board
+        .cards()
+        .iter()
+        .fold(0u64, |key, card| key | (1u64 << card.index()))
 }
 
 #[derive(Debug, Clone)]
@@ -89,20 +104,43 @@ struct PreparedTerminalCfvItem {
 impl PreparedTerminalBoard {
     pub fn new(board: &Board) -> Result<Self, String> {
         let combos = live_combos(board)?;
-        let combo_index_by_key = combos
-            .iter()
-            .enumerate()
-            .map(|(index, combo)| (combo.key(), index))
-            .collect::<BTreeMap<_, _>>();
+        let mut combo_index_lut = Box::new([u16::MAX; 52 * 52]);
+        for (index, combo) in combos.iter().enumerate() {
+            let a = combo.first.index();
+            let b = combo.second.index();
+            let idx_u16 = index as u16;
+            combo_index_lut[a * 52 + b] = idx_u16;
+            combo_index_lut[b * 52 + a] = idx_u16;
+        }
         let strengths = combo_strengths(board, &combos);
         let mut order = (0..combos.len()).collect::<Vec<_>>();
         order.sort_unstable_by_key(|index| strengths[*index]);
         Ok(Self {
             combos,
-            combo_index_by_key,
+            combo_index_lut,
             strengths,
             order,
         })
+    }
+
+    /// Return a cached `Arc<PreparedTerminalBoard>` for a 5-card board, computing it once
+    /// and reusing it across subsequent subgame solves in the same process.
+    pub fn cached(board: &Board) -> Result<Arc<Self>, String> {
+        let key = unordered_five_card_key(board);
+        if let Ok(guard) = board_cache().read() {
+            if let Some(hit) = guard.get(&key) {
+                return Ok(Arc::clone(hit));
+            }
+        }
+        let prepared = Arc::new(Self::new(board)?);
+        if let Ok(mut guard) = board_cache().write() {
+            if guard.len() >= MAX_CACHED_TERMINAL_BOARDS {
+                guard.clear();
+            }
+            let entry = guard.entry(key).or_insert_with(|| Arc::clone(&prepared));
+            return Ok(Arc::clone(entry));
+        }
+        Ok(prepared)
     }
 
     pub fn combos(&self) -> &[PrivateCombo] {
@@ -121,20 +159,17 @@ impl PreparedTerminalBoard {
         indices.sort_unstable_by_key(|index| self.strengths[*index as usize]);
     }
 
+    #[inline(always)]
     pub fn combo_index(&self, first: Card, second: Card) -> Option<usize> {
-        self.combo_index_by_key
-            .get(&private_combo_key(first, second))
-            .copied()
+        let idx = self.combo_index_lut[first.index() * 52 + second.index()];
+        (idx != u16::MAX).then_some(idx as usize)
     }
 
     pub fn reach_from_range(&self, range: &RangeSpec) -> Vec<f32> {
         let mut reach = vec![0.0f32; self.combos.len()];
         for combo in range.combos() {
-            if let Some(index) = self
-                .combo_index_by_key
-                .get(&private_combo_key(combo.first, combo.second))
-            {
-                reach[*index] += combo.weight;
+            if let Some(index) = self.combo_index(combo.first, combo.second) {
+                reach[index] += combo.weight;
             }
         }
         reach
@@ -1172,6 +1207,15 @@ fn deterministic_reach(
         .collect()
 }
 
+/// Evaluate the exact 7-card Texas Hold'em hand strength (higher is stronger).
+pub fn evaluate_7_cards(cards: [Card; 7]) -> u64 {
+    let mut acc = SevenCardAccum::new();
+    for c in cards {
+        acc.add(c);
+    }
+    acc.rank()
+}
+
 fn combo_strengths(board: &Board, combos: &[PrivateCombo]) -> Vec<u64> {
     let mut board_acc = SevenCardAccum::new();
     for card in board.cards() {
@@ -1379,11 +1423,13 @@ impl PrivateCombo {
             || self.second == other.second
     }
 
+    #[allow(dead_code)]
     fn key(self) -> u64 {
         private_combo_key(self.first, self.second)
     }
 }
 
+#[allow(dead_code)]
 fn private_combo_key(first: Card, second: Card) -> u64 {
     (1u64 << first.index()) | (1u64 << second.index())
 }

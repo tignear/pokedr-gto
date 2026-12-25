@@ -1,3 +1,4 @@
+use crate::preflop_solver::PreflopBlueprint;
 use crate::state::{HunlAction, HunlState, Seat};
 use pokedr_core::{Card, Rank};
 
@@ -203,6 +204,23 @@ fn smooth_step(x: f32, threshold: f32, width: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Query the solved 200BB equilibrium `PreflopBlueprint` when available and applicable,
+/// falling back cleanly to the size-adaptive `preflop_strategy` for extreme off-tree lines.
+pub fn preflop_strategy_with_blueprint(
+    state: &HunlState,
+    preflop_action_str: &str,
+    c1: Card,
+    c2: Card,
+    blueprint: Option<&PreflopBlueprint>,
+) -> PreflopDecision {
+    if let Some(bp) = blueprint {
+        if let Some(decision) = bp.strategy_for_state(state, preflop_action_str, c1, c2) {
+            return decision;
+        }
+    }
+    preflop_strategy(state, c1, c2)
+}
+
 /// Compute a GTO-inspired 200BB HUNL preflop mixed strategy for a given state and hole cards.
 pub fn preflop_strategy(state: &HunlState, c1: Card, c2: Card) -> PreflopDecision {
     let hand = HandClass169::from_cards(c1, c2);
@@ -218,12 +236,12 @@ pub fn preflop_strategy(state: &HunlState, c1: Card, c2: Card) -> PreflopDecisio
 
     // 1. SB First-In (no raises yet, actions_this_street == 0)
     if actor == Seat::Sb && state.actions_this_street == 0 {
-        // 200BB HU: SB opens ~80-83% to 2.5bb (250 chips), limps some playable hands ~5%, folds bottom ~15%.
+        // 200BB HU: SB opens ~80-83% to 2.5bb (250 chips), limps some playable hands ~4%, folds bottom ~15%.
         let open_to = state.clamp_action(HunlAction::BetTo((2.5 * bb).round() as u32));
-        let p_play = smooth_step(s, 0.24, 0.08);
+        let p_play = smooth_step(s, 0.18, 0.07);
         // Mix occasional limps with low suited / weak offsuit Aces/connectors for board coverage
-        let limp_zone = if s > 0.22 && s < 0.44 && !hand.is_pair() {
-            0.18 * (1.0 - smooth_step(s, 0.38, 0.08))
+        let limp_zone = if s > 0.16 && s < 0.36 && !hand.is_pair() {
+            0.14 * (1.0 - smooth_step(s, 0.32, 0.07))
         } else {
             0.0
         };
@@ -283,9 +301,10 @@ pub fn preflop_strategy(state: &HunlState, c1: Card, c2: Card) -> PreflopDecisio
         // Facing SB open (or BB iso after limp)
         1 => {
             if actor == Seat::Bb {
-                // BB vs SB Open (typically 2bb-3bb): defend ~65-72% vs 2.5bb, tighter vs larger opens.
-                let size_penalty = ((raise_bb - 2.5).max(0.0) * 0.045).min(0.35);
-                let defend_cutoff = (0.31 + size_penalty).clamp(0.24, 0.72);
+                // BB vs SB Open: defend ~74% vs 2bb min-raise, ~68% vs 2.5bb, tighter vs larger opens.
+                let size_delta = (raise_bb - 2.5).clamp(-0.6, 8.0);
+                let size_penalty = (size_delta * 0.055).clamp(-0.04, 0.38);
+                let defend_cutoff = (0.28 + size_penalty).clamp(0.20, 0.72);
                 let p_defend = smooth_step(s, defend_cutoff, 0.07);
 
                 // 3-bet size: ~4.0x open (e.g. 250 -> 1000, 200 -> 800) out of position at 200BB
@@ -295,9 +314,9 @@ pub fn preflop_strategy(state: &HunlState, c1: Card, c2: Card) -> PreflopDecisio
                 let three_bet_action = state.clamp_action(HunlAction::BetTo(three_bet_target));
 
                 // Linear + polarized 3-bet (~16-20% overall vs 2.5bb open)
-                let p_val_3b = smooth_step(s, 0.72 + size_penalty * 0.35, 0.06);
+                let p_val_3b = smooth_step(s, 0.72 + size_penalty.max(0.0) * 0.35, 0.06);
                 let p_bluff_3b = if s > defend_cutoff && s < 0.70 {
-                    bluff * 0.55 * (1.0 - size_penalty)
+                    bluff * 0.55 * (1.0 - size_penalty.max(0.0))
                 } else {
                     0.0
                 };

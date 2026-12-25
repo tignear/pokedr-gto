@@ -227,6 +227,12 @@ enum Command {
         mode: String,
         #[arg(long, default_value_t = 42)]
         seed: u64,
+        #[arg(long, help = "Optional 200BB equilibrium PreflopBlueprint (.pdrpf) path or 'auto'")]
+        preflop_bp: Option<PathBuf>,
+        #[arg(long, help = "Optional Turn->River ValueNet (.pdrvn) path")]
+        turn_vnet: Option<PathBuf>,
+        #[arg(long, help = "Optional Flop->Turn ValueNet (.pdrvn) path")]
+        flop_vnet: Option<PathBuf>,
     },
     #[command(about = "Run a local duplicate HUNL 200BB match arena with BB/100 and 95% CI")]
     Arena {
@@ -239,6 +245,42 @@ enum Command {
         #[arg(long, default_value_t = 42)]
         seed: u64,
         #[arg(long, default_value_t = 10)]
+        log_interval: usize,
+        #[arg(long, help = "Optional 200BB equilibrium PreflopBlueprint (.pdrpf) for hero (or 'auto')")]
+        preflop_bp: Option<PathBuf>,
+        #[arg(long, help = "Optional Turn->River ValueNet (.pdrvn) for hero")]
+        turn_vnet: Option<PathBuf>,
+        #[arg(long, help = "Optional Flop->Turn ValueNet (.pdrvn) for hero")]
+        flop_vnet: Option<PathBuf>,
+    },
+    #[command(about = "Solve a 200BB HUNL preflop Nash equilibrium blueprint (.pdrpf) via DCFR+")]
+    SolvePreflop {
+        #[arg(long, default_value_t = 2000)]
+        iterations: u32,
+        #[arg(long, default_value_t = 3000)]
+        boards: usize,
+        #[arg(long, default_value_t = 20261225)]
+        seed: u64,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    #[command(about = "Generate exact CFV training dataset (.pdrds) in parallel for ValueNet training")]
+    GenerateDataset {
+        #[arg(long, default_value = "river", help = "Target street: river or turn")]
+        street: String,
+        #[arg(long, default_value_t = 1000)]
+        samples: usize,
+        #[arg(long, default_value_t = 128)]
+        iterations: u32,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long)]
+        max_combos: Option<usize>,
+        #[arg(long, help = "Optional Turn->River ValueNet (.pdrvn) when generating turn datasets")]
+        turn_vnet: Option<PathBuf>,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 100)]
         log_interval: usize,
     },
 }
@@ -570,8 +612,14 @@ fn main() -> Result<(), String> {
             let plan = plan_hu_full_game(&full_game)?;
             print_full_game_plan(&full_game, &plan);
         }
-        Command::AgentStdio { mode, seed } => {
-            agent_cli::run_agent_stdio(&mode, seed)?;
+        Command::AgentStdio {
+            mode,
+            seed,
+            preflop_bp,
+            turn_vnet,
+            flop_vnet,
+        } => {
+            agent_cli::run_agent_stdio(&mode, seed, preflop_bp, turn_vnet, flop_vnet)?;
         }
         Command::Arena {
             pairs,
@@ -579,8 +627,49 @@ fn main() -> Result<(), String> {
             villain,
             seed,
             log_interval,
+            preflop_bp,
+            turn_vnet,
+            flop_vnet,
         } => {
-            agent_cli::run_duplicate_arena(pairs, &hero, &villain, seed, log_interval)?;
+            agent_cli::run_duplicate_arena(
+                pairs,
+                &hero,
+                &villain,
+                seed,
+                log_interval,
+                preflop_bp,
+                turn_vnet,
+                flop_vnet,
+            )?;
+        }
+        Command::SolvePreflop {
+            iterations,
+            boards,
+            seed,
+            out,
+        } => {
+            agent_cli::run_solve_preflop(iterations, boards, seed, out)?;
+        }
+        Command::GenerateDataset {
+            street,
+            samples,
+            iterations,
+            seed,
+            max_combos,
+            turn_vnet,
+            out,
+            log_interval,
+        } => {
+            agent_cli::run_generate_dataset(
+                &street,
+                samples,
+                iterations,
+                seed,
+                max_combos,
+                turn_vnet,
+                out,
+                log_interval,
+            )?;
         }
     }
     Ok(())

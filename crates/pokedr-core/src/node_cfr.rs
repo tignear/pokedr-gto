@@ -348,7 +348,7 @@ struct NodeLocalScratch {
 
 #[derive(Debug, Clone)]
 struct NodeLocalTerminalCache {
-    prepared: PreparedTerminalBoard,
+    prepared: Arc<PreparedTerminalBoard>,
     oop_targets: Vec<PreparedComboTarget>,
     ip_targets: Vec<PreparedComboTarget>,
     oop_targets_sorted: Vec<PreparedComboTarget>,
@@ -501,35 +501,78 @@ impl NodeLocalCfrSolver {
             .collect::<BTreeMap<_, _>>();
         let oop_same_ip_combo_indices = same_combo_indices(&oop_combos, &ip_combos);
         let ip_same_oop_combo_indices = same_combo_indices(&ip_combos, &oop_combos);
-        let terminal_boards = terminal_boards(&tree.spot.board)?;
+        let terminal_side_cache_enabled = std::env::var_os("POKEDR_NODE_CFR_TERMINAL_SIDE_CACHE")
+            .is_some_and(|value| value == "1");
+        let needs_terminal_boards = tree.nodes.iter().any(|n| match n.kind {
+            PublicNodeKind::Terminal { reason } => match reason {
+                TerminalReason::Showdown | TerminalReason::AllIn => true,
+                TerminalReason::Leaf => leaf_evaluator.is_none(),
+                TerminalReason::Fold => false,
+            },
+            _ => false,
+        });
+        let has_river_terminal = tree.nodes.iter().any(|n| {
+            matches!(
+                n.kind,
+                PublicNodeKind::Terminal {
+                    reason: TerminalReason::Showdown | TerminalReason::AllIn | TerminalReason::Leaf
+                }
+            ) && n.state.board.cards().len() == 5
+        });
+        let terminal_boards = if needs_terminal_boards {
+            terminal_boards(&tree.spot.board)?
+        } else {
+            Vec::new()
+        };
+        let built_caches: Vec<(u64, NodeLocalTerminalCache)> = terminal_boards
+            .par_iter()
+            .map(|board| {
+                let prepared = PreparedTerminalBoard::cached(board)?;
+                let mut oop_targets_sorted = prepared_combo_targets(&prepared, &oop_combos);
+                let mut ip_targets_sorted = prepared_combo_targets(&prepared, &ip_combos);
+                let (oop_targets, ip_targets, oop_board_targets_sorted, ip_board_targets_sorted) =
+                    if terminal_side_cache_enabled {
+                        let ot = oop_targets_sorted.clone();
+                        let it = ip_targets_sorted.clone();
+                        let mut ob = prepared_board_targets(&ot);
+                        let mut ib = prepared_board_targets(&it);
+                        prepared.sort_indices_by_strength(&mut ob);
+                        prepared.sort_indices_by_strength(&mut ib);
+                        (ot, it, ob, ib)
+                    } else {
+                        (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+                    };
+                sort_combo_targets_by_strength(&prepared, &mut oop_targets_sorted);
+                sort_combo_targets_by_strength(&prepared, &mut ip_targets_sorted);
+                let (oop_river_targets_sorted, ip_river_targets_sorted) = if has_river_terminal {
+                    (
+                        prepared_river_targets(&prepared, &oop_targets_sorted),
+                        prepared_river_targets(&prepared, &ip_targets_sorted),
+                    )
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                Ok::<_, String>((
+                    unordered_board_key(board),
+                    NodeLocalTerminalCache {
+                        prepared,
+                        oop_targets,
+                        ip_targets,
+                        oop_targets_sorted,
+                        ip_targets_sorted,
+                        oop_river_targets_sorted,
+                        ip_river_targets_sorted,
+                        oop_board_targets_sorted,
+                        ip_board_targets_sorted,
+                    },
+                ))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let mut terminal_cache_index_by_key = BTreeMap::new();
-        let mut terminal_cache = Vec::with_capacity(terminal_boards.len());
-        for board in &terminal_boards {
-            let prepared = PreparedTerminalBoard::new(board)?;
-            let oop_targets = prepared_combo_targets(&prepared, &oop_combos);
-            let ip_targets = prepared_combo_targets(&prepared, &ip_combos);
-            let mut oop_targets_sorted = oop_targets.clone();
-            let mut ip_targets_sorted = ip_targets.clone();
-            sort_combo_targets_by_strength(&prepared, &mut oop_targets_sorted);
-            sort_combo_targets_by_strength(&prepared, &mut ip_targets_sorted);
-            let oop_river_targets_sorted = prepared_river_targets(&prepared, &oop_targets_sorted);
-            let ip_river_targets_sorted = prepared_river_targets(&prepared, &ip_targets_sorted);
-            let mut oop_board_targets_sorted = prepared_board_targets(&oop_targets);
-            let mut ip_board_targets_sorted = prepared_board_targets(&ip_targets);
-            prepared.sort_indices_by_strength(&mut oop_board_targets_sorted);
-            prepared.sort_indices_by_strength(&mut ip_board_targets_sorted);
-            terminal_cache_index_by_key.insert(unordered_board_key(board), terminal_cache.len());
-            terminal_cache.push(NodeLocalTerminalCache {
-                prepared,
-                oop_targets,
-                ip_targets,
-                oop_targets_sorted,
-                ip_targets_sorted,
-                oop_river_targets_sorted,
-                ip_river_targets_sorted,
-                oop_board_targets_sorted,
-                ip_board_targets_sorted,
-            });
+        let mut terminal_cache = Vec::with_capacity(built_caches.len());
+        for (key, cache) in built_caches {
+            terminal_cache_index_by_key.insert(key, terminal_cache.len());
+            terminal_cache.push(cache);
         }
         let mut solver = Self {
             tree,
@@ -552,8 +595,7 @@ impl NodeLocalCfrSolver {
             scratch_pools: (0..rayon::current_num_threads())
                 .map(|_| Mutex::new(Vec::new()))
                 .collect(),
-            terminal_side_cache_enabled: std::env::var_os("POKEDR_NODE_CFR_TERMINAL_SIDE_CACHE")
-                .is_some_and(|value| value == "1"),
+            terminal_side_cache_enabled,
             leaf_evaluator,
             safe_gadget: None,
         };
@@ -1072,6 +1114,7 @@ impl NodeLocalCfrSolver {
         self.evaluate_side_into(
             0,
             Player::Oop,
+            &oop_root_reach,
             &ip_root_reach,
             NodeLocalEvaluationMode::Profile,
             &mut profile_oop,
@@ -1081,6 +1124,7 @@ impl NodeLocalCfrSolver {
         self.evaluate_side_into(
             0,
             Player::Ip,
+            &ip_root_reach,
             &oop_root_reach,
             NodeLocalEvaluationMode::Profile,
             &mut profile_ip,
@@ -1090,6 +1134,7 @@ impl NodeLocalCfrSolver {
         self.evaluate_side_into(
             0,
             Player::Oop,
+            &oop_root_reach,
             &ip_root_reach,
             NodeLocalEvaluationMode::BestResponse,
             &mut oop_br,
@@ -1099,6 +1144,7 @@ impl NodeLocalCfrSolver {
         self.evaluate_side_into(
             0,
             Player::Ip,
+            &ip_root_reach,
             &oop_root_reach,
             NodeLocalEvaluationMode::BestResponse,
             &mut ip_br,
@@ -1164,9 +1210,9 @@ impl NodeLocalCfrSolver {
             Player::Ip => self.ip_combos.len(),
         };
         let (oop_reach, ip_reach) = self.profile_reach_at_node(node_index)?;
-        let opponent_reach = match player {
-            Player::Oop => &ip_reach,
-            Player::Ip => &oop_reach,
+        let (own_reach, opponent_reach) = match player {
+            Player::Oop => (&oop_reach, &ip_reach),
+            Player::Ip => (&ip_reach, &oop_reach),
         };
         let mut scratch = NodeLocalScratch::new(self);
         let mut action_major = vec![0.0; combos * actions];
@@ -1176,6 +1222,7 @@ impl NodeLocalCfrSolver {
             terminal_evals += self.evaluate_side_into(
                 node.children[action],
                 player,
+                own_reach,
                 opponent_reach,
                 NodeLocalEvaluationMode::Profile,
                 &mut action_major[action * combos..(action + 1) * combos],
@@ -1220,6 +1267,37 @@ impl NodeLocalCfrSolver {
         })
     }
 
+    /// Raw root counterfactual values `(oop_cfv, ip_cfv)` under the current average strategy,
+    /// in the solver's native root chip/reach scale (suitable for `SafeSubgameConstraint` and
+    /// Value Network CFV supervision targets).
+    pub fn root_cfv(&self) -> Result<(Vec<f32>, Vec<f32>), String> {
+        let oop_root_reach: Vec<f32> = self.oop_combos.iter().map(|c| c.weight).collect();
+        let ip_root_reach: Vec<f32> = self.ip_combos.iter().map(|c| c.weight).collect();
+        let mut scratch = NodeLocalScratch::new(self);
+        let mut oop_cfv = vec![0.0; self.oop_combos.len()];
+        let mut ip_cfv = vec![0.0; self.ip_combos.len()];
+        self.evaluate_side_into(
+            0,
+            Player::Oop,
+            &oop_root_reach,
+            &ip_root_reach,
+            NodeLocalEvaluationMode::Profile,
+            &mut oop_cfv,
+            &mut scratch,
+        )?;
+        scratch.side_cache.entries.clear();
+        self.evaluate_side_into(
+            0,
+            Player::Ip,
+            &ip_root_reach,
+            &oop_root_reach,
+            NodeLocalEvaluationMode::Profile,
+            &mut ip_cfv,
+            &mut scratch,
+        )?;
+        Ok((oop_cfv, ip_cfv))
+    }
+
     pub fn private_values_at_node(
         &self,
         node_index: usize,
@@ -1236,6 +1314,7 @@ impl NodeLocalCfrSolver {
         let oop_terminal_evals = self.evaluate_side_into(
             node_index,
             Player::Oop,
+            &oop_reach,
             &ip_reach,
             NodeLocalEvaluationMode::Profile,
             &mut oop_values,
@@ -1245,6 +1324,7 @@ impl NodeLocalCfrSolver {
         let ip_terminal_evals = self.evaluate_side_into(
             node_index,
             Player::Ip,
+            &ip_reach,
             &oop_reach,
             NodeLocalEvaluationMode::Profile,
             &mut ip_values,
@@ -1341,6 +1421,7 @@ impl NodeLocalCfrSolver {
         let oop_terminal_evals = self.evaluate_side_into(
             node_index,
             Player::Oop,
+            &oop_reach,
             &ip_reach,
             NodeLocalEvaluationMode::Profile,
             &mut profile_oop,
@@ -1350,6 +1431,7 @@ impl NodeLocalCfrSolver {
         let ip_terminal_evals = self.evaluate_side_into(
             node_index,
             Player::Ip,
+            &ip_reach,
             &oop_reach,
             NodeLocalEvaluationMode::Profile,
             &mut profile_ip,
@@ -2027,6 +2109,7 @@ impl NodeLocalCfrSolver {
         &self,
         node_index: usize,
         value_player: Player,
+        own_reach: &[f32],
         opponent_reach: &[f32],
         mode: NodeLocalEvaluationMode,
         out: &mut [f32],
@@ -2038,10 +2121,9 @@ impl NodeLocalCfrSolver {
                 reason,
                 folding_player,
             } => {
-                let empty_own: &[f32] = &[];
                 let (oop_reach, ip_reach) = match value_player {
-                    Player::Oop => (empty_own, opponent_reach),
-                    Player::Ip => (opponent_reach, empty_own),
+                    Player::Oop => (own_reach, opponent_reach),
+                    Player::Ip => (opponent_reach, own_reach),
                 };
                 self.terminal_side_into(
                     node_index,
@@ -2079,6 +2161,7 @@ impl NodeLocalCfrSolver {
                                 match self.evaluate_side_into(
                                     child,
                                     value_player,
+                                    own_reach,
                                     opponent_reach,
                                     mode,
                                     &mut accumulator.child_values,
@@ -2138,6 +2221,7 @@ impl NodeLocalCfrSolver {
                     terminal_evals += self.evaluate_side_into(
                         child,
                         value_player,
+                        own_reach,
                         opponent_reach,
                         mode,
                         &mut child_values,
@@ -2167,6 +2251,7 @@ impl NodeLocalCfrSolver {
                     return self.evaluate_side_into(
                         node.children[0],
                         value_player,
+                        own_reach,
                         opponent_reach,
                         mode,
                         out,
@@ -2190,6 +2275,7 @@ impl NodeLocalCfrSolver {
                 let target_len = out.len();
                 let mut action_values = std::mem::take(&mut scratch.action_values);
                 action_values.resize(actions * target_len, 0.0);
+                let track_own = self.leaf_evaluator.is_some();
                 if player == value_player {
                     let terminal_evals = if should_parallel_node(node, target_len) {
                         action_values
@@ -2198,30 +2284,83 @@ impl NodeLocalCfrSolver {
                             .map_init(
                                 || PooledNodeLocalScratch::new(self),
                                 |local_scratch, (action, action_out)| {
-                                    self.evaluate_side_into(
-                                        node.children[action],
-                                        value_player,
-                                        opponent_reach,
-                                        mode,
-                                        action_out,
-                                        local_scratch,
-                                    )
+                                    if track_own {
+                                        let mut next_own = vec![0.0; own_reach.len()];
+                                        strategy_reach_action_major_into(
+                                            &mut next_own,
+                                            own_reach,
+                                            &strategies,
+                                            acting_combos,
+                                            actions,
+                                            action,
+                                        );
+                                        self.evaluate_side_into(
+                                            node.children[action],
+                                            value_player,
+                                            &next_own,
+                                            opponent_reach,
+                                            mode,
+                                            action_out,
+                                            local_scratch,
+                                        )
+                                    } else {
+                                        self.evaluate_side_into(
+                                            node.children[action],
+                                            value_player,
+                                            own_reach,
+                                            opponent_reach,
+                                            mode,
+                                            action_out,
+                                            local_scratch,
+                                        )
+                                    }
                                 },
                             )
                             .collect::<Result<Vec<_>, _>>()?
                             .into_iter()
                             .sum()
                     } else {
+                        let mut next_own = if track_own {
+                            match player {
+                                Player::Oop => std::mem::take(&mut scratch.next_oop),
+                                Player::Ip => std::mem::take(&mut scratch.next_ip),
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                        if track_own {
+                            next_own.resize(own_reach.len(), 0.0);
+                        }
                         let mut terminal_evals = 0usize;
                         for action in 0..actions {
+                            let child_own = if track_own {
+                                strategy_reach_action_major_into(
+                                    &mut next_own,
+                                    own_reach,
+                                    &strategies,
+                                    acting_combos,
+                                    actions,
+                                    action,
+                                );
+                                next_own.as_slice()
+                            } else {
+                                own_reach
+                            };
                             terminal_evals += self.evaluate_side_into(
                                 node.children[action],
                                 value_player,
+                                child_own,
                                 opponent_reach,
                                 mode,
                                 &mut action_values[action * target_len..(action + 1) * target_len],
                                 scratch,
                             )?;
+                        }
+                        if track_own {
+                            match player {
+                                Player::Oop => scratch.next_oop = next_own,
+                                Player::Ip => scratch.next_ip = next_own,
+                            }
                         }
                         terminal_evals
                     };
@@ -2261,6 +2400,7 @@ impl NodeLocalCfrSolver {
                                 let terminal_evals = self.evaluate_side_into(
                                     node.children[action],
                                     value_player,
+                                    own_reach,
                                     &next_opponent,
                                     mode,
                                     &mut child_values,
@@ -2296,6 +2436,7 @@ impl NodeLocalCfrSolver {
                         terminal_evals += self.evaluate_side_into(
                             node.children[action],
                             value_player,
+                            own_reach,
                             &next_opponent,
                             mode,
                             &mut action_values[action * target_len..(action + 1) * target_len],
@@ -2382,7 +2523,7 @@ impl NodeLocalCfrSolver {
                             terminal_cache_indices.push(index);
                         }
                     }
-                    TerminalReason::AllIn | TerminalReason::Leaf => {
+                    TerminalReason::AllIn => {
                         for terminal_board in terminal_boards(board)? {
                             let index = self
                                 .terminal_cache_index_by_key
@@ -2390,6 +2531,18 @@ impl NodeLocalCfrSolver {
                                 .copied()
                                 .ok_or_else(|| "terminal board is outside cache".to_string())?;
                             terminal_cache_indices.push(index);
+                        }
+                    }
+                    TerminalReason::Leaf => {
+                        if self.leaf_evaluator.is_none() {
+                            for terminal_board in terminal_boards(board)? {
+                                let index = self
+                                    .terminal_cache_index_by_key
+                                    .get(&unordered_board_key(&terminal_board))
+                                    .copied()
+                                    .ok_or_else(|| "terminal board is outside cache".to_string())?;
+                                terminal_cache_indices.push(index);
+                            }
                         }
                     }
                 }
@@ -2851,7 +3004,11 @@ impl NodeLocalScratch {
                 .scratch_allocations
                 .fetch_add(1, Ordering::Relaxed);
         }
-        let prepared = &solver.terminal_cache[0].prepared;
+        let prepared_len = solver
+            .terminal_cache
+            .first()
+            .map(|c| c.prepared.combos().len())
+            .unwrap_or(0);
         Self {
             strategies: Vec::new(),
             denominators: Vec::new(),
@@ -2859,9 +3016,9 @@ impl NodeLocalScratch {
             action_values: Vec::new(),
             next_oop: Vec::new(),
             next_ip: Vec::new(),
-            terminal_oop_live: vec![0.0; prepared.combos().len()],
-            terminal_ip_live: vec![0.0; prepared.combos().len()],
-            terminal_values: vec![0.0; prepared.combos().len()],
+            terminal_oop_live: vec![0.0; prepared_len],
+            terminal_ip_live: vec![0.0; prepared_len],
+            terminal_values: vec![0.0; prepared_len],
             terminal_counts: Vec::new(),
             side_cache: NodeLocalTerminalSideCache::default(),
         }
