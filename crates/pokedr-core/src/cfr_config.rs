@@ -10,6 +10,9 @@ pub enum RealCfrVariant {
     CfrPlus,
     Dcfr { alpha: f32, beta: f32, gamma: f32 },
     DcfrPlus { alpha: f32, gamma: f32 },
+    /// Predictive CFR+ (Farina et al., NeurIPS 2021): adds optimistic last-iteration regret
+    /// prediction before regret matching with polynomial `gamma` strategy averaging (typically 2.0).
+    PcfrPlus { gamma: f32 },
 }
 
 impl Default for RealCfrVariant {

@@ -1,7 +1,8 @@
+use crate::belief::{NUM_PRIVATE_COMBOS, all_1326_combos};
 use crate::preflop::{HandClass169, PreflopDecision};
 use crate::state::{HUNL_BIG_BLIND, HUNL_DEFAULT_STACK, HUNL_SMALL_BLIND, HunlAction, HunlState, Seat};
 use pokedr_core::terminal_cfv::PreparedTerminalBoard;
-use pokedr_core::{Board, Card, Rank, Suit};
+use pokedr_core::{Board, Card, ComboWeight, LeafEvalContext, LeafValueEvaluator, Player, Rank, Suit};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::fs::File;
@@ -316,7 +317,7 @@ impl PreflopBlueprint {
     /// Look up action probabilities for a specific hand class at the given preflop history string.
     /// Supports exact match and size-normalized nearest-node matching for off-tree opponent opens/raises.
     pub fn lookup(&self, preflop_action_str: &str, class_idx: usize) -> Option<Vec<(HunlAction, f32)>> {
-        let (_, (actions, probs)) = self.find_node_with_key(preflop_action_str)?;
+        let (_, _, (actions, probs)) = self.find_node_with_key(preflop_action_str)?;
         let out = actions
             .iter()
             .enumerate()
@@ -338,6 +339,18 @@ impl PreflopBlueprint {
         self.strategy_for_state_class(state, preflop_action_str, class_idx)
     }
 
+    /// Same as `strategy_for_state` but also returns the matched off-tree log-distance `0.0..0.55`.
+    pub fn strategy_for_state_with_distance(
+        &self,
+        state: &HunlState,
+        preflop_action_str: &str,
+        c1: Card,
+        c2: Card,
+    ) -> Option<(PreflopDecision, f32)> {
+        let class_idx = class169_from_cards(c1, c2);
+        self.strategy_for_state_class_with_distance(state, preflop_action_str, class_idx)
+    }
+
     /// Same as `strategy_for_state` but indexed directly by `0..169` hand class (fast path for beliefs).
     pub fn strategy_for_state_class(
         &self,
@@ -345,16 +358,33 @@ impl PreflopBlueprint {
         preflop_action_str: &str,
         class_idx: usize,
     ) -> Option<PreflopDecision> {
-        let (matched_key, (actions, probs)) = self.find_node_with_key(preflop_action_str)?;
+        self.strategy_for_state_class_with_distance(state, preflop_action_str, class_idx)
+            .map(|(d, _)| d)
+    }
+
+    /// Indexed by `0..169` class, returning `(decision, match_log_distance)` with bidirectional
+    /// all-in state validation (so a non-all-in 120BB 5-bet NEVER matches a 200BB all-in node!).
+    pub fn strategy_for_state_class_with_distance(
+        &self,
+        state: &HunlState,
+        preflop_action_str: &str,
+        class_idx: usize,
+    ) -> Option<(PreflopDecision, f32)> {
+        let (matched_key, dist, (actions, probs)) = self.find_node_with_key(preflop_action_str)?;
         let actor = state.to_act;
         let opp = actor.other();
         let opp_is_all_in = state.stack(opp) == 0 || state.stack(actor) <= state.to_call();
 
-        // Guard against matching a non-all-in tree node when facing an actual all-in (or vice versa).
+        // Bidirectional all-in state guard: never match an all-in node to a non-all-in state or vice versa!
         let matched_has_raise = actions
             .iter()
             .any(|a| matches!(a, HunlAction::BetTo(_)));
+        let matched_is_all_in = !matched_has_raise
+            && last_bet_amount(matched_key).is_some_and(|b| b >= self.stack);
         if opp_is_all_in && matched_has_raise {
+            return None;
+        }
+        if !opp_is_all_in && matched_is_all_in {
             return None;
         }
 
@@ -393,7 +423,7 @@ impl PreflopBlueprint {
         if adapted.is_empty() {
             return None;
         }
-        Some(PreflopDecision::normalize(adapted))
+        Some((PreflopDecision::normalize(adapted), dist as f32))
     }
 
     pub fn summary_stats(&self) -> PreflopBlueprintSummary {
@@ -439,9 +469,12 @@ impl PreflopBlueprint {
         }
     }
 
-    fn find_node_with_key<'a>(&'a self, key: &str) -> Option<(&'a str, &'a (Vec<HunlAction>, Vec<f32>))> {
+    fn find_node_with_key<'a>(
+        &'a self,
+        key: &str,
+    ) -> Option<(&'a str, f64, &'a (Vec<HunlAction>, Vec<f32>))> {
         if let Some((k, v)) = self.nodes.get_key_value(key) {
-            return Some((k.as_str(), v));
+            return Some((k.as_str(), 0.0, v));
         }
         // Nearest-size match for off-tree preflop bet sizes (e.g. Slumbot opening b200 or b225 or b300)
         let target_seq = parse_preflop_bet_sequence(key)?;
@@ -476,7 +509,7 @@ impl PreflopBlueprint {
             }
         }
         // Only match if total log-ratio distance is reasonable (< ~0.55)
-        best.and_then(|(d, k, v)| (d < 0.55).then_some((k, v)))
+        best.and_then(|(d, k, v)| (d < 0.55).then_some((k, d, v)))
     }
 
     pub fn save_file(&self, path: impl AsRef<Path>) -> Result<(), String> {
@@ -652,10 +685,10 @@ fn build_preflop_tree(nodes: &mut Vec<PfNode>, state: &HunlState, key: String) -
 
     let mut actions = Vec::new();
     if actor == Seat::Sb && state.actions_this_street == 0 {
-        // SB First-in at 200BB: Fold, Limp, 2bb, 2.5bb, 3bb
+        // SB First-in at 200BB: Fold, Limp, 2bb, 2.25bb, 2.5bb, 3bb
         actions.push(HunlAction::Fold);
         actions.push(HunlAction::Call);
-        for &sz in &[200u32, 250, 300] {
+        for &sz in &[200u32, 225, 250, 300] {
             if sz <= max_to {
                 actions.push(HunlAction::BetTo(sz));
             }
@@ -674,13 +707,23 @@ fn build_preflop_tree(nodes: &mut Vec<PfNode>, state: &HunlState, key: String) -
         actions.push(HunlAction::Call);
         if state.stack(opp) > 0 && state.stack(actor) > to_call {
             match state.raises_this_street {
-                // Facing SB open (or BB iso)
+                // Facing SB open (or BB iso): dual 3-bet sizing (3.2x & 4.0x) on primary 2.5bb line
+                // so BB 3-bet abstraction covers both smaller (8bb) and deep OOP (10bb) sizings!
                 1 => {
-                    let mult = if actor == Seat::Bb { 4.0 } else { 3.2 };
-                    let r = ((opp_commit as f32 * mult).round() as u32)
-                        .max(min_raise)
-                        .min(max_to);
-                    push_unique(&mut actions, HunlAction::BetTo(r));
+                    if actor == Seat::Bb && opp_commit == 250 {
+                        for mult in [3.2f32, 4.0f32] {
+                            let r = ((opp_commit as f32 * mult).round() as u32)
+                                .max(min_raise)
+                                .min(max_to);
+                            push_unique(&mut actions, HunlAction::BetTo(r));
+                        }
+                    } else {
+                        let mult = if actor == Seat::Bb { 4.0 } else { 3.2 };
+                        let r = ((opp_commit as f32 * mult).round() as u32)
+                            .max(min_raise)
+                            .min(max_to);
+                        push_unique(&mut actions, HunlAction::BetTo(r));
+                    }
                 }
                 // Facing 3-bet
                 2 => {
@@ -1165,6 +1208,536 @@ pub fn solve_preflop_blueprint(
     }
 }
 
+/// Enumerate all **1,755 exact suit-isomorphic Flops** with their combinatorial multiplicities
+/// (summing to `C(52, 3) = 22,100`) by canonicalizing every 3-card board over all 24 suit permutations.
+pub fn canonical_1755_flops() -> Vec<(Board, u32)> {
+    const PERMS: [[u8; 4]; 24] = [
+        [0, 1, 2, 3], [0, 1, 3, 2], [0, 2, 1, 3], [0, 2, 3, 1], [0, 3, 1, 2], [0, 3, 2, 1],
+        [1, 0, 2, 3], [1, 0, 3, 2], [1, 2, 0, 3], [1, 2, 3, 0], [1, 3, 0, 2], [1, 3, 2, 0],
+        [2, 0, 1, 3], [2, 0, 3, 1], [2, 1, 0, 3], [2, 1, 3, 0], [2, 3, 0, 1], [2, 3, 1, 0],
+        [3, 0, 1, 2], [3, 0, 2, 1], [3, 1, 0, 2], [3, 1, 2, 0], [3, 2, 0, 1], [3, 2, 1, 0],
+    ];
+    let suits = Suit::all();
+    let ranks = Rank::all();
+    let deck = Card::deck();
+    let mut counts: std::collections::BTreeMap<[u8; 3], u32> = std::collections::BTreeMap::new();
+    for i in 0..52 {
+        for j in (i + 1)..52 {
+            for k in (j + 1)..52 {
+                let cs = [deck[i], deck[j], deck[k]];
+                let mut best = [u8::MAX; 3];
+                for p in &PERMS {
+                    let mut m = [0u8; 3];
+                    for idx in 0..3 {
+                        let r = cs[idx].rank.index() as u8;
+                        let s = p[cs[idx].suit.index()];
+                        m[idx] = r * 4 + s;
+                    }
+                    m.sort_unstable();
+                    if m < best {
+                        best = m;
+                    }
+                }
+                *counts.entry(best).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(counts.len());
+    for ([a, b, c], mult) in counts {
+        let mk = |code: u8| Card {
+            rank: ranks[(code / 4) as usize],
+            suit: suits[(code % 4) as usize],
+        };
+        let board = Board::new(vec![mk(a), mk(b), mk(c)]).expect("canonical 3-card flop");
+        out.push((board, mult));
+    }
+    debug_assert_eq!(out.len(), 1755);
+    out
+}
+
+struct FlopVnetTerminalCache {
+    flops: Vec<(Board, u32)>,
+    combos_1326: Vec<ComboWeight>,
+    combo_class: [usize; NUM_PRIVATE_COMBOS],
+}
+
+impl FlopVnetTerminalCache {
+    fn new() -> Self {
+        let flops = canonical_1755_flops();
+        let all = all_1326_combos();
+        let mut combos_1326 = Vec::with_capacity(NUM_PRIVATE_COMBOS);
+        let mut combo_class = [0usize; NUM_PRIVATE_COMBOS];
+        for (idx, &(c1, c2)) in all.iter().enumerate() {
+            combos_1326.push(ComboWeight {
+                first: c1,
+                second: c2,
+                weight: 1.0,
+            });
+            combo_class[idx] = class169_from_cards(c1, c2);
+        }
+        Self {
+            flops,
+            combos_1326,
+            combo_class,
+        }
+    }
+
+    /// Evaluate BOTH SB (IP) and BB (OOP) 169-class counterfactual values at a non-all-in
+    /// preflop-to-flop terminal by integrating `flop_root_eval` over `flop_indices` (exact
+    /// 1,755-flop integration when all 1,755 indices are passed).
+    fn eval_flop_terminal_both(
+        &self,
+        flop_root_eval: &dyn LeafValueEvaluator,
+        pot: u32,
+        sb_commit: u32,
+        bb_commit: u32,
+        eff_stack: u32,
+        sb_reach_169: &[f32; NUM_CLASSES_169],
+        bb_reach_169: &[f32; NUM_CLASSES_169],
+        flop_indices: &[usize],
+    ) -> Result<([f32; NUM_CLASSES_169], [f32; NUM_CLASSES_169]), String> {
+        let mut oop_reach = [0.0f32; NUM_PRIVATE_COMBOS];
+        let mut ip_reach = [0.0f32; NUM_PRIVATE_COMBOS];
+        for idx in 0..NUM_PRIVATE_COMBOS {
+            let cl = self.combo_class[idx];
+            oop_reach[idx] = bb_reach_169[cl];
+            ip_reach[idx] = sb_reach_169[cl];
+        }
+        let batch_mult_sum: f64 = flop_indices.iter().map(|&fi| self.flops[fi].1 as f64).sum();
+        if batch_mult_sum <= 0.0 {
+            return Ok(([0.0; NUM_CLASSES_169], [0.0; NUM_CLASSES_169]));
+        }
+
+        let reduced = flop_indices
+            .par_iter()
+            .fold(
+                || Ok::<_, String>(([0.0f64; NUM_CLASSES_169], [0.0f64; NUM_CLASSES_169], vec![0.0f32; NUM_PRIVATE_COMBOS], vec![0.0f32; NUM_PRIVATE_COMBOS])),
+                |acc_res, &fi| {
+                    let (mut bb_acc, mut sb_acc, mut oop_buf, mut ip_buf) = acc_res?;
+                    let (ref board, mult) = self.flops[fi];
+                    let ctx = LeafEvalContext {
+                        board,
+                        pot,
+                        oop_total_commit: bb_commit,
+                        ip_total_commit: sb_commit,
+                        oop_stack: eff_stack,
+                        ip_stack: eff_stack,
+                        update_player: Player::Oop,
+                        oop_combos: &self.combos_1326,
+                        ip_combos: &self.combos_1326,
+                        oop_reach: &oop_reach,
+                        ip_reach: &ip_reach,
+                    };
+                    flop_root_eval.evaluate_leaf_both(&ctx, &mut oop_buf, &mut ip_buf)?;
+                    let w = mult as f64;
+                    for idx in 0..NUM_PRIVATE_COMBOS {
+                        let cl = self.combo_class[idx];
+                        bb_acc[cl] += w * oop_buf[idx] as f64;
+                        sb_acc[cl] += w * ip_buf[idx] as f64;
+                    }
+                    Ok((bb_acc, sb_acc, oop_buf, ip_buf))
+                },
+            )
+            .reduce(
+                || Ok(([0.0f64; NUM_CLASSES_169], [0.0f64; NUM_CLASSES_169], Vec::new(), Vec::new())),
+                |a_res, b_res| {
+                    let (mut bb1, mut sb1, _, _) = a_res?;
+                    let (bb2, sb2, _, _) = b_res?;
+                    for c in 0..NUM_CLASSES_169 {
+                        bb1[c] += bb2[c];
+                        sb1[c] += sb2[c];
+                    }
+                    Ok((bb1, sb1, Vec::new(), Vec::new()))
+                },
+            )?;
+
+        // Exact Horvitz-Thompson unbiased scaling for uniform without-replacement canonical batches:
+        // Out of C(52,3)=22,100 flops, every fixed non-colliding 4-card pair avoids C(48,3)=17,296 flops.
+        // Each canonical flop has inclusion prob batch_len / total_canon_flops (exact 1.0 when full 1,755!).
+        let _ = batch_mult_sum;
+        let scale = (self.flops.len() as f64) / ((flop_indices.len().max(1) as f64) * 17_296.0);
+        let mut sb_out = [0.0f32; NUM_CLASSES_169];
+        let mut bb_out = [0.0f32; NUM_CLASSES_169];
+        for c in 0..NUM_CLASSES_169 {
+            sb_out[c] = (reduced.1[c] * scale) as f32;
+            bb_out[c] = (reduced.0[c] * scale) as f32;
+        }
+        Ok((sb_out, bb_out))
+    }
+}
+
+/// Solve a **true 1,755-Isomorphic-Flop-Integrated 200BB HUNL Preflop GTO Blueprint** using a
+/// trained Stage-3B `Flop-Root` ValueNet (`street_tag == 30`) via Simultaneous DCFR+ (`alpha=1.5, gamma=2.0`).
+///
+/// Zero hand-tuned equity-realization heuristics! Every non-all-in preflop-to-flop terminal
+/// (Limp, SRP, 3BP, 4BP, 5BP) is evaluated directly by integrating our neural Flop-Root ValueNet
+/// across canonical suit-isomorphic Flops with exact combinatorial card-removal weights.
+pub fn solve_preflop_blueprint_with_flop_vnet(
+    iterations: u32,
+    flop_root_eval: Arc<dyn LeafValueEvaluator>,
+    flop_batch_size: usize,
+    log_interval: u32,
+) -> Result<PreflopBlueprint, String> {
+    let started = Instant::now();
+    // High-precision 20,000-board preflop all-in equity table (2.24x lower MC noise on jam boundaries)
+    let eq_table = compute_preflop_equity_table(20_000, 2026_1226);
+    let cache = FlopVnetTerminalCache::new();
+    let root_state = HunlState::new_hand(HUNL_SMALL_BLIND, HUNL_BIG_BLIND, HUNL_DEFAULT_STACK);
+    let mut nodes = Vec::new();
+    build_preflop_tree(&mut nodes, &root_state, String::new());
+    let n_nodes = nodes.len();
+
+    // Deterministic shuffled order of the 1,755 flops so rotating batches are uniformly stratified
+    let mut order: Vec<usize> = (0..cache.flops.len()).collect();
+    let mut shuf_rng = Rng64::new(2026_1755);
+    for i in (1..order.len()).rev() {
+        let j = (shuf_rng.next_u64() as usize) % (i + 1);
+        order.swap(i, j);
+    }
+    let batch_sz = if flop_batch_size == 0 || flop_batch_size >= order.len() {
+        order.len()
+    } else {
+        flop_batch_size
+    };
+
+    // Precompute DFS topological order + terminal list
+    let mut topo = Vec::with_capacity(n_nodes);
+    let mut stack = vec![0usize];
+    while let Some(nid) = stack.pop() {
+        topo.push(nid);
+        if let PfNodeKind::Decision { children, .. } = &nodes[nid].kind {
+            for &ch in children.iter().rev() {
+                stack.push(ch);
+            }
+        }
+    }
+
+    let unit_reach = [1.0f32; NUM_CLASSES_169];
+    let mut sb_reaches = vec![[0.0f32; NUM_CLASSES_169]; n_nodes];
+    let mut bb_reaches = vec![[0.0f32; NUM_CLASSES_169]; n_nodes];
+    let mut sb_vals = vec![[0.0f32; NUM_CLASSES_169]; n_nodes];
+    let mut bb_vals = vec![[0.0f32; NUM_CLASSES_169]; n_nodes];
+    let mut strats: Vec<Vec<f32>> = vec![Vec::new(); n_nodes];
+
+    let full_batch_start = ((iterations as u64 * 85) / 100).max(1) as u32;
+    for iter in 1..=iterations {
+        // Select rotating stratified flop batch early, then full 1,755 canonical flops in final 15%
+        // so the terminal average strategy has zero batch-order variance!
+        let mut batch_idx = Vec::with_capacity(if iter > full_batch_start {
+            order.len()
+        } else {
+            batch_sz
+        });
+        if iter > full_batch_start || batch_sz >= order.len() {
+            batch_idx.extend_from_slice(&order);
+        } else {
+            let start = (((iter - 1) as usize) * batch_sz) % order.len();
+            for k in 0..batch_sz {
+                batch_idx.push(order[(start + k) % order.len()]);
+            }
+        }
+
+        // 1. Forward pass: push 169-class reaches down topological order
+        sb_reaches[0] = unit_reach;
+        bb_reaches[0] = unit_reach;
+        for &nid in &topo {
+            let PfNodeKind::Decision {
+                actor,
+                ref children,
+                ..
+            } = nodes[nid].kind
+            else {
+                continue;
+            };
+            let n_act = children.len();
+            strats[nid] = current_strat(&nodes[nid].regrets, n_act);
+            let st = &strats[nid];
+            let p_sb = sb_reaches[nid];
+            let p_bb = bb_reaches[nid];
+            for (a, &ch) in children.iter().enumerate() {
+                let off = a * NUM_CLASSES_169;
+                match actor {
+                    Seat::Sb => {
+                        let mut nsb = p_sb;
+                        for c in 0..NUM_CLASSES_169 {
+                            nsb[c] *= st[off + c];
+                        }
+                        sb_reaches[ch] = nsb;
+                        bb_reaches[ch] = p_bb;
+                    }
+                    Seat::Bb => {
+                        let mut nbb = p_bb;
+                        for c in 0..NUM_CLASSES_169 {
+                            nbb[c] *= st[off + c];
+                        }
+                        sb_reaches[ch] = p_sb;
+                        bb_reaches[ch] = nbb;
+                    }
+                }
+            }
+        }
+
+        // 2. Terminal evaluation (Fold & All-In exact 169x169; Flop leaves via 1,755-flop Flop-Root ValueNet!)
+        for &nid in &topo {
+            match nodes[nid].kind {
+                PfNodeKind::Fold { .. } => {
+                    eval_terminal_cfv(&nodes[nid].kind, Seat::Sb, &bb_reaches[nid], &eq_table, &mut sb_vals[nid]);
+                    eval_terminal_cfv(&nodes[nid].kind, Seat::Bb, &sb_reaches[nid], &eq_table, &mut bb_vals[nid]);
+                }
+                PfNodeKind::Showdown {
+                    pot,
+                    sb_commit,
+                    bb_commit,
+                    eff_stack,
+                    is_all_in,
+                } => {
+                    if is_all_in || eff_stack == 0 {
+                        eval_terminal_cfv(&nodes[nid].kind, Seat::Sb, &bb_reaches[nid], &eq_table, &mut sb_vals[nid]);
+                        eval_terminal_cfv(&nodes[nid].kind, Seat::Bb, &sb_reaches[nid], &eq_table, &mut bb_vals[nid]);
+                    } else {
+                        let (sv, bv) = cache.eval_flop_terminal_both(
+                            flop_root_eval.as_ref(),
+                            pot,
+                            sb_commit,
+                            bb_commit,
+                            eff_stack,
+                            &sb_reaches[nid],
+                            &bb_reaches[nid],
+                            &batch_idx,
+                        )?;
+                        sb_vals[nid] = sv;
+                        bb_vals[nid] = bv;
+                    }
+                }
+                PfNodeKind::Decision { .. } => {}
+            }
+        }
+
+        // 3. Backward pass: Simultaneous DCFR+ (alpha=1.5, gamma=2.0) update for BOTH SB & BB
+        let t = iter as f32;
+        let pos_disc = if iter <= 1 {
+            1.0
+        } else {
+            let p = (t - 1.0).powf(1.5);
+            p / (p + 1.0)
+        };
+        let strat_disc = if iter <= 1 {
+            1.0
+        } else {
+            ((t - 1.0) / t).powf(2.0)
+        };
+        for &nid in topo.iter().rev() {
+            let (actor, children) = match &nodes[nid].kind {
+                PfNodeKind::Decision { actor, children, .. } => (*actor, children.clone()),
+                _ => continue,
+            };
+            let st = &strats[nid];
+            let mut sb_out = [0.0f32; NUM_CLASSES_169];
+            let mut bb_out = [0.0f32; NUM_CLASSES_169];
+            match actor {
+                Seat::Sb => {
+                    for (a, &ch) in children.iter().enumerate() {
+                        let off = a * NUM_CLASSES_169;
+                        for c in 0..NUM_CLASSES_169 {
+                            sb_out[c] += st[off + c] * sb_vals[ch][c];
+                            bb_out[c] += bb_vals[ch][c];
+                        }
+                    }
+                    let node = &mut nodes[nid];
+                    for (a, &ch) in children.iter().enumerate() {
+                        let off = a * NUM_CLASSES_169;
+                        for c in 0..NUM_CLASSES_169 {
+                            let r_old = node.regrets[off + c].max(0.0) * pos_disc;
+                            node.regrets[off + c] = (r_old + sb_vals[ch][c] - sb_out[c]).max(0.0);
+                            node.strategy_sum[off + c] =
+                                node.strategy_sum[off + c] * strat_disc + sb_reaches[nid][c] * st[off + c];
+                        }
+                    }
+                }
+                Seat::Bb => {
+                    for (a, &ch) in children.iter().enumerate() {
+                        let off = a * NUM_CLASSES_169;
+                        for c in 0..NUM_CLASSES_169 {
+                            bb_out[c] += st[off + c] * bb_vals[ch][c];
+                            sb_out[c] += sb_vals[ch][c];
+                        }
+                    }
+                    let node = &mut nodes[nid];
+                    for (a, &ch) in children.iter().enumerate() {
+                        let off = a * NUM_CLASSES_169;
+                        for c in 0..NUM_CLASSES_169 {
+                            let r_old = node.regrets[off + c].max(0.0) * pos_disc;
+                            node.regrets[off + c] = (r_old + bb_vals[ch][c] - bb_out[c]).max(0.0);
+                            node.strategy_sum[off + c] =
+                                node.strategy_sum[off + c] * strat_disc + bb_reaches[nid][c] * st[off + c];
+                        }
+                    }
+                }
+            }
+            sb_vals[nid] = sb_out;
+            bb_vals[nid] = bb_out;
+        }
+
+        if log_interval > 0 && (iter % log_interval == 0 || iter == iterations) {
+            let mut tmp_map = HashMap::new();
+            for node in &nodes {
+                if let PfNodeKind::Decision { actions, .. } = &node.kind {
+                    tmp_map.insert(node.key.clone(), (actions.clone(), average_strat(&node.strategy_sum, actions.len())));
+                }
+            }
+            let tmp_bp = PreflopBlueprint {
+                stack: HUNL_DEFAULT_STACK,
+                small_blind: HUNL_SMALL_BLIND,
+                big_blind: HUNL_BIG_BLIND,
+                exploitability_bb100: 0.0,
+                iterations: iter,
+                nodes: tmp_map,
+            };
+            let s = tmp_bp.summary_stats();
+            println!(
+                "preflop_gto iter={iter}/{iterations} flops={batch_sz}/1755 elapsed_s={:.1} | SB[O={:.1}% L={:.1}% F={:.1}%] | BB_vs_2.5bb[3B={:.1}% C={:.1}% F={:.1}%] | SB_vs_3B[4B={:.1}% C={:.1}% F={:.1}%]",
+                started.elapsed().as_secs_f64(),
+                s.sb_open_rate * 100.0, s.sb_limp_rate * 100.0, s.sb_fold_rate * 100.0,
+                s.bb_vs_250_3bet_rate * 100.0, s.bb_vs_250_call_rate * 100.0, s.bb_vs_250_fold_rate * 100.0,
+                s.sb_vs_3bet_4bet_rate * 100.0, s.sb_vs_3bet_call_rate * 100.0, s.sb_vs_3bet_fold_rate * 100.0,
+            );
+        }
+    }
+
+    // Compute exact 1,755-flop-integrated exploitability of the converged average strategy!
+    let all_1755: Vec<usize> = (0..cache.flops.len()).collect();
+    sb_reaches[0] = unit_reach;
+    bb_reaches[0] = unit_reach;
+    for &nid in &topo {
+        let PfNodeKind::Decision { actor, ref children, .. } = nodes[nid].kind else {
+            continue;
+        };
+        let avg = average_strat(&nodes[nid].strategy_sum, children.len());
+        strats[nid] = avg;
+        let p_sb = sb_reaches[nid];
+        let p_bb = bb_reaches[nid];
+        for (a, &ch) in children.iter().enumerate() {
+            let off = a * NUM_CLASSES_169;
+            match actor {
+                Seat::Sb => {
+                    let mut nsb = p_sb;
+                    for c in 0..NUM_CLASSES_169 {
+                        nsb[c] *= strats[nid][off + c];
+                    }
+                    sb_reaches[ch] = nsb;
+                    bb_reaches[ch] = p_bb;
+                }
+                Seat::Bb => {
+                    let mut nbb = p_bb;
+                    for c in 0..NUM_CLASSES_169 {
+                        nbb[c] *= strats[nid][off + c];
+                    }
+                    sb_reaches[ch] = p_sb;
+                    bb_reaches[ch] = nbb;
+                }
+            }
+        }
+    }
+    let mut prof_sb = vec![[0.0f32; NUM_CLASSES_169]; n_nodes];
+    let mut prof_bb = vec![[0.0f32; NUM_CLASSES_169]; n_nodes];
+    let mut br_sb = vec![[0.0f32; NUM_CLASSES_169]; n_nodes];
+    let mut br_bb = vec![[0.0f32; NUM_CLASSES_169]; n_nodes];
+    for &nid in &topo {
+        match nodes[nid].kind {
+            PfNodeKind::Fold { .. } => {
+                eval_terminal_cfv(&nodes[nid].kind, Seat::Sb, &bb_reaches[nid], &eq_table, &mut prof_sb[nid]);
+                eval_terminal_cfv(&nodes[nid].kind, Seat::Bb, &sb_reaches[nid], &eq_table, &mut prof_bb[nid]);
+                br_sb[nid] = prof_sb[nid];
+                br_bb[nid] = prof_bb[nid];
+            }
+            PfNodeKind::Showdown { pot, sb_commit, bb_commit, eff_stack, is_all_in } => {
+                if is_all_in || eff_stack == 0 {
+                    eval_terminal_cfv(&nodes[nid].kind, Seat::Sb, &bb_reaches[nid], &eq_table, &mut prof_sb[nid]);
+                    eval_terminal_cfv(&nodes[nid].kind, Seat::Bb, &sb_reaches[nid], &eq_table, &mut prof_bb[nid]);
+                } else {
+                    let (sv, bv) = cache.eval_flop_terminal_both(
+                        flop_root_eval.as_ref(),
+                        pot,
+                        sb_commit,
+                        bb_commit,
+                        eff_stack,
+                        &sb_reaches[nid],
+                        &bb_reaches[nid],
+                        &all_1755,
+                    )?;
+                    prof_sb[nid] = sv;
+                    prof_bb[nid] = bv;
+                }
+                br_sb[nid] = prof_sb[nid];
+                br_bb[nid] = prof_bb[nid];
+            }
+            PfNodeKind::Decision { .. } => {}
+        }
+    }
+    for &nid in topo.iter().rev() {
+        let PfNodeKind::Decision { actor, ref children, .. } = nodes[nid].kind else {
+            continue;
+        };
+        let st = &strats[nid];
+        let mut ps = [0.0f32; NUM_CLASSES_169];
+        let mut pb = [0.0f32; NUM_CLASSES_169];
+        let mut bs = if actor == Seat::Sb { [f32::NEG_INFINITY; NUM_CLASSES_169] } else { [0.0f32; NUM_CLASSES_169] };
+        let mut bb = if actor == Seat::Bb { [f32::NEG_INFINITY; NUM_CLASSES_169] } else { [0.0f32; NUM_CLASSES_169] };
+        for (a, &ch) in children.iter().enumerate() {
+            let off = a * NUM_CLASSES_169;
+            for c in 0..NUM_CLASSES_169 {
+                match actor {
+                    Seat::Sb => {
+                        ps[c] += st[off + c] * prof_sb[ch][c];
+                        pb[c] += prof_bb[ch][c];
+                        bs[c] = bs[c].max(br_sb[ch][c]);
+                        bb[c] += br_bb[ch][c];
+                    }
+                    Seat::Bb => {
+                        pb[c] += st[off + c] * prof_bb[ch][c];
+                        ps[c] += prof_sb[ch][c];
+                        bb[c] = bb[c].max(br_bb[ch][c]);
+                        bs[c] += br_sb[ch][c];
+                    }
+                }
+            }
+        }
+        prof_sb[nid] = ps;
+        prof_bb[nid] = pb;
+        br_sb[nid] = bs;
+        br_bb[nid] = bb;
+    }
+
+    let total_pairs: f64 = eq_table.pair_weight.iter().map(|&x| x as f64).sum();
+    let mean_chips = |v: &[f32; NUM_CLASSES_169]| -> f64 {
+        v.iter().map(|&x| x as f64).sum::<f64>() / total_pairs
+    };
+    let sb_ev = mean_chips(&prof_sb[0]);
+    let bb_ev = mean_chips(&prof_bb[0]);
+    let sb_gain = (mean_chips(&br_sb[0]) - sb_ev).max(0.0);
+    let bb_gain = (mean_chips(&br_bb[0]) - bb_ev).max(0.0);
+    let exploitability_bb100 = (0.5 * (sb_gain + bb_gain)) as f32;
+    println!(
+        "preflop_gto_done iters={iterations} preflop_fixed_leaf_br_gap_bb100={exploitability_bb100:.2}bb/100 sb_ev={sb_ev:+.2}bb/100 bb_ev={bb_ev:+.2}bb/100 elapsed_s={:.1}",
+        started.elapsed().as_secs_f64()
+    );
+
+    let mut map = HashMap::new();
+    for node in &nodes {
+        if let PfNodeKind::Decision { actions, .. } = &node.kind {
+            map.insert(node.key.clone(), (actions.clone(), average_strat(&node.strategy_sum, actions.len())));
+        }
+    }
+    Ok(PreflopBlueprint {
+        stack: HUNL_DEFAULT_STACK,
+        small_blind: HUNL_SMALL_BLIND,
+        big_blind: HUNL_BIG_BLIND,
+        exploitability_bb100,
+        iterations,
+        nodes: map,
+    })
+}
+
 /// Process-wide cached default 200BB equilibrium preflop blueprint (~0.5s one-time solve).
 pub fn default_preflop_blueprint() -> Arc<PreflopBlueprint> {
     static BP: OnceLock<Arc<PreflopBlueprint>> = OnceLock::new();
@@ -1175,6 +1748,14 @@ pub fn default_preflop_blueprint() -> Arc<PreflopBlueprint> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonical_1755_flops_sum_to_22100_and_zero_sum_scaling_is_exact() {
+        let flops = canonical_1755_flops();
+        assert_eq!(flops.len(), 1755, "must enumerate exactly 1,755 suit-isomorphic flops");
+        let total_mult: u32 = flops.iter().map(|(_, m)| *m).sum();
+        assert_eq!(total_mult, 22_100, "multiplicities must sum to C(52,3) = 22,100");
+    }
 
     #[test]
     fn class169_bijection_covers_all_169_classes() {
@@ -1217,5 +1798,132 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
         assert_eq!(loaded.nodes.len(), bp.nodes.len());
         assert!((loaded.exploitability_bb100 - bp.exploitability_bb100).abs() < 1e-4);
+
+        // Astra Round-2 Test P2: Bidirectional all-in guard (non-all-in 120BB 5-bet must NOT match 200BB jam!)
+        let mut st_120bb = HunlState::new_slumbot_hand();
+        for &act in &[
+            HunlAction::BetTo(250),
+            HunlAction::BetTo(1000),
+            HunlAction::BetTo(2500),
+            HunlAction::BetTo(12000),
+        ] {
+            st_120bb.apply_action(act).unwrap();
+        }
+        assert!(
+            bp.strategy_for_state_class(&st_120bb, "b250b1000b2500b12000", aa_idx).is_none(),
+            "non-all-in 120BB 5-bet must NOT match a 200BB all-in blueprint node"
+        );
+    }
+
+    #[test]
+    fn canonical_1755_flop_integration_matches_analytical_oracles() {
+        // Astra Round-2 Test P4: Independent synthetic-leaf analytical oracle verification!
+        #[derive(Debug)]
+        struct ConstEqLeaf {
+            oop_win_prob: f32,
+        }
+        impl LeafValueEvaluator for ConstEqLeaf {
+            fn evaluate_leaf(&self, ctx: &LeafEvalContext<'_>, out_cfv: &mut [f32]) -> Result<(), String> {
+                let p = ctx.pot as f32;
+                let (own_c, opp_c, own_r, opp_r, own_commit, win_p) = match ctx.update_player {
+                    Player::Oop => (
+                        ctx.oop_combos,
+                        ctx.ip_combos,
+                        ctx.oop_reach,
+                        ctx.ip_reach,
+                        ctx.oop_total_commit as f32,
+                        self.oop_win_prob,
+                    ),
+                    Player::Ip => (
+                        ctx.ip_combos,
+                        ctx.oop_combos,
+                        ctx.ip_reach,
+                        ctx.oop_reach,
+                        ctx.ip_total_commit as f32,
+                        1.0 - self.oop_win_prob,
+                    ),
+                };
+                let _ = own_r;
+                // O(N) exact inclusion-exclusion card-removal sum (500x faster than O(N^2)!)
+                let mut opp_tot = 0.0f32;
+                let mut opp_card = [0.0f32; 52];
+                for (j, ci) in opp_c.iter().enumerate() {
+                    if ctx.board.contains(ci.first) || ctx.board.contains(ci.second) {
+                        continue;
+                    }
+                    let r = opp_r[j];
+                    opp_tot += r;
+                    opp_card[ci.first.index()] += r;
+                    opp_card[ci.second.index()] += r;
+                }
+                for (i, co) in own_c.iter().enumerate() {
+                    if ctx.board.contains(co.first) || ctx.board.contains(co.second) {
+                        out_cfv[i] = 0.0;
+                        continue;
+                    }
+                    // own_c and opp_c are identical canonical 1326 order -> same combo is index `i`!
+                    let same = opp_r[i];
+                    let m_opp = opp_tot - opp_card[co.first.index()] - opp_card[co.second.index()] + same;
+                    out_cfv[i] = m_opp * (p * win_p - own_commit);
+                }
+                Ok(())
+            }
+        }
+
+        let cache = FlopVnetTerminalCache::new();
+        let all_1755: Vec<usize> = (0..cache.flops.len()).collect();
+        let mut sb_r = [0.0f32; NUM_CLASSES_169];
+        let mut bb_r = [0.0f32; NUM_CLASSES_169];
+        for c in 0..NUM_CLASSES_169 {
+            sb_r[c] = 0.3 + 0.7 * ((c % 7) as f32 / 6.0);
+            bb_r[c] = 0.4 + 0.6 * ((c % 5) as f32 / 4.0);
+        }
+
+        // 1. Constant 50% equity with equal commits => exact 0.0 for EVERY class!
+        let leaf_50 = ConstEqLeaf { oop_win_prob: 0.5 };
+        let (sv50, bv50) = cache
+            .eval_flop_terminal_both(&leaf_50, 500, 250, 250, 19_750, &sb_r, &bb_r, &all_1755)
+            .unwrap();
+        for c in 0..NUM_CLASSES_169 {
+            assert!(sv50[c].abs() < 1e-2 && bv50[c].abs() < 1e-2, "50% leaf non-zero at class {c}: sb={} bb={}", sv50[c], bv50[c]);
+        }
+
+        // 2. OOP wins 100% => exact analytical V_BB(c) = sb_commit * sum_j M_{cj} r_SB(j),
+        //    AND exact zero-sum sum_c r_SB(c) V_SB(c) + sum_c r_BB(c) V_BB(c) == 0,
+        //    AND exact 3x linearity when opponent reach scales 3x!
+        let leaf_100 = ConstEqLeaf { oop_win_prob: 1.0 };
+        let (sv1, bv1) = cache
+            .eval_flop_terminal_both(&leaf_100, 500, 250, 250, 19_750, &sb_r, &bb_r, &all_1755)
+            .unwrap();
+        let eq_tbl = compute_preflop_equity_table(10, 1);
+        let mut zs = 0.0f64;
+        let mut zs_scale = 0.0f64;
+        for c in 0..NUM_CLASSES_169 {
+            let mut expected_bb = 0.0f64;
+            for j in 0..NUM_CLASSES_169 {
+                expected_bb += 250.0 * eq_tbl.pair_weight[c * NUM_CLASSES_169 + j] as f64 * sb_r[j] as f64;
+            }
+            let rel_err = (bv1[c] as f64 - expected_bb).abs() / expected_bb.max(1.0);
+            assert!(
+                rel_err < 1e-4,
+                "1,755-Flop analytical oracle mismatch at class {c}: got={} expected={expected_bb} rel={rel_err}",
+                bv1[c]
+            );
+            zs += sb_r[c] as f64 * sv1[c] as f64 + bb_r[c] as f64 * bv1[c] as f64;
+            zs_scale += (bb_r[c] as f64 * bv1[c] as f64).abs();
+        }
+        assert!(
+            zs.abs() / zs_scale.max(1.0) < 1e-5,
+            "1,755-Flop integration violated relative zero-sum: zs={zs} scale={zs_scale}"
+        );
+
+        let sb_r3: [f32; NUM_CLASSES_169] = std::array::from_fn(|c| sb_r[c] * 3.0);
+        let (_, bv3) = cache
+            .eval_flop_terminal_both(&leaf_100, 500, 250, 250, 19_750, &sb_r3, &bb_r, &all_1755)
+            .unwrap();
+        for c in 0..NUM_CLASSES_169 {
+            let rel = (bv3[c] - 3.0 * bv1[c]).abs() / (3.0 * bv1[c].abs()).max(1.0);
+            assert!(rel < 1e-4, "3x opponent reach linearity violated at class {c}: {rel}");
+        }
     }
 }

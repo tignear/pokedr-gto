@@ -34,11 +34,23 @@ pub struct PreparedTerminalBoard {
     order: Vec<usize>,
 }
 
-const MAX_CACHED_TERMINAL_BOARDS: usize = 16_384;
+const BOARD_CACHE_SHARDS: usize = 64;
+const MAX_CACHED_BOARDS_PER_SHARD: usize = 512;
 
-fn board_cache() -> &'static RwLock<HashMap<u64, Arc<PreparedTerminalBoard>>> {
-    static CACHE: OnceLock<RwLock<HashMap<u64, Arc<PreparedTerminalBoard>>>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(HashMap::with_capacity(2048)))
+fn board_cache_shards() -> &'static [RwLock<HashMap<u64, Arc<PreparedTerminalBoard>>>] {
+    static CACHE: OnceLock<Vec<RwLock<HashMap<u64, Arc<PreparedTerminalBoard>>>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| {
+        (0..BOARD_CACHE_SHARDS)
+            .map(|_| RwLock::new(HashMap::with_capacity(64)))
+            .collect()
+    })
+}
+
+#[inline]
+fn board_cache_shard(key: u64) -> &'static RwLock<HashMap<u64, Arc<PreparedTerminalBoard>>> {
+    let h = key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58;
+    &board_cache_shards()[(h as usize) & (BOARD_CACHE_SHARDS - 1)]
 }
 
 fn unordered_five_card_key(board: &Board) -> u64 {
@@ -127,14 +139,15 @@ impl PreparedTerminalBoard {
     /// and reusing it across subsequent subgame solves in the same process.
     pub fn cached(board: &Board) -> Result<Arc<Self>, String> {
         let key = unordered_five_card_key(board);
-        if let Ok(guard) = board_cache().read() {
+        let shard = board_cache_shard(key);
+        if let Ok(guard) = shard.read() {
             if let Some(hit) = guard.get(&key) {
                 return Ok(Arc::clone(hit));
             }
         }
         let prepared = Arc::new(Self::new(board)?);
-        if let Ok(mut guard) = board_cache().write() {
-            if guard.len() >= MAX_CACHED_TERMINAL_BOARDS {
+        if let Ok(mut guard) = shard.write() {
+            if guard.len() >= MAX_CACHED_BOARDS_PER_SHARD {
                 guard.clear();
             }
             let entry = guard.entry(key).or_insert_with(|| Arc::clone(&prepared));
@@ -153,6 +166,10 @@ impl PreparedTerminalBoard {
 
     pub fn strength(&self, index: usize) -> u64 {
         self.strengths[index]
+    }
+
+    pub fn order(&self) -> &[usize] {
+        &self.order
     }
 
     pub fn sort_indices_by_strength(&self, indices: &mut [u16]) {
@@ -1214,6 +1231,60 @@ pub fn evaluate_7_cards(cards: [Card; 7]) -> u64 {
         acc.add(c);
     }
     acc.rank()
+}
+
+/// Evaluate the exact 6-card Texas Hold'em hand strength (higher is stronger).
+pub fn evaluate_6_cards(cards: [Card; 6]) -> u64 {
+    let mut acc = SevenCardAccum::new();
+    for c in cards {
+        acc.add(c);
+    }
+    acc.rank()
+}
+
+/// Batch-evaluate exact 7-card strengths for many hole-card pairs against a fixed 5-card board
+/// (pre-accumulating the 5 board cards once; ~3x faster than calling `evaluate_7_cards` per combo).
+/// Writes `0` for any hole-card pair that collides with `board5`.
+pub fn evaluate_7_cards_batch(board5: [Card; 5], holes: &[(Card, Card)], out: &mut [u32]) {
+    debug_assert_eq!(holes.len(), out.len());
+    let mut board_acc = SevenCardAccum::new();
+    let mut board_mask = 0u64;
+    for c in board5 {
+        board_acc.add(c);
+        board_mask |= 1u64 << c.index();
+    }
+    for (dst, &(c1, c2)) in out.iter_mut().zip(holes) {
+        if (board_mask & ((1u64 << c1.index()) | (1u64 << c2.index()))) != 0 {
+            *dst = 0;
+            continue;
+        }
+        let mut acc = board_acc;
+        acc.add(c1);
+        acc.add(c2);
+        *dst = acc.rank() as u32;
+    }
+}
+
+/// Batch-evaluate exact 6-card strengths for many hole-card pairs against a fixed 4-card board.
+/// Writes `0` for any hole-card pair that collides with `board4`.
+pub fn evaluate_6_cards_batch(board4: [Card; 4], holes: &[(Card, Card)], out: &mut [u32]) {
+    debug_assert_eq!(holes.len(), out.len());
+    let mut board_acc = SevenCardAccum::new();
+    let mut board_mask = 0u64;
+    for c in board4 {
+        board_acc.add(c);
+        board_mask |= 1u64 << c.index();
+    }
+    for (dst, &(c1, c2)) in out.iter_mut().zip(holes) {
+        if (board_mask & ((1u64 << c1.index()) | (1u64 << c2.index()))) != 0 {
+            *dst = 0;
+            continue;
+        }
+        let mut acc = board_acc;
+        acc.add(c1);
+        acc.add(c2);
+        *dst = acc.rank() as u32;
+    }
 }
 
 fn combo_strengths(board: &Board, combos: &[PrivateCombo]) -> Vec<u64> {

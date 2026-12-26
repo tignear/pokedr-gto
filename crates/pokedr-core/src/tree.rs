@@ -364,11 +364,41 @@ impl TreeBuilder {
 
     pub fn build_from_state(
         &self,
-        mut root: PublicState,
+        root: PublicState,
         oop_range: RangeSpec,
         ip_range: RangeSpec,
         depth_limit: DepthLimit,
     ) -> Result<PublicTree, TreeBuildError> {
+        let (tree, _) = self.build_from_state_with_forced_path(
+            root,
+            oop_range,
+            ip_range,
+            depth_limit,
+            &[],
+            None,
+        )?;
+        Ok(tree)
+    }
+
+    /// Build a postflop public tree starting from `root`, injecting every action in `forced_path`
+    /// along the single observed action path on `root.street` so off-tree bets/raises are solved
+    /// inside a joint street-start Nash equilibrium (eliminating unsafe mid-street re-solving).
+    ///
+    /// Also optionally caps `max_raises_per_street` on future streets (`state.street > root.street`)
+    /// via `future_street_max_raises` (e.g., `Some(1)` for River continuation inside a Turn solve).
+    ///
+    /// Returns `(tree, path_nodes)` where `path_nodes[k]` is the decision node right before
+    /// `forced_path[k]`, and if `forced_path` ends at an in-street decision node,
+    /// `path_nodes[forced_path.len()]` is that target decision node.
+    pub fn build_from_state_with_forced_path(
+        &self,
+        mut root: PublicState,
+        oop_range: RangeSpec,
+        ip_range: RangeSpec,
+        depth_limit: DepthLimit,
+        forced_path: &[ActionKind],
+        future_street_max_raises: Option<u8>,
+    ) -> Result<(PublicTree, Vec<usize>), TreeBuildError> {
         let Some(expected_street) = Street::from_board_len(root.board.cards().len()) else {
             return Err(TreeBuildError::InvalidBoard);
         };
@@ -384,6 +414,7 @@ impl TreeBuilder {
         if root.pot == 0 || (root.oop_stack == 0 && root.ip_stack == 0) {
             return Err(TreeBuildError::InvalidStack);
         }
+        let root_street = root.street;
         let summary = SpotSummary {
             board: root.board.clone(),
             pot: root.pot,
@@ -400,28 +431,39 @@ impl TreeBuilder {
         let ip_live_range = ip_range.without_board_conflicts(&root.board);
         let chance_permutations =
             suit_permutations_preserving_ranges(&oop_live_range, &ip_live_range);
-        self.build_state(
+        let mut path_nodes = Vec::with_capacity(forced_path.len() + 1);
+        self.build_state_inner(
             &mut tree,
             root,
             0,
+            root_street,
             &oop_range,
             &ip_range,
             &chance_permutations,
             depth_limit,
+            forced_path,
+            true,
+            future_street_max_raises,
+            &mut path_nodes,
         );
-        Ok(tree)
+        Ok((tree, path_nodes))
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_state(
+    fn build_state_inner(
         &self,
         tree: &mut PublicTree,
         state: PublicState,
         depth: usize,
+        root_street: Street,
         oop_range: &RangeSpec,
         ip_range: &RangeSpec,
         chance_permutations: &[SuitPermutation],
         depth_limit: DepthLimit,
+        forced_path: &[ActionKind],
+        on_forced_prefix: bool,
+        future_street_max_raises: Option<u8>,
+        path_nodes: &mut Vec<usize>,
     ) -> usize {
         let id = tree.nodes.len();
         tree.nodes.push(PublicNode {
@@ -433,7 +475,19 @@ impl TreeBuilder {
             children: Vec::new(),
         });
 
-        let actions = self.legal_actions(&state);
+        let mut actions = self.legal_actions_with_cap(&state, root_street, future_street_max_raises);
+        let matched_forced = if on_forced_prefix && state.street == root_street {
+            path_nodes.push(id);
+            forced_path
+                .first()
+                .copied()
+                .and_then(|fa| normalize_forced_action(&state, fa))
+        } else {
+            None
+        };
+        if let Some(fa) = matched_forced {
+            inject_forced_action(&state, &mut actions, fa);
+        }
         if actions.is_empty() {
             tree.nodes[id].kind = PublicNodeKind::Terminal {
                 reason: TerminalReason::Showdown,
@@ -445,16 +499,27 @@ impl TreeBuilder {
             actions: actions.clone(),
         };
         for action in actions {
+            let follow_forced = matched_forced == Some(action);
+            let next_forced = if follow_forced && !forced_path.is_empty() {
+                &forced_path[1..]
+            } else {
+                &[]
+            };
             match self.apply_action(&state, action, depth_limit) {
                 Transition::State(next) => {
-                    let child = self.build_state(
+                    let child = self.build_state_inner(
                         tree,
                         next,
                         depth + 1,
+                        root_street,
                         oop_range,
                         ip_range,
                         chance_permutations,
                         depth_limit,
+                        next_forced,
+                        follow_forced,
+                        future_street_max_raises,
+                        path_nodes,
                     );
                     tree.nodes[id].children.push(child);
                 }
@@ -467,10 +532,12 @@ impl TreeBuilder {
                         tree,
                         next_state,
                         depth + 1,
+                        root_street,
                         oop_range,
                         ip_range,
                         chance_permutations,
                         depth_limit,
+                        future_street_max_raises,
                     );
                     tree.nodes[id].children.push(child);
                 }
@@ -501,10 +568,12 @@ impl TreeBuilder {
         tree: &mut PublicTree,
         state: PublicState,
         depth: usize,
+        root_street: Street,
         oop_range: &RangeSpec,
         ip_range: &RangeSpec,
         chance_permutations: &[SuitPermutation],
         depth_limit: DepthLimit,
+        future_street_max_raises: Option<u8>,
     ) -> usize {
         let id = tree.nodes.len();
         let next_street = state.street;
@@ -569,14 +638,20 @@ impl TreeBuilder {
             let child = if depth_limit == DepthLimit::AfterChance(child_state.street) {
                 self.push_terminal(tree, child_state, TerminalReason::Leaf)
             } else {
-                self.build_state(
+                let mut unused = Vec::new();
+                self.build_state_inner(
                     tree,
                     child_state,
                     depth + 1,
+                    root_street,
                     oop_range,
                     ip_range,
                     chance_permutations,
                     depth_limit,
+                    &[],
+                    false,
+                    future_street_max_raises,
+                    &mut unused,
                 )
             };
             tree.nodes[id].children.push(child);
@@ -584,12 +659,24 @@ impl TreeBuilder {
         id
     }
 
-    fn legal_actions(&self, state: &PublicState) -> Vec<ActionKind> {
+    fn legal_actions_with_cap(
+        &self,
+        state: &PublicState,
+        root_street: Street,
+        future_street_max_raises: Option<u8>,
+    ) -> Vec<ActionKind> {
         let to_call = to_call(state);
         let stack = stack_for(state, state.player);
         if stack == 0 {
             return Vec::new();
         }
+        let max_raises = if state.street > root_street {
+            future_street_max_raises
+                .unwrap_or(self.template.action_abstraction.raise.max_raises_per_street)
+                .min(self.template.action_abstraction.raise.max_raises_per_street)
+        } else {
+            self.template.action_abstraction.raise.max_raises_per_street
+        };
         if to_call > 0 {
             let mut actions = vec![
                 ActionKind::Fold,
@@ -597,10 +684,7 @@ impl TreeBuilder {
                     amount: to_call.min(stack),
                 },
             ];
-            if state.raises_this_street
-                < self.template.action_abstraction.raise.max_raises_per_street
-                && stack > to_call
-            {
+            if state.raises_this_street < max_raises && stack > to_call {
                 for raise in self.raise_actions(state) {
                     push_unique_action(&mut actions, raise);
                 }
@@ -1076,6 +1160,67 @@ fn sort_and_dedup_no_call_actions(mut actions: Vec<ActionKind>) -> Vec<ActionKin
     actions.sort_by_key(key);
     actions.dedup();
     actions
+}
+
+fn normalize_forced_action(state: &PublicState, action: ActionKind) -> Option<ActionKind> {
+    let stack = stack_for(state, state.player);
+    if stack == 0 {
+        return None;
+    }
+    let actor_commit = commit_for(state, state.player);
+    let opp_commit = commit_for(state, state.player.other());
+    let tc = opp_commit.saturating_sub(actor_commit);
+    let max_to = actor_commit.saturating_add(stack);
+    match action {
+        ActionKind::Fold => (tc > 0).then_some(ActionKind::Fold),
+        ActionKind::Check => (tc == 0).then_some(ActionKind::Check),
+        ActionKind::Call { .. } => (tc > 0).then_some(ActionKind::Call {
+            amount: tc.min(stack),
+        }),
+        ActionKind::Bet { amount } => {
+            if tc > 0 || amount == 0 {
+                return None;
+            }
+            if amount >= stack {
+                Some(ActionKind::AllIn { to: max_to })
+            } else {
+                Some(ActionKind::Bet { amount })
+            }
+        }
+        ActionKind::Raise { to } => {
+            if tc == 0 || stack <= tc || to <= opp_commit {
+                return None;
+            }
+            if to >= max_to {
+                Some(ActionKind::AllIn { to: max_to })
+            } else {
+                Some(ActionKind::Raise { to })
+            }
+        }
+        ActionKind::AllIn { .. } => {
+            if tc > 0 && stack <= tc {
+                Some(ActionKind::Call { amount: stack })
+            } else {
+                Some(ActionKind::AllIn { to: max_to })
+            }
+        }
+    }
+}
+
+fn inject_forced_action(state: &PublicState, actions: &mut Vec<ActionKind>, forced: ActionKind) {
+    if actions.contains(&forced) {
+        return;
+    }
+    let tc = to_call(state);
+    // Append-only injection on observed off-tree paths: keep existing strategic sizes intact
+    // so an opponent's odd bet/raise never deletes Hero's prior/alternative sizing options.
+    actions.push(forced);
+    let sorted = if tc > 0 {
+        sort_and_dedup_response_actions(std::mem::take(actions))
+    } else {
+        sort_and_dedup_no_call_actions(std::mem::take(actions))
+    };
+    *actions = sorted;
 }
 
 fn merge_bet_actions(

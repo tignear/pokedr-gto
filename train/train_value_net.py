@@ -126,6 +126,74 @@ def apply_suit_aug_gpu(
     )
 
 
+def preload_pdrds_to_gpu(
+    path: Path,
+    device: torch.device,
+    val_frac: float,
+) -> Tuple[int, Tuple[torch.Tensor, ...], Tuple[torch.Tensor, ...]]:
+    """Load the entire `.pdrds` file once into RAM and move directly into Blackwell 96GB VRAM
+    for zero-CPU-bottleneck GPU-resident training (500k samples ~= 10.7 GB FP32)."""
+    t0 = time.monotonic()
+    with path.open("rb") as f:
+        magic = f.read(8)
+        if magic != PDRDS_MAGIC:
+            raise ValueError(f"invalid .pdrds magic in {path}: {magic!r}")
+        street_tag, total = struct.unpack("<IQ", f.read(12))
+    mm = np.memmap(path, dtype=RECORD_DTYPE, mode="r", offset=20, shape=(total,))
+
+    board_oh = np.zeros((total, VNET_BOARD_DIM), dtype=np.float32)
+    blens = mm["board_len"].astype(np.int64)
+    bcards = mm["board_cards"]
+    row_idx = np.arange(total)
+    for k in range(5):
+        valid = (k < blens) & (bcards[:, k] < 52)
+        board_oh[row_idx[valid], bcards[valid, k]] = 1.0
+
+    pot = np.maximum(mm["pot"].astype(np.float32), 1.0)
+    eff = mm["eff_stack"].astype(np.float32)
+    spr = eff / pot
+    meta = np.stack(
+        [
+            np.log1p(spr) / 4.0,
+            pot / np.maximum(pot + 2.0 * eff, 1.0),
+            (blens == 3).astype(np.float32),
+            (blens == 4).astype(np.float32),
+            (blens == 5).astype(np.float32),
+        ],
+        axis=1,
+    ).astype(np.float32)
+
+    val_n = max(1, int(total * val_frac))
+    train_n = total - val_n
+
+    def to_dev(arr: np.ndarray) -> torch.Tensor:
+        return torch.from_numpy(np.ascontiguousarray(arr)).to(device)
+
+    train_tensors = (
+        to_dev(board_oh[:train_n]),
+        to_dev(meta[:train_n]),
+        to_dev(mm["oop_range"][:train_n]),
+        to_dev(mm["ip_range"][:train_n]),
+        to_dev(mm["oop_cfv"][:train_n]),
+        to_dev(mm["ip_cfv"][:train_n]),
+    )
+    val_tensors = (
+        to_dev(board_oh[train_n:]),
+        to_dev(meta[train_n:]),
+        to_dev(mm["oop_range"][train_n:]),
+        to_dev(mm["ip_range"][train_n:]),
+        to_dev(mm["oop_cfv"][train_n:]),
+        to_dev(mm["ip_cfv"][train_n:]),
+    )
+    gb = sum(t.numel() * t.element_size() for t in (*train_tensors, *val_tensors)) / (1024 ** 3)
+    print(
+        f"Preloaded {path} directly to {device} ({gb:.2f} GiB VRAM) in {time.monotonic() - t0:.1f}s: "
+        f"train={train_n}, val={val_n}, street_tag={street_tag}",
+        flush=True,
+    )
+    return street_tag, train_tensors, val_tensors
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Train Pokedr Value Network on .pdrds dataset")
     parser.add_argument("--dataset", type=Path, required=True, help="Path to .pdrds dataset")
@@ -139,6 +207,7 @@ def main() -> int:
     parser.add_argument("--val-frac", type=float, default=0.05, help="Validation split fraction")
     parser.add_argument("--workers", type=int, default=8, help="DataLoader workers")
     parser.add_argument("--no-suit-aug", action="store_true", help="Disable 24x suit augmentation")
+    parser.add_argument("--preload-gpu", action="store_true", help="Preload full dataset into GPU VRAM (ideal for 96GB Blackwell)")
     parser.add_argument("--compile", action="store_true", help="Enable torch.compile (recommended on Blackwell)")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
@@ -152,38 +221,49 @@ def main() -> int:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
 
-    full_ds = PdrdsMemmapDataset(args.dataset)
-    total = len(full_ds)
-    val_n = max(1, int(total * args.val_frac))
-    train_n = total - val_n
-    if train_n <= 0:
-        raise ValueError(f"dataset too small ({total} samples)")
+    gpu_train = None
+    gpu_val = None
+    train_loader = None
+    val_loader = None
 
-    train_ds = PdrdsMemmapDataset(args.dataset, 0, train_n)
-    val_ds = PdrdsMemmapDataset(args.dataset, train_n, total)
-    print(
-        f"Loaded {args.dataset}: total={total} (train={train_n}, val={val_n}) "
-        f"street_tag={full_ds.street_tag} device={device} bf16={use_bf16}"
-    )
+    if args.preload_gpu and device.type == "cuda":
+        street_tag, gpu_train, gpu_val = preload_pdrds_to_gpu(args.dataset, device, args.val_frac)
+        train_n = gpu_train[0].shape[0]
+        val_n = gpu_val[0].shape[0]
+    else:
+        full_ds = PdrdsMemmapDataset(args.dataset)
+        street_tag = full_ds.street_tag
+        total = len(full_ds)
+        val_n = max(1, int(total * args.val_frac))
+        train_n = total - val_n
+        if train_n <= 0:
+            raise ValueError(f"dataset too small ({total} samples)")
 
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=min(args.batch_size, train_n),
-        shuffle=True,
-        num_workers=args.workers,
-        pin_memory=(device.type == "cuda"),
-        persistent_workers=(args.workers > 0),
-        drop_last=(train_n >= args.batch_size),
-    )
-    val_workers = max(1, args.workers // 2) if args.workers > 0 else 0
-    val_loader = DataLoader(
-        val_ds,
-        batch_size=min(args.batch_size, val_n),
-        shuffle=False,
-        num_workers=val_workers,
-        pin_memory=(device.type == "cuda"),
-        persistent_workers=(val_workers > 0),
-    )
+        train_ds = PdrdsMemmapDataset(args.dataset, 0, train_n)
+        val_ds = PdrdsMemmapDataset(args.dataset, train_n, total)
+        print(
+            f"Loaded {args.dataset}: total={total} (train={train_n}, val={val_n}) "
+            f"street_tag={street_tag} device={device} bf16={use_bf16}"
+        )
+
+        train_loader = DataLoader(
+            train_ds,
+            batch_size=min(args.batch_size, train_n),
+            shuffle=True,
+            num_workers=args.workers,
+            pin_memory=(device.type == "cuda"),
+            persistent_workers=(args.workers > 0),
+            drop_last=(train_n >= args.batch_size),
+        )
+        val_workers = max(1, args.workers // 2) if args.workers > 0 else 0
+        val_loader = DataLoader(
+            val_ds,
+            batch_size=min(args.batch_size, val_n),
+            shuffle=False,
+            num_workers=val_workers,
+            pin_memory=(device.type == "cuda"),
+            persistent_workers=(val_workers > 0),
+        )
 
     combo_cards_np, _ = build_combo_tables()
     card_g_np, combo_g_np = build_24_suit_permutations()
@@ -194,7 +274,7 @@ def main() -> int:
     model = PokedrValueNet(
         hidden_dim=args.hidden_dim,
         num_blocks=args.blocks,
-        street_tag=full_ds.street_tag,
+        street_tag=street_tag,
     ).to(device)
     n_params = sum(p.numel() for p in model.parameters())
     print(f"Model: ResMLP hidden={args.hidden_dim} blocks={args.blocks} params={n_params / 1e6:.2f}M")
@@ -206,18 +286,39 @@ def main() -> int:
     best_val_mae = float("inf")
     t_start = time.monotonic()
 
+    def iter_gpu_batches(tensors: Tuple[torch.Tensor, ...], batch_size: int, shuffle: bool, drop_last: bool):
+        n = tensors[0].shape[0]
+        if shuffle:
+            perm = torch.randperm(n, device=device)
+        else:
+            perm = None
+        end = (n // batch_size) * batch_size if (drop_last and n >= batch_size) else n
+        for start in range(0, end, batch_size):
+            stop = min(start + batch_size, n)
+            if perm is not None:
+                idx = perm[start:stop]
+                yield tuple(t.index_select(0, idx) for t in tensors)
+            else:
+                yield tuple(t[start:stop] for t in tensors)
+
     for epoch in range(1, args.epochs + 1):
         train_model.train()
         tr_loss = 0.0
         tr_mae = 0.0
         tr_batches = 0
-        for board_oh, meta, oop_r, ip_r, oop_y, ip_y in train_loader:
-            board_oh = board_oh.to(device, non_blocking=True)
-            meta = meta.to(device, non_blocking=True)
-            oop_r = oop_r.to(device, non_blocking=True)
-            ip_r = ip_r.to(device, non_blocking=True)
-            oop_y = oop_y.to(device, non_blocking=True)
-            ip_y = ip_y.to(device, non_blocking=True)
+        tr_iter = (
+            iter_gpu_batches(gpu_train, min(args.batch_size, train_n), shuffle=True, drop_last=True)
+            if gpu_train is not None
+            else train_loader
+        )
+        for board_oh, meta, oop_r, ip_r, oop_y, ip_y in tr_iter:
+            if gpu_train is None:
+                board_oh = board_oh.to(device, non_blocking=True)
+                meta = meta.to(device, non_blocking=True)
+                oop_r = oop_r.to(device, non_blocking=True)
+                ip_r = ip_r.to(device, non_blocking=True)
+                oop_y = oop_y.to(device, non_blocking=True)
+                ip_y = ip_y.to(device, non_blocking=True)
 
             if not args.no_suit_aug:
                 board_oh, oop_r, ip_r, oop_y, ip_y = apply_suit_aug_gpu(
@@ -244,14 +345,20 @@ def main() -> int:
         val_mae = 0.0
         val_zs = 0.0
         val_batches = 0
+        val_iter = (
+            iter_gpu_batches(gpu_val, min(args.batch_size, val_n), shuffle=False, drop_last=False)
+            if gpu_val is not None
+            else val_loader
+        )
         with torch.no_grad():
-            for board_oh, meta, oop_r, ip_r, oop_y, ip_y in val_loader:
-                board_oh = board_oh.to(device, non_blocking=True)
-                meta = meta.to(device, non_blocking=True)
-                oop_r = oop_r.to(device, non_blocking=True)
-                ip_r = ip_r.to(device, non_blocking=True)
-                oop_y = oop_y.to(device, non_blocking=True)
-                ip_y = ip_y.to(device, non_blocking=True)
+            for board_oh, meta, oop_r, ip_r, oop_y, ip_y in val_iter:
+                if gpu_val is None:
+                    board_oh = board_oh.to(device, non_blocking=True)
+                    meta = meta.to(device, non_blocking=True)
+                    oop_r = oop_r.to(device, non_blocking=True)
+                    ip_r = ip_r.to(device, non_blocking=True)
+                    oop_y = oop_y.to(device, non_blocking=True)
+                    ip_y = ip_y.to(device, non_blocking=True)
                 x = torch.cat([board_oh, oop_r, ip_r, meta], dim=1)
                 with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
                     pred = model(x)

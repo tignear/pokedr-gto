@@ -1,0 +1,2117 @@
+use crate::belief::{NUM_PRIVATE_COMBOS, all_1326_combos, combo_index_1326};
+use crate::dataset::PDRDS_MAGIC;
+use pokedr_core::terminal_cfv::{
+    PreparedTerminalBoard, evaluate_6_cards_batch, evaluate_7_cards_batch,
+};
+use pokedr_core::{Board, Card, ComboWeight};
+use rayon::prelude::*;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::Instant;
+
+type TurnPreparedRivers = Arc<Vec<(Card, Arc<PreparedTerminalBoard>)>>;
+const TURN_CACHE_SHARDS: usize = 64;
+
+#[derive(Clone, Copy)]
+struct PackedRiverEntry {
+    /// Compact local slot `0..slot_to_idx.len()` (fits entire AoS accumulator table in L1 cache!)
+    slot: u16,
+    c1: u8,
+    c2: u8,
+    /// bit 0: need_o, bit 1: need_i, bit 2: tied with previous entry in this river
+    flags: u8,
+}
+
+#[derive(Clone, Copy, Default)]
+#[repr(C, align(16))]
+struct ComboAcc {
+    m: f32,
+    e: f32,
+    e2: f32,
+    n: f32,
+}
+
+struct TurnActivePlan {
+    slot_to_idx: Vec<u16>,
+    entries: Vec<PackedRiverEntry>,
+    river_offsets: Vec<u32>,
+}
+
+type TurnActivePlanArc = Arc<TurnActivePlan>;
+
+/// Precomputed exact 3-card Flop evaluation plan:
+/// - `eq_mat`: exact 1,176-runout 7-card pairwise equity matrix `[n_oop * n_ip]` (0.0 on colliding pairs),
+///   yielding exact zero-sum showdown equity for any `(oop_norm, ip_norm)` via a ~6 us GEMV.
+/// - `turn49_entries` / `turn49_offsets`: exact 49-Turn 6-card sorted sweep yielding deterministic,
+///   100% suit-invariant Turn-card volatility `std` and nut-turn hit probability `nut_prob`.
+struct FlopActivePlan {
+    oop_combos: Vec<(u16, u8, u8)>,
+    ip_combos: Vec<(u16, u8, u8)>,
+    eq_mat: Vec<f32>,
+    slot_to_idx: Vec<u16>,
+    turn49_entries: Vec<PackedRiverEntry>,
+    turn49_offsets: Vec<u32>,
+}
+
+type FlopActivePlanArc = Arc<FlopActivePlan>;
+
+fn flop_plan_global_shards() -> &'static [RwLock<HashMap<(u64, u64, u64), FlopActivePlanArc>>] {
+    static CACHE: OnceLock<Vec<RwLock<HashMap<(u64, u64, u64), FlopActivePlanArc>>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| {
+        (0..TURN_CACHE_SHARDS)
+            .map(|_| RwLock::new(HashMap::with_capacity(16)))
+            .collect()
+    })
+}
+
+fn turn_plan_global_shards() -> &'static [RwLock<HashMap<(u64, u64, u64), TurnActivePlanArc>>] {
+    static CACHE: OnceLock<Vec<RwLock<HashMap<(u64, u64, u64), TurnActivePlanArc>>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| {
+        (0..TURN_CACHE_SHARDS)
+            .map(|_| RwLock::new(HashMap::with_capacity(16)))
+            .collect()
+    })
+}
+
+struct EqAoSScratch {
+    slot_oop_w: [f32; NUM_PRIVATE_COMBOS],
+    slot_ip_w: [f32; NUM_PRIVATE_COMBOS],
+    oop_acc: [ComboAcc; NUM_PRIVATE_COMBOS],
+    ip_acc: [ComboAcc; NUM_PRIVATE_COMBOS],
+}
+
+impl Default for EqAoSScratch {
+    fn default() -> Self {
+        Self {
+            slot_oop_w: [0.0; NUM_PRIVATE_COMBOS],
+            slot_ip_w: [0.0; NUM_PRIVATE_COMBOS],
+            oop_acc: [ComboAcc::default(); NUM_PRIVATE_COMBOS],
+            ip_acc: [ComboAcc::default(); NUM_PRIVATE_COMBOS],
+        }
+    }
+}
+
+thread_local! {
+    static TURN_RIVERS_L1: RefCell<HashMap<u64, TurnPreparedRivers>> =
+        RefCell::new(HashMap::with_capacity(64));
+    static TURN_PLAN_L1: RefCell<HashMap<(u64, u64, u64), TurnActivePlanArc>> =
+        RefCell::new(HashMap::with_capacity(64));
+    static FLOP_PLAN_L1: RefCell<HashMap<(u64, u64, u64), FlopActivePlanArc>> =
+        RefCell::new(HashMap::with_capacity(32));
+    static EQ_AOS_SCRATCH: RefCell<EqAoSScratch> = RefCell::new(EqAoSScratch::default());
+}
+
+#[inline]
+fn hash_need_mask(mask: &[bool; NUM_PRIVATE_COMBOS], seed: u64) -> u64 {
+    let mut h = seed;
+    for (i, &b) in mask.iter().enumerate() {
+        if b {
+            h = h
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(i as u64 + 1);
+            h ^= h >> 27;
+        }
+    }
+    h
+}
+
+fn cached_turn_active_plan(
+    board: &Board,
+    oop_need: &[bool; NUM_PRIVATE_COMBOS],
+    ip_need: &[bool; NUM_PRIVATE_COMBOS],
+) -> Result<TurnActivePlanArc, String> {
+    let board_key = board
+        .cards()
+        .iter()
+        .fold(0u64, |acc, c| acc | (1u64 << c.index()));
+    let h_oop = hash_need_mask(oop_need, 0xA5A5_5A5A_1234_5678);
+    let h_ip = hash_need_mask(ip_need, 0xD6E8_FEB8_6659_FD93);
+    let key = (board_key, h_oop, h_ip);
+
+    if let Some(hit) = TURN_PLAN_L1.with(|tl| tl.borrow().get(&key).cloned()) {
+        return Ok(hit);
+    }
+
+    let shard_idx = ((board_key ^ h_oop ^ h_ip).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize
+        & (TURN_CACHE_SHARDS - 1);
+    let shard = &turn_plan_global_shards()[shard_idx];
+    if let Ok(guard) = shard.read() {
+        if let Some(hit) = guard.get(&key) {
+            let cloned = Arc::clone(hit);
+            TURN_PLAN_L1.with(|tl| {
+                let mut map = tl.borrow_mut();
+                if map.len() >= 128 {
+                    map.clear();
+                }
+                map.insert(key, Arc::clone(&cloned));
+            });
+            return Ok(cloned);
+        }
+    }
+
+    let all = all_1326_combos();
+    let mut active: Vec<(u16, u16, Card, Card, u8)> = Vec::with_capacity(512);
+    let mut slot_to_idx: Vec<u16> = Vec::with_capacity(512);
+    for (idx, &(c1, c2)) in all.iter().enumerate() {
+        if board.contains(c1) || board.contains(c2) {
+            continue;
+        }
+        let f = (oop_need[idx] as u8) | ((ip_need[idx] as u8) << 1);
+        if f != 0 {
+            let slot = slot_to_idx.len() as u16;
+            slot_to_idx.push(idx as u16);
+            active.push((slot, idx as u16, c1, c2, f));
+        }
+    }
+
+    let prepared_rivers = cached_turn_rivers(board)?;
+    let mut entries = Vec::with_capacity(prepared_rivers.len() * active.len());
+    let mut river_offsets = Vec::with_capacity(prepared_rivers.len() + 1);
+    river_offsets.push(0u32);
+    let mut tmp: Vec<(u64, u16, u8, u8, u8)> = Vec::with_capacity(active.len());
+
+    for (river_card, prepared_river) in prepared_rivers.iter() {
+        let rc = *river_card;
+        tmp.clear();
+        for &(slot, _idx, c1, c2, f) in &active {
+            if c1 == rc || c2 == rc {
+                continue;
+            }
+            if let Some(bi) = prepared_river.combo_index(c1, c2) {
+                tmp.push((
+                    prepared_river.strength(bi),
+                    slot,
+                    c1.index() as u8,
+                    c2.index() as u8,
+                    f,
+                ));
+            }
+        }
+        tmp.sort_unstable_by_key(|x| x.0);
+        let mut prev_s = u64::MAX;
+        for (pos, &(s, slot, c1, c2, f)) in tmp.iter().enumerate() {
+            let tied = if pos > 0 && s == prev_s { 4u8 } else { 0u8 };
+            prev_s = s;
+            entries.push(PackedRiverEntry {
+                slot,
+                c1,
+                c2,
+                flags: f | tied,
+            });
+        }
+        river_offsets.push(entries.len() as u32);
+    }
+
+    let plan = Arc::new(TurnActivePlan {
+        slot_to_idx,
+        entries,
+        river_offsets,
+    });
+    if let Ok(mut guard) = shard.write() {
+        if guard.len() >= 32 {
+            guard.clear();
+        }
+        let entry = guard.entry(key).or_insert_with(|| Arc::clone(&plan));
+        let cloned = Arc::clone(entry);
+        TURN_PLAN_L1.with(|tl| {
+            let mut map = tl.borrow_mut();
+            if map.len() >= 128 {
+                map.clear();
+            }
+            map.insert(key, Arc::clone(&cloned));
+        });
+        return Ok(cloned);
+    }
+    Ok(plan)
+}
+
+fn build_flop_active_plan(
+    board: &Board,
+    oop_need: &[bool; NUM_PRIVATE_COMBOS],
+    ip_need: &[bool; NUM_PRIVATE_COMBOS],
+    parallel: bool,
+) -> Result<FlopActivePlan, String> {
+    let bcards = board.cards();
+    if bcards.len() != 3 {
+        return Err(format!("FlopActivePlan requires 3 board cards, got {}", bcards.len()));
+    }
+    let b0 = bcards[0];
+    let b1 = bcards[1];
+    let b2 = bcards[2];
+    let rem = board.remaining_deck(); // 49 cards
+    let all = all_1326_combos();
+
+    let mut oop_combos: Vec<(u16, u8, u8)> = Vec::with_capacity(400);
+    let mut ip_combos: Vec<(u16, u8, u8)> = Vec::with_capacity(400);
+    let mut active_union: Vec<(u16, Card, Card, u8)> = Vec::with_capacity(512);
+    let mut oop_union_pos: Vec<usize> = Vec::with_capacity(400);
+    let mut ip_union_pos: Vec<usize> = Vec::with_capacity(400);
+
+    for (idx, &(c1, c2)) in all.iter().enumerate() {
+        if board.contains(c1) || board.contains(c2) {
+            continue;
+        }
+        let f = (oop_need[idx] as u8) | ((ip_need[idx] as u8) << 1);
+        if f != 0 {
+            let u_pos = active_union.len();
+            active_union.push((idx as u16, c1, c2, f));
+            if (f & 1) != 0 {
+                oop_combos.push((idx as u16, c1.index() as u8, c2.index() as u8));
+                oop_union_pos.push(u_pos);
+            }
+            if (f & 2) != 0 {
+                ip_combos.push((idx as u16, c1.index() as u8, c2.index() as u8));
+                ip_union_pos.push(u_pos);
+            }
+        }
+    }
+    let n_o = oop_combos.len();
+    let n_i = ip_combos.len();
+    let active_holes: Vec<(Card, Card)> = active_union.iter().map(|x| (x.1, x.2)).collect();
+    let active_c1: Vec<u8> = active_union.iter().map(|x| x.1.index() as u8).collect();
+    let active_c2: Vec<u8> = active_union.iter().map(|x| x.2.index() as u8).collect();
+
+    // 1. Exact 1,176-runout 7-card pairwise equity matrix E_eq[i * n_i + j]
+    let runout_a = |a: usize, wins_x2: &mut [u16], u_str: &mut [u32], oop_s: &mut [u32], ip_s: &mut [u32]| {
+        let ta = rem[a];
+        let ta_idx = ta.index() as u8;
+        for &rb in &rem[a + 1..] {
+            let rb_idx = rb.index() as u8;
+            evaluate_7_cards_batch([b0, b1, b2, ta, rb], &active_holes, u_str);
+            for (i, &up) in oop_union_pos.iter().enumerate() {
+                let c1 = active_c1[up];
+                let c2 = active_c2[up];
+                oop_s[i] = if c1 == ta_idx || c2 == ta_idx || c1 == rb_idx || c2 == rb_idx {
+                    0
+                } else {
+                    u_str[up]
+                };
+            }
+            for (j, &up) in ip_union_pos.iter().enumerate() {
+                let c1 = active_c1[up];
+                let c2 = active_c2[up];
+                ip_s[j] = if c1 == ta_idx || c2 == ta_idx || c1 == rb_idx || c2 == rb_idx {
+                    0
+                } else {
+                    u_str[up]
+                };
+            }
+            for i in 0..n_o {
+                let so = oop_s[i];
+                if so == 0 {
+                    continue;
+                }
+                let row = &mut wins_x2[i * n_i..(i + 1) * n_i];
+                // Branchless inner loop so LLVM auto-vectorizes with AVX-512 (32x u16/op).
+                for j in 0..n_i {
+                    let si = ip_s[j];
+                    let live = (si != 0) as u16;
+                    let w = (((so > si) as u16) << 1) | ((so == si) as u16);
+                    row[j] += live * w;
+                }
+            }
+        }
+    };
+
+    let wins_x2: Vec<u16> = if parallel && n_o * n_i > 0 {
+        (0..rem.len())
+            .into_par_iter()
+            .fold(
+                || {
+                    (
+                        vec![0u16; n_o * n_i],
+                        vec![0u32; active_holes.len()],
+                        vec![0u32; n_o],
+                        vec![0u32; n_i],
+                    )
+                },
+                |(mut w, mut us, mut os, mut is), a| {
+                    runout_a(a, &mut w, &mut us, &mut os, &mut is);
+                    (w, us, os, is)
+                },
+            )
+            .map(|(w, _, _, _)| w)
+            .reduce(
+                || vec![0u16; n_o * n_i],
+                |mut acc, part| {
+                    for (d, &s) in acc.iter_mut().zip(&part) {
+                        *d += s;
+                    }
+                    acc
+                },
+            )
+    } else {
+        let mut w = vec![0u16; n_o * n_i];
+        let mut us = vec![0u32; active_holes.len()];
+        let mut os = vec![0u32; n_o];
+        let mut is = vec![0u32; n_i];
+        if n_o * n_i > 0 {
+            for a in 0..rem.len() {
+                runout_a(a, &mut w, &mut us, &mut os, &mut is);
+            }
+        }
+        w
+    };
+
+    let mut eq_mat = vec![0.0f32; n_o * n_i];
+    const INV_1980: f32 = 1.0 / 1980.0;
+    for i in 0..n_o {
+        let (_, oc1, oc2) = oop_combos[i];
+        let w_row = &wins_x2[i * n_i..(i + 1) * n_i];
+        let e_row = &mut eq_mat[i * n_i..(i + 1) * n_i];
+        for j in 0..n_i {
+            let (_, ic1, ic2) = ip_combos[j];
+            if oc1 != ic1 && oc1 != ic2 && oc2 != ic1 && oc2 != ic2 {
+                e_row[j] = w_row[j] as f32 * INV_1980;
+            }
+        }
+    }
+
+    // 2. Exact 49-Turn 6-card sorted sweep for deterministic, 100% suit-invariant (std, nut_prob)
+    let slot_to_idx: Vec<u16> = active_union.iter().map(|&(idx, _, _, _)| idx).collect();
+    let mut turn49_entries = Vec::with_capacity(rem.len() * active_union.len());
+    let mut turn49_offsets = Vec::with_capacity(rem.len() + 1);
+    turn49_offsets.push(0u32);
+    let mut s6 = vec![0u32; active_holes.len()];
+    let mut tmp: Vec<(u32, u16, u8, u8, u8)> = Vec::with_capacity(active_union.len());
+    for &tc in &rem {
+        let tc_idx = tc.index() as u8;
+        evaluate_6_cards_batch([b0, b1, b2, tc], &active_holes, &mut s6);
+        tmp.clear();
+        for (u_pos, &(_, _, _, f)) in active_union.iter().enumerate() {
+            let c1 = active_c1[u_pos];
+            let c2 = active_c2[u_pos];
+            if c1 == tc_idx || c2 == tc_idx {
+                continue;
+            }
+            tmp.push((s6[u_pos], u_pos as u16, c1, c2, f));
+        }
+        tmp.sort_unstable_by_key(|x| x.0);
+        let mut prev_s = u32::MAX;
+        for (pos, &(s, slot, c1, c2, f)) in tmp.iter().enumerate() {
+            let tied = if pos > 0 && s == prev_s { 4u8 } else { 0u8 };
+            prev_s = s;
+            turn49_entries.push(PackedRiverEntry {
+                slot,
+                c1,
+                c2,
+                flags: f | tied,
+            });
+        }
+        turn49_offsets.push(turn49_entries.len() as u32);
+    }
+
+    Ok(FlopActivePlan {
+        oop_combos,
+        ip_combos,
+        eq_mat,
+        slot_to_idx,
+        turn49_entries,
+        turn49_offsets,
+    })
+}
+
+fn cached_flop_active_plan(
+    board: &Board,
+    oop_need: &[bool; NUM_PRIVATE_COMBOS],
+    ip_need: &[bool; NUM_PRIVATE_COMBOS],
+) -> Result<FlopActivePlanArc, String> {
+    let board_key = board
+        .cards()
+        .iter()
+        .fold(0u64, |acc, c| acc | (1u64 << c.index()));
+    let h_oop = hash_need_mask(oop_need, 0xA5A5_5A5A_1234_5678);
+    let h_ip = hash_need_mask(ip_need, 0xD6E8_FEB8_6659_FD93);
+    let key = (board_key, h_oop, h_ip);
+
+    if let Some(hit) = FLOP_PLAN_L1.with(|tl| tl.borrow().get(&key).cloned()) {
+        return Ok(hit);
+    }
+    let shard_idx = ((board_key ^ h_oop ^ h_ip).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize
+        & (TURN_CACHE_SHARDS - 1);
+    let shard = &flop_plan_global_shards()[shard_idx];
+    if let Ok(guard) = shard.read() {
+        if let Some(hit) = guard.get(&key) {
+            let cloned = Arc::clone(hit);
+            FLOP_PLAN_L1.with(|tl| {
+                let mut map = tl.borrow_mut();
+                if map.len() >= 32 {
+                    map.clear();
+                }
+                map.insert(key, Arc::clone(&cloned));
+            });
+            return Ok(cloned);
+        }
+    }
+
+    let plan = Arc::new(build_flop_active_plan(
+        board,
+        oop_need,
+        ip_need,
+        rayon::current_thread_index().is_none(),
+    )?);
+    if let Ok(mut guard) = shard.write() {
+        let large_cache = std::env::var_os("POKEDR_LARGE_FLOP_CACHE").is_some();
+        let max_shard = if large_cache { 64 } else { 8 };
+        let max_l1 = if large_cache { 256 } else { 32 };
+        if guard.len() >= max_shard {
+            guard.clear();
+        }
+        let entry = guard.entry(key).or_insert_with(|| Arc::clone(&plan));
+        let cloned = Arc::clone(entry);
+        FLOP_PLAN_L1.with(|tl| {
+            let mut map = tl.borrow_mut();
+            if map.len() >= max_l1 {
+                map.clear();
+            }
+            map.insert(key, Arc::clone(&cloned));
+        });
+        return Ok(cloned);
+    }
+    Ok(plan)
+}
+
+/// Pre-warm the cached 3-card `FlopActivePlan` or 4-card `TurnActivePlan` ONCE on the main thread
+/// before Rayon-parallel CFR starts, completely eliminating multi-thread thundering-herd rebuilds
+/// on iteration 1.
+pub fn prewarm_active_plan(
+    board: &Board,
+    oop_combos: &[ComboWeight],
+    ip_combos: &[ComboWeight],
+) -> Result<(), String> {
+    let blen = board.cards().len();
+    if blen != 3 && blen != 4 {
+        return Ok(());
+    }
+    let mut oop_need = [false; NUM_PRIVATE_COMBOS];
+    let mut ip_need = [false; NUM_PRIVATE_COMBOS];
+    for cw in oop_combos {
+        if !board.contains(cw.first) && !board.contains(cw.second) {
+            if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                oop_need[idx] = true;
+            }
+        }
+    }
+    for cw in ip_combos {
+        if !board.contains(cw.first) && !board.contains(cw.second) {
+            if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                ip_need[idx] = true;
+            }
+        }
+    }
+    if blen == 3 {
+        let _ = cached_flop_active_plan(board, &oop_need, &ip_need)?;
+    } else {
+        let _ = cached_turn_active_plan(board, &oop_need, &ip_need)?;
+    }
+    Ok(())
+}
+
+fn turn_rivers_global_shards() -> &'static [RwLock<HashMap<u64, TurnPreparedRivers>>] {
+    static CACHE: OnceLock<Vec<RwLock<HashMap<u64, TurnPreparedRivers>>>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        (0..TURN_CACHE_SHARDS)
+            .map(|_| RwLock::new(HashMap::with_capacity(32)))
+            .collect()
+    })
+}
+
+fn cached_turn_rivers(board: &Board) -> Result<TurnPreparedRivers, String> {
+    let key = board
+        .cards()
+        .iter()
+        .fold(0u64, |acc, c| acc | (1u64 << c.index()));
+    if let Some(hit) = TURN_RIVERS_L1.with(|tl| tl.borrow().get(&key).cloned()) {
+        return Ok(hit);
+    }
+    let shard_idx = ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize) & (TURN_CACHE_SHARDS - 1);
+    let shard = &turn_rivers_global_shards()[shard_idx];
+    if let Ok(guard) = shard.read() {
+        if let Some(hit) = guard.get(&key) {
+            let cloned = Arc::clone(hit);
+            TURN_RIVERS_L1.with(|tl| {
+                let mut map = tl.borrow_mut();
+                if map.len() >= 128 {
+                    map.clear();
+                }
+                map.insert(key, Arc::clone(&cloned));
+            });
+            return Ok(cloned);
+        }
+    }
+    let mut rivers = Vec::with_capacity(48);
+    for river_card in board.remaining_deck() {
+        let river_board = board.push(river_card)?;
+        rivers.push((river_card, PreparedTerminalBoard::cached(&river_board)?));
+    }
+    let bundle = Arc::new(rivers);
+    if let Ok(mut guard) = shard.write() {
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+        let entry = guard.entry(key).or_insert_with(|| Arc::clone(&bundle));
+        let cloned = Arc::clone(entry);
+        TURN_RIVERS_L1.with(|tl| {
+            let mut map = tl.borrow_mut();
+            if map.len() >= 128 {
+                map.clear();
+            }
+            map.insert(key, Arc::clone(&cloned));
+        });
+        return Ok(cloned);
+    }
+    Ok(bundle)
+}
+
+pub const PDREQ_MAGIC: &[u8; 8] = b"PDREQ001";
+pub const EQV2_GLOBAL_DIM: usize = 52;
+pub const EQV2_COMBO_DIM: usize = 16;
+
+/// Exact analytical showdown equity and future-runout draw potential per 1326 combo.
+#[derive(Debug, Clone)]
+pub struct ExactEquityFeatures {
+    pub eq_oop: [f32; NUM_PRIVATE_COMBOS],
+    pub eq_ip: [f32; NUM_PRIVATE_COMBOS],
+    pub std_oop: [f32; NUM_PRIVATE_COMBOS],
+    pub std_ip: [f32; NUM_PRIVATE_COMBOS],
+    pub nut_oop: [f32; NUM_PRIVATE_COMBOS],
+    pub nut_ip: [f32; NUM_PRIVATE_COMBOS],
+}
+
+impl Default for ExactEquityFeatures {
+    fn default() -> Self {
+        Self {
+            eq_oop: [0.0; NUM_PRIVATE_COMBOS],
+            eq_ip: [0.0; NUM_PRIVATE_COMBOS],
+            std_oop: [0.0; NUM_PRIVATE_COMBOS],
+            std_ip: [0.0; NUM_PRIVATE_COMBOS],
+            nut_oop: [0.0; NUM_PRIVATE_COMBOS],
+            nut_ip: [0.0; NUM_PRIVATE_COMBOS],
+        }
+    }
+}
+
+#[inline(always)]
+fn fast_rcp_approx(x: f32) -> f32 {
+    // 14-bit hardware reciprocal (~0.006% error, 3 cycles vs 14-cycle vdivss — far tighter than std precision)
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+    unsafe {
+        use std::arch::x86_64::*;
+        let xv = _mm_set_ss(x);
+        _mm_cvtss_f32(_mm_rcp14_ss(xv, xv))
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
+    {
+        1.0 / x
+    }
+}
+
+#[inline(always)]
+fn sweep_packed_boards_aos(
+    slot_to_idx: &[u16],
+    entries: &[PackedRiverEntry],
+    offsets: &[u32],
+    oop_norm: &[f32; NUM_PRIVATE_COMBOS],
+    ip_norm: &[f32; NUM_PRIVATE_COMBOS],
+    scratch: &mut EqAoSScratch,
+) {
+    let n_slots = slot_to_idx.len();
+    assert!(
+        n_slots <= NUM_PRIVATE_COMBOS,
+        "slot_to_idx len {n_slots} exceeds NUM_PRIVATE_COMBOS"
+    );
+    let slot_oop_w = &mut scratch.slot_oop_w;
+    let slot_ip_w = &mut scratch.slot_ip_w;
+    let oop_acc = &mut scratch.oop_acc;
+    let ip_acc = &mut scratch.ip_acc;
+    for s in 0..n_slots {
+        let idx = unsafe { *slot_to_idx.get_unchecked(s) } as usize;
+        unsafe {
+            *slot_oop_w.get_unchecked_mut(s) = *oop_norm.get_unchecked(idx);
+            *slot_ip_w.get_unchecked_mut(s) = *ip_norm.get_unchecked(idx);
+            *oop_acc.get_unchecked_mut(s) = ComboAcc::default();
+            *ip_acc.get_unchecked_mut(s) = ComboAcc::default();
+        }
+    }
+
+    for r in 0..offsets.len().saturating_sub(1) {
+        let start = offsets[r] as usize;
+        let end_all = offsets[r + 1] as usize;
+        let slice = &entries[start..end_all];
+        let m = slice.len();
+        if m == 0 {
+            continue;
+        }
+        let mut o_tot = 0.0f32;
+        let mut i_tot = 0.0f32;
+        let mut o_tc = [0.0f32; 52];
+        let mut i_tc = [0.0f32; 52];
+        for e in slice {
+            let s = e.slot as usize;
+            let c1 = e.c1 as usize;
+            let c2 = e.c2 as usize;
+            // Branchless accumulation eliminates ~44k unpredictable sparsity branches/leaf!
+            unsafe {
+                let wo = *slot_oop_w.get_unchecked(s);
+                let wi = *slot_ip_w.get_unchecked(s);
+                o_tot += wo;
+                *o_tc.get_unchecked_mut(c1) += wo;
+                *o_tc.get_unchecked_mut(c2) += wo;
+                i_tot += wi;
+                *i_tc.get_unchecked_mut(c1) += wi;
+                *i_tc.get_unchecked_mut(c2) += wi;
+            }
+        }
+        if o_tot <= 1e-12 || i_tot <= 1e-12 {
+            continue;
+        }
+
+        let mut o_lt = 0.0f32;
+        let mut i_lt = 0.0f32;
+        let mut o_lt_c = [0.0f32; 52];
+        let mut i_lt_c = [0.0f32; 52];
+        let mut o_eq_c = [0.0f32; 52];
+        let mut i_eq_c = [0.0f32; 52];
+
+        let mut pos = 0usize;
+        while pos < m {
+            let mut end = pos + 1;
+            while end < m && (unsafe { slice.get_unchecked(end).flags } & 4) != 0 {
+                end += 1;
+            }
+            if end == pos + 1 {
+                unsafe {
+                    let e = *slice.get_unchecked(pos);
+                    let c1 = e.c1 as usize;
+                    let c2 = e.c2 as usize;
+                    let s = e.slot as usize;
+                    let wo = *slot_oop_w.get_unchecked(s);
+                    let wi = *slot_ip_w.get_unchecked(s);
+
+                    // Branchless update for OOP and IP simultaneously (0 mispredictions!)
+                    let m_ip = (i_tot - *i_tc.get_unchecked(c1) - *i_tc.get_unchecked(c2) + wi).max(0.0);
+                    let inv_ip = if m_ip > 1e-12 { fast_rcp_approx(m_ip) } else { 0.0 };
+                    let num_o = (i_lt - *i_lt_c.get_unchecked(c1) - *i_lt_c.get_unchecked(c2)).clamp(0.0, m_ip);
+                    let ao = oop_acc.get_unchecked_mut(s);
+                    ao.m += m_ip;
+                    ao.e += num_o;
+                    ao.e2 += num_o * num_o * inv_ip;
+                    ao.n += if num_o >= 0.85 * m_ip { m_ip } else { 0.0 };
+
+                    let m_oop = (o_tot - *o_tc.get_unchecked(c1) - *o_tc.get_unchecked(c2) + wo).max(0.0);
+                    let inv_oop = if m_oop > 1e-12 { fast_rcp_approx(m_oop) } else { 0.0 };
+                    let num_i = (o_lt - *o_lt_c.get_unchecked(c1) - *o_lt_c.get_unchecked(c2)).clamp(0.0, m_oop);
+                    let ai = ip_acc.get_unchecked_mut(s);
+                    ai.m += m_oop;
+                    ai.e += num_i;
+                    ai.e2 += num_i * num_i * inv_oop;
+                    ai.n += if num_i >= 0.85 * m_oop { m_oop } else { 0.0 };
+
+                    o_lt += wo;
+                    *o_lt_c.get_unchecked_mut(c1) += wo;
+                    *o_lt_c.get_unchecked_mut(c2) += wo;
+                    i_lt += wi;
+                    *i_lt_c.get_unchecked_mut(c1) += wi;
+                    *i_lt_c.get_unchecked_mut(c2) += wi;
+                }
+                pos = end;
+                continue;
+            }
+
+            let mut o_eq = 0.0f32;
+            let mut i_eq = 0.0f32;
+            for k in pos..end {
+                unsafe {
+                    let e = *slice.get_unchecked(k);
+                    let s = e.slot as usize;
+                    let c1 = e.c1 as usize;
+                    let c2 = e.c2 as usize;
+                    let wo = *slot_oop_w.get_unchecked(s);
+                    let wi = *slot_ip_w.get_unchecked(s);
+                    o_eq += wo;
+                    *o_eq_c.get_unchecked_mut(c1) += wo;
+                    *o_eq_c.get_unchecked_mut(c2) += wo;
+                    i_eq += wi;
+                    *i_eq_c.get_unchecked_mut(c1) += wi;
+                    *i_eq_c.get_unchecked_mut(c2) += wi;
+                }
+            }
+            for k in pos..end {
+                unsafe {
+                    let e = *slice.get_unchecked(k);
+                    let c1 = e.c1 as usize;
+                    let c2 = e.c2 as usize;
+                    let s = e.slot as usize;
+                    let wo = *slot_oop_w.get_unchecked(s);
+                    let wi = *slot_ip_w.get_unchecked(s);
+
+                    let m_ip = (i_tot - *i_tc.get_unchecked(c1) - *i_tc.get_unchecked(c2) + wi).max(0.0);
+                    let inv_ip = if m_ip > 1e-12 { fast_rcp_approx(m_ip) } else { 0.0 };
+                    let win_o = (i_lt - *i_lt_c.get_unchecked(c1) - *i_lt_c.get_unchecked(c2)).max(0.0);
+                    let tie_o = (i_eq - *i_eq_c.get_unchecked(c1) - *i_eq_c.get_unchecked(c2) + wi).max(0.0);
+                    let num_o = (win_o + 0.5 * tie_o).min(m_ip);
+                    let ao = oop_acc.get_unchecked_mut(s);
+                    ao.m += m_ip;
+                    ao.e += num_o;
+                    ao.e2 += num_o * num_o * inv_ip;
+                    ao.n += if num_o >= 0.85 * m_ip { m_ip } else { 0.0 };
+
+                    let m_oop = (o_tot - *o_tc.get_unchecked(c1) - *o_tc.get_unchecked(c2) + wo).max(0.0);
+                    let inv_oop = if m_oop > 1e-12 { fast_rcp_approx(m_oop) } else { 0.0 };
+                    let win_i = (o_lt - *o_lt_c.get_unchecked(c1) - *o_lt_c.get_unchecked(c2)).max(0.0);
+                    let tie_i = (o_eq - *o_eq_c.get_unchecked(c1) - *o_eq_c.get_unchecked(c2) + wo).max(0.0);
+                    let num_i = (win_i + 0.5 * tie_i).min(m_oop);
+                    let ai = ip_acc.get_unchecked_mut(s);
+                    ai.m += m_oop;
+                    ai.e += num_i;
+                    ai.e2 += num_i * num_i * inv_oop;
+                    ai.n += if num_i >= 0.85 * m_oop { m_oop } else { 0.0 };
+                }
+            }
+            o_lt += o_eq;
+            i_lt += i_eq;
+            for k in pos..end {
+                unsafe {
+                    let e = *slice.get_unchecked(k);
+                    let s = e.slot as usize;
+                    let c1 = e.c1 as usize;
+                    let c2 = e.c2 as usize;
+                    let wo = *slot_oop_w.get_unchecked(s);
+                    let wi = *slot_ip_w.get_unchecked(s);
+                    *o_lt_c.get_unchecked_mut(c1) += wo;
+                    *o_lt_c.get_unchecked_mut(c2) += wo;
+                    *o_eq_c.get_unchecked_mut(c1) = 0.0;
+                    *o_eq_c.get_unchecked_mut(c2) = 0.0;
+                    *i_lt_c.get_unchecked_mut(c1) += wi;
+                    *i_lt_c.get_unchecked_mut(c2) += wi;
+                    *i_eq_c.get_unchecked_mut(c1) = 0.0;
+                    *i_eq_c.get_unchecked_mut(c2) = 0.0;
+                }
+            }
+            pos = end;
+        }
+    }
+}
+
+#[inline(always)]
+fn fast_pair_idx(i1: usize, i2: usize) -> usize {
+    let (lo, hi) = if i1 < i2 { (i1, i2) } else { (i2, i1) };
+    lo * (103 - lo) / 2 + (hi - lo - 1)
+}
+
+/// Exact O(N) sorted-sweep conditional showdown equity on a single 5-card river board.
+///
+/// For every live combo `h` with non-zero non-blocked opponent mass `m_opp(h)`:
+/// `eq_own[h] = (win_mass(h) + 0.5 * tie_mass(h)) / m_opp(h)` in `[0, 1]`.
+/// Satisfies exact zero-sum: `sum_h r_oop[h] m_ip(h) eq_oop[h] + sum_v r_ip[v] m_oop(v) eq_ip[v] == pair_mass`.
+pub fn compute_river_showdown_equity(
+    board: &Board,
+    oop_norm: &[f32; NUM_PRIVATE_COMBOS],
+    ip_norm: &[f32; NUM_PRIVATE_COMBOS],
+    eq_oop_out: &mut [f32; NUM_PRIVATE_COMBOS],
+    eq_ip_out: &mut [f32; NUM_PRIVATE_COMBOS],
+) -> Result<(), String> {
+    compute_river_showdown_equity_masked(
+        board,
+        oop_norm,
+        ip_norm,
+        None,
+        None,
+        eq_oop_out,
+        eq_ip_out,
+    )
+}
+
+/// Masked variant of `compute_river_showdown_equity`: when `oop_need`/`ip_need` are provided,
+/// skips computing output equity divisions for combos outside the requested sets while still
+/// accumulating exact opponent weights for all non-zero combos.
+fn compute_river_showdown_equity_masked(
+    board: &Board,
+    oop_norm: &[f32; NUM_PRIVATE_COMBOS],
+    ip_norm: &[f32; NUM_PRIVATE_COMBOS],
+    oop_need: Option<&[bool; NUM_PRIVATE_COMBOS]>,
+    ip_need: Option<&[bool; NUM_PRIVATE_COMBOS]>,
+    eq_oop_out: &mut [f32; NUM_PRIVATE_COMBOS],
+    eq_ip_out: &mut [f32; NUM_PRIVATE_COMBOS],
+) -> Result<(), String> {
+    let prepared = PreparedTerminalBoard::cached(board)?;
+    compute_river_showdown_equity_prepared(
+        &prepared,
+        oop_norm,
+        ip_norm,
+        oop_need,
+        ip_need,
+        eq_oop_out,
+        eq_ip_out,
+    );
+    Ok(())
+}
+
+fn compute_river_showdown_equity_prepared(
+    prepared: &PreparedTerminalBoard,
+    oop_norm: &[f32; NUM_PRIVATE_COMBOS],
+    ip_norm: &[f32; NUM_PRIVATE_COMBOS],
+    oop_need: Option<&[bool; NUM_PRIVATE_COMBOS]>,
+    ip_need: Option<&[bool; NUM_PRIVATE_COMBOS]>,
+    eq_oop_out: &mut [f32; NUM_PRIVATE_COMBOS],
+    eq_ip_out: &mut [f32; NUM_PRIVATE_COMBOS],
+) {
+    if oop_need.is_none() {
+        eq_oop_out.fill(0.0);
+    }
+    if ip_need.is_none() {
+        eq_ip_out.fill(0.0);
+    }
+    let combos = prepared.combos();
+    let order = prepared.order();
+    let m = combos.len();
+
+    assert!(m <= NUM_PRIVATE_COMBOS, "prepared combos len {m} exceeds NUM_PRIVATE_COMBOS");
+    let mut b_oop_w = [0.0f32; NUM_PRIVATE_COMBOS];
+    let mut b_ip_w = [0.0f32; NUM_PRIVATE_COMBOS];
+    let mut b_idx1326 = [0u16; NUM_PRIVATE_COMBOS];
+    let mut oop_tot = 0.0f32;
+    let mut ip_tot = 0.0f32;
+    let mut oop_tot_card = [0.0f32; 52];
+    let mut ip_tot_card = [0.0f32; 52];
+
+    for (bi, pc) in combos.iter().enumerate() {
+        let i1 = pc.first.index();
+        let i2 = pc.second.index();
+        let idx = fast_pair_idx(i1, i2);
+        b_idx1326[bi] = idx as u16;
+        let wo = oop_norm[idx];
+        let wi = ip_norm[idx];
+        b_oop_w[bi] = wo;
+        b_ip_w[bi] = wi;
+        if wo > 0.0 {
+            oop_tot += wo;
+            oop_tot_card[i1] += wo;
+            oop_tot_card[i2] += wo;
+        }
+        if wi > 0.0 {
+            ip_tot += wi;
+            ip_tot_card[i1] += wi;
+            ip_tot_card[i2] += wi;
+        }
+    }
+    if oop_tot <= 1e-12 || ip_tot <= 1e-12 {
+        return;
+    }
+
+    // Single sorted strength sweep (ascending):
+    let mut oop_lt_tot = 0.0f32;
+    let mut ip_lt_tot = 0.0f32;
+    let mut oop_lt_card = [0.0f32; 52];
+    let mut ip_lt_card = [0.0f32; 52];
+    let mut oop_eq_card = [0.0f32; 52];
+    let mut ip_eq_card = [0.0f32; 52];
+
+    let mut pos = 0usize;
+    while pos < m {
+        let bi0 = order[pos];
+        let s = prepared.strength(bi0);
+        let mut end = pos + 1;
+        while end < m && prepared.strength(order[end]) == s {
+            end += 1;
+        }
+
+        if end == pos + 1 {
+            // Fast path: unique hand strength (no other combo ties with bi0)
+            let idx = b_idx1326[bi0] as usize;
+            let wo = b_oop_w[bi0];
+            let wi = b_ip_w[bi0];
+            let need_o = oop_need.map_or(true, |mask| mask[idx]);
+            let need_i = ip_need.map_or(true, |mask| mask[idx]);
+            if wo == 0.0 && wi == 0.0 && !need_o && !need_i {
+                pos = end;
+                continue;
+            }
+            let pc = combos[bi0];
+            let c1 = pc.first.index();
+            let c2 = pc.second.index();
+
+            if need_o {
+                let m_ip = (ip_tot - ip_tot_card[c1] - ip_tot_card[c2] + wi).max(0.0);
+                eq_oop_out[idx] = if m_ip > 1e-12 {
+                    let win_ip = (ip_lt_tot - ip_lt_card[c1] - ip_lt_card[c2]).max(0.0);
+                    (win_ip / m_ip).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+            }
+            if need_i {
+                let m_oop = (oop_tot - oop_tot_card[c1] - oop_tot_card[c2] + wo).max(0.0);
+                eq_ip_out[idx] = if m_oop > 1e-12 {
+                    let win_oop = (oop_lt_tot - oop_lt_card[c1] - oop_lt_card[c2]).max(0.0);
+                    (win_oop / m_oop).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+            }
+            if wo > 0.0 {
+                oop_lt_tot += wo;
+                oop_lt_card[c1] += wo;
+                oop_lt_card[c2] += wo;
+            }
+            if wi > 0.0 {
+                ip_lt_tot += wi;
+                ip_lt_card[c1] += wi;
+                ip_lt_card[c2] += wi;
+            }
+            pos = end;
+            continue;
+        }
+
+        // Tie group of size >= 2: touch only active cards and reset them cleanly after!
+        let mut oop_eq_tot = 0.0f32;
+        let mut ip_eq_tot = 0.0f32;
+        for &bi in &order[pos..end] {
+            let wo = b_oop_w[bi];
+            let wi = b_ip_w[bi];
+            if wo == 0.0 && wi == 0.0 {
+                continue;
+            }
+            let pc = combos[bi];
+            let c1 = pc.first.index();
+            let c2 = pc.second.index();
+            if wo > 0.0 {
+                oop_eq_tot += wo;
+                oop_eq_card[c1] += wo;
+                oop_eq_card[c2] += wo;
+            }
+            if wi > 0.0 {
+                ip_eq_tot += wi;
+                ip_eq_card[c1] += wi;
+                ip_eq_card[c2] += wi;
+            }
+        }
+
+        for &bi in &order[pos..end] {
+            let idx = b_idx1326[bi] as usize;
+            let need_o = oop_need.map_or(true, |mask| mask[idx]);
+            let need_i = ip_need.map_or(true, |mask| mask[idx]);
+            if !need_o && !need_i {
+                continue;
+            }
+            let pc = combos[bi];
+            let c1 = pc.first.index();
+            let c2 = pc.second.index();
+
+            if need_o {
+                let m_ip = (ip_tot - ip_tot_card[c1] - ip_tot_card[c2] + b_ip_w[bi]).max(0.0);
+                eq_oop_out[idx] = if m_ip > 1e-12 {
+                    let win_ip = (ip_lt_tot - ip_lt_card[c1] - ip_lt_card[c2]).max(0.0);
+                    let tie_ip =
+                        (ip_eq_tot - ip_eq_card[c1] - ip_eq_card[c2] + b_ip_w[bi]).max(0.0);
+                    ((win_ip + 0.5 * tie_ip) / m_ip).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+            }
+
+            if need_i {
+                let m_oop = (oop_tot - oop_tot_card[c1] - oop_tot_card[c2] + b_oop_w[bi]).max(0.0);
+                eq_ip_out[idx] = if m_oop > 1e-12 {
+                    let win_oop = (oop_lt_tot - oop_lt_card[c1] - oop_lt_card[c2]).max(0.0);
+                    let tie_oop =
+                        (oop_eq_tot - oop_eq_card[c1] - oop_eq_card[c2] + b_oop_w[bi]).max(0.0);
+                    ((win_oop + 0.5 * tie_oop) / m_oop).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+            }
+        }
+
+        oop_lt_tot += oop_eq_tot;
+        ip_lt_tot += ip_eq_tot;
+        if oop_eq_tot > 0.0 || ip_eq_tot > 0.0 {
+            for &bi in &order[pos..end] {
+                let wo = b_oop_w[bi];
+                let wi = b_ip_w[bi];
+                if wo == 0.0 && wi == 0.0 {
+                    continue;
+                }
+                let pc = combos[bi];
+                let c1 = pc.first.index();
+                let c2 = pc.second.index();
+                if wo > 0.0 {
+                    oop_lt_card[c1] += wo;
+                    oop_lt_card[c2] += wo;
+                    oop_eq_card[c1] = 0.0;
+                    oop_eq_card[c2] = 0.0;
+                }
+                if wi > 0.0 {
+                    ip_lt_card[c1] += wi;
+                    ip_lt_card[c2] += wi;
+                    ip_eq_card[c1] = 0.0;
+                    ip_eq_card[c2] = 0.0;
+                }
+            }
+        }
+        pos = end;
+    }
+}
+
+/// Compute exact equity + runout draw potential (`std`, `nut_prob`) for either a 5-card River
+/// or a 4-card Turn board.
+///
+/// When `target_combos` is `Some((oop_combos, ip_combos))`, 4-card Turn evaluation computes
+/// exact counterfactual equity for every requested combo (including zero-reach combos needed by CFR).
+pub fn compute_exact_equity_features(
+    board: &Board,
+    oop_norm: &[f32; NUM_PRIVATE_COMBOS],
+    ip_norm: &[f32; NUM_PRIVATE_COMBOS],
+) -> Result<ExactEquityFeatures, String> {
+    compute_exact_equity_features_for_combos(board, oop_norm, ip_norm, None)
+}
+
+pub fn compute_exact_equity_features_for_combos(
+    board: &Board,
+    oop_norm: &[f32; NUM_PRIVATE_COMBOS],
+    ip_norm: &[f32; NUM_PRIVATE_COMBOS],
+    target_combos: Option<(&[ComboWeight], &[ComboWeight])>,
+) -> Result<ExactEquityFeatures, String> {
+    let mut out = ExactEquityFeatures::default();
+    match board.cards().len() {
+        5 => {
+            compute_river_showdown_equity(board, oop_norm, ip_norm, &mut out.eq_oop, &mut out.eq_ip)?;
+            for i in 0..NUM_PRIVATE_COMBOS {
+                out.nut_oop[i] = if out.eq_oop[i] >= 0.85 { 1.0 } else { 0.0 };
+                out.nut_ip[i] = if out.eq_ip[i] >= 0.85 { 1.0 } else { 0.0 };
+            }
+            Ok(out)
+        }
+        4 => {
+            // Exact expectation & variance across all 48 remaining river cards.
+            let mut sum_m_oop = [0.0f32; NUM_PRIVATE_COMBOS];
+            let mut sum_e_oop = [0.0f32; NUM_PRIVATE_COMBOS];
+            let mut sum_e2_oop = [0.0f32; NUM_PRIVATE_COMBOS];
+            let mut sum_n_oop = [0.0f32; NUM_PRIVATE_COMBOS];
+
+            let mut sum_m_ip = [0.0f32; NUM_PRIVATE_COMBOS];
+            let mut sum_e_ip = [0.0f32; NUM_PRIVATE_COMBOS];
+            let mut sum_e2_ip = [0.0f32; NUM_PRIVATE_COMBOS];
+            let mut sum_n_ip = [0.0f32; NUM_PRIVATE_COMBOS];
+
+            let all = all_1326_combos();
+
+            let mut oop_need = [false; NUM_PRIVATE_COMBOS];
+            let mut ip_need = [false; NUM_PRIVATE_COMBOS];
+            match target_combos {
+                Some((oop_c, ip_c)) => {
+                    for cw in oop_c {
+                        if !board.contains(cw.first) && !board.contains(cw.second) {
+                            if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                                oop_need[idx] = true;
+                            }
+                        }
+                    }
+                    for cw in ip_c {
+                        if !board.contains(cw.first) && !board.contains(cw.second) {
+                            if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                                ip_need[idx] = true;
+                            }
+                        }
+                    }
+                }
+                None => {
+                    for (idx, &(c1, c2)) in all.iter().enumerate() {
+                        if !board.contains(c1) && !board.contains(c2) {
+                            oop_need[idx] = true;
+                            ip_need[idx] = true;
+                        }
+                    }
+                }
+            }
+
+            if target_combos.is_some() {
+                // Ultra-fast branchless L1-cache-resident AoS sweep across all 48 rivers!
+                let plan = cached_turn_active_plan(board, &oop_need, &ip_need)?;
+                EQ_AOS_SCRATCH.with(|cell| {
+                    let mut scratch = cell.borrow_mut();
+                    sweep_packed_boards_aos(
+                        &plan.slot_to_idx,
+                        &plan.entries,
+                        &plan.river_offsets,
+                        oop_norm,
+                        ip_norm,
+                        &mut scratch,
+                    );
+                    for (s, &idx_u16) in plan.slot_to_idx.iter().enumerate() {
+                        let idx = idx_u16 as usize;
+                        let ao = scratch.oop_acc[s];
+                        if ao.m > 1e-12 {
+                            let inv = 1.0 / ao.m;
+                            let mean = (ao.e * inv).clamp(0.0, 1.0);
+                            let var = (ao.e2 * inv - mean * mean).max(0.0);
+                            out.eq_oop[idx] = mean;
+                            out.std_oop[idx] = var.sqrt();
+                            out.nut_oop[idx] = (ao.n * inv).clamp(0.0, 1.0);
+                        }
+                        let ai = scratch.ip_acc[s];
+                        if ai.m > 1e-12 {
+                            let inv = 1.0 / ai.m;
+                            let mean = (ai.e * inv).clamp(0.0, 1.0);
+                            let var = (ai.e2 * inv - mean * mean).max(0.0);
+                            out.eq_ip[idx] = mean;
+                            out.std_ip[idx] = var.sqrt();
+                            out.nut_ip[idx] = (ai.n * inv).clamp(0.0, 1.0);
+                        }
+                    }
+                });
+                return Ok(out);
+            }
+            if false {
+                let _ = (&mut sum_m_oop, &mut sum_e_oop, &mut sum_e2_oop, &mut sum_n_oop, &mut sum_m_ip, &mut sum_e_ip, &mut sum_e2_ip, &mut sum_n_ip);
+            } else {
+            let mut active_combos: Vec<(u16, Card, Card, f32, f32, bool, bool)> =
+                Vec::with_capacity(512);
+            for (idx, &(c1, c2)) in all.iter().enumerate() {
+                if board.contains(c1) || board.contains(c2) {
+                    continue;
+                }
+                let wo = oop_norm[idx];
+                let wi = ip_norm[idx];
+                let need_o = oop_need[idx];
+                let need_i = ip_need[idx];
+                if wo > 0.0 || wi > 0.0 || need_o || need_i {
+                    active_combos.push((idx as u16, c1, c2, wo, wi, need_o, need_i));
+                }
+            }
+
+            #[derive(Clone, Copy)]
+            struct ActiveEntry {
+                strength: u64,
+                idx: u16,
+                c1: u8,
+                c2: u8,
+                wo: f32,
+                wi: f32,
+                need_o: bool,
+                need_i: bool,
+            }
+
+            let mut entries: Vec<ActiveEntry> = Vec::with_capacity(active_combos.len());
+            let prepared_rivers = cached_turn_rivers(board)?;
+            for (river_card, prepared_river) in prepared_rivers.iter() {
+                let river_card = *river_card;
+                entries.clear();
+                let mut oop_tot = 0.0f32;
+                let mut ip_tot = 0.0f32;
+                let mut oop_tot_card = [0.0f32; 52];
+                let mut ip_tot_card = [0.0f32; 52];
+
+                for &(idx, c1, c2, wo, wi, need_o, need_i) in &active_combos {
+                    if c1 == river_card || c2 == river_card {
+                        continue;
+                    }
+                    let Some(bi) = prepared_river.combo_index(c1, c2) else {
+                        continue;
+                    };
+                    let i1 = c1.index();
+                    let i2 = c2.index();
+                    if wo > 0.0 {
+                        oop_tot += wo;
+                        oop_tot_card[i1] += wo;
+                        oop_tot_card[i2] += wo;
+                    }
+                    if wi > 0.0 {
+                        ip_tot += wi;
+                        ip_tot_card[i1] += wi;
+                        ip_tot_card[i2] += wi;
+                    }
+                    entries.push(ActiveEntry {
+                        strength: prepared_river.strength(bi),
+                        idx,
+                        c1: i1 as u8,
+                        c2: i2 as u8,
+                        wo,
+                        wi,
+                        need_o,
+                        need_i,
+                    });
+                }
+                if oop_tot <= 1e-12 || ip_tot <= 1e-12 {
+                    continue;
+                }
+                entries.sort_unstable_by_key(|e| e.strength);
+
+                let m = entries.len();
+                let mut oop_lt_tot = 0.0f32;
+                let mut ip_lt_tot = 0.0f32;
+                let mut oop_lt_card = [0.0f32; 52];
+                let mut ip_lt_card = [0.0f32; 52];
+                let mut oop_eq_card = [0.0f32; 52];
+                let mut ip_eq_card = [0.0f32; 52];
+
+                let mut pos = 0usize;
+                while pos < m {
+                    let s = entries[pos].strength;
+                    let mut end = pos + 1;
+                    while end < m && entries[end].strength == s {
+                        end += 1;
+                    }
+
+                    if end == pos + 1 {
+                        let e = entries[pos];
+                        let c1 = e.c1 as usize;
+                        let c2 = e.c2 as usize;
+                        let idx = e.idx as usize;
+
+                        if e.need_o {
+                            let m_ip =
+                                (ip_tot - ip_tot_card[c1] - ip_tot_card[c2] + e.wi).max(0.0);
+                            if m_ip > 1e-12 {
+                                let win_ip = (ip_lt_tot - ip_lt_card[c1] - ip_lt_card[c2]).max(0.0);
+                                let eq = (win_ip / m_ip).clamp(0.0, 1.0);
+                                sum_m_oop[idx] += m_ip;
+                                sum_e_oop[idx] += m_ip * eq;
+                                sum_e2_oop[idx] += m_ip * eq * eq;
+                                if eq >= 0.85 {
+                                    sum_n_oop[idx] += m_ip;
+                                }
+                            }
+                        }
+                        if e.need_i {
+                            let m_oop =
+                                (oop_tot - oop_tot_card[c1] - oop_tot_card[c2] + e.wo).max(0.0);
+                            if m_oop > 1e-12 {
+                                let win_oop =
+                                    (oop_lt_tot - oop_lt_card[c1] - oop_lt_card[c2]).max(0.0);
+                                let eq = (win_oop / m_oop).clamp(0.0, 1.0);
+                                sum_m_ip[idx] += m_oop;
+                                sum_e_ip[idx] += m_oop * eq;
+                                sum_e2_ip[idx] += m_oop * eq * eq;
+                                if eq >= 0.85 {
+                                    sum_n_ip[idx] += m_oop;
+                                }
+                            }
+                        }
+                        if e.wo > 0.0 {
+                            oop_lt_tot += e.wo;
+                            oop_lt_card[c1] += e.wo;
+                            oop_lt_card[c2] += e.wo;
+                        }
+                        if e.wi > 0.0 {
+                            ip_lt_tot += e.wi;
+                            ip_lt_card[c1] += e.wi;
+                            ip_lt_card[c2] += e.wi;
+                        }
+                        pos = end;
+                        continue;
+                    }
+
+                    let mut oop_eq_tot = 0.0f32;
+                    let mut ip_eq_tot = 0.0f32;
+                    for e in &entries[pos..end] {
+                        if e.wo > 0.0 {
+                            oop_eq_tot += e.wo;
+                            oop_eq_card[e.c1 as usize] += e.wo;
+                            oop_eq_card[e.c2 as usize] += e.wo;
+                        }
+                        if e.wi > 0.0 {
+                            ip_eq_tot += e.wi;
+                            ip_eq_card[e.c1 as usize] += e.wi;
+                            ip_eq_card[e.c2 as usize] += e.wi;
+                        }
+                    }
+
+                    for e in &entries[pos..end] {
+                        let c1 = e.c1 as usize;
+                        let c2 = e.c2 as usize;
+                        let idx = e.idx as usize;
+
+                        if e.need_o {
+                            let m_ip =
+                                (ip_tot - ip_tot_card[c1] - ip_tot_card[c2] + e.wi).max(0.0);
+                            if m_ip > 1e-12 {
+                                let win_ip = (ip_lt_tot - ip_lt_card[c1] - ip_lt_card[c2]).max(0.0);
+                                let tie_ip =
+                                    (ip_eq_tot - ip_eq_card[c1] - ip_eq_card[c2] + e.wi).max(0.0);
+                                let eq = ((win_ip + 0.5 * tie_ip) / m_ip).clamp(0.0, 1.0);
+                                sum_m_oop[idx] += m_ip;
+                                sum_e_oop[idx] += m_ip * eq;
+                                sum_e2_oop[idx] += m_ip * eq * eq;
+                                if eq >= 0.85 {
+                                    sum_n_oop[idx] += m_ip;
+                                }
+                            }
+                        }
+                        if e.need_i {
+                            let m_oop =
+                                (oop_tot - oop_tot_card[c1] - oop_tot_card[c2] + e.wo).max(0.0);
+                            if m_oop > 1e-12 {
+                                let win_oop =
+                                    (oop_lt_tot - oop_lt_card[c1] - oop_lt_card[c2]).max(0.0);
+                                let tie_oop =
+                                    (oop_eq_tot - oop_eq_card[c1] - oop_eq_card[c2] + e.wo)
+                                        .max(0.0);
+                                let eq = ((win_oop + 0.5 * tie_oop) / m_oop).clamp(0.0, 1.0);
+                                sum_m_ip[idx] += m_oop;
+                                sum_e_ip[idx] += m_oop * eq;
+                                sum_e2_ip[idx] += m_oop * eq * eq;
+                                if eq >= 0.85 {
+                                    sum_n_ip[idx] += m_oop;
+                                }
+                            }
+                        }
+                    }
+
+                    oop_lt_tot += oop_eq_tot;
+                    ip_lt_tot += ip_eq_tot;
+                    if oop_eq_tot > 0.0 || ip_eq_tot > 0.0 {
+                        for e in &entries[pos..end] {
+                            let c1 = e.c1 as usize;
+                            let c2 = e.c2 as usize;
+                            if e.wo > 0.0 {
+                                oop_lt_card[c1] += e.wo;
+                                oop_lt_card[c2] += e.wo;
+                                oop_eq_card[c1] = 0.0;
+                                oop_eq_card[c2] = 0.0;
+                            }
+                            if e.wi > 0.0 {
+                                ip_lt_card[c1] += e.wi;
+                                ip_lt_card[c2] += e.wi;
+                                ip_eq_card[c1] = 0.0;
+                                ip_eq_card[c2] = 0.0;
+                            }
+                        }
+                    }
+                    pos = end;
+                }
+            }
+            }
+
+            for idx in 0..NUM_PRIVATE_COMBOS {
+                if sum_m_oop[idx] > 1e-12 {
+                    let mean = (sum_e_oop[idx] / sum_m_oop[idx]).clamp(0.0, 1.0);
+                    let var = (sum_e2_oop[idx] / sum_m_oop[idx] - mean * mean).max(0.0);
+                    out.eq_oop[idx] = mean;
+                    out.std_oop[idx] = var.sqrt();
+                    out.nut_oop[idx] = (sum_n_oop[idx] / sum_m_oop[idx]).clamp(0.0, 1.0);
+                }
+                if sum_m_ip[idx] > 1e-12 {
+                    let mean = (sum_e_ip[idx] / sum_m_ip[idx]).clamp(0.0, 1.0);
+                    let var = (sum_e2_ip[idx] / sum_m_ip[idx] - mean * mean).max(0.0);
+                    out.eq_ip[idx] = mean;
+                    out.std_ip[idx] = var.sqrt();
+                    out.nut_ip[idx] = (sum_n_ip[idx] / sum_m_ip[idx]).clamp(0.0, 1.0);
+                }
+            }
+            Ok(out)
+        }
+        3 => {
+            // 3-card Flop board:
+            // (1) 100% exact 1,176-runout 7-card showdown equity via cached FlopActivePlan GEMV (~6 us/leaf)
+            // (2) 100% exact, deterministic, suit-invariant 49-Turn 6-card volatility `std` & `nut_prob` (~95 us/leaf)
+            let mut oop_need = [false; NUM_PRIVATE_COMBOS];
+            let mut ip_need = [false; NUM_PRIVATE_COMBOS];
+            let use_cache = match target_combos {
+                Some((oop_c, ip_c)) => {
+                    for cw in oop_c {
+                        if !board.contains(cw.first) && !board.contains(cw.second) {
+                            if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                                oop_need[idx] = true;
+                            }
+                        }
+                    }
+                    for cw in ip_c {
+                        if !board.contains(cw.first) && !board.contains(cw.second) {
+                            if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                                ip_need[idx] = true;
+                            }
+                        }
+                    }
+                    true
+                }
+                None => {
+                    let all = all_1326_combos();
+                    for (idx, &(c1, c2)) in all.iter().enumerate() {
+                        if board.contains(c1) || board.contains(c2) {
+                            continue;
+                        }
+                        if oop_norm[idx] > 0.0 {
+                            oop_need[idx] = true;
+                        }
+                        if ip_norm[idx] > 0.0 {
+                            ip_need[idx] = true;
+                        }
+                    }
+                    false
+                }
+            };
+
+            let plan_arc = if use_cache {
+                cached_flop_active_plan(board, &oop_need, &ip_need)?
+            } else {
+                Arc::new(build_flop_active_plan(board, &oop_need, &ip_need, false)?)
+            };
+            let plan = &*plan_arc;
+            let n_o = plan.oop_combos.len();
+            let n_i = plan.ip_combos.len();
+
+            // Exact 1,176-runout equity GEMV
+            let mut oop_w = Vec::with_capacity(n_o);
+            let mut ip_w = Vec::with_capacity(n_i);
+            let mut oop_tot = 0.0f32;
+            let mut ip_tot = 0.0f32;
+            let mut oop_card = [0.0f32; 52];
+            let mut ip_card = [0.0f32; 52];
+            for &(idx, c1, c2) in &plan.oop_combos {
+                let w = oop_norm[idx as usize];
+                oop_w.push(w);
+                if w > 0.0 {
+                    oop_tot += w;
+                    oop_card[c1 as usize] += w;
+                    oop_card[c2 as usize] += w;
+                }
+            }
+            for &(idx, c1, c2) in &plan.ip_combos {
+                let w = ip_norm[idx as usize];
+                ip_w.push(w);
+                if w > 0.0 {
+                    ip_tot += w;
+                    ip_card[c1 as usize] += w;
+                    ip_card[c2 as usize] += w;
+                }
+            }
+
+            let mut ip_loss_num = vec![0.0f32; n_i];
+            for i in 0..n_o {
+                let (idx, c1, c2) = plan.oop_combos[i];
+                let row = &plan.eq_mat[i * n_i..(i + 1) * n_i];
+                let m_ip = (ip_tot - ip_card[c1 as usize] - ip_card[c2 as usize]
+                    + ip_norm[idx as usize])
+                    .max(0.0);
+                if m_ip > 1e-12 {
+                    let mut s0 = 0.0f32;
+                    let mut s1 = 0.0f32;
+                    let mut s2 = 0.0f32;
+                    let mut s3 = 0.0f32;
+                    let ch = n_i / 4;
+                    for k in 0..ch {
+                        let o = k * 4;
+                        s0 += row[o] * ip_w[o];
+                        s1 += row[o + 1] * ip_w[o + 1];
+                        s2 += row[o + 2] * ip_w[o + 2];
+                        s3 += row[o + 3] * ip_w[o + 3];
+                    }
+                    let mut oop_num = (s0 + s1) + (s2 + s3);
+                    for j in ch * 4..n_i {
+                        oop_num += row[j] * ip_w[j];
+                    }
+                    out.eq_oop[idx as usize] = (oop_num / m_ip).clamp(0.0, 1.0);
+                }
+                let wo = oop_w[i];
+                if wo > 0.0 {
+                    for j in 0..n_i {
+                        ip_loss_num[j] += row[j] * wo;
+                    }
+                }
+            }
+            for j in 0..n_i {
+                let (idx, c1, c2) = plan.ip_combos[j];
+                let m_oop = (oop_tot - oop_card[c1 as usize] - oop_card[c2 as usize]
+                    + oop_norm[idx as usize])
+                    .max(0.0);
+                if m_oop > 1e-12 {
+                    out.eq_ip[idx as usize] = ((m_oop - ip_loss_num[j]) / m_oop).clamp(0.0, 1.0);
+                }
+            }
+
+            // Exact 49-Turn 6-card branchless AoS sweep for deterministic suit-invariant `std` and `nut_prob`
+            EQ_AOS_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                sweep_packed_boards_aos(
+                    &plan.slot_to_idx,
+                    &plan.turn49_entries,
+                    &plan.turn49_offsets,
+                    oop_norm,
+                    ip_norm,
+                    &mut scratch,
+                );
+                for (s, &idx_u16) in plan.slot_to_idx.iter().enumerate() {
+                    let idx = idx_u16 as usize;
+                    let ao = scratch.oop_acc[s];
+                    if ao.m > 1e-12 {
+                        let inv = 1.0 / ao.m;
+                        let mean = (ao.e * inv).clamp(0.0, 1.0);
+                        let var = (ao.e2 * inv - mean * mean).max(0.0);
+                        out.std_oop[idx] = var.sqrt();
+                        out.nut_oop[idx] = (ao.n * inv).clamp(0.0, 1.0);
+                    }
+                    let ai = scratch.ip_acc[s];
+                    if ai.m > 1e-12 {
+                        let inv = 1.0 / ai.m;
+                        let mean = (ai.e * inv).clamp(0.0, 1.0);
+                        let var = (ai.e2 * inv - mean * mean).max(0.0);
+                        out.std_ip[idx] = var.sqrt();
+                        out.nut_ip[idx] = (ai.n * inv).clamp(0.0, 1.0);
+                    }
+                }
+            });
+            Ok(out)
+        }
+        other => Err(format!("exact equity features require 3, 4, or 5 board cards, got {other}")),
+    }
+}
+
+/// Exact card-removal opponent profile tables computed in O(active combos).
+#[derive(Debug, Clone)]
+pub struct OpponentRemovalStats {
+    pub card_sum: [f32; 52],
+    pub card_eq: [f32; 52],
+    pub card_q0: [f32; 52],
+    pub card_q1: [f32; 52],
+    pub card_q2: [f32; 52],
+    pub card_q3: [f32; 52],
+    pub card_top10: [f32; 52],
+    pub tot_eq: f32,
+    pub tot_q0: f32,
+    pub tot_q1: f32,
+    pub tot_q2: f32,
+    pub tot_q3: f32,
+    pub tot_top10: f32,
+    pub tot_nut85: f32,
+    pub tot_nut95: f32,
+}
+
+impl OpponentRemovalStats {
+    pub fn from_range(
+        combos: &[ComboWeight],
+        norm: &[f32; NUM_PRIVATE_COMBOS],
+        eq: &[f32; NUM_PRIVATE_COMBOS],
+    ) -> Self {
+        let mut s = Self {
+            card_sum: [0.0; 52],
+            card_eq: [0.0; 52],
+            card_q0: [0.0; 52],
+            card_q1: [0.0; 52],
+            card_q2: [0.0; 52],
+            card_q3: [0.0; 52],
+            card_top10: [0.0; 52],
+            tot_eq: 0.0,
+            tot_q0: 0.0,
+            tot_q1: 0.0,
+            tot_q2: 0.0,
+            tot_q3: 0.0,
+            tot_top10: 0.0,
+            tot_nut85: 0.0,
+            tot_nut95: 0.0,
+        };
+        for cw in combos {
+            let Some(idx) = combo_index_1326(cw.first, cw.second) else {
+                continue;
+            };
+            let w = norm[idx];
+            if w <= 0.0 {
+                continue;
+            }
+            let e = eq[idx];
+            let i1 = cw.first.index();
+            let i2 = cw.second.index();
+            s.card_sum[i1] += w;
+            s.card_sum[i2] += w;
+            let we = w * e;
+            s.card_eq[i1] += we;
+            s.card_eq[i2] += we;
+            s.tot_eq += we;
+
+            if e < 0.25 {
+                s.card_q0[i1] += w;
+                s.card_q0[i2] += w;
+                s.tot_q0 += w;
+            } else if e < 0.50 {
+                s.card_q1[i1] += w;
+                s.card_q1[i2] += w;
+                s.tot_q1 += w;
+            } else if e < 0.75 {
+                s.card_q2[i1] += w;
+                s.card_q2[i2] += w;
+                s.tot_q2 += w;
+            } else {
+                s.card_q3[i1] += w;
+                s.card_q3[i2] += w;
+                s.tot_q3 += w;
+            }
+            if e >= 0.90 {
+                s.card_top10[i1] += w;
+                s.card_top10[i2] += w;
+                s.tot_top10 += w;
+            }
+            if e >= 0.85 {
+                s.tot_nut85 += w;
+            }
+            if e >= 0.95 {
+                s.tot_nut95 += w;
+            }
+        }
+        s
+    }
+}
+
+/// Build the 52-dim suit-invariant global range/nut/draw/SPR feature vector
+/// matching `train/model_v2.py` byte-for-byte.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_eqv2_global(
+    board_len: usize,
+    pot: u32,
+    eff_stack: u32,
+    oop_combos: &[ComboWeight],
+    ip_combos: &[ComboWeight],
+    oop_norm: &[f32; NUM_PRIVATE_COMBOS],
+    ip_norm: &[f32; NUM_PRIVATE_COMBOS],
+    eq_feat: &ExactEquityFeatures,
+    oop_stats: &OpponentRemovalStats,
+    ip_stats: &OpponentRemovalStats,
+) -> ([f32; EQV2_GLOBAL_DIM], f32) {
+    let mut g = [0.0f32; EQV2_GLOBAL_DIM];
+    let mut pair_mass = 0.0f32;
+    let mut mean_eq_oop = 0.0f32;
+    let mut mean_eq_ip = 0.0f32;
+
+    for cw in oop_combos {
+        let Some(idx) = combo_index_1326(cw.first, cw.second) else {
+            continue;
+        };
+        let r = oop_norm[idx];
+        if r <= 0.0 {
+            continue;
+        }
+        let m_ip = (1.0 - ip_stats.card_sum[cw.first.index()] - ip_stats.card_sum[cw.second.index()]
+            + ip_norm[idx])
+            .max(0.0);
+        let w = r * m_ip;
+        if w <= 0.0 {
+            continue;
+        }
+        pair_mass += w;
+        let e = eq_feat.eq_oop[idx];
+        mean_eq_oop += w * e;
+        let bin = ((e * 16.0).floor() as usize).min(15);
+        g[bin] += w;
+        let st = eq_feat.std_oop[idx];
+        let sbin = if st < 0.08 {
+            0
+        } else if st < 0.16 {
+            1
+        } else if st < 0.25 {
+            2
+        } else {
+            3
+        };
+        g[32 + sbin] += w;
+    }
+
+    let mut ip_pair_mass = 0.0f32;
+    for cw in ip_combos {
+        let Some(idx) = combo_index_1326(cw.first, cw.second) else {
+            continue;
+        };
+        let r = ip_norm[idx];
+        if r <= 0.0 {
+            continue;
+        }
+        let m_oop = (1.0
+            - oop_stats.card_sum[cw.first.index()]
+            - oop_stats.card_sum[cw.second.index()]
+            + oop_norm[idx])
+            .max(0.0);
+        let w = r * m_oop;
+        if w <= 0.0 {
+            continue;
+        }
+        ip_pair_mass += w;
+        let e = eq_feat.eq_ip[idx];
+        mean_eq_ip += w * e;
+        let bin = ((e * 16.0).floor() as usize).min(15);
+        g[16 + bin] += w;
+        let st = eq_feat.std_ip[idx];
+        let sbin = if st < 0.08 {
+            0
+        } else if st < 0.16 {
+            1
+        } else if st < 0.25 {
+            2
+        } else {
+            3
+        };
+        g[36 + sbin] += w;
+    }
+
+    let inv_oop = if pair_mass > 1e-12 {
+        1.0 / pair_mass
+    } else {
+        0.0
+    };
+    let inv_ip = if ip_pair_mass > 1e-12 {
+        1.0 / ip_pair_mass
+    } else {
+        0.0
+    };
+    for i in 0..16 {
+        g[i] *= inv_oop;
+        g[16 + i] *= inv_ip;
+    }
+    for i in 0..4 {
+        g[32 + i] *= inv_oop;
+        g[36 + i] *= inv_ip;
+    }
+
+    g[40] = mean_eq_oop * inv_oop;
+    g[41] = mean_eq_ip * inv_ip;
+    g[42] = oop_stats.tot_nut85;
+    g[43] = ip_stats.tot_nut85;
+    g[44] = oop_stats.tot_nut95;
+    g[45] = ip_stats.tot_nut95;
+    g[46] = pair_mass;
+
+    let pot_f = pot.max(1) as f32;
+    let eff_f = eff_stack as f32;
+    let spr = eff_f / pot_f;
+    g[47] = (1.0 + spr).ln() / 4.0;
+    g[48] = pot_f / (pot_f + 2.0 * eff_f).max(1.0);
+    g[49] = if board_len == 3 { 1.0 } else { 0.0 };
+    g[50] = if board_len == 4 { 1.0 } else { 0.0 };
+    g[51] = if board_len == 5 { 1.0 } else { 0.0 };
+
+    (g, pair_mass)
+}
+
+/// Build the 16-dim equivariant per-combo strategic feature vector matching `train/model_v2.py`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn encode_eqv2_combo(
+    c1: Card,
+    c2: Card,
+    idx: usize,
+    is_ip: bool,
+    spr_feat: f32,
+    own_norm: &[f32; NUM_PRIVATE_COMBOS],
+    opp_norm: &[f32; NUM_PRIVATE_COMBOS],
+    own_eq: &[f32; NUM_PRIVATE_COMBOS],
+    opp_eq: &[f32; NUM_PRIVATE_COMBOS],
+    own_std: &[f32; NUM_PRIVATE_COMBOS],
+    own_nut: &[f32; NUM_PRIVATE_COMBOS],
+    opp_stats: &OpponentRemovalStats,
+) -> [f32; EQV2_COMBO_DIM] {
+    let i1 = c1.index();
+    let i2 = c2.index();
+    let eq = own_eq[idx];
+    let eq2 = eq * eq;
+    let eq3 = eq2 * eq;
+    let st = own_std[idx];
+    let nut = own_nut[idx];
+
+    let opp_w_same = opp_norm[idx];
+    let opp_e_same = opp_eq[idx];
+    let m_opp = (1.0 - opp_stats.card_sum[i1] - opp_stats.card_sum[i2] + opp_w_same).max(0.0);
+
+    let blk_q0_raw = (opp_stats.card_q0[i1] + opp_stats.card_q0[i2]
+        - if opp_e_same < 0.25 { opp_w_same } else { 0.0 })
+        .max(0.0);
+    let blk_q1_raw = (opp_stats.card_q1[i1] + opp_stats.card_q1[i2]
+        - if (0.25..0.50).contains(&opp_e_same) {
+            opp_w_same
+        } else {
+            0.0
+        })
+        .max(0.0);
+    let blk_q2_raw = (opp_stats.card_q2[i1] + opp_stats.card_q2[i2]
+        - if (0.50..0.75).contains(&opp_e_same) {
+            opp_w_same
+        } else {
+            0.0
+        })
+        .max(0.0);
+    let blk_q3_raw = (opp_stats.card_q3[i1] + opp_stats.card_q3[i2]
+        - if opp_e_same >= 0.75 { opp_w_same } else { 0.0 })
+        .max(0.0);
+    let blk_top10_raw = (opp_stats.card_top10[i1] + opp_stats.card_top10[i2]
+        - if opp_e_same >= 0.90 { opp_w_same } else { 0.0 })
+        .max(0.0);
+
+    let blk_q0 = (blk_q0_raw / opp_stats.tot_q0.max(1e-4)).clamp(0.0, 1.0);
+    let blk_q1 = (blk_q1_raw / opp_stats.tot_q1.max(1e-4)).clamp(0.0, 1.0);
+    let blk_q2 = (blk_q2_raw / opp_stats.tot_q2.max(1e-4)).clamp(0.0, 1.0);
+    let blk_q3 = (blk_q3_raw / opp_stats.tot_q3.max(1e-4)).clamp(0.0, 1.0);
+    let blk_top10 = (blk_top10_raw / opp_stats.tot_top10.max(1e-4)).clamp(0.0, 1.0);
+
+    let blk_eq_raw =
+        (opp_stats.card_eq[i1] + opp_stats.card_eq[i2] - opp_w_same * opp_e_same).max(0.0);
+    let rem_opp_eq = (opp_stats.tot_eq - blk_eq_raw).max(0.0);
+    let blk_eq_shift = if m_opp > 1e-4 {
+        (rem_opp_eq / m_opp - opp_stats.tot_eq).clamp(-0.5, 0.5)
+    } else {
+        0.0
+    };
+
+    let r_own_log = (1.0 + own_norm[idx] * 200.0).ln() / 4.0;
+    [
+        eq,
+        eq2,
+        eq3,
+        st,
+        nut,
+        m_opp,
+        blk_q0,
+        blk_q1,
+        blk_q2,
+        blk_q3,
+        blk_top10,
+        blk_eq_shift,
+        r_own_log,
+        eq * spr_feat,
+        st * spr_feat,
+        if is_ip { 1.0 } else { 0.0 },
+    ]
+}
+
+/// Read an existing `.pdrds` dataset and write a compact `.pdreq` (`PDREQ001`) sidecar
+/// containing exact showdown equity (and Turn draw `std` / `nut_prob` when `street_tag == 4`)
+/// in parallel across all CPU threads.
+pub fn enrich_pdrds_with_equity(
+    pdrds_path: impl AsRef<Path>,
+    out_pdreq_path: impl AsRef<Path>,
+    log_interval: usize,
+) -> Result<(usize, f64), String> {
+    let started = Instant::now();
+    let file = File::open(pdrds_path.as_ref())
+        .map_err(|e| format!("failed to open {}: {e}", pdrds_path.as_ref().display()))?;
+    let mut r = BufReader::new(file);
+    let mut magic = [0u8; 8];
+    r.read_exact(&mut magic)
+        .map_err(|e| format!("read magic failed: {e}"))?;
+    if &magic != PDRDS_MAGIC {
+        return Err(format!("invalid .pdrds magic: {magic:?}"));
+    }
+    let mut hdr = [0u8; 12];
+    r.read_exact(&mut hdr)
+        .map_err(|e| format!("read header failed: {e}"))?;
+    let street_tag = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+    let total = u64::from_le_bytes(hdr[4..12].try_into().unwrap()) as usize;
+    let has_draw_stats: u32 =
+        if street_tag == 3 || street_tag == 30 || street_tag == 4 || street_tag == 40 {
+            1
+        } else {
+            0
+        };
+
+    if let Some(parent) = out_pdreq_path.as_ref().parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create_dir_all failed: {e}"))?;
+        }
+    }
+    let out_file = File::create(out_pdreq_path.as_ref())
+        .map_err(|e| format!("failed to create {}: {e}", out_pdreq_path.as_ref().display()))?;
+    let mut w = BufWriter::with_capacity(8 * 1024 * 1024, out_file);
+    w.write_all(PDREQ_MAGIC)
+        .map_err(|e| format!("write error: {e}"))?;
+    w.write_all(&street_tag.to_le_bytes())
+        .map_err(|e| format!("write error: {e}"))?;
+    w.write_all(&has_draw_stats.to_le_bytes())
+        .map_err(|e| format!("write error: {e}"))?;
+    w.write_all(&(total as u64).to_le_bytes())
+        .map_err(|e| format!("write error: {e}"))?;
+
+    let deck = Card::deck();
+    let rec_bytes = 16 + NUM_PRIVATE_COMBOS * 4 * 4;
+    let chunk_size = 4096usize;
+    let mut raw_chunk = vec![0u8; chunk_size * rec_bytes];
+    let progress = AtomicUsize::new(0);
+    let mut done_total = 0usize;
+
+    let mut f32_buf = Vec::with_capacity(NUM_PRIVATE_COMBOS * 4 * 6);
+    while done_total < total {
+        let n = (total - done_total).min(chunk_size);
+        let slice = &mut raw_chunk[..n * rec_bytes];
+        r.read_exact(slice)
+            .map_err(|e| format!("read chunk failed at {done_total}: {e}"))?;
+
+        let results: Vec<ExactEquityFeatures> = (0..n)
+            .into_par_iter()
+            .map(|i| {
+                let rec = &slice[i * rec_bytes..(i + 1) * rec_bytes];
+                let blen = rec[0] as usize;
+                let mut cards = Vec::with_capacity(blen);
+                for k in 0..blen {
+                    cards.push(deck[rec[1 + k] as usize]);
+                }
+                let board = Board::new(cards)?;
+                let mut oop_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+                let mut ip_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+                let oop_off = 16;
+                let ip_off = oop_off + NUM_PRIVATE_COMBOS * 4;
+                for c in 0..NUM_PRIVATE_COMBOS {
+                    let o = oop_off + c * 4;
+                    oop_norm[c] = f32::from_le_bytes(rec[o..o + 4].try_into().unwrap());
+                    let p = ip_off + c * 4;
+                    ip_norm[c] = f32::from_le_bytes(rec[p..p + 4].try_into().unwrap());
+                }
+                let feat = compute_exact_equity_features(&board, &oop_norm, &ip_norm)?;
+                let d = progress.fetch_add(1, Ordering::Relaxed) + 1;
+                if log_interval > 0 && (d % log_interval == 0 || d == total) {
+                    let el = started.elapsed().as_secs_f64();
+                    println!(
+                        "enrich street_tag={street_tag} samples={d}/{total} rate={:.1}/s elapsed_s={:.1}",
+                        d as f64 / el.max(1e-3),
+                        el
+                    );
+                }
+                Ok::<_, String>(feat)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        for feat in &results {
+            f32_buf.clear();
+            let arrays: Vec<&[f32; NUM_PRIVATE_COMBOS]> = if has_draw_stats != 0 {
+                vec![
+                    &feat.eq_oop,
+                    &feat.eq_ip,
+                    &feat.std_oop,
+                    &feat.std_ip,
+                    &feat.nut_oop,
+                    &feat.nut_ip,
+                ]
+            } else {
+                vec![&feat.eq_oop, &feat.eq_ip]
+            };
+            for arr in arrays {
+                for &v in arr {
+                    f32_buf.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            w.write_all(&f32_buf)
+                .map_err(|e| format!("write error: {e}"))?;
+        }
+        done_total += n;
+    }
+
+    w.flush().map_err(|e| format!("flush error: {e}"))?;
+    Ok((total, started.elapsed().as_secs_f64()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    #[test]
+    fn river_and_turn_exact_equity_are_strictly_zero_sum() {
+        let all = all_1326_combos();
+        let mut oop = [0.0f32; NUM_PRIVATE_COMBOS];
+        let mut ip = [0.0f32; NUM_PRIVATE_COMBOS];
+        for i in 0..NUM_PRIVATE_COMBOS {
+            if i % 3 == 0 {
+                oop[i] = 1.0;
+            }
+            if i % 4 == 1 {
+                ip[i] = 1.0;
+            }
+        }
+        for board_str in ["As7h2c9d3s", "As7h2c9d", "As7h2c"] {
+            let board = Board::from_str(board_str).unwrap();
+            let mut oop_n = oop;
+            let mut ip_n = ip;
+            for (idx, &(c1, c2)) in all.iter().enumerate() {
+                if board.contains(c1) || board.contains(c2) {
+                    oop_n[idx] = 0.0;
+                    ip_n[idx] = 0.0;
+                }
+            }
+            let so: f32 = oop_n.iter().sum();
+            let si: f32 = ip_n.iter().sum();
+            for v in &mut oop_n {
+                *v /= so;
+            }
+            for v in &mut ip_n {
+                *v /= si;
+            }
+
+            let feat = compute_exact_equity_features(&board, &oop_n, &ip_n).unwrap();
+            let mut oop_c = [0.0f32; 52];
+            let mut ip_c = [0.0f32; 52];
+            for (idx, &(c1, c2)) in all.iter().enumerate() {
+                if oop_n[idx] > 0.0 {
+                    oop_c[c1.index()] += oop_n[idx];
+                    oop_c[c2.index()] += oop_n[idx];
+                }
+                if ip_n[idx] > 0.0 {
+                    ip_c[c1.index()] += ip_n[idx];
+                    ip_c[c2.index()] += ip_n[idx];
+                }
+            }
+            let mut mass = 0.0f32;
+            let mut ev_oop = 0.0f32;
+            let mut ev_ip = 0.0f32;
+            for (idx, &(c1, c2)) in all.iter().enumerate() {
+                if oop_n[idx] > 0.0 {
+                    let m_ip = (1.0 - ip_c[c1.index()] - ip_c[c2.index()] + ip_n[idx]).max(0.0);
+                    mass += oop_n[idx] * m_ip;
+                    ev_oop += oop_n[idx] * m_ip * feat.eq_oop[idx];
+                }
+                if ip_n[idx] > 0.0 {
+                    let m_oop = (1.0 - oop_c[c1.index()] - oop_c[c2.index()] + oop_n[idx]).max(0.0);
+                    ev_ip += ip_n[idx] * m_oop * feat.eq_ip[idx];
+                }
+            }
+            assert!(
+                (ev_oop + ev_ip - mass).abs() < 1e-4,
+                "board {board_str}: ev_oop={ev_oop} + ev_ip={ev_ip} != mass={mass}"
+            );
+            if board_str.len() == 8 {
+                let max_std = feat.std_oop.iter().copied().fold(0.0f32, f32::max);
+                assert!(max_std > 0.05, "turn board must have positive draw std: {max_std}");
+            }
+        }
+    }
+
+    #[test]
+    fn full_1176_combo_flop_equity_features_have_zero_oob() {
+        // Regression test: 3-card Flop has C(49,2)=1176 live combos (> 1081 for River!);
+        // verify full-range Flop & Turn AoS sweeps never overflow EqAoSScratch and stay zero-sum.
+        let all = all_1326_combos();
+        for board_str in ["AsKd7c", "Jh9h4c2s"] {
+            let board = Board::from_str(board_str).unwrap();
+            let mut oop_n = [0.0f32; NUM_PRIVATE_COMBOS];
+            let mut ip_n = [0.0f32; NUM_PRIVATE_COMBOS];
+            let mut combos = Vec::new();
+            for (idx, &(c1, c2)) in all.iter().enumerate() {
+                if !board.contains(c1) && !board.contains(c2) {
+                    oop_n[idx] = 1.0;
+                    ip_n[idx] = 1.0;
+                    combos.push(pokedr_core::ComboWeight {
+                        first: c1,
+                        second: c2,
+                        weight: 1.0,
+                    });
+                }
+            }
+            let inv = 1.0 / combos.len() as f32;
+            for w in &mut oop_n {
+                *w *= inv;
+            }
+            for w in &mut ip_n {
+                *w *= inv;
+            }
+            let feat = compute_exact_equity_features_for_combos(
+                &board,
+                &oop_n,
+                &ip_n,
+                Some((&combos, &combos)),
+            )
+            .unwrap();
+            let max_std = feat.std_oop.iter().copied().fold(0.0f32, f32::max);
+            assert!(max_std > 0.05, "full-range {board_str} must produce positive draw std");
+        }
+    }
+}

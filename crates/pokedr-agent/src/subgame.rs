@@ -8,7 +8,33 @@ use pokedr_core::{
     Street, StreetTemplate, TreeBuilder, TreeTemplate,
 };
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+static SAFE_GADGET_ELIGIBLE: AtomicU64 = AtomicU64::new(0);
+static SAFE_GADGET_ACTIVE: AtomicU64 = AtomicU64::new(0);
+static SAFE_GADGET_FAILED: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SafeGadgetStats {
+    pub eligible: u64,
+    pub active: u64,
+    pub failed: u64,
+}
+
+pub fn reset_safe_gadget_stats() {
+    SAFE_GADGET_ELIGIBLE.store(0, Ordering::Relaxed);
+    SAFE_GADGET_ACTIVE.store(0, Ordering::Relaxed);
+    SAFE_GADGET_FAILED.store(0, Ordering::Relaxed);
+}
+
+pub fn snapshot_safe_gadget_stats() -> SafeGadgetStats {
+    SafeGadgetStats {
+        eligible: SAFE_GADGET_ELIGIBLE.load(Ordering::Relaxed),
+        active: SAFE_GADGET_ACTIVE.load(Ordering::Relaxed),
+        failed: SAFE_GADGET_FAILED.load(Ordering::Relaxed),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentMode {
@@ -27,6 +53,8 @@ pub struct SubgameConfig {
     pub flop_budget_ms: u64,
     pub turn_budget_ms: u64,
     pub river_budget_ms: u64,
+    /// Strict wall-clock per-decision budget across replay + anchored solve + fallback (Astra Round-3 B3).
+    pub decision_budget_ms: u64,
     pub flop_depth_limit: DepthLimit,
     pub turn_depth_limit: DepthLimit,
     pub max_range_combos_flop: Option<usize>,
@@ -37,6 +65,16 @@ pub struct SubgameConfig {
     pub preflop_blueprint: Option<Arc<PreflopBlueprint>>,
     pub flop_leaf_evaluator: Option<Arc<dyn LeafValueEvaluator>>,
     pub turn_leaf_evaluator: Option<Arc<dyn LeafValueEvaluator>>,
+    /// Per-Turn-card root ValueNet (`street_tag == 4`) used for Brown & Sandholm (2017)
+    /// Safe Continual Re-Solving gadget constraints at the Flop->Turn boundary.
+    pub turn_root_safe_evaluator: Option<Arc<dyn LeafValueEvaluator>>,
+    /// Per-River-card root ValueNet (`street_tag == 5`) used for Brown & Sandholm (2017)
+    /// Safe Continual Re-Solving gadget constraints at the Turn->River boundary.
+    pub river_root_safe_evaluator: Option<Arc<dyn LeafValueEvaluator>>,
+    /// Pot-fraction safety slack subtracted from neural `v_alt` (`~0.005-0.01`, matching ValueNet
+    /// MAE) so minor neural overestimation noise never spuriously causes Villain to drop out of
+    /// the subgame while large exploitation gaps remain blocked by the Gadget Game.
+    pub safe_resolving_margin: f32,
 }
 
 impl SubgameConfig {
@@ -45,30 +83,35 @@ impl SubgameConfig {
             AgentMode::FastEval => Self {
                 mode,
                 flop_iterations: 48,
-                turn_iterations: 64,
-                river_iterations: 160,
-                flop_budget_ms: 45,
-                turn_budget_ms: 55,
-                river_budget_ms: 60,
+                turn_iterations: 48,
+                river_iterations: 256,
+                flop_budget_ms: 160,
+                turn_budget_ms: 320,
+                river_budget_ms: 200,
+                decision_budget_ms: 900,
                 flop_depth_limit: DepthLimit::BeforeChance(Street::Flop),
-                turn_depth_limit: DepthLimit::BeforeChance(Street::Turn),
+                turn_depth_limit: DepthLimit::None,
                 max_range_combos_flop: Some(360),
-                max_range_combos_turn: Some(400),
+                max_range_combos_turn: Some(260),
                 max_range_combos_river: None,
-                min_relative_weight: 0.02,
+                min_relative_weight: 0.005,
                 enable_safe_resolving: false,
                 preflop_blueprint: None,
                 flop_leaf_evaluator: None,
                 turn_leaf_evaluator: None,
+                turn_root_safe_evaluator: None,
+                river_root_safe_evaluator: None,
+                safe_resolving_margin: 0.008,
             },
             AgentMode::Match => Self {
                 mode,
                 flop_iterations: 64,
                 turn_iterations: 64,
                 river_iterations: 256,
-                flop_budget_ms: 250,
+                flop_budget_ms: 450,
                 turn_budget_ms: 400,
-                river_budget_ms: 180,
+                river_budget_ms: 300,
+                decision_budget_ms: 900,
                 flop_depth_limit: DepthLimit::AfterChance(Street::Turn),
                 turn_depth_limit: DepthLimit::None,
                 max_range_combos_flop: Some(320),
@@ -79,9 +122,72 @@ impl SubgameConfig {
                 preflop_blueprint: None,
                 flop_leaf_evaluator: None,
                 turn_leaf_evaluator: None,
+                turn_root_safe_evaluator: None,
+                river_root_safe_evaluator: None,
+                safe_resolving_margin: 0.008,
             },
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct SolvedPathStep {
+    pub actor: Seat,
+    pub actions: Vec<HunlAction>,
+    pub combos: Vec<ComboWeight>,
+    pub strategy: NodeLocalStrategySnapshot,
+    /// Fraction of opponent's street-start reach mass arriving at this node (`1.0` at street root).
+    pub opp_reach_mass: f32,
+}
+
+impl SolvedPathStep {
+    pub fn to_solved_root(
+        &self,
+        street: Street,
+        pot_at_root: u32,
+        iterations: u32,
+        elapsed_ms: f64,
+        exploitability_bb100: Option<f32>,
+    ) -> SolvedSubgameRoot {
+        SolvedSubgameRoot {
+            street,
+            actor: self.actor,
+            actions: self.actions.clone(),
+            combos: self.combos.clone(),
+            strategy: self.strategy.clone(),
+            oop_combos: Vec::new(),
+            ip_combos: Vec::new(),
+            root_oop_cfv: Vec::new(),
+            root_ip_cfv: Vec::new(),
+            pot_at_root,
+            iterations,
+            elapsed_ms,
+            exploitability_bb100,
+        }
+    }
+
+    pub fn combo_probs_for_observed_action(&self, observed: HunlAction) -> Vec<f32> {
+        let tmp = self.to_solved_root(Street::River, 0, 0, 0.0, None);
+        tmp.combo_probs_for_observed_action(observed)
+    }
+
+    pub fn combo_probs_for_observed_action_purified(
+        &self,
+        observed: HunlAction,
+        min_prob: f32,
+    ) -> Vec<f32> {
+        let tmp = self.to_solved_root(Street::River, 0, 0, 0.0, None);
+        tmp.combo_probs_for_observed_action_purified(observed, min_prob)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SolvedStreetTree {
+    pub street: Street,
+    pub path_steps: Vec<SolvedPathStep>,
+    pub iterations: u32,
+    pub elapsed_ms: f64,
+    pub exploitability_bb100: Option<f32>,
 }
 
 #[derive(Debug, Clone)]
@@ -100,6 +206,7 @@ pub struct SolvedSubgameRoot {
     pub pot_at_root: u32,
     pub iterations: u32,
     pub elapsed_ms: f64,
+    pub exploitability_bb100: Option<f32>,
 }
 
 impl SolvedSubgameRoot {
@@ -126,94 +233,209 @@ impl SolvedSubgameRoot {
             .collect()
     }
 
-    /// Compute per-combo probability of an observed action (with linear interpolation for off-tree bets)
-    /// to perform Bayesian belief updating.
-    pub fn combo_probs_for_observed_action(&self, observed: HunlAction) -> Vec<f32> {
+    /// Extract the EXACT executed (purified) per-combo action probability for `observed`,
+    /// matching `sample_action_purified(..., min_prob)` so Hero's belief conditioning uses
+    /// Hero's exact executed policy (eliminating raw-solver vs purified-execution drift!).
+    pub fn combo_probs_for_observed_action_purified(
+        &self,
+        observed: HunlAction,
+        min_prob: f32,
+    ) -> Vec<f32> {
         let n_combos = self.combos.len();
-        // Exact action match
-        if let Some(a_idx) = self.actions.iter().position(|&a| a == observed) {
+        let n_act = self.actions.len();
+        let Some(a_idx) = self.actions.iter().position(|&a| a == observed) else {
+            return self.combo_probs_for_observed_action(observed);
+        };
+        if min_prob <= 0.0 || n_act == 0 {
             return self.strategy.action_major[a_idx * n_combos..(a_idx + 1) * n_combos].to_vec();
         }
-        // Off-tree BetTo: pseudo-harmonic / linear interpolation between bracketing bet actions
-        let HunlAction::BetTo(target) = observed else {
+        let mut out = vec![0.0f32; n_combos];
+        for c in 0..n_combos {
+            let mut max_p = 0.0f32;
+            for a in 0..n_act {
+                max_p = max_p.max(self.strategy.action_major[a * n_combos + c].max(0.0));
+            }
+            let thresh = if max_p >= min_prob { min_prob } else { 0.0 };
+            let mut tot = 0.0f32;
+            for a in 0..n_act {
+                let v = self.strategy.action_major[a * n_combos + c].max(0.0);
+                if v >= thresh {
+                    tot += v;
+                }
+            }
+            let v_obs = self.strategy.action_major[a_idx * n_combos + c].max(0.0);
+            out[c] = if tot > 0.0 {
+                if v_obs >= thresh { v_obs / tot } else { 0.0 }
+            } else {
+                1.0 / n_act as f32
+            };
+        }
+        out
+    }
+
+    /// Compute per-combo probability of an observed action (with pseudo-harmonic interpolation for
+    /// off-tree bets and ghost-branch pooling when a specific bet/raise size is unused in equilibrium)
+    /// to perform robust Bayesian belief updating.
+    pub fn combo_probs_for_observed_action(&self, observed: HunlAction) -> Vec<f32> {
+        let n_combos = self.combos.len();
+        let weighted_mean = |probs: &[f32]| -> f32 {
+            let mut num = 0.0f32;
+            let mut den = 0.0f32;
+            for (cw, &p) in self.combos.iter().zip(probs) {
+                num += cw.weight * p;
+                den += cw.weight;
+            }
+            if den > 1e-9 { num / den } else { 0.0 }
+        };
+
+        let raw_probs: Vec<f32> = if let Some(a_idx) = self.actions.iter().position(|&a| a == observed) {
+            self.strategy.action_major[a_idx * n_combos..(a_idx + 1) * n_combos].to_vec()
+        } else if let HunlAction::BetTo(target) = observed {
+            let mut bet_indices: Vec<(u32, usize)> = self
+                .actions
+                .iter()
+                .enumerate()
+                .filter_map(|(i, a)| match *a {
+                    HunlAction::BetTo(to) => Some((to, i)),
+                    _ => None,
+                })
+                .collect();
+            if bet_indices.is_empty() {
+                // No raise/bet action in tree: use non-fold continuing range (1 - P(fold)) if available.
+                if let Some(f_idx) = self.actions.iter().position(|&a| a == HunlAction::Fold) {
+                    let f_row = &self.strategy.action_major[f_idx * n_combos..(f_idx + 1) * n_combos];
+                    return f_row.iter().map(|&pf| (1.0 - pf).clamp(0.0, 1.0)).collect();
+                }
+                return vec![0.1; n_combos];
+            }
+            bet_indices.sort_by_key(|(to, _)| *to);
+            if target <= bet_indices[0].0 {
+                let idx = bet_indices[0].1;
+                self.strategy.action_major[idx * n_combos..(idx + 1) * n_combos].to_vec()
+            } else if target >= bet_indices.last().unwrap().0 {
+                let idx = bet_indices.last().unwrap().1;
+                self.strategy.action_major[idx * n_combos..(idx + 1) * n_combos].to_vec()
+            } else {
+                let mut interp = vec![0.1f32; n_combos];
+                for w in bet_indices.windows(2) {
+                    let (lo, lo_idx) = w[0];
+                    let (hi, hi_idx) = w[1];
+                    if target >= lo && target <= hi {
+                        // Pseudo-harmonic interpolation weight (Ganzfried & Sandholm)
+                        let lo_f = lo as f64;
+                        let hi_f = hi as f64;
+                        let t_f = target as f64;
+                        let w_lo = if hi_f > lo_f && t_f > 0.0 {
+                            (((hi_f - t_f) * (1.0 + lo_f)) / ((hi_f - lo_f) * (1.0 + t_f))) as f32
+                        } else {
+                            0.5
+                        }
+                        .clamp(0.0, 1.0);
+                        let w_hi = 1.0 - w_lo;
+                        let lo_row = &self.strategy.action_major[lo_idx * n_combos..(lo_idx + 1) * n_combos];
+                        let hi_row = &self.strategy.action_major[hi_idx * n_combos..(hi_idx + 1) * n_combos];
+                        for c in 0..n_combos {
+                            interp[c] = w_lo * lo_row[c] + w_hi * hi_row[c];
+                        }
+                        break;
+                    }
+                }
+                interp
+            }
+        } else {
             return vec![1.0 / self.actions.len().max(1) as f32; n_combos];
         };
-        let mut bet_indices: Vec<(u32, usize)> = self
-            .actions
-            .iter()
-            .enumerate()
-            .filter_map(|(i, a)| match *a {
-                HunlAction::BetTo(to) => Some((to, i)),
-                _ => None,
-            })
-            .collect();
-        if bet_indices.is_empty() {
-            return vec![0.1; n_combos];
-        }
-        bet_indices.sort_by_key(|(to, _)| *to);
-        if target <= bet_indices[0].0 {
-            let idx = bet_indices[0].1;
-            return self.strategy.action_major[idx * n_combos..(idx + 1) * n_combos].to_vec();
-        }
-        if target >= bet_indices.last().unwrap().0 {
-            let idx = bet_indices.last().unwrap().1;
-            return self.strategy.action_major[idx * n_combos..(idx + 1) * n_combos].to_vec();
-        }
-        for w in bet_indices.windows(2) {
-            let (lo, lo_idx) = w[0];
-            let (hi, hi_idx) = w[1];
-            if target >= lo && target <= hi {
-                // Pseudo-harmonic interpolation weight (Ganzfried & Sandholm)
-                let lo_f = lo as f64;
-                let hi_f = hi as f64;
-                let t_f = target as f64;
-                let w_lo = if hi_f > lo_f && t_f > 0.0 {
-                    (((hi_f - t_f) * (1.0 + lo_f)) / ((hi_f - lo_f) * (1.0 + t_f))) as f32
-                } else {
-                    0.5
+
+        // Ghost-branch guard: if an observed BetTo matched a zero/near-zero frequency branch
+        // (< 0.5% total range probability), pool across other BetTo branches weighted by
+        // log-size proximity exp(-2.5 * |ln(target/b)|) so a 250% overbet pools primarily with
+        // nearby big bets rather than equally with a 20% block bet!
+        if let HunlAction::BetTo(target_b) = observed {
+            if weighted_mean(&raw_probs) < 0.005 {
+                let t_f = (target_b.max(1)) as f32;
+                let mut pooled = vec![0.0f32; n_combos];
+                let mut w_sum = 0.0f32;
+                for (i, a) in self.actions.iter().enumerate() {
+                    if let HunlAction::BetTo(b) = *a {
+                        let d = (t_f / (b.max(1) as f32)).ln().abs();
+                        let kw = (-2.5 * d).exp().max(1e-3);
+                        w_sum += kw;
+                        let row = &self.strategy.action_major[i * n_combos..(i + 1) * n_combos];
+                        for c in 0..n_combos {
+                            pooled[c] += kw * row[c];
+                        }
+                    }
                 }
-                .clamp(0.0, 1.0);
-                let w_hi = 1.0 - w_lo;
-                let mut out = vec![0.0f32; n_combos];
-                let lo_row = &self.strategy.action_major[lo_idx * n_combos..(lo_idx + 1) * n_combos];
-                let hi_row = &self.strategy.action_major[hi_idx * n_combos..(hi_idx + 1) * n_combos];
-                for c in 0..n_combos {
-                    out[c] = w_lo * lo_row[c] + w_hi * hi_row[c];
+                if w_sum > 0.0 {
+                    let inv = 1.0 / w_sum;
+                    for p in &mut pooled {
+                        *p = (*p * inv).clamp(0.0, 1.0);
+                    }
                 }
-                return out;
+                if weighted_mean(&pooled) >= 0.001 {
+                    return pooled;
+                }
+                if let Some(f_idx) = self.actions.iter().position(|&a| a == HunlAction::Fold) {
+                    let f_row = &self.strategy.action_major[f_idx * n_combos..(f_idx + 1) * n_combos];
+                    return f_row.iter().map(|&pf| (1.0 - pf).clamp(0.0, 1.0)).collect();
+                }
             }
         }
-        vec![0.1; n_combos]
+        raw_probs
     }
 }
 
 pub fn postflop_abstraction_for_spot(street: Street, mode: AgentMode, spr: f32) -> ActionAbstraction {
-    // Only include a direct open AllIn bet when SPR is committed (prevents 30-40x pot
-    // open-shoves that blow up finite-iteration CFR regrets and variance in 200BB deep pots).
+    // SPR-adaptive Geometric + Polarized bet sizing:
+    // - At medium/3BP/4BP SPR (1.6 < spr <= 6.5 on Flop, 2.2 < spr <= 8.0 on Turn), include exact
+    //   multi-street Geometric sizing so value bets & bluffs smoothly set up River jams.
+    // - At deep SRP SPR (> 6.5 Flop, > 8.0 Turn), combine small merged (33%/50%) + polarized (75%/125%).
+    // - Only include a direct open AllIn bet when SPR is committed (prevents 30-40x pot
+    //   open-shoves that blow up finite-iteration CFR regrets and variance in 200BB deep pots).
     let flop_bets = if spr <= 1.6 {
         vec![
             BetSizeSpec::PotFraction(0.33),
-            BetSizeSpec::PotFraction(0.75),
+            BetSizeSpec::Geometric {
+                streets: 3,
+                max_pot_fraction: 1.00,
+            },
             BetSizeSpec::AllIn,
+        ]
+    } else if spr <= 6.5 {
+        vec![
+            BetSizeSpec::PotFraction(0.33),
+            BetSizeSpec::Geometric {
+                streets: 3,
+                max_pot_fraction: 1.00,
+            },
         ]
     } else {
         vec![
             BetSizeSpec::PotFraction(0.33),
             BetSizeSpec::PotFraction(0.75),
-            BetSizeSpec::PotFraction(1.25),
         ]
     };
     let turn_bets = if spr <= 2.2 {
         vec![
             BetSizeSpec::PotFraction(0.50),
-            BetSizeSpec::PotFraction(1.00),
+            BetSizeSpec::Geometric {
+                streets: 2,
+                max_pot_fraction: 1.15,
+            },
             BetSizeSpec::AllIn,
+        ]
+    } else if spr <= 8.0 {
+        vec![
+            BetSizeSpec::PotFraction(0.50),
+            BetSizeSpec::Geometric {
+                streets: 2,
+                max_pot_fraction: 1.50,
+            },
         ]
     } else {
         vec![
             BetSizeSpec::PotFraction(0.50),
-            BetSizeSpec::PotFraction(1.00),
-            BetSizeSpec::PotFraction(1.50),
+            BetSizeSpec::PotFraction(1.25),
         ]
     };
     let river_bets_match = if spr <= 2.6 {
@@ -265,7 +487,7 @@ pub fn postflop_abstraction_for_spot(street: Street, mode: AgentMode, spr: f32) 
             },
             raise: RaisePolicy {
                 raise_multiplier: 2.5,
-                raise_sizes: if spr <= 3.0 {
+                raise_sizes: if spr <= 2.5 {
                     vec![RaiseSizeSpec::PreviousBetMultiplier(2.5), RaiseSizeSpec::AllIn]
                 } else {
                     vec![RaiseSizeSpec::PreviousBetMultiplier(2.5)]
@@ -294,7 +516,11 @@ pub fn postflop_abstraction_for_spot(street: Street, mode: AgentMode, spr: f32) 
             },
             raise: RaisePolicy {
                 raise_multiplier: 2.5,
-                raise_sizes: vec![RaiseSizeSpec::PreviousBetMultiplier(2.5)],
+                raise_sizes: if spr <= 2.5 {
+                    vec![RaiseSizeSpec::PreviousBetMultiplier(2.5), RaiseSizeSpec::AllIn]
+                } else {
+                    vec![RaiseSizeSpec::PreviousBetMultiplier(2.5)]
+                },
                 max_raises_per_street: 2,
                 shove_spr_threshold: 0.0,
                 shove_commit_fraction: 1.0,
@@ -303,7 +529,7 @@ pub fn postflop_abstraction_for_spot(street: Street, mode: AgentMode, spr: f32) 
                 merging_threshold: 0.15,
             },
         },
-        (Street::Turn, AgentMode::Match) => ActionAbstraction {
+        (Street::Turn, AgentMode::Match) | (Street::Turn, AgentMode::FastEval) => ActionAbstraction {
             min_bet: 100,
             flop: StreetTemplate {
                 first_bet_sizes: vec![BetSizeSpec::PotFraction(0.5)],
@@ -311,20 +537,24 @@ pub fn postflop_abstraction_for_spot(street: Street, mode: AgentMode, spr: f32) 
             },
             turn: StreetTemplate {
                 first_bet_sizes: turn_bets,
-                donk_bet_sizes: vec![BetSizeSpec::PotFraction(0.50), BetSizeSpec::PotFraction(1.00)],
+                donk_bet_sizes: vec![BetSizeSpec::PotFraction(0.50)],
             },
+            // Lean River continuation inside no-ValueNet Turn exact solving (production SOTA uses
+            // `turn_end_v7_r2_100k_c48.pdrvn` = 0.0056 pot trained from FULL 4-size River, and actual
+            // River is always re-solved full-width in ~4ms): keeps all 48 river subtrees compact so
+            // fallback exact Turn DCFR+ gets 2.5x more iterations within the 400ms online budget!
             river: StreetTemplate {
-                first_bet_sizes: if spr <= 2.5 {
-                    vec![BetSizeSpec::PotFraction(0.66), BetSizeSpec::AllIn]
+                first_bet_sizes: if spr <= 2.2 {
+                    vec![BetSizeSpec::PotFraction(0.75), BetSizeSpec::AllIn]
                 } else {
-                    vec![BetSizeSpec::PotFraction(0.66), BetSizeSpec::PotFraction(1.33)]
+                    vec![BetSizeSpec::PotFraction(0.75)]
                 },
                 donk_bet_sizes: Vec::new(),
             },
             raise: RaisePolicy {
                 raise_multiplier: 2.5,
                 raise_sizes: vec![RaiseSizeSpec::PreviousBetMultiplier(2.5)],
-                max_raises_per_street: 1,
+                max_raises_per_street: 2,
                 shove_spr_threshold: 0.0,
                 shove_commit_fraction: 1.0,
                 add_all_in_threshold: 1.5,
@@ -336,11 +566,11 @@ pub fn postflop_abstraction_for_spot(street: Street, mode: AgentMode, spr: f32) 
             min_bet: 100,
             flop: StreetTemplate {
                 first_bet_sizes: flop_bets,
-                donk_bet_sizes: vec![BetSizeSpec::PotFraction(0.50)],
+                donk_bet_sizes: vec![BetSizeSpec::PotFraction(0.33)],
             },
             turn: StreetTemplate {
                 first_bet_sizes: turn_bets,
-                donk_bet_sizes: vec![BetSizeSpec::PotFraction(0.50), BetSizeSpec::PotFraction(1.00)],
+                donk_bet_sizes: vec![BetSizeSpec::PotFraction(0.50)],
             },
             river: StreetTemplate {
                 first_bet_sizes: river_bets_fast,
@@ -392,6 +622,77 @@ pub fn solve_postflop_subgame_with_constraint(
     config: &SubgameConfig,
     override_iterations: Option<u32>,
     safe_alt_by_combo1326: Option<(Player, &[f32])>,
+) -> Result<SolvedSubgameRoot, String> {
+    solve_postflop_subgame_with_constraint_and_deadline(
+        state,
+        belief,
+        hero_seat,
+        hero_hand,
+        config,
+        override_iterations,
+        safe_alt_by_combo1326,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn solve_postflop_subgame_with_constraint_and_deadline(
+    state: &HunlState,
+    belief: &BeliefState,
+    hero_seat: Option<Seat>,
+    hero_hand: Option<(Card, Card)>,
+    config: &SubgameConfig,
+    override_iterations: Option<u32>,
+    safe_alt_by_combo1326: Option<(Player, &[f32])>,
+    deadline: Option<std::time::Instant>,
+) -> Result<SolvedSubgameRoot, String> {
+    solve_postflop_subgame_inner(
+        state,
+        belief,
+        hero_seat,
+        hero_hand,
+        config,
+        override_iterations,
+        safe_alt_by_combo1326,
+        false,
+        deadline,
+    )
+}
+
+/// Solve the postflop subgame and also compute exact subgame exploitability (`BB/100`)
+/// against the active depth-limited / full tree. Used by `eval-exploitability`.
+pub fn solve_postflop_subgame_diagnostic(
+    state: &HunlState,
+    belief: &BeliefState,
+    hero_seat: Option<Seat>,
+    hero_hand: Option<(Card, Card)>,
+    config: &SubgameConfig,
+    override_iterations: Option<u32>,
+) -> Result<SolvedSubgameRoot, String> {
+    solve_postflop_subgame_inner(
+        state,
+        belief,
+        hero_seat,
+        hero_hand,
+        config,
+        override_iterations,
+        None,
+        true,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_postflop_subgame_inner(
+    state: &HunlState,
+    belief: &BeliefState,
+    hero_seat: Option<Seat>,
+    hero_hand: Option<(Card, Card)>,
+    config: &SubgameConfig,
+    override_iterations: Option<u32>,
+    safe_alt_by_combo1326: Option<(Player, &[f32])>,
+    compute_exploitability: bool,
+    deadline: Option<std::time::Instant>,
 ) -> Result<SolvedSubgameRoot, String> {
     let pub_state = state.to_postflop_public_state()?;
     let street = pub_state.street;
@@ -448,69 +749,192 @@ pub fn solve_postflop_subgame_with_constraint(
         ip_must,
     );
 
-    let abstraction = postflop_abstraction_for_spot(street, config.mode, spr);
+    let mut abstraction = postflop_abstraction_for_spot(street, config.mode, spr);
+    // When facing a bet or raise (`to_call > 0`), ALWAYS allow at least TWO raise levels from the
+    // current root (`hero raise -> villain re-raise/shove`). Without villain's counter-raise
+    // branch, an accurate Turn ValueNet lets OOP exploit the truncated tree by raising/3-betting
+    // medium hands to shrink SPR with zero risk of getting jammed on!
+    let min_raises = if state.to_call() > 0 {
+        state.raises_this_street.saturating_add(2)
+    } else {
+        state.raises_this_street.saturating_add(1)
+    };
+    abstraction.raise.max_raises_per_street =
+        abstraction.raise.max_raises_per_street.max(min_raises);
+    if state.raises_this_street >= 1
+        && spr <= 2.5
+        && !abstraction
+            .raise
+            .raise_sizes
+            .contains(&RaiseSizeSpec::AllIn)
+    {
+        abstraction.raise.raise_sizes.push(RaiseSizeSpec::AllIn);
+    }
+    let future_max_raises = if street == Street::Turn && depth_limit == DepthLimit::None {
+        if override_iterations.is_some() {
+            Some(0)
+        } else {
+            Some(1)
+        }
+    } else {
+        None
+    };
     let template = TreeTemplate {
         action_abstraction: abstraction,
         chance_expansion: ChanceExpansion::Isomorphic,
     };
-    let tree = TreeBuilder::new(template)
+    let (tree, _) = TreeBuilder::new(template)
         .map_err(|e| format!("TreeBuilder::new failed: {e:?}"))?
-        .build_from_state(pub_state, oop_range.clone(), ip_range.clone(), depth_limit)
+        .build_from_state_with_forced_path(
+            pub_state,
+            oop_range.clone(),
+            ip_range.clone(),
+            depth_limit,
+            &[],
+            future_max_raises,
+        )
         .map_err(|e| format!("TreeBuilder::build_from_state failed: {e:?}"))?;
 
     let mut solver =
-        NodeLocalCfrSolver::new_with_leaf_evaluator(tree, oop_range, ip_range, leaf_eval)?;
+        NodeLocalCfrSolver::new_with_leaf_evaluator(tree, oop_range, ip_range, leaf_eval.clone())?;
+    if leaf_eval.is_some()
+        && matches!(
+            depth_limit,
+            DepthLimit::BeforeChance(Street::Flop) | DepthLimit::BeforeChance(Street::Turn)
+        )
+    {
+        let _ = crate::equity_features::prewarm_active_plan(
+            &state.board,
+            solver.oop_combos(),
+            solver.ip_combos(),
+        );
+    }
 
-    if config.enable_safe_resolving {
-        if let Some((constrained_player, alt_1326)) = safe_alt_by_combo1326 {
-            if alt_1326.len() == crate::belief::NUM_PRIVATE_COMBOS {
-                let target_combos = match constrained_player {
-                    Player::Oop => solver.oop_combos(),
-                    Player::Ip => solver.ip_combos(),
-                };
-                let alt_values: Vec<f32> = target_combos
-                    .iter()
-                    .map(|cw| {
-                        combo_index_1326(cw.first, cw.second)
-                            .map(|idx| alt_1326[idx])
-                            .unwrap_or(0.0)
-                    })
-                    .collect();
-                let _ = solver.set_safe_subgame_constraint(SafeSubgameConstraint {
+    if let Some((constrained_player, alt_cond_1326)) = safe_alt_by_combo1326 {
+        if alt_cond_1326.len() == crate::belief::NUM_PRIVATE_COMBOS {
+            let (target_combos, opp_combos) = match constrained_player {
+                Player::Oop => (solver.oop_combos(), solver.ip_combos()),
+                Player::Ip => (solver.ip_combos(), solver.oop_combos()),
+            };
+            // Scale conditional post-commit value `u_j^0` to Child's exact legal Hero mass `M_j^{child}`
+            // (`A_j = M_j^{child} * u_j^0`, Astra Section 9.3 exact scale conversion!).
+            let mut opp_total = 0.0f32;
+            let mut opp_card = [0.0f32; 52];
+            let mut opp_by_1326 = [0.0f32; crate::belief::NUM_PRIVATE_COMBOS];
+            for cw in opp_combos {
+                opp_total += cw.weight;
+                opp_card[cw.first.index()] += cw.weight;
+                opp_card[cw.second.index()] += cw.weight;
+                if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                    opp_by_1326[idx] = cw.weight;
+                }
+            }
+            let alt_values: Vec<f32> = target_combos
+                .iter()
+                .map(|cw| {
+                    let idx = combo_index_1326(cw.first, cw.second);
+                    let u_j = idx.map(|i| alt_cond_1326[i]).unwrap_or(0.0);
+                    let same = idx.map(|i| opp_by_1326[i]).unwrap_or(0.0);
+                    let m_child = (opp_total
+                        - opp_card[cw.first.index()]
+                        - opp_card[cw.second.index()]
+                        + same)
+                        .max(0.0);
+                    (m_child * u_j).max(0.0)
+                })
+                .collect();
+            let _ = solver.set_bounded_safe_subgame_constraint(
+                SafeSubgameConstraint {
                     constrained_player,
                     alt_values,
-                });
-            }
+                },
+                0.0,
+            );
         }
     }
 
     let iterations = override_iterations.unwrap_or(base_iters);
-    let cfr_config = RealCfrConfig {
-        iterations,
-        variant: RealCfrVariant::DcfrPlus {
+    let variant = if leaf_eval.is_some()
+        && std::env::var("POKEDR_CFR_VARIANT").ok().as_deref() == Some("pcfr+")
+    {
+        RealCfrVariant::PcfrPlus { gamma: 2.0 }
+    } else {
+        RealCfrVariant::DcfrPlus {
             alpha: 1.5,
             gamma: 2.0,
-        },
+        }
+    };
+    let cfr_config = RealCfrConfig {
+        iterations,
+        variant,
         average_strategy: RealCfrAverageStrategy::ReachWeighted,
     };
     let target_exp = if street == Street::River {
         Some(if config.mode == AgentMode::Match {
+            0.20
+        } else {
+            0.25
+        })
+    } else if street == Street::Turn && depth_limit == DepthLimit::BeforeChance(Street::Turn) {
+        Some(if config.mode == AgentMode::Match {
             0.25
         } else {
-            0.75
+            0.35
+        })
+    } else if street == Street::Flop && depth_limit == DepthLimit::BeforeChance(Street::Flop) {
+        Some(if config.mode == AgentMode::Match {
+            0.35
+        } else {
+            0.50
         })
     } else {
         None
     };
-    let check_interval = if street == Street::River { 32 } else { 0 };
-    let min_iters = iterations.min(16);
-    let summary = solver.run_for_budget(
+    let check_interval = if target_exp.is_some() { 32 } else { 0 };
+    let min_iters = if override_iterations.is_some() {
+        // Past-street replay only needs enough iterations for accurate belief filtering and must
+        // never burn through the live decision street's remaining DecisionBudget!
+        iterations.min(16)
+    } else if street == Street::River {
+        iterations.min(64)
+    } else if street == Street::Turn
+        || (street == Street::Flop && depth_limit == DepthLimit::BeforeChance(Street::Flop))
+    {
+        iterations.min(32)
+    } else {
+        iterations.min(16)
+    };
+    let effective_budget_ms = match deadline {
+        Some(dl) => {
+            let rem_ms = dl
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis() as u64;
+            budget_ms.min(rem_ms)
+        }
+        None => budget_ms,
+    };
+    let summary = solver.run_for_budget_with_deadline(
         cfr_config,
-        Duration::from_millis(budget_ms),
+        Duration::from_millis(effective_budget_ms),
         min_iters,
         target_exp,
         check_interval,
+        deadline,
     )?;
+    if std::env::var_os("POKEDR_NODE_CFR_PROFILE").is_some() {
+        eprintln!(
+            "  PROFILE st={street:?} states={} dec={} it={} ms={:.1} term_calls={} term_ms={:.1} allin_calls={} allin_flop_ms={:.1} allin_turn_ms={:.1}",
+            summary.states,
+            summary.decision_states,
+            summary.iterations,
+            summary.elapsed_ms,
+            summary.terminal_calls,
+            summary.terminal_ns as f64 / 1e6,
+            summary.allin_calls,
+            summary.allin_flop_ns as f64 / 1e6,
+            summary.allin_turn_ns as f64 / 1e6,
+        );
+    }
 
     let root_player = solver
         .root_player()
@@ -536,6 +960,11 @@ pub fn solve_postflop_subgame_with_constraint(
         (Vec::new(), Vec::new())
     };
     let strategy = solver.root_strategy()?;
+    let exploitability_bb100 = if compute_exploitability {
+        Some(solver.exploitability(1)?.exploitability_bb_per_100)
+    } else {
+        None
+    };
 
     // Verify action list is non-empty and aligns with strategy.
     debug_assert_eq!(actions.len(), strategy.actions);
@@ -553,6 +982,463 @@ pub fn solve_postflop_subgame_with_constraint(
         pot_at_root: state.pot,
         iterations: summary.iterations,
         elapsed_ms: summary.elapsed_ms,
+        exploitability_bb100,
+    })
+}
+
+/// Convert a `HunlAction` into a postflop `ActionKind` relative to `state`.
+fn hunl_action_to_postflop_kind(state: &HunlState, act: HunlAction) -> ActionKind {
+    let actor = state.to_act;
+    let stack = state.stack(actor);
+    let tc = state.to_call();
+    let max_to = state.max_street_commit(actor);
+    match act {
+        HunlAction::Fold => ActionKind::Fold,
+        HunlAction::Check => ActionKind::Check,
+        HunlAction::Call => ActionKind::Call {
+            amount: tc.min(stack),
+        },
+        HunlAction::BetTo(target) => {
+            if target >= max_to {
+                ActionKind::AllIn { to: max_to }
+            } else if tc == 0 {
+                ActionKind::Bet { amount: target }
+            } else {
+                ActionKind::Raise { to: target }
+            }
+        }
+    }
+}
+
+/// Solve a postflop subgame anchored at the START of the current street (`street_start_state`),
+/// injecting every observed action in `street_actions` into the public tree along the active path.
+///
+/// This eliminates unsafe mid-street re-solving (Burch et al. 2014 / Brown & Sandholm 2017):
+/// when Hero faces a bet or raise on the current street, Villain's betting range is NOT frozen
+/// beforehand — Villain's bet/bluff frequencies and Hero's defense are solved jointly in Nash
+/// equilibrium, and Hero's equilibrium strategy is read directly at `path_steps[street_actions.len()]`.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_street_anchored_subgame(
+    street_start_state: &HunlState,
+    street_start_belief: &BeliefState,
+    street_actions: &[HunlAction],
+    hero_seat: Option<Seat>,
+    hero_hand: Option<(Card, Card)>,
+    config: &SubgameConfig,
+    override_iterations: Option<u32>,
+    compute_exploitability: bool,
+    use_safe_resolving: bool,
+) -> Result<SolvedStreetTree, String> {
+    solve_street_anchored_subgame_with_deadline(
+        street_start_state,
+        street_start_belief,
+        street_actions,
+        hero_seat,
+        hero_hand,
+        config,
+        override_iterations,
+        compute_exploitability,
+        use_safe_resolving,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn solve_street_anchored_subgame_with_deadline(
+    street_start_state: &HunlState,
+    street_start_belief: &BeliefState,
+    street_actions: &[HunlAction],
+    hero_seat: Option<Seat>,
+    hero_hand: Option<(Card, Card)>,
+    config: &SubgameConfig,
+    override_iterations: Option<u32>,
+    compute_exploitability: bool,
+    use_safe_resolving: bool,
+    deadline: Option<std::time::Instant>,
+) -> Result<SolvedStreetTree, String> {
+    let pub_state = street_start_state.to_postflop_public_state()?;
+    let street = pub_state.street;
+    let eff_stack = pub_state.oop_stack.min(pub_state.ip_stack);
+    let spr = eff_stack as f32 / pub_state.pot.max(1) as f32;
+
+    // Convert observed actions on this street to `ActionKind` and snapshot each intermediate state.
+    let mut step_states = Vec::with_capacity(street_actions.len() + 1);
+    let mut forced_path = Vec::with_capacity(street_actions.len());
+    let mut cur = street_start_state.clone();
+    let mut observed_raises: u8 = 0;
+    for &act in street_actions {
+        let clamped = cur.clamp_action(act);
+        step_states.push(cur.clone());
+        let ak = hunl_action_to_postflop_kind(&cur, clamped);
+        if matches!(ak, ActionKind::Raise { .. } | ActionKind::AllIn { .. }) && cur.to_call() > 0 {
+            observed_raises = observed_raises.saturating_add(1);
+        }
+        forced_path.push(ak);
+        let closed = cur.apply_action(clamped)?;
+        if closed {
+            break;
+        }
+    }
+    if cur.outcome == crate::state::HandOutcome::Ongoing
+        && cur.street == street_start_state.street
+    {
+        step_states.push(cur.clone());
+    }
+
+    let (max_combos, depth_limit, base_iters, budget_ms, leaf_eval) = match street {
+        Street::Flop => (
+            config.max_range_combos_flop,
+            config.flop_depth_limit,
+            config.flop_iterations,
+            config.flop_budget_ms,
+            config.flop_leaf_evaluator.clone(),
+        ),
+        Street::Turn => (
+            config.max_range_combos_turn,
+            config.turn_depth_limit,
+            config.turn_iterations,
+            config.turn_budget_ms,
+            config.turn_leaf_evaluator.clone(),
+        ),
+        Street::River => (
+            config.max_range_combos_river,
+            DepthLimit::None,
+            config.river_iterations,
+            config.river_budget_ms,
+            None,
+        ),
+    };
+
+    let oop_must = if hero_seat == Some(Seat::Bb) {
+        hero_hand
+    } else {
+        None
+    };
+    let ip_must = if hero_seat == Some(Seat::Sb) {
+        hero_hand
+    } else {
+        None
+    };
+
+    // For cold-cache past-street replay of an exact 48-card Turn->River tree (no Turn ValueNet),
+    // cap replay combos to <=140 so Turn belief replay stays fast (~100ms) and never starves
+    // the live River decision's DecisionBudget.
+    let max_combos = if override_iterations.is_some()
+        && street == Street::Turn
+        && depth_limit == DepthLimit::None
+    {
+        max_combos.map(|m| m.min(140)).or(Some(140))
+    } else {
+        max_combos
+    };
+    let oop_range = street_start_belief.to_range_spec(
+        Seat::Bb,
+        &pub_state.board,
+        config.min_relative_weight,
+        max_combos,
+        oop_must,
+    );
+    let ip_range = street_start_belief.to_range_spec(
+        Seat::Sb,
+        &pub_state.board,
+        config.min_relative_weight,
+        max_combos,
+        ip_must,
+    );
+
+    let mut abstraction = postflop_abstraction_for_spot(street, config.mode, spr);
+    // Allow at least one counter-raise past any observed non-all-in raise on this street
+    // without blowing up the entire tree with 4+ raise depths on Turn/Flop.
+    let last_is_all_in = matches!(forced_path.last(), Some(ActionKind::AllIn { .. }));
+    let needed_raises = if last_is_all_in {
+        observed_raises.max(abstraction.raise.max_raises_per_street)
+    } else if street == Street::Flop && depth_limit == DepthLimit::BeforeChance(Street::Flop) {
+        observed_raises.saturating_add(1).max(2).min(3)
+    } else if !street_actions.is_empty() {
+        observed_raises.saturating_add(1).max(2).min(3)
+    } else {
+        abstraction.raise.max_raises_per_street
+    };
+    abstraction.raise.max_raises_per_street =
+        abstraction.raise.max_raises_per_street.max(needed_raises);
+
+    let future_max_raises = if street == Street::Turn && depth_limit == DepthLimit::None {
+        if override_iterations.is_some() {
+            Some(0)
+        } else {
+            Some(1)
+        }
+    } else {
+        None
+    };
+
+    let template = TreeTemplate {
+        action_abstraction: abstraction,
+        chance_expansion: ChanceExpansion::Isomorphic,
+    };
+    let (tree, path_nodes) = TreeBuilder::new(template)
+        .map_err(|e| format!("TreeBuilder::new failed: {e:?}"))?
+        .build_from_state_with_forced_path(
+            pub_state,
+            oop_range.clone(),
+            ip_range.clone(),
+            depth_limit,
+            &forced_path,
+            future_max_raises,
+        )
+        .map_err(|e| format!("TreeBuilder::build_from_state_with_forced_path failed: {e:?}"))?;
+
+    let mut solver =
+        NodeLocalCfrSolver::new_with_leaf_evaluator(tree, oop_range, ip_range, leaf_eval.clone())?;
+    // Brown & Sandholm (NIPS-17) / DeepStack / ReBeL Exact Per-Card Safe Continual Re-Solving:
+    // At a Turn or River street boundary on Hero's actual decision street, evaluate Villain's exact
+    // per-chance-card continuation CFV `v_alt(board, pot, eff, ranges)` using the trained root
+    // ValueNet (~0.2ms) and attach it directly as the Gadget Game SafeSubgameConstraint (matching
+    // `enter_vals` native scale, minus `safe_resolving_margin` pot-fraction slack for neural noise!).
+    let mut safe_gadget_active = false;
+    if use_safe_resolving && config.enable_safe_resolving {
+        if let Some(hs) = hero_seat {
+            let safe_eval = match street {
+                Street::Turn => config.turn_root_safe_evaluator.as_ref(),
+                Street::River => config.river_root_safe_evaluator.as_ref(),
+                Street::Flop => None,
+            };
+            if street != Street::Flop {
+                SAFE_GADGET_ELIGIBLE.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(ev) = safe_eval {
+                let villain_player = hs.other().postflop_player();
+                let oop_w: Vec<f32> = solver.oop_combos().iter().map(|c| c.weight).collect();
+                let ip_w: Vec<f32> = solver.ip_combos().iter().map(|c| c.weight).collect();
+                let out_len = match villain_player {
+                    Player::Oop => oop_w.len(),
+                    Player::Ip => ip_w.len(),
+                };
+                let mut alt_values = vec![0.0f32; out_len];
+                let ctx = pokedr_core::LeafEvalContext {
+                    board: &street_start_state.board,
+                    pot: street_start_state.pot,
+                    oop_total_commit: 0,
+                    ip_total_commit: 0,
+                    oop_stack: street_start_state.bb_stack,
+                    ip_stack: street_start_state.sb_stack,
+                    update_player: villain_player,
+                    oop_combos: solver.oop_combos(),
+                    ip_combos: solver.ip_combos(),
+                    oop_reach: &oop_w,
+                    ip_reach: &ip_w,
+                };
+                if ev.evaluate_leaf(&ctx, &mut alt_values).is_ok() {
+                    let margin = config.safe_resolving_margin.max(0.0);
+                    if margin > 0.0 {
+                        let (v_combos, opp_combos) = match villain_player {
+                            Player::Oop => (solver.oop_combos(), solver.ip_combos()),
+                            Player::Ip => (solver.ip_combos(), solver.oop_combos()),
+                        };
+                        let mut opp_total = 0.0f32;
+                        let mut opp_card = [0.0f32; 52];
+                        let mut opp_by_1326 = [0.0f32; crate::belief::NUM_PRIVATE_COMBOS];
+                        for cw in opp_combos {
+                            opp_total += cw.weight;
+                            opp_card[cw.first.index()] += cw.weight;
+                            opp_card[cw.second.index()] += cw.weight;
+                            if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                                opp_by_1326[idx] = cw.weight;
+                            }
+                        }
+                        let pot_margin = margin * street_start_state.pot as f32;
+                        for (i, cw) in v_combos.iter().enumerate() {
+                            let same = combo_index_1326(cw.first, cw.second)
+                                .map(|idx| opp_by_1326[idx])
+                                .unwrap_or(0.0);
+                            let opp_mass = (opp_total
+                                - opp_card[cw.first.index()]
+                                - opp_card[cw.second.index()]
+                                + same)
+                                .max(0.0);
+                            alt_values[i] = (alt_values[i] - pot_margin * opp_mass).max(0.0);
+                        }
+                    }
+                    if solver
+                        .set_bounded_safe_subgame_constraint(
+                            SafeSubgameConstraint {
+                                constrained_player: villain_player,
+                                alt_values,
+                            },
+                            0.75,
+                        )
+                        .is_ok()
+                    {
+                        safe_gadget_active = true;
+                        SAFE_GADGET_ACTIVE.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        SAFE_GADGET_FAILED.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else {
+                    SAFE_GADGET_FAILED.fetch_add(1, Ordering::Relaxed);
+                }
+            } else if street != Street::Flop {
+                SAFE_GADGET_FAILED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    if leaf_eval.is_some()
+        && matches!(
+            depth_limit,
+            DepthLimit::BeforeChance(Street::Flop) | DepthLimit::BeforeChance(Street::Turn)
+        )
+    {
+        let _ = crate::equity_features::prewarm_active_plan(
+            &street_start_state.board,
+            solver.oop_combos(),
+            solver.ip_combos(),
+        );
+    }
+
+    let iterations = override_iterations.unwrap_or(base_iters);
+    let variant = if leaf_eval.is_some()
+        && std::env::var("POKEDR_CFR_VARIANT").ok().as_deref() == Some("pcfr+")
+    {
+        RealCfrVariant::PcfrPlus { gamma: 2.0 }
+    } else {
+        RealCfrVariant::DcfrPlus {
+            alpha: 1.5,
+            gamma: 2.0,
+        }
+    };
+    let cfr_config = RealCfrConfig {
+        iterations,
+        variant,
+        average_strategy: RealCfrAverageStrategy::ReachWeighted,
+    };
+    let target_exp = if safe_gadget_active {
+        None
+    } else if street == Street::River {
+        Some(if config.mode == AgentMode::Match {
+            0.20
+        } else {
+            0.25
+        })
+    } else if street == Street::Turn && depth_limit == DepthLimit::BeforeChance(Street::Turn) {
+        Some(if config.mode == AgentMode::Match {
+            0.25
+        } else {
+            0.35
+        })
+    } else if street == Street::Flop && depth_limit == DepthLimit::BeforeChance(Street::Flop) {
+        Some(if config.mode == AgentMode::Match {
+            0.35
+        } else {
+            0.50
+        })
+    } else {
+        None
+    };
+    let check_interval = if target_exp.is_some() { 32 } else { 0 };
+    let min_iters = if override_iterations.is_some() {
+        // Past-street replay only needs enough iterations for accurate belief filtering and must
+        // never burn through the live decision street's remaining DecisionBudget!
+        iterations.min(16)
+    } else if street == Street::River {
+        iterations.min(64)
+    } else if street == Street::Turn
+        || (street == Street::Flop && depth_limit == DepthLimit::BeforeChance(Street::Flop))
+    {
+        iterations.min(32)
+    } else {
+        iterations.min(16)
+    };
+    let effective_budget_ms = match deadline {
+        Some(dl) => {
+            let rem_ms = dl
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis() as u64;
+            budget_ms.min(rem_ms)
+        }
+        None => budget_ms,
+    };
+    let summary = solver.run_for_budget_with_deadline(
+        cfr_config,
+        Duration::from_millis(effective_budget_ms),
+        min_iters,
+        target_exp,
+        check_interval,
+        deadline,
+    )?;
+    if std::env::var_os("POKEDR_NODE_CFR_PROFILE").is_some() {
+        eprintln!(
+            "  PROFILE st={street:?} states={} dec={} it={} ms={:.1} term_calls={} term_ms={:.1} allin_calls={} allin_flop_ms={:.1} allin_turn_ms={:.1}",
+            summary.states,
+            summary.decision_states,
+            summary.iterations,
+            summary.elapsed_ms,
+            summary.terminal_calls,
+            summary.terminal_ns as f64 / 1e6,
+            summary.allin_calls,
+            summary.allin_flop_ns as f64 / 1e6,
+            summary.allin_turn_ns as f64 / 1e6,
+        );
+    }
+
+    let root_oop_w: f32 = solver.oop_combos().iter().map(|c| c.weight).sum();
+    let root_ip_w: f32 = solver.ip_combos().iter().map(|c| c.weight).sum();
+
+    let mut path_steps = Vec::with_capacity(path_nodes.len());
+    for (step_idx, &node_id) in path_nodes.iter().enumerate() {
+        let Some(player) = solver.player_at_node(node_id) else {
+            break;
+        };
+        let Some(st_snap) = step_states.get(step_idx) else {
+            break;
+        };
+        let actor = Seat::from_postflop_player(player);
+        let actions: Vec<HunlAction> = solver
+            .actions_at_node(node_id)
+            .iter()
+            .map(|&a| st_snap.clamp_action(HunlAction::from_postflop_action(st_snap, a)))
+            .collect();
+        let combos = match player {
+            Player::Oop => solver.oop_combos().to_vec(),
+            Player::Ip => solver.ip_combos().to_vec(),
+        };
+        let strategy = solver.strategy_at_node(node_id)?;
+        let opp_reach_mass = if node_id == 0 {
+            1.0
+        } else if let Ok((oop_r, ip_r)) = solver.reach_at_node(node_id) {
+            match player {
+                Player::Oop => {
+                    let s: f32 = ip_r.iter().sum();
+                    if root_ip_w > 1e-9 { s / root_ip_w } else { 0.0 }
+                }
+                Player::Ip => {
+                    let s: f32 = oop_r.iter().sum();
+                    if root_oop_w > 1e-9 { s / root_oop_w } else { 0.0 }
+                }
+            }
+        } else {
+            0.0
+        };
+        path_steps.push(SolvedPathStep {
+            actor,
+            actions,
+            combos,
+            strategy,
+            opp_reach_mass,
+        });
+    }
+
+    let exploitability_bb100 = if compute_exploitability {
+        Some(solver.exploitability(1)?.exploitability_bb_per_100)
+    } else {
+        None
+    };
+
+    Ok(SolvedStreetTree {
+        street,
+        path_steps,
+        iterations: summary.iterations,
+        elapsed_ms: summary.elapsed_ms,
+        exploitability_bb100,
     })
 }
 

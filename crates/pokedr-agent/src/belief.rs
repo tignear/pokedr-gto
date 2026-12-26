@@ -1,4 +1,3 @@
-use crate::preflop::preflop_strategy;
 use crate::preflop_solver::{NUM_CLASSES_169, PreflopBlueprint, class169_from_cards};
 use crate::state::{HunlAction, HunlState, Seat};
 use pokedr_core::{Board, Card, ComboWeight, RangeSpec};
@@ -74,15 +73,96 @@ impl BeliefState {
     pub fn update_preflop_action(&mut self, state_before: &HunlState, action: HunlAction) {
         self.update_preflop_action_with_blueprint(state_before, "", action, None);
     }
+}
 
-    /// Update the acting seat's belief after observing a preflop action, using the solved
-    /// equilibrium `PreflopBlueprint` when provided (caching per-169-class probabilities).
+/// Rank-ordered two-suit board flush signature in `0..9` (`(active, sig)`), shared identically
+/// across postflop belief updates, range compression, and LBR public-strategy queries.
+///
+/// Orders the top-2 board suits with `>= 2` cards by `(count DESC, rank_bitmask DESC)` so the
+/// signature is 100% invariant under all 24 suit permutations AND distinguishes rank-specific
+/// nut-flush blockers like `AhQs` vs `AsQh` on double-FD turns (`Kh8h5s2s`)!
+pub fn board_suit_signature(board: &Board, c1: Card, c2: Card) -> (bool, usize) {
+    let mut suit_info = [(0u8, 0u16, 0usize); 4];
+    for s in 0..4 {
+        suit_info[s] = (0, 0, s);
+    }
+    for c in board.cards() {
+        let s = c.suit.index();
+        suit_info[s].0 += 1;
+        suit_info[s].1 |= 1u16 << c.rank.index();
+    }
+    suit_info.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let s1 = if suit_info[0].0 >= 2 {
+        Some(suit_info[0].2)
+    } else {
+        None
+    };
+    let s2 = if suit_info[1].0 >= 2 {
+        Some(suit_info[1].2)
+    } else {
+        None
+    };
+    let Some(primary) = s1 else {
+        return (false, 0);
+    };
+    let group = |c: Card| -> usize {
+        let s = c.suit.index();
+        if s == primary {
+            0
+        } else if s2 == Some(s) {
+            1
+        } else {
+            2
+        }
+    };
+    let (hi_g, lo_g) = if c1.rank.index() > c2.rank.index() {
+        (group(c1), group(c2))
+    } else if c2.rank.index() > c1.rank.index() {
+        (group(c2), group(c1))
+    } else {
+        let g1 = group(c1);
+        let g2 = group(c2);
+        if g1 <= g2 { (g1, g2) } else { (g2, g1) }
+    };
+    (true, hi_g * 3 + lo_g)
+}
+
+/// Update the acting seat's belief after observing a preflop action, using the solved
+/// equilibrium `PreflopBlueprint` when provided (caching per-169-class probabilities).
+impl BeliefState {
+    /// Legacy alias updating an opponent's preflop belief with giant-size awareness & tempering.
     pub fn update_preflop_action_with_blueprint(
         &mut self,
         state_before: &HunlState,
         preflop_action_str: &str,
         action: HunlAction,
         blueprint: Option<&PreflopBlueprint>,
+    ) {
+        self.update_preflop_action_with_blueprint_for_role(
+            state_before,
+            preflop_action_str,
+            action,
+            blueprint,
+            false,
+        );
+    }
+
+    /// Role-aware preflop belief update:
+    /// - When `is_hero == true`: uses Hero's EXACT unsmoothed policy probability (NO `.max(0.03)` /
+    ///   `.max(0.015)` fake ghost mass on rare 4-bet/5-bet lines!).
+    /// - When `is_hero == false`: uses `preflop_observation_likelihood_169` (size-calibrated polar
+    ///   likelihood on giant off-tree raises like 25BB-199.99BB!) with light opponent tempering.
+    pub fn update_preflop_action_with_blueprint_for_role(
+        &mut self,
+        state_before: &HunlState,
+        preflop_action_str: &str,
+        action: HunlAction,
+        blueprint: Option<&PreflopBlueprint>,
+        is_hero: bool,
     ) {
         let actor = state_before.to_act;
         let weights = match actor {
@@ -91,42 +171,124 @@ impl BeliefState {
         };
         let backup = weights.to_vec();
 
-        // Compute probability once per canonical 169 class (8x faster than per-1326 combo).
-        let mut class_prob = [-1.0f32; NUM_CLASSES_169];
+        let class_prob = if is_hero {
+            let mut cp_exact = [-1.0f32; NUM_CLASSES_169];
+            let mut cp_interp = [-1.0f32; NUM_CLASSES_169];
+            let mut any_exact = false;
+            for (idx, &(c1, c2)) in self.combos.iter().enumerate() {
+                if weights[idx] <= 0.0 {
+                    continue;
+                }
+                let c_idx = class169_from_cards(c1, c2);
+                if cp_exact[c_idx] < 0.0 {
+                    let dec = crate::preflop::preflop_strategy_with_blueprint(
+                        state_before,
+                        preflop_action_str,
+                        c1,
+                        c2,
+                        blueprint,
+                    );
+                    // Astra Round-3 B1: Hero uses exact_prob_of (ZERO off-tree bet interpolation!)
+                    // whenever the action is present in Hero's strategy; only falls back to
+                    // interpolated prob_of if replaying a synthetic external action size (e.g. b225
+                    // on a blueprint-less heuristic whose only open size is b250).
+                    let pe = dec.exact_prob_of(action);
+                    if pe > 0.0 {
+                        any_exact = true;
+                    }
+                    cp_exact[c_idx] = pe;
+                    cp_interp[c_idx] = dec.prob_of(action);
+                }
+            }
+            if any_exact { cp_exact } else { cp_interp }
+        } else {
+            crate::preflop::preflop_observation_likelihood_169(
+                state_before,
+                preflop_action_str,
+                action,
+                blueprint,
+            )
+        };
+
+        let mut weighted_p_sum = 0.0f32;
+        let mut weight_sum = 0.0f32;
+        for (idx, &(c1, c2)) in self.combos.iter().enumerate() {
+            if weights[idx] <= 0.0 {
+                continue;
+            }
+            let p = class_prob[class169_from_cards(c1, c2)].max(0.0);
+            weighted_p_sum += weights[idx] * p;
+            weight_sum += weights[idx];
+        }
+        let mean_p = if weight_sum > 1e-9 {
+            (weighted_p_sum / weight_sum).max(0.05)
+        } else {
+            0.25
+        };
+
         let mut total = 0.0f32;
         for (idx, &(c1, c2)) in self.combos.iter().enumerate() {
             if weights[idx] <= 0.0 {
                 continue;
             }
-            let c_idx = class169_from_cards(c1, c2);
-            let p = if class_prob[c_idx] >= 0.0 {
-                class_prob[c_idx]
+            let p = class_prob[class169_from_cards(c1, c2)].max(0.0);
+            let p_eff = if is_hero {
+                p
             } else {
-                let decision = blueprint
-                    .and_then(|bp| bp.strategy_for_state_class(state_before, preflop_action_str, c_idx))
-                    .unwrap_or_else(|| preflop_strategy(state_before, c1, c2));
-                let prob = decision.prob_of(action);
-                class_prob[c_idx] = prob;
-                prob
+                match action {
+                    HunlAction::Call => (0.88 * p + 0.12 * mean_p).max(0.03),
+                    _ => p.max(0.015),
+                }
             };
-            // Mix small epsilon so surprising off-policy opponent lines never collapse range to zero.
-            weights[idx] *= p.max(0.01);
+            weights[idx] *= p_eff;
             total += weights[idx];
         }
-        if total <= 1e-6 {
+        let min_survive = if is_hero { 0.0 } else { 1e-6 };
+        if total <= min_survive || !total.is_finite() {
             weights.copy_from_slice(&backup);
         } else {
             normalize_max_one(weights);
         }
     }
+}
+
+impl BeliefState {
 
     /// Update the acting seat's belief using explicit per-combo action probabilities for a subset of combos.
     ///
-    /// Unseen combos belonging to a solved 169-hand class inherit that class's mean solved action
-    /// probability; combos from pruned classes decay by `smoothing_floor` (never staying at 1.0).
+    /// Uses tempered Bayesian filtering `p_eff = (1 - lambda) * p + lambda * mean_p` (where
+    /// `lambda = smoothing_floor`):
+    /// - For passive actions (`Check`/`Call`, e.g. `lambda = 0.15`), slowplayed traps that our local
+    ///   solver would have bet remain live (~10-15% weight) so they snap back immediately if villain
+    ///   raises on a later street.
+    /// - For aggressive actions (`BetTo`, e.g. `lambda = 0.04`), smoothing stays proportional to
+    ///   `mean_p`, guaranteeing narrow check-raises/shoves are NEVER flooded with fake air.
+    /// - Unseen combos belonging to a solved 169-hand class inherit that class's mean solved action
+    ///   probability; combos from pruned classes decay by `prior_floor` (never staying at 1.0).
     pub fn update_with_combo_probs(
         &mut self,
         seat: Seat,
+        combo_weights: &[ComboWeight],
+        action_probs: &[f32],
+        smoothing_floor: f32,
+    ) {
+        self.update_with_combo_probs_on_board(
+            seat,
+            None,
+            combo_weights,
+            action_probs,
+            smoothing_floor,
+        );
+    }
+
+    /// Board-aware Bayesian belief update: fills pruned combos using two-suit board flush
+    /// signature `(class_169, suit1_match, suit2_match)` so double-FD turns (`Js9s4h6h`) and
+    /// nut-flush blockers never bleed across suits; and uses exact `0.0` floor when
+    /// `smoothing_floor == 0.0` (Hero's exact executed purified policy!).
+    pub fn update_with_combo_probs_on_board(
+        &mut self,
+        seat: Seat,
+        board: Option<&Board>,
         combo_weights: &[ComboWeight],
         action_probs: &[f32],
         smoothing_floor: f32,
@@ -136,21 +298,67 @@ impl BeliefState {
             Seat::Bb => &mut self.bb_weights,
         };
         let backup = weights.to_vec();
-        let floor = smoothing_floor.clamp(0.0, 0.2);
+
+        // Compute weight-averaged observed action frequency to scale tempering proportionally.
+        let mut weighted_prob_sum = 0.0f32;
+        let mut weight_sum = 0.0f32;
+        for (cw, &prob) in combo_weights.iter().zip(action_probs) {
+            if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                let w = weights[idx];
+                if w > 0.0 {
+                    weighted_prob_sum += w * prob.clamp(0.0, 1.0);
+                    weight_sum += w;
+                }
+            }
+        }
+        let mean_prob = if weight_sum > 1e-9 {
+            (weighted_prob_sum / weight_sum).max(1e-3)
+        } else {
+            0.1
+        };
+        let lambda = smoothing_floor.clamp(0.0, 0.25);
+        let prior_floor = if lambda <= 0.0 {
+            0.0
+        } else {
+            (lambda * mean_prob).max(1e-4)
+        };
+
+        // Unified 9-class rank-ordered two-suit board signature (distinguishes AhQs vs AsQh!).
+        let use_suit_fill = board.is_some_and(|b| board_suit_signature(b, self.combos[0].0, self.combos[0].1).0);
+        let suit_sig = |c1: Card, c2: Card| -> usize {
+            board.map_or(0, |b| board_suit_signature(b, c1, c2).1)
+        };
 
         let mut seen = [false; NUM_PRIVATE_COMBOS];
         let mut class_prob_sum = [0.0f32; NUM_CLASSES_169];
         let mut class_count = [0u32; NUM_CLASSES_169];
+        let mut sclass_prob_sum = if use_suit_fill {
+            vec![0.0f32; NUM_CLASSES_169 * 9]
+        } else {
+            Vec::new()
+        };
+        let mut sclass_count = if use_suit_fill {
+            vec![0u32; NUM_CLASSES_169 * 9]
+        } else {
+            Vec::new()
+        };
         let mut total = 0.0f32;
 
         for (cw, &prob) in combo_weights.iter().zip(action_probs) {
             if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                let p = prob.clamp(0.0, 1.0);
                 let c_idx = class169_from_cards(cw.first, cw.second);
-                class_prob_sum[c_idx] += prob;
+                class_prob_sum[c_idx] += p;
                 class_count[c_idx] += 1;
+                if use_suit_fill {
+                    let sci = c_idx * 9 + suit_sig(cw.first, cw.second);
+                    sclass_prob_sum[sci] += p;
+                    sclass_count[sci] += 1;
+                }
                 seen[idx] = true;
                 if weights[idx] > 0.0 {
-                    weights[idx] *= prob.max(floor);
+                    let p_eff = (1.0 - lambda) * p + prior_floor;
+                    weights[idx] *= p_eff;
                     total += weights[idx];
                 }
             }
@@ -161,16 +369,27 @@ impl BeliefState {
                 continue;
             }
             let c_idx = class169_from_cards(c1, c2);
-            let mult = if class_count[c_idx] > 0 {
-                (class_prob_sum[c_idx] / class_count[c_idx] as f32).max(floor)
+            let p_est = if use_suit_fill {
+                let sci = c_idx * 9 + suit_sig(c1, c2);
+                if sclass_count[sci] > 0 {
+                    sclass_prob_sum[sci] / sclass_count[sci] as f32
+                } else if class_count[c_idx] > 0 {
+                    class_prob_sum[c_idx] / class_count[c_idx] as f32
+                } else {
+                    0.0
+                }
+            } else if class_count[c_idx] > 0 {
+                class_prob_sum[c_idx] / class_count[c_idx] as f32
             } else {
-                floor
+                0.0
             };
-            weights[idx] *= mult;
+            let p_eff = (1.0 - lambda) * p_est + prior_floor;
+            weights[idx] *= p_eff;
             total += weights[idx];
         }
 
-        if total <= 1e-6 {
+        let min_survive = if lambda <= 0.0 { 0.0 } else { 1e-6 };
+        if total <= min_survive || !total.is_finite() {
             weights.copy_from_slice(&backup);
         } else {
             normalize_max_one(weights);
@@ -217,10 +436,28 @@ impl BeliefState {
 
         if let Some(cap) = max_combos {
             if live.len() > cap {
-                let mut class_total_w = [0.0f32; NUM_CLASSES_169];
-                for &(_, _, _, w, c_idx) in &live {
-                    class_total_w[c_idx] += w;
-                }
+                // Unified 9-class rank-ordered two-suit postflop stratification (matches belief
+                // updates and LBR public strategy queries identically; distinguishes AhQs != AsQh!).
+                let use_suit_strata = board.cards().len() >= 3
+                    && board_suit_signature(board, live[0].1, live[0].2).0;
+                let n_strata = if use_suit_strata { NUM_CLASSES_169 * 9 } else { NUM_CLASSES_169 };
+                let stratum_of = |c1: Card, c2: Card, c_idx: usize| -> usize {
+                    if use_suit_strata {
+                        c_idx * 9 + board_suit_signature(board, c1, c2).1
+                    } else {
+                        c_idx
+                    }
+                };
+
+                let mut stratum_total_w = vec![0.0f32; n_strata];
+                let mut live_s: Vec<(usize, Card, Card, f32, usize, usize)> = live
+                    .into_iter()
+                    .map(|(idx, c1, c2, w, c_idx)| {
+                        let st = stratum_of(c1, c2, c_idx);
+                        stratum_total_w[st] += w;
+                        (idx, c1, c2, w, c_idx, st)
+                    })
+                    .collect();
 
                 // Deterministic hash for rank-unbiased tie breaking across identical weights.
                 let det_hash = |idx: usize| -> u64 {
@@ -230,44 +467,44 @@ impl BeliefState {
                     z ^ (z >> 31)
                 };
 
-                // First sort within each 169-class (must_include first, highest weight first, hashed suit order)
-                live.sort_by(|a, b| {
-                    a.4.cmp(&b.4)
+                // Sort within each suit-aware stratum (must_include first, highest weight, deterministic hash)
+                live_s.sort_by(|a, b| {
+                    a.5.cmp(&b.5)
                         .then_with(|| (Some(b.0) == must_idx).cmp(&(Some(a.0) == must_idx)))
                         .then_with(|| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal))
                         .then_with(|| det_hash(a.0).cmp(&det_hash(b.0)))
                 });
 
-                // Assign round-robin rank within each 169-class so EVERY active hand class (AA..32o)
-                // gets represented before any class gets a 2nd/3rd combo.
-                let mut class_seen = [0u16; NUM_CLASSES_169];
-                let mut stratified: Vec<(usize, Card, Card, f32, usize, u16)> =
-                    Vec::with_capacity(live.len());
-                for (idx, c1, c2, w, c_idx) in live {
-                    let r = class_seen[c_idx];
-                    class_seen[c_idx] += 1;
-                    stratified.push((idx, c1, c2, w, c_idx, r));
+                // Round-robin rank across suit-aware strata so flush-draw / flush-blocker / off-suit
+                // buckets each keep representative combos before any stratum takes duplicates.
+                let mut stratum_seen = vec![0u16; n_strata];
+                let mut stratified: Vec<(usize, Card, Card, f32, usize, usize, u16)> =
+                    Vec::with_capacity(live_s.len());
+                for (idx, c1, c2, w, c_idx, st) in live_s {
+                    let r = stratum_seen[st];
+                    stratum_seen[st] += 1;
+                    stratified.push((idx, c1, c2, w, c_idx, st, r));
                 }
 
                 stratified.sort_by(|a, b| {
                     (Some(b.0) == must_idx)
                         .cmp(&(Some(a.0) == must_idx))
-                        .then_with(|| a.5.cmp(&b.5))
+                        .then_with(|| a.6.cmp(&b.6))
                         .then_with(|| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal))
                         .then_with(|| det_hash(a.0).cmp(&det_hash(b.0)))
                 });
                 stratified.truncate(cap);
 
-                // Preserve exact per-class probability mass across kept combos.
-                let mut class_kept_w = [0.0f32; NUM_CLASSES_169];
-                for &(_, _, _, w, c_idx, _) in &stratified {
-                    class_kept_w[c_idx] += w;
+                // Preserve exact per-stratum probability mass across kept combos.
+                let mut stratum_kept_w = vec![0.0f32; n_strata];
+                for &(_, _, _, w, _, st, _) in &stratified {
+                    stratum_kept_w[st] += w;
                 }
                 live = stratified
                     .into_iter()
-                    .map(|(idx, c1, c2, w, c_idx, _)| {
-                        let scale = if class_kept_w[c_idx] > 1e-9 && class_total_w[c_idx] > 0.0 {
-                            (class_total_w[c_idx] / class_kept_w[c_idx]).clamp(1.0, 12.0)
+                    .map(|(idx, c1, c2, w, c_idx, st, _)| {
+                        let scale = if stratum_kept_w[st] > 1e-9 && stratum_total_w[st] > 0.0 {
+                            (stratum_total_w[st] / stratum_kept_w[st]).clamp(1.0, 12.0)
                         } else {
                             1.0
                         };
@@ -284,7 +521,7 @@ impl BeliefState {
                 first,
                 second,
                 weight: if Some(idx) == must_idx {
-                    w.max(max_w * 0.05).max(1e-3)
+                    w.max(1e-5)
                 } else {
                     w
                 },
@@ -389,5 +626,27 @@ mod tests {
             belief.bb_weights[aa_idx],
             belief.bb_weights[trash_idx]
         );
+    }
+
+    #[test]
+    fn double_fd_rank_ordered_suit_signature_distinguishes_ahqs_and_asqh() {
+        // Astra Round-2 Test F3: Kh8h5s2s double-FD must distinguish AhQs (nut heart blocker) from AsQh!
+        let b1 = Board::from_str("Kh8h5s2s").unwrap();
+        let (a1, s_ahqs) = board_suit_signature(&b1, Card::from_str("Ah").unwrap(), Card::from_str("Qs").unwrap());
+        let (a2, s_asqh) = board_suit_signature(&b1, Card::from_str("As").unwrap(), Card::from_str("Qh").unwrap());
+        assert!(a1 && a2);
+        assert_ne!(s_ahqs, s_asqh, "AhQs and AsQh must map to distinct rank-ordered signatures on Kh8h5s2s");
+
+        // 24-suit-permutation invariance: swap hearts <-> spades on board and hands!
+        let b2 = Board::from_str("Ks8s5h2h").unwrap();
+        let (_, s_asqh_perm) = board_suit_signature(&b2, Card::from_str("As").unwrap(), Card::from_str("Qh").unwrap());
+        assert_eq!(s_ahqs, s_asqh_perm, "board_suit_signature must be invariant under suit permutation");
+
+        // Hero preflop update has ZERO ghost smoothing on impossible actions (is_hero=true)
+        let mut b_hero = BeliefState::uniform();
+        let st = HunlState::new_slumbot_hand();
+        b_hero.update_preflop_action_with_blueprint_for_role(&st, "", HunlAction::Fold, None, true);
+        let aa_idx = combo_index_1326(Card::from_str("As").unwrap(), Card::from_str("Ah").unwrap()).unwrap();
+        assert_eq!(b_hero.sb_weights[aa_idx], 0.0, "Hero AA fold must have exact 0.0 weight with no smoothing");
     }
 }

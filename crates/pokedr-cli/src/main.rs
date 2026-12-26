@@ -229,12 +229,16 @@ enum Command {
         seed: u64,
         #[arg(long, help = "Optional 200BB equilibrium PreflopBlueprint (.pdrpf) path or 'auto'")]
         preflop_bp: Option<PathBuf>,
-        #[arg(long, help = "Optional Turn->River ValueNet (.pdrvn) path")]
+        #[arg(long, help = "Optional Turn ValueNet (.pdrvn) path")]
         turn_vnet: Option<PathBuf>,
-        #[arg(long, help = "Optional Flop->Turn ValueNet (.pdrvn) path")]
+        #[arg(long, help = "Optional Flop ValueNet (.pdrvn) path")]
         flop_vnet: Option<PathBuf>,
+        #[arg(long, help = "Optional Turn-Root ValueNet (.pdrvn, tag=4) for Flop->Turn Safe Re-Solving")]
+        safe_turn_vnet: Option<PathBuf>,
+        #[arg(long, help = "Optional River-Root ValueNet (.pdrvn, tag=5) for Turn->River Safe Re-Solving")]
+        safe_river_vnet: Option<PathBuf>,
     },
-    #[command(about = "Run a local duplicate HUNL 200BB match arena with BB/100 and 95% CI")]
+    #[command(about = "Run a local duplicate HUNL 200BB match arena with BB/100, All-In EV, and 95% CI")]
     Arena {
         #[arg(long, default_value_t = 50)]
         pairs: usize,
@@ -248,10 +252,149 @@ enum Command {
         log_interval: usize,
         #[arg(long, help = "Optional 200BB equilibrium PreflopBlueprint (.pdrpf) for hero (or 'auto')")]
         preflop_bp: Option<PathBuf>,
-        #[arg(long, help = "Optional Turn->River ValueNet (.pdrvn) for hero")]
+        #[arg(long, help = "Optional Turn ValueNet (.pdrvn) for hero")]
         turn_vnet: Option<PathBuf>,
-        #[arg(long, help = "Optional Flop->Turn ValueNet (.pdrvn) for hero")]
+        #[arg(long, help = "Optional Flop ValueNet (.pdrvn) for hero")]
         flop_vnet: Option<PathBuf>,
+        #[arg(long, help = "Optional Turn-Root Safe Re-Solving ValueNet (.pdrvn, tag=4) for hero")]
+        safe_turn_vnet: Option<PathBuf>,
+        #[arg(long, help = "Optional River-Root Safe Re-Solving ValueNet (.pdrvn, tag=5) for hero")]
+        safe_river_vnet: Option<PathBuf>,
+        #[arg(long, help = "Optional PreflopBlueprint (.pdrpf) for villain (for agent vs agent)")]
+        villain_preflop_bp: Option<PathBuf>,
+        #[arg(long, help = "Optional Turn ValueNet (.pdrvn) for villain")]
+        villain_turn_vnet: Option<PathBuf>,
+        #[arg(long, help = "Optional Flop ValueNet (.pdrvn) for villain")]
+        villain_flop_vnet: Option<PathBuf>,
+        #[arg(long, help = "Optional Turn-Root Safe Re-Solving ValueNet (.pdrvn, tag=4) for villain")]
+        villain_safe_turn_vnet: Option<PathBuf>,
+        #[arg(long, help = "Optional River-Root Safe Re-Solving ValueNet (.pdrvn, tag=5) for villain")]
+        villain_safe_river_vnet: Option<PathBuf>,
+    },
+    #[command(about = "Evaluate subgame exploitability (BB/100) and leak-audit metrics across 14 benchmark spots + preflop")]
+    EvalExploitability {
+        #[arg(long, default_value = "fast")]
+        mode: String,
+        #[arg(long, help = "Optional PreflopBlueprint (.pdrpf) or 'auto'")]
+        preflop_bp: Option<PathBuf>,
+        #[arg(long, help = "Optional Turn ValueNet (.pdrvn)")]
+        turn_vnet: Option<PathBuf>,
+        #[arg(long, help = "Optional Flop ValueNet (.pdrvn)")]
+        flop_vnet: Option<PathBuf>,
+        #[arg(long, help = "Optional Turn-Root Safe Re-Solving ValueNet (.pdrvn, tag=4)")]
+        safe_turn_vnet: Option<PathBuf>,
+        #[arg(long, help = "Optional River-Root Safe Re-Solving ValueNet (.pdrvn, tag=5)")]
+        safe_river_vnet: Option<PathBuf>,
+    },
+    #[command(about = "Evaluate HUNL agent against Lisý & Bowling (2017) Local Best Response (LBR)")]
+    EvalLbr {
+        #[arg(long, default_value = "fast")]
+        mode: String,
+        #[arg(long, default_value = "postflop", help = "LBR mode: postflop or fcpa")]
+        lbr_mode: String,
+        #[arg(long, default_value_t = 30)]
+        pairs: usize,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long, default_value_t = 10)]
+        log_interval: usize,
+        #[arg(long, help = "Optional PreflopBlueprint (.pdrpf) or 'auto'")]
+        preflop_bp: Option<PathBuf>,
+        #[arg(long, help = "Optional Turn ValueNet (.pdrvn)")]
+        turn_vnet: Option<PathBuf>,
+        #[arg(long, help = "Optional Flop ValueNet (.pdrvn)")]
+        flop_vnet: Option<PathBuf>,
+        #[arg(long, help = "Optional Turn-Root Safe Re-Solving ValueNet (.pdrvn, tag=4)")]
+        safe_turn_vnet: Option<PathBuf>,
+        #[arg(long, help = "Optional River-Root Safe Re-Solving ValueNet (.pdrvn, tag=5)")]
+        safe_river_vnet: Option<PathBuf>,
+    },
+    #[command(about = "Evaluate Flop ValueNet(s) directly against Exact Full-Tree Flop-to-River Nash equilibria (zero variance)")]
+    EvalFlopOracle {
+        #[arg(long, help = "Primary BeforeChance(Flop) ValueNet (.pdrvn, tag=3)")]
+        flop_vnet: PathBuf,
+        #[arg(long, help = "Optional second BeforeChance(Flop) ValueNet (.pdrvn, tag=3) for exact A/B comparison")]
+        compare_flop_vnet: Option<PathBuf>,
+        #[arg(long, num_args = 0.., help = "Additional BeforeChance(Flop) ValueNets to benchmark side-by-side")]
+        extra_models: Vec<PathBuf>,
+        #[arg(long, default_value = "core", help = "Spot suite: 'core' (5 spots) or 'full' (16 spots across SRP/3BP/4BP/Limp)")]
+        suite: String,
+        #[arg(long, help = "Optional JSON cache path to save/load exact 49x48 Full-Tree Oracle solutions")]
+        cache: Option<PathBuf>,
+        #[arg(long, default_value_t = 100)]
+        max_combos: usize,
+        #[arg(long, default_value_t = 128)]
+        oracle_iters: u32,
+        #[arg(long, default_value_t = 160)]
+        agent_iters: u32,
+    },
+    #[command(about = "Benchmark ValueNet(s) directly against held-out Exact Ground-Truth .pdrds (SPR/Texture/P90/Latency)")]
+    BenchVnet {
+        #[arg(long, help = "Ground-truth .pdrds dataset path")]
+        dataset: PathBuf,
+        #[arg(long, num_args = 1.., required = true, help = "One or more .pdrvn models to benchmark")]
+        models: Vec<PathBuf>,
+        #[arg(long, default_value_t = 600)]
+        max_samples: usize,
+        #[arg(long, help = "Evaluate the leak-free tail split of --dataset")]
+        tail: bool,
+    },
+    #[command(about = "Generate Exact Full-Tree Flop-to-River Ground-Truth CFVs (DepthLimit::None, 49x48 runouts) for distillation")]
+    GenerateExactFlop {
+        #[arg(long, default_value_t = 200)]
+        trees: usize,
+        #[arg(long, default_value_t = 128)]
+        iterations: u32,
+        #[arg(long, default_value_t = 20265001)]
+        seed: u64,
+        #[arg(long, default_value_t = 112)]
+        max_combos: usize,
+        #[arg(long, default_value_t = 0.02)]
+        min_reach_frac: f32,
+        #[arg(long, help = "Optional self-play PBS bank (.pdrpbs) to mix into exact full-tree roots")]
+        selfplay_pbs: Option<PathBuf>,
+        #[arg(long, default_value_t = 0.50)]
+        selfplay_frac: f32,
+        #[arg(long, help = "Output Flop-Root (tag=30) exact ground-truth .pdrds")]
+        out_root: PathBuf,
+        #[arg(long, help = "Output Flop-End (tag=3) exact ground-truth .pdrds")]
+        out_end: PathBuf,
+        #[arg(long, default_value_t = 10)]
+        log_interval: usize,
+    },
+    #[command(about = "Solve true 1,755-isomorphic-flop 200BB HUNL Preflop GTO blueprint (.pdrpf) using a Flop-Root ValueNet")]
+    SolvePreflopGto {
+        #[arg(long, help = "Flop-Root ValueNet (.pdrvn, tag=30)")]
+        flop_root_vnet: PathBuf,
+        #[arg(long, help = "Output .pdrpf blueprint path")]
+        out: PathBuf,
+        #[arg(long, default_value_t = 180)]
+        iterations: u32,
+        #[arg(long, default_value_t = 195, help = "Canonical flops per rotating batch (1755 = all flops every iter)")]
+        flop_batch: usize,
+        #[arg(long, default_value_t = 20)]
+        log_interval: u32,
+    },
+    #[command(about = "Collect ReBeL self-play Public Belief States (.pdrpbs) in parallel for Iteration-2+ training")]
+    CollectSelfplayPbs {
+        #[arg(long, default_value_t = 10000)]
+        hands: usize,
+        #[arg(long, default_value_t = 20261226)]
+        seed: u64,
+        #[arg(long, default_value_t = 0.18)]
+        explore_eps: f32,
+        #[arg(long, default_value = "fast")]
+        mode: String,
+        #[arg(long, help = "Optional PreflopBlueprint (.pdrpf) or 'auto'")]
+        preflop_bp: Option<PathBuf>,
+        #[arg(long, help = "Optional Turn ValueNet (.pdrvn)")]
+        turn_vnet: Option<PathBuf>,
+        #[arg(long, help = "Optional Flop ValueNet (.pdrvn)")]
+        flop_vnet: Option<PathBuf>,
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long, default_value_t = 500)]
+        log_interval: usize,
     },
     #[command(about = "Solve a 200BB HUNL preflop Nash equilibrium blueprint (.pdrpf) via DCFR+")]
     SolvePreflop {
@@ -264,9 +407,18 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
+    #[command(about = "Enrich a .pdrds dataset with exact analytical showdown equity & draw potential (.pdreq)")]
+    EnrichDataset {
+        #[arg(long)]
+        dataset: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 25000)]
+        log_interval: usize,
+    },
     #[command(about = "Generate exact CFV training dataset (.pdrds) in parallel for ValueNet training")]
     GenerateDataset {
-        #[arg(long, default_value = "river", help = "Target street: river or turn")]
+        #[arg(long, default_value = "river", help = "Target street: river, turn, turn-end, or flop")]
         street: String,
         #[arg(long, default_value_t = 1000)]
         samples: usize,
@@ -276,8 +428,12 @@ enum Command {
         seed: u64,
         #[arg(long)]
         max_combos: Option<usize>,
-        #[arg(long, help = "Optional Turn->River ValueNet (.pdrvn) when generating turn datasets")]
+        #[arg(long, help = "Optional next-street ValueNet (.pdrvn) when generating turn/turn-end/flop datasets")]
         turn_vnet: Option<PathBuf>,
+        #[arg(long, help = "Optional ReBeL self-play .pdrpbs file mixed into training generation")]
+        selfplay_pbs: Option<PathBuf>,
+        #[arg(long, default_value_t = 0.60, help = "Fraction of samples drawn from --selfplay-pbs")]
+        selfplay_frac: f32,
         #[arg(long)]
         out: PathBuf,
         #[arg(long, default_value_t = 100)]
@@ -618,8 +774,18 @@ fn main() -> Result<(), String> {
             preflop_bp,
             turn_vnet,
             flop_vnet,
+            safe_turn_vnet,
+            safe_river_vnet,
         } => {
-            agent_cli::run_agent_stdio(&mode, seed, preflop_bp, turn_vnet, flop_vnet)?;
+            agent_cli::run_agent_stdio(
+                &mode,
+                seed,
+                preflop_bp,
+                turn_vnet,
+                flop_vnet,
+                safe_turn_vnet,
+                safe_river_vnet,
+            )?;
         }
         Command::Arena {
             pairs,
@@ -630,6 +796,13 @@ fn main() -> Result<(), String> {
             preflop_bp,
             turn_vnet,
             flop_vnet,
+            safe_turn_vnet,
+            safe_river_vnet,
+            villain_preflop_bp,
+            villain_turn_vnet,
+            villain_flop_vnet,
+            villain_safe_turn_vnet,
+            villain_safe_river_vnet,
         } => {
             agent_cli::run_duplicate_arena(
                 pairs,
@@ -640,6 +813,147 @@ fn main() -> Result<(), String> {
                 preflop_bp,
                 turn_vnet,
                 flop_vnet,
+                safe_turn_vnet,
+                safe_river_vnet,
+                villain_preflop_bp,
+                villain_turn_vnet,
+                villain_flop_vnet,
+                villain_safe_turn_vnet,
+                villain_safe_river_vnet,
+            )?;
+        }
+        Command::EvalExploitability {
+            mode,
+            preflop_bp,
+            turn_vnet,
+            flop_vnet,
+            safe_turn_vnet,
+            safe_river_vnet,
+        } => {
+            agent_cli::run_eval_exploitability(
+                &mode,
+                preflop_bp,
+                turn_vnet,
+                flop_vnet,
+                safe_turn_vnet,
+                safe_river_vnet,
+            )?;
+        }
+        Command::EvalLbr {
+            mode,
+            lbr_mode,
+            pairs,
+            seed,
+            log_interval,
+            preflop_bp,
+            turn_vnet,
+            flop_vnet,
+            safe_turn_vnet,
+            safe_river_vnet,
+        } => {
+            agent_cli::run_eval_lbr(
+                &mode,
+                &lbr_mode,
+                pairs,
+                seed,
+                log_interval,
+                preflop_bp,
+                turn_vnet,
+                flop_vnet,
+                safe_turn_vnet,
+                safe_river_vnet,
+            )?;
+        }
+        Command::EvalFlopOracle {
+            flop_vnet,
+            compare_flop_vnet,
+            extra_models,
+            suite,
+            cache,
+            max_combos,
+            oracle_iters,
+            agent_iters,
+        } => {
+            agent_cli::run_eval_flop_oracle(
+                flop_vnet,
+                compare_flop_vnet,
+                extra_models,
+                suite,
+                cache,
+                max_combos,
+                oracle_iters,
+                agent_iters,
+            )?;
+        }
+        Command::BenchVnet {
+            dataset,
+            models,
+            max_samples,
+            tail,
+        } => {
+            agent_cli::run_bench_vnet(dataset, models, max_samples, tail)?;
+        }
+        Command::GenerateExactFlop {
+            trees,
+            iterations,
+            seed,
+            max_combos,
+            min_reach_frac,
+            selfplay_pbs,
+            selfplay_frac,
+            out_root,
+            out_end,
+            log_interval,
+        } => {
+            agent_cli::run_generate_exact_flop(
+                trees,
+                iterations,
+                seed,
+                max_combos,
+                min_reach_frac,
+                selfplay_pbs,
+                selfplay_frac,
+                out_root,
+                out_end,
+                log_interval,
+            )?;
+        }
+        Command::SolvePreflopGto {
+            flop_root_vnet,
+            out,
+            iterations,
+            flop_batch,
+            log_interval,
+        } => {
+            agent_cli::run_solve_preflop_gto(
+                flop_root_vnet,
+                out,
+                iterations,
+                flop_batch,
+                log_interval,
+            )?;
+        }
+        Command::CollectSelfplayPbs {
+            hands,
+            seed,
+            explore_eps,
+            mode,
+            preflop_bp,
+            turn_vnet,
+            flop_vnet,
+            out_dir,
+            log_interval,
+        } => {
+            agent_cli::run_collect_selfplay_pbs(
+                hands,
+                seed,
+                explore_eps,
+                &mode,
+                preflop_bp,
+                turn_vnet,
+                flop_vnet,
+                out_dir,
+                log_interval,
             )?;
         }
         Command::SolvePreflop {
@@ -650,6 +964,13 @@ fn main() -> Result<(), String> {
         } => {
             agent_cli::run_solve_preflop(iterations, boards, seed, out)?;
         }
+        Command::EnrichDataset {
+            dataset,
+            out,
+            log_interval,
+        } => {
+            agent_cli::run_enrich_dataset(dataset, out, log_interval)?;
+        }
         Command::GenerateDataset {
             street,
             samples,
@@ -657,6 +978,8 @@ fn main() -> Result<(), String> {
             seed,
             max_combos,
             turn_vnet,
+            selfplay_pbs,
+            selfplay_frac,
             out,
             log_interval,
         } => {
@@ -667,6 +990,8 @@ fn main() -> Result<(), String> {
                 seed,
                 max_combos,
                 turn_vnet,
+                selfplay_pbs,
+                selfplay_frac,
                 out,
                 log_interval,
             )?;
@@ -4356,8 +4681,9 @@ fn parse_cfr_variant(
         "cfr-plus" | "cfr+" => Ok(RealCfrVariant::CfrPlus),
         "dcfr" => Ok(RealCfrVariant::Dcfr { alpha, beta, gamma }),
         "dcfr-plus" | "dcfr+" => Ok(RealCfrVariant::DcfrPlus { alpha, gamma }),
+        "pcfr-plus" | "pcfr+" => Ok(RealCfrVariant::PcfrPlus { gamma }),
         _ => Err(format!(
-            "invalid CFR variant {value:?}; expected cfr-plus, dcfr, or dcfr-plus"
+            "invalid CFR variant {value:?}; expected cfr-plus, dcfr, dcfr-plus, or pcfr-plus"
         )),
     }
 }
@@ -4366,6 +4692,10 @@ fn parse_formatted_cfr_variant(value: &str) -> Result<RealCfrVariant, String> {
     let normalized = value.trim().to_ascii_lowercase();
     if normalized == "cfr-plus" || normalized == "cfr+" {
         return Ok(RealCfrVariant::CfrPlus);
+    }
+    if normalized.starts_with("pcfr-plus(") {
+        let gamma = parse_named_f32(&normalized, "gamma").unwrap_or(2.0);
+        return parse_cfr_variant("pcfr-plus", 1.5, 0.0, gamma);
     }
     if normalized.starts_with("dcfr-plus(") {
         let alpha = parse_named_f32(&normalized, "alpha").unwrap_or(1.5);
@@ -4403,6 +4733,9 @@ fn format_cfr_variant(variant: RealCfrVariant) -> String {
         }
         RealCfrVariant::DcfrPlus { alpha, gamma } => {
             format!("dcfr-plus(alpha={alpha},gamma={gamma})")
+        }
+        RealCfrVariant::PcfrPlus { gamma } => {
+            format!("pcfr-plus(gamma={gamma})")
         }
     }
 }

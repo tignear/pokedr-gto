@@ -1,0 +1,497 @@
+//! ReBeL Self-Play Public Belief State (PBS) collector (Brown et al., NeurIPS 2020).
+//!
+//! Plays parallel 200BB HUNL self-play games using our live 3-street hierarchy (`BeforeChance(Flop)`
+//! + `BeforeChance(Turn)` + Exact River + 200BB Preflop) with postflop epsilon-exploration so both
+//! on-policy lines and rare off-policy lines (Flop C/R, BB SRP donks, Turn donks, 3BP/4BP pots)
+//! are richly represented. Captures exact normalized `(board, pot, eff_stack, oop_range, ip_range)`
+//! PBS records at Flop-End (`tag=3`), Turn-Start (`tag=4`), Turn-End (`tag=40`), and River-Start
+//! (`tag=5`) for Iteration-2+ ReBeL ValueNet retraining.
+
+use crate::belief::{BeliefState, NUM_PRIVATE_COMBOS, combo_index_1326};
+use crate::dataset::{PbsRecord, save_pdrpbs_records};
+use crate::preflop::preflop_strategy_with_blueprint;
+use crate::state::{HandOutcome, HandStreet, HunlAction, HunlState, Seat};
+use crate::subgame::{SubgameConfig, postflop_abstraction_for_spot};
+use pokedr_core::{
+    Card, ChanceExpansion, DepthLimit, NodeLocalCfrSolver, Player, RealCfrAverageStrategy,
+    RealCfrConfig, RealCfrVariant, Street, TreeBuilder, TreeTemplate,
+};
+use rayon::prelude::*;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+#[derive(Debug, Clone)]
+pub struct SelfPlayConfig {
+    pub num_hands: usize,
+    pub seed: u64,
+    /// Postflop epsilon-exploration probability (ReBeL uses ~0.15-0.25 to cover off-policy lines).
+    pub explore_eps: f32,
+    pub agent_config: SubgameConfig,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SelfPlayPbsBank {
+    pub flop_end: Vec<PbsRecord>,
+    pub turn_start: Vec<PbsRecord>,
+    pub turn_end: Vec<PbsRecord>,
+    pub river_start: Vec<PbsRecord>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Rng64(u64);
+
+impl Rng64 {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_add(0x9E37_79B9_7F4A_7C15))
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn next_f32(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32) / ((1u64 << 24) as f32)
+    }
+
+    fn deal_9_cards(&mut self) -> ([Card; 2], [Card; 2], [Card; 5]) {
+        let mut deck = Card::deck();
+        for i in 0..9 {
+            let j = i + (self.next_u64() as usize % (deck.len() - i));
+            deck.swap(i, j);
+        }
+        (
+            [deck[0], deck[1]],
+            [deck[2], deck[3]],
+            [deck[4], deck[5], deck[6], deck[7], deck[8]],
+        )
+    }
+}
+
+fn snapshot_pbs(state: &HunlState, belief: &BeliefState, board_cards: &[Card]) -> Option<PbsRecord> {
+    let eff = state.sb_stack.min(state.bb_stack);
+    if state.pot == 0 || eff == 0 {
+        return None;
+    }
+    let mut oop_range = vec![0.0f32; NUM_PRIVATE_COMBOS];
+    let mut ip_range = vec![0.0f32; NUM_PRIVATE_COMBOS];
+    let mut o_sum = 0.0f32;
+    let mut i_sum = 0.0f32;
+    let b_mask = board_cards
+        .iter()
+        .fold(0u64, |m, &c| m | (1u64 << c.index()));
+    for (idx, &(c1, c2)) in belief.combos.iter().enumerate() {
+        if (((1u64 << c1.index()) | (1u64 << c2.index())) & b_mask) != 0 {
+            continue;
+        }
+        let wo = belief.bb_weights[idx].max(0.0);
+        let wi = belief.sb_weights[idx].max(0.0);
+        oop_range[idx] = wo;
+        ip_range[idx] = wi;
+        o_sum += wo;
+        i_sum += wi;
+    }
+    if o_sum <= 1e-9 || i_sum <= 1e-9 {
+        return None;
+    }
+    let inv_o = 1.0 / o_sum;
+    let inv_i = 1.0 / i_sum;
+    for v in &mut oop_range {
+        *v *= inv_o;
+    }
+    for v in &mut ip_range {
+        *v *= inv_i;
+    }
+    let mut bc = [255u8; 5];
+    for (i, &c) in board_cards.iter().enumerate() {
+        bc[i] = c.index() as u8;
+    }
+    Some(PbsRecord {
+        board_len: board_cards.len() as u8,
+        board_cards: bc,
+        pot: state.pot as f32,
+        eff_stack: eff as f32,
+        oop_range,
+        ip_range,
+    })
+}
+
+fn sample_dist(dist: &[(HunlAction, f32)], explore_eps: f32, rng: &mut Rng64) -> HunlAction {
+    if dist.is_empty() {
+        return HunlAction::Check;
+    }
+    if explore_eps > 0.0 && dist.len() > 1 && rng.next_f32() < explore_eps {
+        let idx = (rng.next_u64() as usize) % dist.len();
+        return dist[idx].0;
+    }
+    let total: f32 = dist.iter().map(|(_, p)| p.max(0.0)).sum();
+    if total <= 0.0 {
+        return dist[0].0;
+    }
+    let r = rng.next_f32() * total;
+    let mut acc = 0.0f32;
+    for &(act, p) in dist {
+        acc += p.max(0.0);
+        if r <= acc {
+            return act;
+        }
+    }
+    dist.last().unwrap().0
+}
+
+fn play_selfplay_hand(cfg: &SelfPlayConfig, hand_idx: usize) -> SelfPlayPbsBank {
+    let mut bank = SelfPlayPbsBank::default();
+    let mut rng = Rng64::new(
+        cfg.seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(hand_idx as u64 + 1),
+    );
+    let (sb_cards, bb_cards, full_board) = rng.deal_9_cards();
+    let mut state = HunlState::new_slumbot_hand();
+    let mut belief = BeliefState::uniform();
+    let mut pre_prefix = String::new();
+
+    // 1. Preflop with slight 3-bet/call exploration (5%) so 3BP/4BP/Limp pots are well covered.
+    while state.outcome == HandOutcome::Ongoing && state.street == HandStreet::Preflop {
+        let actor = state.to_act;
+        let hand = match actor {
+            Seat::Sb => (sb_cards[0], sb_cards[1]),
+            Seat::Bb => (bb_cards[0], bb_cards[1]),
+        };
+        let dec = preflop_strategy_with_blueprint(
+            &state,
+            &pre_prefix,
+            hand.0,
+            hand.1,
+            cfg.agent_config.preflop_blueprint.as_deref(),
+        );
+        let chosen = state.clamp_action(sample_dist(&dec.actions, 0.05, &mut rng));
+        belief.update_preflop_action_with_blueprint(
+            &state,
+            &pre_prefix,
+            chosen,
+            cfg.agent_config.preflop_blueprint.as_deref(),
+        );
+        pre_prefix.push_str(&chosen.to_slumbot_incr());
+        if state.apply_action(chosen).is_err() {
+            return bank;
+        }
+    }
+    if state.outcome != HandOutcome::Ongoing {
+        return bank;
+    }
+
+    // 2. Postflop streets: solve the entire street tree ONCE at street-start, then walk down the
+    //    solved decision nodes directly (zero redundant re-solves per street!), sampling with
+    //    `explore_eps` and updating exact beliefs to record every non-all-in street-boundary PBS!
+    for &(street_enum, board_len, street_iters) in &[
+        (HandStreet::Flop, 3usize, 32u32),
+        (HandStreet::Turn, 4usize, 32u32),
+    ] {
+        if state.outcome != HandOutcome::Ongoing || state.street != street_enum {
+            break;
+        }
+        let vis_board = &full_board[..board_len];
+        if state.set_board(vis_board.to_vec()).is_err() {
+            return bank;
+        }
+        belief.remove_board_conflicts(&state.board);
+
+        // Record Turn-Start PBS right after Turn card is dealt
+        if street_enum == HandStreet::Turn {
+            if let Some(rec) = snapshot_pbs(&state, &belief, vis_board) {
+                bank.turn_start.push(rec);
+            }
+        }
+
+        let Ok(pub_state) = state.to_postflop_public_state() else {
+            return bank;
+        };
+        let street = pub_state.street;
+        let eff_stack = pub_state.oop_stack.min(pub_state.ip_stack);
+        let spr = eff_stack as f32 / pub_state.pot.max(1) as f32;
+        let (depth_limit, leaf_eval) = match street {
+            Street::Flop => (
+                cfg.agent_config.flop_depth_limit,
+                cfg.agent_config.flop_leaf_evaluator.clone(),
+            ),
+            Street::Turn => (
+                cfg.agent_config.turn_depth_limit,
+                cfg.agent_config.turn_leaf_evaluator.clone(),
+            ),
+            Street::River => (DepthLimit::None, None),
+        };
+        let oop_range = belief.to_range_spec(
+            Seat::Bb,
+            &pub_state.board,
+            cfg.agent_config.min_relative_weight,
+            Some(220),
+            Some((bb_cards[0], bb_cards[1])),
+        );
+        let ip_range = belief.to_range_spec(
+            Seat::Sb,
+            &pub_state.board,
+            cfg.agent_config.min_relative_weight,
+            Some(220),
+            Some((sb_cards[0], sb_cards[1])),
+        );
+        let abstraction = postflop_abstraction_for_spot(street, cfg.agent_config.mode, spr);
+        let future_max_raises = if street == Street::Turn && depth_limit == DepthLimit::None {
+            Some(1)
+        } else {
+            None
+        };
+        let Ok(builder) = TreeBuilder::new(TreeTemplate {
+            action_abstraction: abstraction,
+            chance_expansion: ChanceExpansion::Isomorphic,
+        }) else {
+            return bank;
+        };
+        let Ok((tree, _)) = builder.build_from_state_with_forced_path(
+            pub_state,
+            oop_range.clone(),
+            ip_range.clone(),
+            depth_limit,
+            &[],
+            future_max_raises,
+        ) else {
+            return bank;
+        };
+        let Ok(mut solver) = NodeLocalCfrSolver::new_with_leaf_evaluator(
+            tree,
+            oop_range,
+            ip_range,
+            leaf_eval.clone(),
+        ) else {
+            return bank;
+        };
+        if leaf_eval.is_some()
+            && matches!(
+                depth_limit,
+                DepthLimit::BeforeChance(Street::Flop) | DepthLimit::BeforeChance(Street::Turn)
+            )
+        {
+            let _ = crate::equity_features::prewarm_active_plan(
+                &state.board,
+                solver.oop_combos(),
+                solver.ip_combos(),
+            );
+        }
+        let cfr_cfg = RealCfrConfig {
+            iterations: street_iters,
+            variant: RealCfrVariant::DcfrPlus {
+                alpha: 1.5,
+                gamma: 2.0,
+            },
+            average_strategy: RealCfrAverageStrategy::ReachWeighted,
+        };
+        if solver.run_with_progress(cfr_cfg, |_| {}).is_err() {
+            return bank;
+        }
+
+        let mut cur_node = 0usize;
+        let mut safety_guard = 0usize;
+        while state.outcome == HandOutcome::Ongoing
+            && state.street == street_enum
+            && safety_guard < 8
+        {
+            safety_guard += 1;
+            let Some(player) = solver.player_at_node(cur_node) else {
+                return bank;
+            };
+            let actor = Seat::from_postflop_player(player);
+            if actor != state.to_act {
+                return bank;
+            }
+            let hand = match actor {
+                Seat::Sb => (sb_cards[0], sb_cards[1]),
+                Seat::Bb => (bb_cards[0], bb_cards[1]),
+            };
+            let actions: Vec<HunlAction> = solver
+                .actions_at_node(cur_node)
+                .iter()
+                .map(|&a| state.clamp_action(HunlAction::from_postflop_action(&state, a)))
+                .collect();
+            let Ok(strat) = solver.strategy_at_node(cur_node) else {
+                return bank;
+            };
+            let combos = match player {
+                Player::Oop => solver.oop_combos(),
+                Player::Ip => solver.ip_combos(),
+            };
+            let n_combos = combos.len();
+            let target_idx = combo_index_1326(hand.0, hand.1);
+            let Some(c_pos) = combos
+                .iter()
+                .position(|cw| combo_index_1326(cw.first, cw.second) == target_idx)
+            else {
+                return bank;
+            };
+            let dist: Vec<(HunlAction, f32)> = actions
+                .iter()
+                .enumerate()
+                .map(|(a_idx, &a)| (a, strat.action_major[a_idx * n_combos + c_pos]))
+                .collect();
+            let chosen = state.clamp_action(sample_dist(&dist, cfg.explore_eps, &mut rng));
+            let Some(chosen_idx) = actions.iter().position(|&a| a == chosen) else {
+                return bank;
+            };
+            let probs = &strat.action_major[chosen_idx * n_combos..(chosen_idx + 1) * n_combos];
+            let temper_lambda = match chosen {
+                HunlAction::BetTo(_) => 0.015,
+                HunlAction::Check | HunlAction::Call => 0.10,
+                HunlAction::Fold => 0.03,
+            };
+            belief.update_with_combo_probs(actor, combos, probs, temper_lambda);
+            if state.apply_action(chosen).is_err() {
+                return bank;
+            }
+            if state.outcome == HandOutcome::Ongoing && state.street == street_enum {
+                let Some(next_node) = solver.child_at_node(cur_node, chosen_idx) else {
+                    return bank;
+                };
+                cur_node = next_node;
+            }
+        }
+
+        if state.outcome != HandOutcome::Ongoing {
+            break;
+        }
+        // Street closed without fold or all-in! Record Flop-End / Turn-End PBS right before next card!
+        if street_enum == HandStreet::Flop {
+            if let Some(rec) = snapshot_pbs(&state, &belief, vis_board) {
+                bank.flop_end.push(rec);
+            }
+        } else if street_enum == HandStreet::Turn {
+            if let Some(rec) = snapshot_pbs(&state, &belief, vis_board) {
+                bank.turn_end.push(rec);
+            }
+            // Also deal River card and record River-Start PBS!
+            let riv_board = &full_board[..5];
+            if state.set_board(riv_board.to_vec()).is_ok() {
+                belief.remove_board_conflicts(&state.board);
+                if let Some(rec) = snapshot_pbs(&state, &belief, riv_board) {
+                    bank.river_start.push(rec);
+                }
+            }
+        }
+    }
+
+    bank
+}
+
+/// Collect real ReBeL self-play PBS banks in parallel and write all 4 street files into `out_dir`:
+/// - `selfplay_flop_end.pdrpbs` (tag=3)
+/// - `selfplay_turn_start.pdrpbs` (tag=4)
+/// - `selfplay_turn_end.pdrpbs` (tag=40)
+/// - `selfplay_river_start.pdrpbs` (tag=5)
+pub fn collect_selfplay_pbs(
+    cfg: &SelfPlayConfig,
+    out_dir: impl AsRef<Path>,
+    log_interval: usize,
+) -> Result<SelfPlayPbsBank, String> {
+    let started = Instant::now();
+    let completed = AtomicUsize::new(0);
+    let per_hand: Vec<SelfPlayPbsBank> = (0..cfg.num_hands)
+        .into_par_iter()
+        .map(|idx| {
+            let b = play_selfplay_hand(cfg, idx);
+            let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+            if log_interval > 0 && (done % log_interval == 0 || done == cfg.num_hands) {
+                let elapsed = started.elapsed().as_secs_f64();
+                eprintln!(
+                    "selfplay hands={done}/{} rate={:.1}/s elapsed_s={:.1}",
+                    cfg.num_hands,
+                    done as f64 / elapsed.max(1e-3),
+                    elapsed
+                );
+            }
+            b
+        })
+        .collect();
+
+    let mut merged = SelfPlayPbsBank::default();
+    for mut b in per_hand {
+        merged.flop_end.append(&mut b.flop_end);
+        merged.turn_start.append(&mut b.turn_start);
+        merged.turn_end.append(&mut b.turn_end);
+        merged.river_start.append(&mut b.river_start);
+    }
+
+    let dir = out_dir.as_ref();
+    save_pdrpbs_records(dir.join("selfplay_flop_end.pdrpbs"), 3, &merged.flop_end)?;
+    save_pdrpbs_records(dir.join("selfplay_turn_start.pdrpbs"), 4, &merged.turn_start)?;
+    save_pdrpbs_records(dir.join("selfplay_turn_end.pdrpbs"), 40, &merged.turn_end)?;
+    save_pdrpbs_records(dir.join("selfplay_river_start.pdrpbs"), 5, &merged.river_start)?;
+    if log_interval > 0 {
+        let spr_hist = |recs: &[PbsRecord]| -> String {
+            let (mut b0, mut b1, mut b2, mut b3) = (0usize, 0usize, 0usize, 0usize);
+            for r in recs {
+                let spr = r.eff_stack / r.pot.max(1.0);
+                if spr < 3.0 {
+                    b0 += 1;
+                } else if spr < 15.0 {
+                    b1 += 1;
+                } else if spr < 40.0 {
+                    b2 += 1;
+                } else {
+                    b3 += 1;
+                }
+            }
+            format!("n={} [<3:{b0}, 3-15:{b1}, 15-40:{b2}, >=40:{b3}]", recs.len())
+        };
+        println!(
+            "selfplay_done hands={} elapsed_s={:.1}\n  flop_end   : {}\n  turn_start : {}\n  turn_end   : {}\n  river_start: {}",
+            cfg.num_hands,
+            started.elapsed().as_secs_f64(),
+            spr_hist(&merged.flop_end),
+            spr_hist(&merged.turn_start),
+            spr_hist(&merged.turn_end),
+            spr_hist(&merged.river_start),
+        );
+    }
+    Ok(merged)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dataset::load_pdrpbs_records;
+    use crate::subgame::AgentMode;
+
+    #[test]
+    fn selfplay_collects_valid_normalized_pbs_records_and_roundtrips() {
+        let mut agent_cfg = SubgameConfig::for_mode(AgentMode::FastEval);
+        agent_cfg.flop_iterations = 16;
+        agent_cfg.flop_budget_ms = 25;
+        agent_cfg.turn_iterations = 16;
+        agent_cfg.turn_budget_ms = 25;
+        let cfg = SelfPlayConfig {
+            num_hands: 12,
+            seed: 42,
+            explore_eps: 0.20,
+            agent_config: agent_cfg,
+        };
+        let dir = std::env::temp_dir().join("pokedr_selfplay_test");
+        let bank = collect_selfplay_pbs(&cfg, &dir, 0).unwrap();
+        assert!(
+            !bank.flop_end.is_empty(),
+            "12 self-play hands should reach at least one flop-end PBS"
+        );
+        let (tag, loaded) = load_pdrpbs_records(dir.join("selfplay_flop_end.pdrpbs")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(tag, 3);
+        assert_eq!(loaded.len(), bank.flop_end.len());
+        for rec in &loaded {
+            assert_eq!(rec.board_len, 3);
+            let os: f32 = rec.oop_range.iter().sum();
+            let is: f32 = rec.ip_range.iter().sum();
+            assert!((os - 1.0).abs() < 1e-3, "oop sum={os}");
+            assert!((is - 1.0).abs() < 1e-3, "ip sum={is}");
+        }
+    }
+}

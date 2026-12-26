@@ -83,7 +83,7 @@ impl Seat {
 }
 
 /// Action in Slumbot's incremental representation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HunlAction {
     Fold,
     Check,
@@ -356,7 +356,12 @@ impl HunlState {
                 if raise_delta >= self.last_raise_size || opp_commit == 0 {
                     self.last_raise_size = raise_delta.max(self.big_blind);
                 }
-                self.raises_this_street = self.raises_this_street.saturating_add(1);
+                // Match `pokedr-core::TreeBuilder`: postflop opening bets (opp_commit == 0) do NOT
+                // count as a raise; only actual raises (or preflop raises over the BB) increment
+                // `raises_this_street`.
+                if self.street == HandStreet::Preflop || opp_commit > 0 {
+                    self.raises_this_street = self.raises_this_street.saturating_add(1);
+                }
                 self.last_aggressor = Some(actor);
                 self.can_donk = false;
                 self.to_act = opp;

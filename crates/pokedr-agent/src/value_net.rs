@@ -1,10 +1,26 @@
 use crate::belief::{NUM_PRIVATE_COMBOS, combo_index_1326};
+use crate::equity_features::{
+    EQV2_COMBO_DIM, EQV2_GLOBAL_DIM, OpponentRemovalStats, compute_exact_equity_features_for_combos,
+    encode_eqv2_combo, encode_eqv2_global,
+};
 use pokedr_core::{Board, ComboWeight, LeafEvalContext, LeafValueEvaluator, Player};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::Mutex;
 
 pub const PDRVN_MAGIC: &[u8; 8] = b"PDRVN001";
+pub const PDRVN2_MAGIC: &[u8; 8] = b"PDRVN002";
+pub const PDRVN3_MAGIC: &[u8; 8] = b"PDRVN003";
+pub const PDRVN4_MAGIC: &[u8; 8] = b"PDRVN004";
+pub const PDRVN5_MAGIC: &[u8; 8] = b"PDRVN005";
+pub const PDRVN6_MAGIC: &[u8; 8] = b"PDRVN006";
+pub const PDRVN7_MAGIC: &[u8; 8] = b"PDRVN007";
+pub const PDRVN8_MAGIC: &[u8; 8] = b"PDRVN008";
+pub const PDRVN9_MAGIC: &[u8; 8] = b"PDRVN009";
+pub const PDRVN10_MAGIC: &[u8; 8] = b"PDRVN010";
 pub const VNET_BOARD_DIM: usize = 52;
 pub const VNET_META_DIM: usize = 5;
 pub const VNET_IN_DIM: usize = VNET_BOARD_DIM + NUM_PRIVATE_COMBOS * 2 + VNET_META_DIM; // 2709
@@ -16,6 +32,52 @@ pub struct LayerNormWeights {
     pub bias: Vec<f32>,
 }
 
+#[inline(always)]
+fn f32_to_bf16(v: f32) -> u16 {
+    // IEEE round-to-nearest-even FP32 -> BF16
+    let bits = v.to_bits();
+    let lsb = (bits >> 16) & 1;
+    let rounded = bits.wrapping_add(0x7FFF + lsb);
+    (rounded >> 16) as u16
+}
+
+#[derive(Debug, Clone)]
+pub struct Bf16Linear {
+    pub in_pad32: usize,
+    /// Row-major `[out_dim, in_pad32]` BF16 weights (`zero`-padded past `in_dim`, 2x smaller than FP32).
+    pub w_bf16: Vec<u16>,
+    /// Row-major `[out_dim, in_pad2 / 2]` packed 2x BF16 weights (`u32`) for `vdpbf16ps` broadcast.
+    pub w_bf16_u32: Vec<u32>,
+}
+
+impl Bf16Linear {
+    pub fn from_fp32(in_dim: usize, out_dim: usize, weight: &[f32]) -> Self {
+        let in_pad32 = (in_dim + 31) & !31;
+        let in_pad2 = (in_dim + 1) & !1;
+        let k2 = in_pad2 / 2;
+        let mut w_bf16 = vec![0u16; out_dim * in_pad32];
+        let mut w_bf16_u32 = vec![0u32; out_dim * k2];
+        for o in 0..out_dim {
+            let src = &weight[o * in_dim..(o + 1) * in_dim];
+            let dst = &mut w_bf16[o * in_pad32..(o + 1) * in_pad32];
+            for j in 0..in_dim {
+                dst[j] = f32_to_bf16(src[j]);
+            }
+            let dst32 = &mut w_bf16_u32[o * k2..(o + 1) * k2];
+            for k in 0..k2 {
+                let lo = dst[k * 2] as u32;
+                let hi = dst[k * 2 + 1] as u32;
+                dst32[k] = lo | (hi << 16);
+            }
+        }
+        Self {
+            in_pad32,
+            w_bf16,
+            w_bf16_u32,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LinearWeights {
     pub in_dim: usize,
@@ -23,6 +85,21 @@ pub struct LinearWeights {
     /// Row-major `[out_dim, in_dim]`.
     pub weight: Vec<f32>,
     pub bias: Vec<f32>,
+    /// Exact BF16-packed weights matching Blackwell training precision for AVX-512 BF16 (`vdpbf16ps`).
+    pub bf16: Bf16Linear,
+}
+
+impl LinearWeights {
+    pub fn new(in_dim: usize, out_dim: usize, weight: Vec<f32>, bias: Vec<f32>) -> Self {
+        let bf16 = Bf16Linear::from_fp32(in_dim, out_dim, &weight);
+        Self {
+            in_dim,
+            out_dim,
+            weight,
+            bias,
+            bf16,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -44,10 +121,36 @@ pub struct ValueNetModel {
     pub out_dim: usize,
     pub street_tag: u32,
     pub in_proj: LinearWeights,
+    /// Pre-transposed `[in_dim, hidden_dim]` copy of `in_proj.weight` for contiguous AVX-512 FMA
+    /// sparse input accumulation (`out += col[i] * x[i]`).
+    pub in_proj_t: Vec<f32>,
     pub in_norm: LayerNormWeights,
     pub blocks: Vec<ResBlockWeights>,
     pub out_norm: LayerNormWeights,
     pub out_proj: LinearWeights,
+}
+
+fn transpose_row_major(weight: &[f32], out_dim: usize, in_dim: usize) -> Vec<f32> {
+    let mut t = vec![0.0f32; in_dim * out_dim];
+    for o in 0..out_dim {
+        let row = &weight[o * in_dim..(o + 1) * in_dim];
+        for i in 0..in_dim {
+            t[i * out_dim + o] = row[i];
+        }
+    }
+    t
+}
+
+#[derive(Default)]
+struct ForwardScratch {
+    state: Vec<f32>,
+    buf1: Vec<f32>,
+    buf2: Vec<f32>,
+    nz: Vec<(usize, f32)>,
+}
+
+thread_local! {
+    static VNET_SCRATCH: RefCell<ForwardScratch> = RefCell::new(ForwardScratch::default());
 }
 
 impl ValueNetModel {
@@ -102,12 +205,14 @@ impl ValueNetModel {
         }
         let out_norm = read_ln(r, hidden_dim)?;
         let out_proj = read_linear(r, hidden_dim, out_dim)?;
+        let in_proj_t = transpose_row_major(&in_proj.weight, hidden_dim, in_dim);
         Ok(Self {
             in_dim,
             hidden_dim,
             out_dim,
             street_tag,
             in_proj,
+            in_proj_t,
             in_norm,
             blocks,
             out_norm,
@@ -143,11 +248,8 @@ impl ValueNetModel {
             weight: vec![1.0; d],
             bias: vec![0.0; d],
         };
-        let zero_lin = |i: usize, o: usize, bias_val: f32| LinearWeights {
-            in_dim: i,
-            out_dim: o,
-            weight: vec![0.0; i * o],
-            bias: vec![bias_val; o],
+        let zero_lin = |i: usize, o: usize, bias_val: f32| {
+            LinearWeights::new(i, o, vec![0.0; i * o], vec![bias_val; o])
         };
         let mut blocks = Vec::with_capacity(num_blocks);
         for _ in 0..num_blocks {
@@ -158,12 +260,15 @@ impl ValueNetModel {
                 fc2: zero_lin(hidden_dim, hidden_dim, 0.0),
             });
         }
+        let in_proj = zero_lin(VNET_IN_DIM, hidden_dim, 0.0);
+        let in_proj_t = transpose_row_major(&in_proj.weight, hidden_dim, VNET_IN_DIM);
         Self {
             in_dim: VNET_IN_DIM,
             hidden_dim,
             out_dim: VNET_OUT_DIM,
             street_tag,
-            in_proj: zero_lin(VNET_IN_DIM, hidden_dim, 0.0),
+            in_proj,
+            in_proj_t,
             in_norm: zero_ln(hidden_dim),
             blocks,
             out_norm: zero_ln(hidden_dim),
@@ -171,33 +276,70 @@ impl ValueNetModel {
         }
     }
 
-    /// Run a forward pass over `input` (`len == VNET_IN_DIM`), writing `out` (`len == VNET_OUT_DIM`).
+    /// Run trunk layers into `hidden_out` (`len == hidden_dim`), reusing thread-local scratch buffers
+    /// and contiguous transposed AVX-512 FMA sparse input accumulation.
+    pub fn forward_trunk(&self, input: &[f32], hidden_out: &mut [f32]) {
+        debug_assert_eq!(input.len(), self.in_dim);
+        debug_assert_eq!(hidden_out.len(), self.hidden_dim);
+        let h = self.hidden_dim;
+        VNET_SCRATCH.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let ForwardScratch {
+                state,
+                buf1,
+                buf2,
+                nz,
+            } = &mut *guard;
+            state.resize(h, 0.0);
+            buf1.resize(h, 0.0);
+            buf2.resize(h, 0.0);
+            nz.clear();
+            for (i, &v) in input.iter().enumerate() {
+                if v != 0.0 {
+                    nz.push((i, v));
+                }
+            }
+
+            // Sparse contiguous FMA input projection: buf1 = bias + sum_{i in nz} in_proj_t[i] * x[i]
+            buf1.copy_from_slice(&self.in_proj.bias);
+            for &(i, v) in nz.iter() {
+                let col = &self.in_proj_t[i * h..(i + 1) * h];
+                axpy_f32(buf1, col, v);
+            }
+
+            layer_norm_into(&self.in_norm, buf1, state);
+            silu_inplace(state);
+
+            for block in &self.blocks {
+                layer_norm_into(&block.norm1, state, buf1);
+                linear_forward(&block.fc1, buf1, buf2);
+                silu_inplace(buf2);
+                layer_norm_into(&block.norm2, buf2, buf1);
+                linear_forward(&block.fc2, buf1, buf2);
+                for (s, d) in state.iter_mut().zip(buf2.iter()) {
+                    *s += *d;
+                }
+            }
+
+            layer_norm_into(&self.out_norm, state, hidden_out);
+        });
+    }
+
+    /// Evaluate a single output row `row_idx` from the trunk representation `hidden`.
+    #[inline]
+    pub fn project_out_row(&self, hidden: &[f32], row_idx: usize) -> f32 {
+        let in_dim = self.out_proj.in_dim;
+        let row = &self.out_proj.weight[row_idx * in_dim..(row_idx + 1) * in_dim];
+        self.out_proj.bias[row_idx] + dot_f32(row, hidden)
+    }
+
+    /// Run a full dense forward pass over `input` (`len == VNET_IN_DIM`), writing `out` (`len == VNET_OUT_DIM`).
     pub fn forward(&self, input: &[f32], out: &mut [f32]) {
         debug_assert_eq!(input.len(), self.in_dim);
         debug_assert_eq!(out.len(), self.out_dim);
-        let h = self.hidden_dim;
-        let mut state = vec![0.0f32; h];
-        let mut buf1 = vec![0.0f32; h];
-        let mut buf2 = vec![0.0f32; h];
-
-        // Sparse-friendly first projection: input is ~70% zeros (board + pruned ranges).
-        linear_forward_sparse(&self.in_proj, input, &mut buf1);
-        layer_norm_into(&self.in_norm, &buf1, &mut state);
-        silu_inplace(&mut state);
-
-        for block in &self.blocks {
-            layer_norm_into(&block.norm1, &state, &mut buf1);
-            linear_forward(&block.fc1, &buf1, &mut buf2);
-            silu_inplace(&mut buf2);
-            layer_norm_into(&block.norm2, &buf2, &mut buf1);
-            linear_forward(&block.fc2, &buf1, &mut buf2);
-            for (s, d) in state.iter_mut().zip(&buf2) {
-                *s += *d;
-            }
-        }
-
-        layer_norm_into(&self.out_norm, &state, &mut buf1);
-        linear_forward(&self.out_proj, &buf1, out);
+        let mut hidden = vec![0.0f32; self.hidden_dim];
+        self.forward_trunk(input, &mut hidden);
+        linear_forward(&self.out_proj, &hidden, out);
     }
 }
 
@@ -231,26 +373,4001 @@ pub fn encode_pbs_input(
     input
 }
 
-/// `pokedr_core::LeafValueEvaluator` backed by a trained `.pdrvn` Value Network with
-/// exact structural zero-sum projection and blocker-aware reach scaling.
+const LEAF_CACHE_SHARDS: usize = 64;
+const LEAF_CACHE_MAX_PER_SHARD: usize = 128;
+
+#[derive(Debug, Clone)]
+struct CachedLeafPred {
+    pred_oop: Vec<f32>,
+    pred_ip: Vec<f32>,
+    shift: f32,
+}
+
+#[inline]
+fn mix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+fn leaf_pbs_hash128(
+    board: &Board,
+    pot: u32,
+    eff_stack: u32,
+    oop_combos: &[ComboWeight],
+    ip_combos: &[ComboWeight],
+    oop_norm: &[f32; NUM_PRIVATE_COMBOS],
+    ip_norm: &[f32; NUM_PRIVATE_COMBOS],
+) -> (u64, u64) {
+    let board_mask = board
+        .cards()
+        .iter()
+        .fold(0u64, |acc, c| acc | (1u64 << c.index()));
+    let mut h1 = mix64(board_mask ^ ((pot as u64) << 32) ^ (eff_stack as u64));
+    let mut h2 = mix64(
+        board_mask
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(((oop_combos.len() as u64) << 32) | (ip_combos.len() as u64)),
+    );
+    for cw in oop_combos {
+        if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+            let bits = oop_norm[idx].to_bits() as u64;
+            let v = ((idx as u64) << 32) | bits;
+            h1 = mix64(h1 ^ v);
+            h2 = h2.wrapping_mul(0xD6E8_FEB8_6659_FD93).wrapping_add(v);
+        }
+    }
+    h1 = mix64(h1 ^ 0xA5A5_5A5A_1234_5678);
+    for cw in ip_combos {
+        if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+            let bits = ip_norm[idx].to_bits() as u64;
+            let v = ((idx as u64) << 32) | bits;
+            h1 = mix64(h1 ^ v);
+            h2 = h2.wrapping_mul(0xA076_1D64_78BD_642F).wrapping_add(v);
+        }
+    }
+    (h1, h2)
+}
+
+/// Next-gen Equity+Blocker-Residual Set DEVN (`PDRVN002`):
+/// 100% suit-invariant global range/nut/draw encoder + equivariant per-combo strategic residual decoder
+/// with exact showdown-equity skip connection (`pred_ev[h] = eq[h] + delta_h`).
+#[derive(Debug, Clone)]
+pub struct EquitySetValueNetModel {
+    pub global_in: usize,
+    pub combo_in: usize,
+    pub global_h: usize,
+    pub context_dim: usize,
+    pub combo_h: usize,
+    pub street_tag: u32,
+    // Global encoder
+    pub g_in_proj: LinearWeights,
+    pub g_in_norm: LayerNormWeights,
+    pub g_blocks: Vec<ResBlockWeights>,
+    pub g_out_norm: LayerNormWeights,
+    pub g_out_proj: LinearWeights,
+    // Per-combo shared strategic decoder
+    pub c_g_proj: LinearWeights,
+    pub c_f_proj: LinearWeights,
+    pub c_in_norm: LayerNormWeights,
+    pub c_blocks: Vec<ResBlockWeights>,
+    pub c_out_norm: LayerNormWeights,
+    pub c_out_proj: LinearWeights,
+}
+
+#[derive(Default)]
+struct EqV2Scratch {
+    g_state: Vec<f32>,
+    g_buf1: Vec<f32>,
+    g_buf2: Vec<f32>,
+    g_ctx: Vec<f32>,
+    g_emb: Vec<f32>,
+    c_state: Vec<[f32; 16]>,
+    c_buf1: Vec<[f32; 16]>,
+    c_buf2: Vec<[f32; 16]>,
+    oop_pos: Vec<(usize, usize)>,
+    oop_feats: Vec<[f32; EQV2_COMBO_DIM]>,
+    ip_pos: Vec<(usize, usize)>,
+    ip_feats: Vec<[f32; EQV2_COMBO_DIM]>,
+    oop_deltas: Vec<f32>,
+    ip_deltas: Vec<f32>,
+    c1_oop: Vec<f32>,
+    c1_ip: Vec<f32>,
+    pool_in: Vec<f32>,
+    pool_ln: Vec<f32>,
+    pool_h: Vec<f32>,
+    pool_ctx: Vec<f32>,
+}
+
+#[derive(Default)]
+struct V4Scratch {
+    c1_oop: Vec<f32>,
+    c1_ip: Vec<f32>,
+    blk_oop: Vec<f32>,
+    blk_ip: Vec<f32>,
+    card_emb: Vec<f32>,
+    card_mass: Vec<f32>,
+    oop_slot: Vec<i32>,
+    ip_slot: Vec<i32>,
+    wo: Vec<f32>,
+    wi: Vec<f32>,
+    pma_k: Vec<f32>,
+    pma_v: Vec<f32>,
+    pma_scores: Vec<f32>,
+    pma_tmp: Vec<f32>,
+    tokens: Vec<f32>,
+    tok_q: Vec<f32>,
+    tok_k: Vec<f32>,
+    tok_v: Vec<f32>,
+    tok_o: Vec<f32>,
+    x_kt: Vec<f32>,
+    x_vt: Vec<f32>,
+    ffn_buf: Vec<[f32; 16]>,
+}
+
+#[derive(Default)]
+struct V5Scratch {
+    c_oop: Vec<f32>,
+    c_ip: Vec<f32>,
+    blk_oop: Vec<f32>,
+    blk_ip: Vec<f32>,
+    dom_oop: Vec<f32>,
+    dom_ip: Vec<f32>,
+    card_emb: Vec<f32>,
+    card_mass: Vec<f32>,
+    oop_slot: Vec<i32>,
+    ip_slot: Vec<i32>,
+    wo: Vec<f32>,
+    wi: Vec<f32>,
+    eq_o: Vec<f32>,
+    eq_i: Vec<f32>,
+    vol_o: Vec<f32>,
+    vol_i: Vec<f32>,
+    spec_oop: Vec<[f32; 16]>,
+    spec_ip: Vec<[f32; 16]>,
+    ctx_silu: Vec<f32>,
+    ada_mod: Vec<f32>,
+    bin_mass: Vec<f32>,
+    bin_mass_o: Vec<f32>,
+    bin_mass_i: Vec<f32>,
+    jn: Vec<f32>,
+    jn_row: Vec<f32>,
+    jn_col: Vec<f32>,
+    bin_emb: Vec<f32>,
+    t_oop: Vec<f32>,
+    t_ip: Vec<f32>,
+    tokens: Vec<f32>,
+    tok_cn: Vec<f32>,
+    tok_cv: Vec<f32>,
+    tok_q: Vec<f32>,
+    tok_k: Vec<f32>,
+    tok_v: Vec<f32>,
+    tok_o: Vec<f32>,
+    state2: Vec<[f32; 16]>,
+    buf2_1: Vec<[f32; 16]>,
+    ffn_buf: Vec<[f32; 16]>,
+}
+
+thread_local! {
+    static VNET2_SCRATCH: RefCell<EqV2Scratch> = RefCell::new(EqV2Scratch::default());
+    static VNET4_SCRATCH: RefCell<V4Scratch> = RefCell::new(V4Scratch::default());
+    static VNET5_SCRATCH: RefCell<V5Scratch> = RefCell::new(V5Scratch::default());
+}
+
+impl EquitySetValueNetModel {
+    pub fn read_after_magic<R: Read>(r: &mut R) -> Result<Self, String> {
+        let global_in = read_u32(r)? as usize;
+        let combo_in = read_u32(r)? as usize;
+        let global_h = read_u32(r)? as usize;
+        let global_blocks = read_u32(r)? as usize;
+        let context_dim = read_u32(r)? as usize;
+        let combo_h = read_u32(r)? as usize;
+        let combo_blocks = read_u32(r)? as usize;
+        let street_tag = read_u32(r)?;
+        if global_in != EQV2_GLOBAL_DIM || combo_in != EQV2_COMBO_DIM {
+            return Err(format!(
+                "unexpected pdrvn2 dims global_in={global_in} combo_in={combo_in} (expected {EQV2_GLOBAL_DIM}/{EQV2_COMBO_DIM})"
+            ));
+        }
+        let g_in_proj = read_linear(r, global_in, global_h)?;
+        let g_in_norm = read_ln(r, global_h)?;
+        let mut g_blocks = Vec::with_capacity(global_blocks);
+        for _ in 0..global_blocks {
+            g_blocks.push(ResBlockWeights {
+                norm1: read_ln(r, global_h)?,
+                fc1: read_linear(r, global_h, global_h)?,
+                norm2: read_ln(r, global_h)?,
+                fc2: read_linear(r, global_h, global_h)?,
+            });
+        }
+        let g_out_norm = read_ln(r, global_h)?;
+        let g_out_proj = read_linear(r, global_h, context_dim)?;
+
+        let c_g_proj = read_linear(r, context_dim, combo_h)?;
+        let c_f_proj = read_linear(r, combo_in, combo_h)?;
+        let c_in_norm = read_ln(r, combo_h)?;
+        let mut c_blocks = Vec::with_capacity(combo_blocks);
+        for _ in 0..combo_blocks {
+            c_blocks.push(ResBlockWeights {
+                norm1: read_ln(r, combo_h)?,
+                fc1: read_linear(r, combo_h, combo_h)?,
+                norm2: read_ln(r, combo_h)?,
+                fc2: read_linear(r, combo_h, combo_h)?,
+            });
+        }
+        let c_out_norm = read_ln(r, combo_h)?;
+        let c_out_proj = read_linear(r, combo_h, 1)?;
+        Ok(Self {
+            global_in,
+            combo_in,
+            global_h,
+            context_dim,
+            combo_h,
+            street_tag,
+            g_in_proj,
+            g_in_norm,
+            g_blocks,
+            g_out_norm,
+            g_out_proj,
+            c_g_proj,
+            c_f_proj,
+            c_in_norm,
+            c_blocks,
+            c_out_norm,
+            c_out_proj,
+        })
+    }
+
+    pub fn write_to<W: Write>(&self, w: &mut W) -> Result<(), String> {
+        w.write_all(PDRVN2_MAGIC)
+            .map_err(|e| format!("write pdrvn2 magic failed: {e}"))?;
+        write_u32(w, self.global_in as u32)?;
+        write_u32(w, self.combo_in as u32)?;
+        write_u32(w, self.global_h as u32)?;
+        write_u32(w, self.g_blocks.len() as u32)?;
+        write_u32(w, self.context_dim as u32)?;
+        write_u32(w, self.combo_h as u32)?;
+        write_u32(w, self.c_blocks.len() as u32)?;
+        write_u32(w, self.street_tag)?;
+        write_linear(w, &self.g_in_proj)?;
+        write_ln(w, &self.g_in_norm)?;
+        for b in &self.g_blocks {
+            write_ln(w, &b.norm1)?;
+            write_linear(w, &b.fc1)?;
+            write_ln(w, &b.norm2)?;
+            write_linear(w, &b.fc2)?;
+        }
+        write_ln(w, &self.g_out_norm)?;
+        write_linear(w, &self.g_out_proj)?;
+        write_linear(w, &self.c_g_proj)?;
+        write_linear(w, &self.c_f_proj)?;
+        write_ln(w, &self.c_in_norm)?;
+        for b in &self.c_blocks {
+            write_ln(w, &b.norm1)?;
+            write_linear(w, &b.fc1)?;
+            write_ln(w, &b.norm2)?;
+            write_linear(w, &b.fc2)?;
+        }
+        write_ln(w, &self.c_out_norm)?;
+        write_linear(w, &self.c_out_proj)?;
+        Ok(())
+    }
+
+    pub fn neutral_test_model(street_tag: u32) -> Self {
+        let z_ln = |d: usize| LayerNormWeights {
+            weight: vec![1.0; d],
+            bias: vec![0.0; d],
+        };
+        let z_lin = |i: usize, o: usize| LinearWeights::new(i, o, vec![0.0; i * o], vec![0.0; o]);
+        let gh = 64;
+        let cd = 32;
+        let ch = 32;
+        Self {
+            global_in: EQV2_GLOBAL_DIM,
+            combo_in: EQV2_COMBO_DIM,
+            global_h: gh,
+            context_dim: cd,
+            combo_h: ch,
+            street_tag,
+            g_in_proj: z_lin(EQV2_GLOBAL_DIM, gh),
+            g_in_norm: z_ln(gh),
+            g_blocks: vec![ResBlockWeights {
+                norm1: z_ln(gh),
+                fc1: z_lin(gh, gh),
+                norm2: z_ln(gh),
+                fc2: z_lin(gh, gh),
+            }],
+            g_out_norm: z_ln(gh),
+            g_out_proj: z_lin(gh, cd),
+            c_g_proj: z_lin(cd, ch),
+            c_f_proj: z_lin(EQV2_COMBO_DIM, ch),
+            c_in_norm: z_ln(ch),
+            c_blocks: vec![ResBlockWeights {
+                norm1: z_ln(ch),
+                fc1: z_lin(ch, ch),
+                norm2: z_ln(ch),
+                fc2: z_lin(ch, ch),
+            }],
+            c_out_norm: z_ln(ch),
+            c_out_proj: z_lin(ch, 1),
+        }
+    }
+
+    /// Encode global context once per leaf into `g_emb_out` (`len == combo_h`), reusing scratch.
+    pub fn forward_global_emb_into(
+        &self,
+        g_in: &[f32; EQV2_GLOBAL_DIM],
+        state: &mut Vec<f32>,
+        buf1: &mut Vec<f32>,
+        buf2: &mut Vec<f32>,
+        ctx: &mut Vec<f32>,
+        g_emb_out: &mut Vec<f32>,
+    ) {
+        let gh = self.global_h;
+        state.resize(gh, 0.0);
+        buf1.resize(gh, 0.0);
+        buf2.resize(gh, 0.0);
+        ctx.resize(self.context_dim, 0.0);
+        g_emb_out.resize(self.combo_h, 0.0);
+
+        linear_forward(&self.g_in_proj, g_in, buf1);
+        layer_norm_into(&self.g_in_norm, buf1, state);
+        silu_inplace(state);
+        for b in &self.g_blocks {
+            layer_norm_into(&b.norm1, state, buf1);
+            linear_forward(&b.fc1, buf1, buf2);
+            silu_inplace(buf2);
+            layer_norm_into(&b.norm2, buf2, buf1);
+            linear_forward(&b.fc2, buf1, buf2);
+            for (s, &d) in state.iter_mut().zip(buf2.iter()) {
+                *s += d;
+            }
+        }
+        layer_norm_into(&self.g_out_norm, state, buf1);
+        linear_forward(&self.g_out_proj, buf1, ctx);
+        linear_forward(&self.c_g_proj, ctx, g_emb_out);
+    }
+
+    /// Encode global context once per leaf -> `g_emb[combo_h]`.
+    pub fn forward_global_emb(&self, g_in: &[f32; EQV2_GLOBAL_DIM]) -> Vec<f32> {
+        let mut state = Vec::new();
+        let mut buf1 = Vec::new();
+        let mut buf2 = Vec::new();
+        let mut ctx = Vec::new();
+        let mut g_emb = Vec::new();
+        self.forward_global_emb_into(g_in, &mut state, &mut buf1, &mut buf2, &mut ctx, &mut g_emb);
+        g_emb
+    }
+
+    /// Evaluate strategic residuals `delta` for a batch of combos (up to 16 at a time in `[H][16]`
+    /// SIMD-friendly layout), reusing caller-provided scratch buffers with zero allocations.
+    pub fn forward_combos_batched_with_scratch(
+        &self,
+        g_emb: &[f32],
+        feats: &[[f32; EQV2_COMBO_DIM]],
+        out_deltas: &mut [f32],
+        state: &mut Vec<[f32; 16]>,
+        buf1: &mut Vec<[f32; 16]>,
+        buf2: &mut Vec<[f32; 16]>,
+    ) {
+        debug_assert_eq!(feats.len(), out_deltas.len());
+        let ch = self.combo_h;
+        const B: usize = 16;
+
+        state.resize(ch, [0.0f32; B]);
+        buf1.resize(ch, [0.0f32; B]);
+        buf2.resize(ch, [0.0f32; B]);
+        let mut fin = [[0.0f32; B]; EQV2_COMBO_DIM];
+
+        let mut start = 0usize;
+        while start < feats.len() {
+            let count = (feats.len() - start).min(B);
+            for k in 0..EQV2_COMBO_DIM {
+                for b in 0..count {
+                    fin[k][b] = feats[start + b][k];
+                }
+                for b in count..B {
+                    fin[k][b] = 0.0;
+                }
+            }
+
+            // buf1 = c_f_proj(fin) + g_emb
+            for o in 0..ch {
+                let row = &self.c_f_proj.weight[o * EQV2_COMBO_DIM..(o + 1) * EQV2_COMBO_DIM];
+                let mut acc = [self.c_f_proj.bias[o] + g_emb[o]; B];
+                for k in 0..EQV2_COMBO_DIM {
+                    let w = row[k];
+                    let xk = &fin[k];
+                    for b in 0..B {
+                        acc[b] += w * xk[b];
+                    }
+                }
+                buf1[o] = acc;
+            }
+
+            layer_norm_batch16(&self.c_in_norm, buf1, state);
+            silu_batch16(state);
+
+            for blk in &self.c_blocks {
+                layer_norm_batch16(&blk.norm1, state, buf1);
+                linear_batch16(&blk.fc1, buf1, buf2);
+                silu_batch16(buf2);
+                layer_norm_batch16(&blk.norm2, buf2, buf1);
+                linear_batch16(&blk.fc2, buf1, buf2);
+                for o in 0..ch {
+                    for b in 0..B {
+                        state[o][b] += buf2[o][b];
+                    }
+                }
+            }
+
+            layer_norm_batch16(&self.c_out_norm, state, buf1);
+            let mut acc = [self.c_out_proj.bias[0]; B];
+            for j in 0..ch {
+                let w = self.c_out_proj.weight[j];
+                let xj = &buf1[j];
+                for b in 0..B {
+                    acc[b] += w * xj[b];
+                }
+            }
+            out_deltas[start..start + count].copy_from_slice(&acc[..count]);
+            start += count;
+        }
+    }
+
+    pub fn forward_combos_batched(
+        &self,
+        g_emb: &[f32],
+        feats: &[[f32; EQV2_COMBO_DIM]],
+        out_deltas: &mut [f32],
+    ) {
+        let mut state = Vec::new();
+        let mut buf1 = Vec::new();
+        let mut buf2 = Vec::new();
+        self.forward_combos_batched_with_scratch(
+            g_emb,
+            feats,
+            out_deltas,
+            &mut state,
+            &mut buf1,
+            &mut buf2,
+        );
+    }
+
+    /// Evaluate strategic residual `delta_h` for one combo using precomputed `g_emb`.
+    #[allow(dead_code)]
+    #[inline]
+    pub fn forward_combo_delta(
+        &self,
+        g_emb: &[f32],
+        f_h: &[f32; EQV2_COMBO_DIM],
+        state: &mut [f32],
+        buf1: &mut [f32],
+        buf2: &mut [f32],
+    ) -> f32 {
+        linear_forward(&self.c_f_proj, f_h, buf1);
+        for (b, &g) in buf1.iter_mut().zip(g_emb) {
+            *b += g;
+        }
+        layer_norm_into(&self.c_in_norm, buf1, state);
+        silu_inplace(state);
+        for b in &self.c_blocks {
+            layer_norm_into(&b.norm1, state, buf1);
+            linear_forward(&b.fc1, buf1, buf2);
+            silu_inplace(buf2);
+            layer_norm_into(&b.norm2, buf2, buf1);
+            linear_forward(&b.fc2, buf1, buf2);
+            for (s, &d) in state.iter_mut().zip(buf2.iter()) {
+                *s += d;
+            }
+        }
+        layer_norm_into(&self.c_out_norm, state, buf1);
+        self.c_out_proj.bias[0] + dot_f32(&self.c_out_proj.weight, buf1)
+    }
+}
+
+/// Next-Gen Two-Round Cross-Range DeepSet Equity+Blocker-Residual DEVN (`PDRVN003`):
+/// Round-1 per-combo residual encoder -> exact reach-weighted OOP/IP mean & RMS pooling ->
+/// Round-2 cross-range conditioned per-combo decoder with exact showdown-equity skip.
+#[derive(Debug, Clone)]
+pub struct TwoRoundDeepSetValueNetModel {
+    pub global_in: usize,
+    pub combo_in: usize,
+    pub global_h: usize,
+    pub context_dim: usize,
+    pub combo_h: usize,
+    pub street_tag: u32,
+    pub g_in_proj: LinearWeights,
+    pub g_in_norm: LayerNormWeights,
+    pub g_blocks: Vec<ResBlockWeights>,
+    pub g_out_norm: LayerNormWeights,
+    pub g_out_proj: LinearWeights,
+    pub c1_g_proj: LinearWeights,
+    pub c1_f_proj: LinearWeights,
+    pub c1_in_norm: LayerNormWeights,
+    pub c1_block: ResBlockWeights,
+    pub pool_norm: LayerNormWeights,
+    pub pool_fc1: LinearWeights,
+    pub pool_fc2: LinearWeights,
+    pub c2_block: ResBlockWeights,
+    pub c2_out_norm: LayerNormWeights,
+    pub c2_out_proj: LinearWeights,
+}
+
+impl TwoRoundDeepSetValueNetModel {
+    pub fn read_after_magic<R: Read>(r: &mut R) -> Result<Self, String> {
+        let global_in = read_u32(r)? as usize;
+        let combo_in = read_u32(r)? as usize;
+        let global_h = read_u32(r)? as usize;
+        let global_blocks = read_u32(r)? as usize;
+        let context_dim = read_u32(r)? as usize;
+        let combo_h = read_u32(r)? as usize;
+        let street_tag = read_u32(r)?;
+        if global_in != EQV2_GLOBAL_DIM || combo_in != EQV2_COMBO_DIM {
+            return Err(format!(
+                "unexpected pdrvn3 dims global_in={global_in} combo_in={combo_in} (expected {EQV2_GLOBAL_DIM}/{EQV2_COMBO_DIM})"
+            ));
+        }
+        let g_in_proj = read_linear(r, global_in, global_h)?;
+        let g_in_norm = read_ln(r, global_h)?;
+        let mut g_blocks = Vec::with_capacity(global_blocks);
+        for _ in 0..global_blocks {
+            g_blocks.push(ResBlockWeights {
+                norm1: read_ln(r, global_h)?,
+                fc1: read_linear(r, global_h, global_h)?,
+                norm2: read_ln(r, global_h)?,
+                fc2: read_linear(r, global_h, global_h)?,
+            });
+        }
+        let g_out_norm = read_ln(r, global_h)?;
+        let g_out_proj = read_linear(r, global_h, context_dim)?;
+
+        let c1_g_proj = read_linear(r, context_dim, combo_h)?;
+        let c1_f_proj = read_linear(r, combo_in, combo_h)?;
+        let c1_in_norm = read_ln(r, combo_h)?;
+        let c1_block = ResBlockWeights {
+            norm1: read_ln(r, combo_h)?,
+            fc1: read_linear(r, combo_h, combo_h)?,
+            norm2: read_ln(r, combo_h)?,
+            fc2: read_linear(r, combo_h, combo_h)?,
+        };
+
+        let pool_norm = read_ln(r, combo_h * 4)?;
+        let pool_fc1 = read_linear(r, combo_h * 4, combo_h)?;
+        let pool_fc2 = read_linear(r, combo_h, combo_h)?;
+
+        let c2_block = ResBlockWeights {
+            norm1: read_ln(r, combo_h)?,
+            fc1: read_linear(r, combo_h, combo_h)?,
+            norm2: read_ln(r, combo_h)?,
+            fc2: read_linear(r, combo_h, combo_h)?,
+        };
+        let c2_out_norm = read_ln(r, combo_h)?;
+        let c2_out_proj = read_linear(r, combo_h, 1)?;
+        Ok(Self {
+            global_in,
+            combo_in,
+            global_h,
+            context_dim,
+            combo_h,
+            street_tag,
+            g_in_proj,
+            g_in_norm,
+            g_blocks,
+            g_out_norm,
+            g_out_proj,
+            c1_g_proj,
+            c1_f_proj,
+            c1_in_norm,
+            c1_block,
+            pool_norm,
+            pool_fc1,
+            pool_fc2,
+            c2_block,
+            c2_out_norm,
+            c2_out_proj,
+        })
+    }
+
+    pub fn write_to<W: Write>(&self, w: &mut W) -> Result<(), String> {
+        w.write_all(PDRVN3_MAGIC)
+            .map_err(|e| format!("write pdrvn3 magic failed: {e}"))?;
+        write_u32(w, self.global_in as u32)?;
+        write_u32(w, self.combo_in as u32)?;
+        write_u32(w, self.global_h as u32)?;
+        write_u32(w, self.g_blocks.len() as u32)?;
+        write_u32(w, self.context_dim as u32)?;
+        write_u32(w, self.combo_h as u32)?;
+        write_u32(w, self.street_tag)?;
+        write_linear(w, &self.g_in_proj)?;
+        write_ln(w, &self.g_in_norm)?;
+        for b in &self.g_blocks {
+            write_ln(w, &b.norm1)?;
+            write_linear(w, &b.fc1)?;
+            write_ln(w, &b.norm2)?;
+            write_linear(w, &b.fc2)?;
+        }
+        write_ln(w, &self.g_out_norm)?;
+        write_linear(w, &self.g_out_proj)?;
+        write_linear(w, &self.c1_g_proj)?;
+        write_linear(w, &self.c1_f_proj)?;
+        write_ln(w, &self.c1_in_norm)?;
+        write_ln(w, &self.c1_block.norm1)?;
+        write_linear(w, &self.c1_block.fc1)?;
+        write_ln(w, &self.c1_block.norm2)?;
+        write_linear(w, &self.c1_block.fc2)?;
+        write_ln(w, &self.pool_norm)?;
+        write_linear(w, &self.pool_fc1)?;
+        write_linear(w, &self.pool_fc2)?;
+        write_ln(w, &self.c2_block.norm1)?;
+        write_linear(w, &self.c2_block.fc1)?;
+        write_ln(w, &self.c2_block.norm2)?;
+        write_linear(w, &self.c2_block.fc2)?;
+        write_ln(w, &self.c2_out_norm)?;
+        write_linear(w, &self.c2_out_proj)?;
+        Ok(())
+    }
+
+    pub fn neutral_test_model(street_tag: u32) -> Self {
+        let z_ln = |d: usize| LayerNormWeights {
+            weight: vec![1.0; d],
+            bias: vec![0.0; d],
+        };
+        let z_lin = |i: usize, o: usize| LinearWeights::new(i, o, vec![0.0; i * o], vec![0.0; o]);
+        let gh = 64;
+        let cd = 32;
+        let ch = 32;
+        Self {
+            global_in: EQV2_GLOBAL_DIM,
+            combo_in: EQV2_COMBO_DIM,
+            global_h: gh,
+            context_dim: cd,
+            combo_h: ch,
+            street_tag,
+            g_in_proj: z_lin(EQV2_GLOBAL_DIM, gh),
+            g_in_norm: z_ln(gh),
+            g_blocks: vec![ResBlockWeights {
+                norm1: z_ln(gh),
+                fc1: z_lin(gh, gh),
+                norm2: z_ln(gh),
+                fc2: z_lin(gh, gh),
+            }],
+            g_out_norm: z_ln(gh),
+            g_out_proj: z_lin(gh, cd),
+            c1_g_proj: z_lin(cd, ch),
+            c1_f_proj: z_lin(EQV2_COMBO_DIM, ch),
+            c1_in_norm: z_ln(ch),
+            c1_block: ResBlockWeights {
+                norm1: z_ln(ch),
+                fc1: z_lin(ch, ch),
+                norm2: z_ln(ch),
+                fc2: z_lin(ch, ch),
+            },
+            pool_norm: z_ln(ch * 4),
+            pool_fc1: z_lin(ch * 4, ch),
+            pool_fc2: z_lin(ch, ch),
+            c2_block: ResBlockWeights {
+                norm1: z_ln(ch),
+                fc1: z_lin(ch, ch),
+                norm2: z_ln(ch),
+                fc2: z_lin(ch, ch),
+            },
+            c2_out_norm: z_ln(ch),
+            c2_out_proj: z_lin(ch, 1),
+        }
+    }
+
+    pub fn forward_global_emb_into(
+        &self,
+        g_in: &[f32; EQV2_GLOBAL_DIM],
+        state: &mut Vec<f32>,
+        buf1: &mut Vec<f32>,
+        buf2: &mut Vec<f32>,
+        ctx: &mut Vec<f32>,
+        g_emb_out: &mut Vec<f32>,
+    ) {
+        let gh = self.global_h;
+        state.resize(gh, 0.0);
+        buf1.resize(gh, 0.0);
+        buf2.resize(gh, 0.0);
+        ctx.resize(self.context_dim, 0.0);
+        g_emb_out.resize(self.combo_h, 0.0);
+
+        linear_forward(&self.g_in_proj, g_in, buf1);
+        layer_norm_into(&self.g_in_norm, buf1, state);
+        silu_inplace(state);
+        for b in &self.g_blocks {
+            layer_norm_into(&b.norm1, state, buf1);
+            linear_forward(&b.fc1, buf1, buf2);
+            silu_inplace(buf2);
+            layer_norm_into(&b.norm2, buf2, buf1);
+            linear_forward(&b.fc2, buf1, buf2);
+            for (s, &d) in state.iter_mut().zip(buf2.iter()) {
+                *s += d;
+            }
+        }
+        layer_norm_into(&self.g_out_norm, state, buf1);
+        linear_forward(&self.g_out_proj, buf1, ctx);
+        linear_forward(&self.c1_g_proj, ctx, g_emb_out);
+    }
+
+    /// Round 1: encode `feats` into flat `[N, combo_h]` embeddings using 16-wide AVX-512 batching.
+    pub fn forward_round1_into(
+        &self,
+        g_emb: &[f32],
+        feats: &[[f32; EQV2_COMBO_DIM]],
+        out_emb: &mut Vec<f32>,
+        state: &mut Vec<[f32; 16]>,
+        buf1: &mut Vec<[f32; 16]>,
+        buf2: &mut Vec<[f32; 16]>,
+    ) {
+        let ch = self.combo_h;
+        const B: usize = 16;
+        out_emb.resize(feats.len() * ch, 0.0);
+        state.resize(ch, [0.0f32; B]);
+        buf1.resize(ch, [0.0f32; B]);
+        buf2.resize(ch, [0.0f32; B]);
+        let mut fin = [[0.0f32; B]; EQV2_COMBO_DIM];
+
+        let mut start = 0usize;
+        while start < feats.len() {
+            let count = (feats.len() - start).min(B);
+            for k in 0..EQV2_COMBO_DIM {
+                for b in 0..count {
+                    fin[k][b] = feats[start + b][k];
+                }
+                for b in count..B {
+                    fin[k][b] = 0.0;
+                }
+            }
+            linear_batch16(&self.c1_f_proj, &fin, buf1);
+            for o in 0..ch {
+                let g = g_emb[o];
+                let row = &mut buf1[o];
+                for b in 0..B {
+                    row[b] += g;
+                }
+            }
+            layer_norm_batch16(&self.c1_in_norm, buf1, state);
+            silu_batch16(state);
+
+            layer_norm_batch16(&self.c1_block.norm1, state, buf1);
+            linear_batch16(&self.c1_block.fc1, buf1, buf2);
+            silu_batch16(buf2);
+            layer_norm_batch16(&self.c1_block.norm2, buf2, buf1);
+            linear_batch16(&self.c1_block.fc2, buf1, buf2);
+            for o in 0..ch {
+                for b in 0..B {
+                    state[o][b] += buf2[o][b];
+                }
+            }
+            for b in 0..count {
+                let dst = &mut out_emb[(start + b) * ch..(start + b + 1) * ch];
+                for o in 0..ch {
+                    dst[o] = state[o][b];
+                }
+            }
+            start += count;
+        }
+    }
+
+    /// Round 2: condition `c1_emb` (`[N, combo_h]`) on cross-range `p_ctx` (`[combo_h]`) -> `out_deltas`.
+    pub fn forward_round2_into(
+        &self,
+        c1_emb: &[f32],
+        n_combos: usize,
+        p_ctx: &[f32],
+        out_deltas: &mut [f32],
+        state: &mut Vec<[f32; 16]>,
+        buf1: &mut Vec<[f32; 16]>,
+        buf2: &mut Vec<[f32; 16]>,
+    ) {
+        let ch = self.combo_h;
+        const B: usize = 16;
+        state.resize(ch, [0.0f32; B]);
+        buf1.resize(ch, [0.0f32; B]);
+        buf2.resize(ch, [0.0f32; B]);
+
+        let mut start = 0usize;
+        while start < n_combos {
+            let count = (n_combos - start).min(B);
+            for o in 0..ch {
+                let pc = p_ctx[o];
+                let row = &mut state[o];
+                for b in 0..count {
+                    row[b] = c1_emb[(start + b) * ch + o] + pc;
+                }
+                for b in count..B {
+                    row[b] = 0.0;
+                }
+            }
+            layer_norm_batch16(&self.c2_block.norm1, state, buf1);
+            linear_batch16(&self.c2_block.fc1, buf1, buf2);
+            silu_batch16(buf2);
+            layer_norm_batch16(&self.c2_block.norm2, buf2, buf1);
+            linear_batch16(&self.c2_block.fc2, buf1, buf2);
+            for o in 0..ch {
+                for b in 0..B {
+                    state[o][b] += buf2[o][b];
+                }
+            }
+            layer_norm_batch16(&self.c2_out_norm, state, buf1);
+            let mut acc = [self.c2_out_proj.bias[0]; B];
+            for j in 0..ch {
+                let w = self.c2_out_proj.weight[j];
+                let xj = &buf1[j];
+                for b in 0..B {
+                    acc[b] += w * xj[b];
+                }
+            }
+            out_deltas[start..start + count].copy_from_slice(&acc[..count]);
+            start += count;
+        }
+    }
+}
+
+/// Next-Gen Blocker-Graph Cross-Range Set Transformer ValueNet (`PDRVN004`):
+/// Exact 52-card blocker hypergraph message passing + measure-consistent reach-weighted
+/// Set Transformer pooling (`K` tokens/side) + `2K x 2K` cross-range MHA/FFN block +
+/// per-combo cross-attention readout before Round-2 residual decoding over showdown equity.
+#[derive(Debug, Clone)]
+pub struct BlockerAttnValueNetModel {
+    pub global_in: usize,
+    pub combo_in: usize,
+    pub global_h: usize,
+    pub context_dim: usize,
+    pub combo_h: usize,
+    pub num_tokens: usize,
+    pub num_heads: usize,
+    pub street_tag: u32,
+    // 1. Global encoder
+    pub g_in_proj: LinearWeights,
+    pub g_in_norm: LayerNormWeights,
+    pub g_blocks: Vec<ResBlockWeights>,
+    pub g_out_norm: LayerNormWeights,
+    pub g_out_proj: LinearWeights,
+    // 2. Round-1 combo encoder
+    pub c1_g_proj: LinearWeights,
+    pub c1_f_proj: LinearWeights,
+    pub c1_in_norm: LayerNormWeights,
+    pub c1_block: ResBlockWeights,
+    // 3. Blocker hypergraph
+    pub blk_norm: LayerNormWeights,
+    pub blk_proj: LinearWeights,
+    // 4. PMA
+    pub pma_norm: LayerNormWeights,
+    pub pma_k_proj: LinearWeights,
+    pub pma_v_proj: LinearWeights,
+    pub pma_q_oop: Vec<f32>, // [num_tokens * combo_h]
+    pub pma_q_ip: Vec<f32>,  // [num_tokens * combo_h]
+    pub pma_o_proj: LinearWeights,
+    // 5. Token Transformer block
+    pub tok_attn_norm: LayerNormWeights,
+    pub tok_q_proj: LinearWeights,
+    pub tok_k_proj: LinearWeights,
+    pub tok_v_proj: LinearWeights,
+    pub tok_o_proj: LinearWeights,
+    pub tok_ffn_norm: LayerNormWeights,
+    pub tok_ffn_fc1: LinearWeights,
+    pub tok_ffn_fc2: LinearWeights,
+    // 6. Per-Combo Cross-Attention Readout
+    pub xattn_kv_norm: LayerNormWeights,
+    pub xattn_k_proj: LinearWeights,
+    pub xattn_v_proj: LinearWeights,
+    pub xattn_q_norm: LayerNormWeights,
+    pub xattn_q_proj: LinearWeights,
+    pub xattn_o_proj: LinearWeights,
+    // 7. Round-2 decoder
+    pub c2_block: ResBlockWeights,
+    pub c2_out_norm: LayerNormWeights,
+    pub c2_out_proj: LinearWeights,
+}
+
+impl BlockerAttnValueNetModel {
+    pub fn read_after_magic<R: Read>(r: &mut R) -> Result<Self, String> {
+        let global_in = read_u32(r)? as usize;
+        let combo_in = read_u32(r)? as usize;
+        let global_h = read_u32(r)? as usize;
+        let global_blocks = read_u32(r)? as usize;
+        let context_dim = read_u32(r)? as usize;
+        let combo_h = read_u32(r)? as usize;
+        let num_tokens = read_u32(r)? as usize;
+        let num_heads = read_u32(r)? as usize;
+        let street_tag = read_u32(r)?;
+        if global_in != EQV2_GLOBAL_DIM || combo_in != EQV2_COMBO_DIM {
+            return Err(format!(
+                "unexpected pdrvn4 dims global_in={global_in} combo_in={combo_in} (expected {EQV2_GLOBAL_DIM}/{EQV2_COMBO_DIM})"
+            ));
+        }
+        if num_heads == 0 || combo_h % num_heads != 0 || num_tokens == 0 {
+            return Err(format!(
+                "invalid pdrvn4 attention dims combo_h={combo_h} num_tokens={num_tokens} num_heads={num_heads}"
+            ));
+        }
+        let g_in_proj = read_linear(r, global_in, global_h)?;
+        let g_in_norm = read_ln(r, global_h)?;
+        let mut g_blocks = Vec::with_capacity(global_blocks);
+        for _ in 0..global_blocks {
+            g_blocks.push(ResBlockWeights {
+                norm1: read_ln(r, global_h)?,
+                fc1: read_linear(r, global_h, global_h)?,
+                norm2: read_ln(r, global_h)?,
+                fc2: read_linear(r, global_h, global_h)?,
+            });
+        }
+        let g_out_norm = read_ln(r, global_h)?;
+        let g_out_proj = read_linear(r, global_h, context_dim)?;
+
+        let c1_g_proj = read_linear(r, context_dim, combo_h)?;
+        let c1_f_proj = read_linear(r, combo_in, combo_h)?;
+        let c1_in_norm = read_ln(r, combo_h)?;
+        let c1_block = ResBlockWeights {
+            norm1: read_ln(r, combo_h)?,
+            fc1: read_linear(r, combo_h, combo_h)?,
+            norm2: read_ln(r, combo_h)?,
+            fc2: read_linear(r, combo_h, combo_h)?,
+        };
+
+        let blk_norm = read_ln(r, combo_h)?;
+        let blk_proj = read_linear(r, combo_h, combo_h)?;
+
+        let pma_norm = read_ln(r, combo_h)?;
+        let pma_k_proj = read_linear(r, combo_h, combo_h)?;
+        let pma_v_proj = read_linear(r, combo_h, combo_h)?;
+        let pma_q_oop = read_f32_vec(r, num_tokens * combo_h)?;
+        let pma_q_ip = read_f32_vec(r, num_tokens * combo_h)?;
+        let pma_o_proj = read_linear(r, combo_h, combo_h)?;
+
+        let tok_attn_norm = read_ln(r, combo_h)?;
+        let tok_q_proj = read_linear(r, combo_h, combo_h)?;
+        let tok_k_proj = read_linear(r, combo_h, combo_h)?;
+        let tok_v_proj = read_linear(r, combo_h, combo_h)?;
+        let tok_o_proj = read_linear(r, combo_h, combo_h)?;
+        let tok_ffn_norm = read_ln(r, combo_h)?;
+        let tok_ffn_fc1 = read_linear(r, combo_h, combo_h * 2)?;
+        let tok_ffn_fc2 = read_linear(r, combo_h * 2, combo_h)?;
+
+        let xattn_kv_norm = read_ln(r, combo_h)?;
+        let xattn_k_proj = read_linear(r, combo_h, combo_h)?;
+        let xattn_v_proj = read_linear(r, combo_h, combo_h)?;
+        let xattn_q_norm = read_ln(r, combo_h)?;
+        let xattn_q_proj = read_linear(r, combo_h, combo_h)?;
+        let xattn_o_proj = read_linear(r, combo_h, combo_h)?;
+
+        let c2_block = ResBlockWeights {
+            norm1: read_ln(r, combo_h)?,
+            fc1: read_linear(r, combo_h, combo_h)?,
+            norm2: read_ln(r, combo_h)?,
+            fc2: read_linear(r, combo_h, combo_h)?,
+        };
+        let c2_out_norm = read_ln(r, combo_h)?;
+        let c2_out_proj = read_linear(r, combo_h, 1)?;
+
+        Ok(Self {
+            global_in,
+            combo_in,
+            global_h,
+            context_dim,
+            combo_h,
+            num_tokens,
+            num_heads,
+            street_tag,
+            g_in_proj,
+            g_in_norm,
+            g_blocks,
+            g_out_norm,
+            g_out_proj,
+            c1_g_proj,
+            c1_f_proj,
+            c1_in_norm,
+            c1_block,
+            blk_norm,
+            blk_proj,
+            pma_norm,
+            pma_k_proj,
+            pma_v_proj,
+            pma_q_oop,
+            pma_q_ip,
+            pma_o_proj,
+            tok_attn_norm,
+            tok_q_proj,
+            tok_k_proj,
+            tok_v_proj,
+            tok_o_proj,
+            tok_ffn_norm,
+            tok_ffn_fc1,
+            tok_ffn_fc2,
+            xattn_kv_norm,
+            xattn_k_proj,
+            xattn_v_proj,
+            xattn_q_norm,
+            xattn_q_proj,
+            xattn_o_proj,
+            c2_block,
+            c2_out_norm,
+            c2_out_proj,
+        })
+    }
+
+    pub fn write_to<W: Write>(&self, w: &mut W) -> Result<(), String> {
+        w.write_all(PDRVN4_MAGIC)
+            .map_err(|e| format!("write pdrvn4 magic failed: {e}"))?;
+        write_u32(w, self.global_in as u32)?;
+        write_u32(w, self.combo_in as u32)?;
+        write_u32(w, self.global_h as u32)?;
+        write_u32(w, self.g_blocks.len() as u32)?;
+        write_u32(w, self.context_dim as u32)?;
+        write_u32(w, self.combo_h as u32)?;
+        write_u32(w, self.num_tokens as u32)?;
+        write_u32(w, self.num_heads as u32)?;
+        write_u32(w, self.street_tag)?;
+
+        write_linear(w, &self.g_in_proj)?;
+        write_ln(w, &self.g_in_norm)?;
+        for b in &self.g_blocks {
+            write_ln(w, &b.norm1)?;
+            write_linear(w, &b.fc1)?;
+            write_ln(w, &b.norm2)?;
+            write_linear(w, &b.fc2)?;
+        }
+        write_ln(w, &self.g_out_norm)?;
+        write_linear(w, &self.g_out_proj)?;
+
+        write_linear(w, &self.c1_g_proj)?;
+        write_linear(w, &self.c1_f_proj)?;
+        write_ln(w, &self.c1_in_norm)?;
+        write_ln(w, &self.c1_block.norm1)?;
+        write_linear(w, &self.c1_block.fc1)?;
+        write_ln(w, &self.c1_block.norm2)?;
+        write_linear(w, &self.c1_block.fc2)?;
+
+        write_ln(w, &self.blk_norm)?;
+        write_linear(w, &self.blk_proj)?;
+
+        write_ln(w, &self.pma_norm)?;
+        write_linear(w, &self.pma_k_proj)?;
+        write_linear(w, &self.pma_v_proj)?;
+        write_f32_slice(w, &self.pma_q_oop)?;
+        write_f32_slice(w, &self.pma_q_ip)?;
+        write_linear(w, &self.pma_o_proj)?;
+
+        write_ln(w, &self.tok_attn_norm)?;
+        write_linear(w, &self.tok_q_proj)?;
+        write_linear(w, &self.tok_k_proj)?;
+        write_linear(w, &self.tok_v_proj)?;
+        write_linear(w, &self.tok_o_proj)?;
+        write_ln(w, &self.tok_ffn_norm)?;
+        write_linear(w, &self.tok_ffn_fc1)?;
+        write_linear(w, &self.tok_ffn_fc2)?;
+
+        write_ln(w, &self.xattn_kv_norm)?;
+        write_linear(w, &self.xattn_k_proj)?;
+        write_linear(w, &self.xattn_v_proj)?;
+        write_ln(w, &self.xattn_q_norm)?;
+        write_linear(w, &self.xattn_q_proj)?;
+        write_linear(w, &self.xattn_o_proj)?;
+
+        write_ln(w, &self.c2_block.norm1)?;
+        write_linear(w, &self.c2_block.fc1)?;
+        write_ln(w, &self.c2_block.norm2)?;
+        write_linear(w, &self.c2_block.fc2)?;
+        write_ln(w, &self.c2_out_norm)?;
+        write_linear(w, &self.c2_out_proj)?;
+        Ok(())
+    }
+
+    pub fn neutral_test_model(street_tag: u32) -> Self {
+        let z_ln = |d: usize| LayerNormWeights {
+            weight: vec![1.0; d],
+            bias: vec![0.0; d],
+        };
+        let z_lin = |i: usize, o: usize| LinearWeights::new(i, o, vec![0.0; i * o], vec![0.0; o]);
+        let gh = 64;
+        let cd = 32;
+        let ch = 32;
+        let kt = 4;
+        let nh = 4;
+        Self {
+            global_in: EQV2_GLOBAL_DIM,
+            combo_in: EQV2_COMBO_DIM,
+            global_h: gh,
+            context_dim: cd,
+            combo_h: ch,
+            num_tokens: kt,
+            num_heads: nh,
+            street_tag,
+            g_in_proj: z_lin(EQV2_GLOBAL_DIM, gh),
+            g_in_norm: z_ln(gh),
+            g_blocks: vec![ResBlockWeights {
+                norm1: z_ln(gh),
+                fc1: z_lin(gh, gh),
+                norm2: z_ln(gh),
+                fc2: z_lin(gh, gh),
+            }],
+            g_out_norm: z_ln(gh),
+            g_out_proj: z_lin(gh, cd),
+            c1_g_proj: z_lin(cd, ch),
+            c1_f_proj: z_lin(EQV2_COMBO_DIM, ch),
+            c1_in_norm: z_ln(ch),
+            c1_block: ResBlockWeights {
+                norm1: z_ln(ch),
+                fc1: z_lin(ch, ch),
+                norm2: z_ln(ch),
+                fc2: z_lin(ch, ch),
+            },
+            blk_norm: z_ln(ch),
+            blk_proj: z_lin(ch, ch),
+            pma_norm: z_ln(ch),
+            pma_k_proj: z_lin(ch, ch),
+            pma_v_proj: z_lin(ch, ch),
+            pma_q_oop: vec![0.0; kt * ch],
+            pma_q_ip: vec![0.0; kt * ch],
+            pma_o_proj: z_lin(ch, ch),
+            tok_attn_norm: z_ln(ch),
+            tok_q_proj: z_lin(ch, ch),
+            tok_k_proj: z_lin(ch, ch),
+            tok_v_proj: z_lin(ch, ch),
+            tok_o_proj: z_lin(ch, ch),
+            tok_ffn_norm: z_ln(ch),
+            tok_ffn_fc1: z_lin(ch, ch * 2),
+            tok_ffn_fc2: z_lin(ch * 2, ch),
+            xattn_kv_norm: z_ln(ch),
+            xattn_k_proj: z_lin(ch, ch),
+            xattn_v_proj: z_lin(ch, ch),
+            xattn_q_norm: z_ln(ch),
+            xattn_q_proj: z_lin(ch, ch),
+            xattn_o_proj: z_lin(ch, ch),
+            c2_block: ResBlockWeights {
+                norm1: z_ln(ch),
+                fc1: z_lin(ch, ch),
+                norm2: z_ln(ch),
+                fc2: z_lin(ch, ch),
+            },
+            c2_out_norm: z_ln(ch),
+            c2_out_proj: z_lin(ch, 1),
+        }
+    }
+
+    pub fn forward_global_emb_into(
+        &self,
+        g_in: &[f32; EQV2_GLOBAL_DIM],
+        state: &mut Vec<f32>,
+        buf1: &mut Vec<f32>,
+        buf2: &mut Vec<f32>,
+        ctx: &mut Vec<f32>,
+        g_emb_out: &mut Vec<f32>,
+    ) {
+        let gh = self.global_h;
+        state.resize(gh, 0.0);
+        buf1.resize(gh, 0.0);
+        buf2.resize(gh, 0.0);
+        ctx.resize(self.context_dim, 0.0);
+        g_emb_out.resize(self.combo_h, 0.0);
+
+        linear_forward(&self.g_in_proj, g_in, buf1);
+        layer_norm_into(&self.g_in_norm, buf1, state);
+        silu_inplace(state);
+        for b in &self.g_blocks {
+            layer_norm_into(&b.norm1, state, buf1);
+            linear_forward(&b.fc1, buf1, buf2);
+            silu_inplace(buf2);
+            layer_norm_into(&b.norm2, buf2, buf1);
+            linear_forward(&b.fc2, buf1, buf2);
+            for (s, &d) in state.iter_mut().zip(buf2.iter()) {
+                *s += d;
+            }
+        }
+        layer_norm_into(&self.g_out_norm, state, buf1);
+        linear_forward(&self.g_out_proj, buf1, ctx);
+        linear_forward(&self.c1_g_proj, ctx, g_emb_out);
+    }
+
+    pub fn forward_round1_into(
+        &self,
+        g_emb: &[f32],
+        feats: &[[f32; EQV2_COMBO_DIM]],
+        out_emb: &mut Vec<f32>,
+        state: &mut Vec<[f32; 16]>,
+        buf1: &mut Vec<[f32; 16]>,
+        buf2: &mut Vec<[f32; 16]>,
+    ) {
+        let ch = self.combo_h;
+        const B: usize = 16;
+        out_emb.resize(feats.len() * ch, 0.0);
+        state.resize(ch, [0.0f32; B]);
+        buf1.resize(ch, [0.0f32; B]);
+        buf2.resize(ch, [0.0f32; B]);
+        let mut fin = [[0.0f32; B]; EQV2_COMBO_DIM];
+
+        let mut start = 0usize;
+        while start < feats.len() {
+            let count = (feats.len() - start).min(B);
+            for k in 0..EQV2_COMBO_DIM {
+                for b in 0..count {
+                    fin[k][b] = feats[start + b][k];
+                }
+                for b in count..B {
+                    fin[k][b] = 0.0;
+                }
+            }
+            linear_batch16(&self.c1_f_proj, &fin, buf1);
+            for o in 0..ch {
+                let g = g_emb[o];
+                let row = &mut buf1[o];
+                for b in 0..B {
+                    row[b] += g;
+                }
+            }
+            layer_norm_batch16(&self.c1_in_norm, buf1, state);
+            silu_batch16(state);
+
+            layer_norm_batch16(&self.c1_block.norm1, state, buf1);
+            linear_batch16(&self.c1_block.fc1, buf1, buf2);
+            silu_batch16(buf2);
+            layer_norm_batch16(&self.c1_block.norm2, buf2, buf1);
+            linear_batch16(&self.c1_block.fc2, buf1, buf2);
+            for o in 0..ch {
+                for b in 0..B {
+                    state[o][b] += buf2[o][b];
+                }
+            }
+            for b in 0..count {
+                let dst = &mut out_emb[(start + b) * ch..(start + b + 1) * ch];
+                for o in 0..ch {
+                    dst[o] = state[o][b];
+                }
+            }
+            start += count;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_blocker_hypergraph_into(
+        &self,
+        own_combos: &[ComboWeight],
+        own_pos: &[(usize, usize)],
+        opp_combos: &[ComboWeight],
+        opp_pos: &[(usize, usize)],
+        opp_norm: &[f32; NUM_PRIVATE_COMBOS],
+        opp_c1: &[f32],
+        opp_slot: &mut Vec<i32>,
+        card_emb: &mut Vec<f32>,
+        card_mass: &mut Vec<f32>,
+        out_blk: &mut Vec<f32>,
+        state: &mut Vec<[f32; 16]>,
+        buf1: &mut Vec<[f32; 16]>,
+        buf2: &mut Vec<[f32; 16]>,
+    ) {
+        let ch = self.combo_h;
+        opp_slot.clear();
+        opp_slot.resize(NUM_PRIVATE_COMBOS, -1);
+        card_emb.clear();
+        card_emb.resize(52 * ch, 0.0);
+        card_mass.clear();
+        card_mass.resize(52, 0.0);
+
+        for (k, &(j, idx)) in opp_pos.iter().enumerate() {
+            opp_slot[idx] = k as i32;
+            let r = opp_norm[idx];
+            if r > 0.0 {
+                let cw = opp_combos[j];
+                let c0 = cw.first.index();
+                let c1 = cw.second.index();
+                card_mass[c0] += r;
+                card_mass[c1] += r;
+                let src = &opp_c1[k * ch..(k + 1) * ch];
+                let dst0 = &mut card_emb[c0 * ch..(c0 + 1) * ch];
+                for d in 0..ch {
+                    dst0[d] += r * src[d];
+                }
+                let dst1 = &mut card_emb[c1 * ch..(c1 + 1) * ch];
+                for d in 0..ch {
+                    dst1[d] += r * src[d];
+                }
+            }
+        }
+
+        const B: usize = 16;
+        out_blk.resize(own_pos.len() * ch, 0.0);
+        state.resize(ch, [0.0f32; B]);
+        buf1.resize(ch, [0.0f32; B]);
+        buf2.resize(ch, [0.0f32; B]);
+
+        let mut start = 0usize;
+        while start < own_pos.len() {
+            let count = (own_pos.len() - start).min(B);
+            for d in 0..ch {
+                state[d] = [0.0f32; B];
+            }
+            for b in 0..count {
+                let (i, idx) = own_pos[start + b];
+                let cw = own_combos[i];
+                let c0 = cw.first.index();
+                let c1 = cw.second.index();
+                let same_r = opp_norm[idx];
+                let b_mass = (card_mass[c0] + card_mass[c1] - same_r).max(0.0);
+                if b_mass > 1e-6 {
+                    let inv_m = 1.0 / b_mass;
+                    let s0 = &card_emb[c0 * ch..(c0 + 1) * ch];
+                    let s1 = &card_emb[c1 * ch..(c1 + 1) * ch];
+                    let slot = opp_slot[idx];
+                    if same_r > 0.0 && slot >= 0 {
+                        let same_emb = &opp_c1[(slot as usize) * ch..((slot as usize) + 1) * ch];
+                        for d in 0..ch {
+                            state[d][b] = (s0[d] + s1[d] - same_r * same_emb[d]) * inv_m;
+                        }
+                    } else {
+                        for d in 0..ch {
+                            state[d][b] = (s0[d] + s1[d]) * inv_m;
+                        }
+                    }
+                }
+            }
+            layer_norm_batch16(&self.blk_norm, state, buf1);
+            linear_batch16(&self.blk_proj, buf1, buf2);
+            for b in 0..count {
+                let dst = &mut out_blk[(start + b) * ch..(start + b + 1) * ch];
+                for d in 0..ch {
+                    dst[d] = buf2[d][b];
+                }
+            }
+            start += count;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_pma_side_into(
+        &self,
+        q_seed: &[f32],
+        c1_emb: &[f32],
+        w_norm: &[f32],
+        out_tokens: &mut [f32],
+        pma_k: &mut Vec<f32>,
+        pma_v: &mut Vec<f32>,
+        scores: &mut Vec<f32>,
+        pma_tmp: &mut Vec<f32>,
+        state: &mut Vec<[f32; 16]>,
+        buf1: &mut Vec<[f32; 16]>,
+        buf2: &mut Vec<[f32; 16]>,
+    ) {
+        let ch = self.combo_h;
+        let n = w_norm.len();
+        let kt = self.num_tokens;
+        let nh = self.num_heads;
+        let dh = ch / nh;
+        let scale = 1.0 / (dh as f32).sqrt();
+        const B: usize = 16;
+
+        pma_k.resize(n * ch, 0.0);
+        pma_v.resize(n * ch, 0.0);
+        state.resize(ch, [0.0f32; B]);
+        buf1.resize(ch, [0.0f32; B]);
+        buf2.resize(ch, [0.0f32; B]);
+
+        let mut start = 0usize;
+        while start < n {
+            let count = (n - start).min(B);
+            for d in 0..ch {
+                let row = &mut state[d];
+                for b in 0..count {
+                    row[b] = c1_emb[(start + b) * ch + d];
+                }
+                for b in count..B {
+                    row[b] = 0.0;
+                }
+            }
+            layer_norm_batch16(&self.pma_norm, state, buf1);
+            linear_batch16(&self.pma_k_proj, buf1, buf2);
+            for b in 0..count {
+                let dst = &mut pma_k[(start + b) * ch..(start + b + 1) * ch];
+                for d in 0..ch {
+                    dst[d] = buf2[d][b];
+                }
+            }
+            linear_batch16(&self.pma_v_proj, buf1, buf2);
+            for b in 0..count {
+                let dst = &mut pma_v[(start + b) * ch..(start + b + 1) * ch];
+                for d in 0..ch {
+                    dst[d] = buf2[d][b];
+                }
+            }
+            start += count;
+        }
+
+        scores.resize(n, 0.0);
+        pma_tmp.clear();
+        pma_tmp.resize(kt * ch, 0.0);
+
+        for h in 0..nh {
+            let h_off = h * dh;
+            for t in 0..kt {
+                let qh = &q_seed[t * ch + h_off..t * ch + h_off + dh];
+                let mut max_s = f32::NEG_INFINITY;
+                for i in 0..n {
+                    if w_norm[i] > 1e-12 {
+                        let kh = &pma_k[i * ch + h_off..i * ch + h_off + dh];
+                        let mut dot = 0.0f32;
+                        for d in 0..dh {
+                            dot += qh[d] * kh[d];
+                        }
+                        let s = dot * scale;
+                        scores[i] = s;
+                        if s > max_s {
+                            max_s = s;
+                        }
+                    }
+                }
+                if !max_s.is_finite() {
+                    continue;
+                }
+                let dst = &mut pma_tmp[t * ch + h_off..t * ch + h_off + dh];
+                let mut denom = 0.0f32;
+                for i in 0..n {
+                    let w = w_norm[i];
+                    if w > 1e-12 {
+                        let a = w * (scores[i] - max_s).clamp(-60.0, 0.0).exp();
+                        denom += a;
+                        let vh = &pma_v[i * ch + h_off..i * ch + h_off + dh];
+                        for d in 0..dh {
+                            dst[d] += a * vh[d];
+                        }
+                    }
+                }
+                let inv_d = 1.0 / denom.max(1e-12);
+                for d in 0..dh {
+                    dst[d] *= inv_d;
+                }
+            }
+        }
+
+        // Output projection + residual seed addition
+        let mut t_start = 0usize;
+        while t_start < kt {
+            let count = (kt - t_start).min(B);
+            for d in 0..ch {
+                let row = &mut state[d];
+                for b in 0..count {
+                    row[b] = pma_tmp[(t_start + b) * ch + d];
+                }
+                for b in count..B {
+                    row[b] = 0.0;
+                }
+            }
+            linear_batch16(&self.pma_o_proj, state, buf1);
+            for b in 0..count {
+                let t = t_start + b;
+                let dst = &mut out_tokens[t * ch..(t + 1) * ch];
+                let q = &q_seed[t * ch..(t + 1) * ch];
+                for d in 0..ch {
+                    dst[d] = buf1[d][b] + q[d];
+                }
+            }
+            t_start += count;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_token_transformer_into(
+        &self,
+        tokens: &mut [f32],
+        n_tok: usize,
+        tok_q: &mut Vec<f32>,
+        tok_k: &mut Vec<f32>,
+        tok_v: &mut Vec<f32>,
+        tok_o: &mut Vec<f32>,
+        state: &mut Vec<[f32; 16]>,
+        buf1: &mut Vec<[f32; 16]>,
+        buf2: &mut Vec<[f32; 16]>,
+        ffn_buf: &mut Vec<[f32; 16]>,
+    ) {
+        let ch = self.combo_h;
+        let nh = self.num_heads;
+        let dh = ch / nh;
+        let scale = 1.0 / (dh as f32).sqrt();
+        const B: usize = 16;
+
+        tok_q.resize(n_tok * ch, 0.0);
+        tok_k.resize(n_tok * ch, 0.0);
+        tok_v.resize(n_tok * ch, 0.0);
+        tok_o.clear();
+        tok_o.resize(n_tok * ch, 0.0);
+        state.resize(ch, [0.0f32; B]);
+        buf1.resize(ch, [0.0f32; B]);
+        buf2.resize(ch, [0.0f32; B]);
+
+        // 1. Pre-LN + Q/K/V projections
+        let mut start = 0usize;
+        while start < n_tok {
+            let count = (n_tok - start).min(B);
+            for d in 0..ch {
+                let row = &mut state[d];
+                for b in 0..count {
+                    row[b] = tokens[(start + b) * ch + d];
+                }
+                for b in count..B {
+                    row[b] = 0.0;
+                }
+            }
+            layer_norm_batch16(&self.tok_attn_norm, state, buf1);
+            linear_batch16(&self.tok_q_proj, buf1, buf2);
+            for b in 0..count {
+                let dst = &mut tok_q[(start + b) * ch..(start + b + 1) * ch];
+                for d in 0..ch {
+                    dst[d] = buf2[d][b];
+                }
+            }
+            linear_batch16(&self.tok_k_proj, buf1, buf2);
+            for b in 0..count {
+                let dst = &mut tok_k[(start + b) * ch..(start + b + 1) * ch];
+                for d in 0..ch {
+                    dst[d] = buf2[d][b];
+                }
+            }
+            linear_batch16(&self.tok_v_proj, buf1, buf2);
+            for b in 0..count {
+                let dst = &mut tok_v[(start + b) * ch..(start + b + 1) * ch];
+                for d in 0..ch {
+                    dst[d] = buf2[d][b];
+                }
+            }
+            start += count;
+        }
+
+        // 2. Multi-head self/cross-attention across all 2K tokens
+        let mut scores = [0.0f32; 64];
+        debug_assert!(n_tok <= 64);
+        for h in 0..nh {
+            let h_off = h * dh;
+            for i in 0..n_tok {
+                let qi = &tok_q[i * ch + h_off..i * ch + h_off + dh];
+                let mut max_s = f32::NEG_INFINITY;
+                for j in 0..n_tok {
+                    let kj = &tok_k[j * ch + h_off..j * ch + h_off + dh];
+                    let mut dot = 0.0f32;
+                    for d in 0..dh {
+                        dot += qi[d] * kj[d];
+                    }
+                    let s = dot * scale;
+                    scores[j] = s;
+                    if s > max_s {
+                        max_s = s;
+                    }
+                }
+                let mut denom = 0.0f32;
+                let dst = &mut tok_o[i * ch + h_off..i * ch + h_off + dh];
+                for j in 0..n_tok {
+                    let a = (scores[j] - max_s).exp();
+                    denom += a;
+                    let vj = &tok_v[j * ch + h_off..j * ch + h_off + dh];
+                    for d in 0..dh {
+                        dst[d] += a * vj[d];
+                    }
+                }
+                let inv_d = 1.0 / denom.max(1e-12);
+                for d in 0..dh {
+                    dst[d] *= inv_d;
+                }
+            }
+        }
+
+        // 3. Output projection + residual, then Pre-LN SiLU FFN + residual
+        ffn_buf.resize(ch * 2, [0.0f32; B]);
+        start = 0;
+        while start < n_tok {
+            let count = (n_tok - start).min(B);
+            for d in 0..ch {
+                let row = &mut state[d];
+                for b in 0..count {
+                    row[b] = tok_o[(start + b) * ch + d];
+                }
+                for b in count..B {
+                    row[b] = 0.0;
+                }
+            }
+            linear_batch16(&self.tok_o_proj, state, buf1);
+            for d in 0..ch {
+                let row = &mut state[d];
+                for b in 0..count {
+                    let v = tokens[(start + b) * ch + d] + buf1[d][b];
+                    tokens[(start + b) * ch + d] = v;
+                    row[b] = v;
+                }
+                for b in count..B {
+                    row[b] = 0.0;
+                }
+            }
+            layer_norm_batch16(&self.tok_ffn_norm, state, buf1);
+            linear_batch16(&self.tok_ffn_fc1, buf1, ffn_buf);
+            silu_batch16(ffn_buf);
+            linear_batch16(&self.tok_ffn_fc2, ffn_buf, buf2);
+            for b in 0..count {
+                let dst = &mut tokens[(start + b) * ch..(start + b + 1) * ch];
+                for d in 0..ch {
+                    dst[d] += buf2[d][b];
+                }
+            }
+            start += count;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_xattn_kv_into(
+        &self,
+        tokens: &[f32],
+        n_tok: usize,
+        x_kt: &mut Vec<f32>,
+        x_vt: &mut Vec<f32>,
+        state: &mut Vec<[f32; 16]>,
+        buf1: &mut Vec<[f32; 16]>,
+        buf2: &mut Vec<[f32; 16]>,
+    ) {
+        let ch = self.combo_h;
+        const B: usize = 16;
+        x_kt.resize(n_tok * ch, 0.0);
+        x_vt.resize(n_tok * ch, 0.0);
+        state.resize(ch, [0.0f32; B]);
+        buf1.resize(ch, [0.0f32; B]);
+        buf2.resize(ch, [0.0f32; B]);
+
+        let mut start = 0usize;
+        while start < n_tok {
+            let count = (n_tok - start).min(B);
+            for d in 0..ch {
+                let row = &mut state[d];
+                for b in 0..count {
+                    row[b] = tokens[(start + b) * ch + d];
+                }
+                for b in count..B {
+                    row[b] = 0.0;
+                }
+            }
+            layer_norm_batch16(&self.xattn_kv_norm, state, buf1);
+            linear_batch16(&self.xattn_k_proj, buf1, buf2);
+            for b in 0..count {
+                let dst = &mut x_kt[(start + b) * ch..(start + b + 1) * ch];
+                for d in 0..ch {
+                    dst[d] = buf2[d][b];
+                }
+            }
+            linear_batch16(&self.xattn_v_proj, buf1, buf2);
+            for b in 0..count {
+                let dst = &mut x_vt[(start + b) * ch..(start + b + 1) * ch];
+                for d in 0..ch {
+                    dst[d] = buf2[d][b];
+                }
+            }
+            start += count;
+        }
+    }
+
+    /// Fused Per-Combo Cross-Attention Readout + Blocker Fusion + Round-2 Decoder -> `out_deltas`.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_xattn_and_round2_into(
+        &self,
+        c1_emb: &[f32],
+        blk_emb: &[f32],
+        n_combos: usize,
+        n_tok: usize,
+        x_kt: &[f32],
+        x_vt: &[f32],
+        out_deltas: &mut [f32],
+        state: &mut Vec<[f32; 16]>,
+        buf1: &mut Vec<[f32; 16]>,
+        buf2: &mut Vec<[f32; 16]>,
+    ) {
+        let ch = self.combo_h;
+        let nh = self.num_heads;
+        let dh = ch / nh;
+        let scale = 1.0 / (dh as f32).sqrt();
+        const B: usize = 16;
+        state.resize(ch, [0.0f32; B]);
+        buf1.resize(ch, [0.0f32; B]);
+        buf2.resize(ch, [0.0f32; B]);
+
+        let mut scores = [0.0f32; 64];
+        debug_assert!(n_tok <= 64);
+
+        let mut start = 0usize;
+        while start < n_combos {
+            let count = (n_combos - start).min(B);
+            for d in 0..ch {
+                let row = &mut state[d];
+                for b in 0..count {
+                    row[b] = c1_emb[(start + b) * ch + d];
+                }
+                for b in count..B {
+                    row[b] = 0.0;
+                }
+            }
+            layer_norm_batch16(&self.xattn_q_norm, state, buf1);
+            linear_batch16(&self.xattn_q_proj, buf1, buf2); // Q_c in buf2[d][b]
+
+            // Multi-head cross-attention: combo queries -> 2K range tokens (store in buf1[d][b])
+            for d in 0..ch {
+                buf1[d] = [0.0f32; B];
+            }
+            for h in 0..nh {
+                let h_off = h * dh;
+                for b in 0..count {
+                    let mut max_s = f32::NEG_INFINITY;
+                    for t in 0..n_tok {
+                        let kt_h = &x_kt[t * ch + h_off..t * ch + h_off + dh];
+                        let mut dot = 0.0f32;
+                        for d in 0..dh {
+                            dot += buf2[h_off + d][b] * kt_h[d];
+                        }
+                        let s = dot * scale;
+                        scores[t] = s;
+                        if s > max_s {
+                            max_s = s;
+                        }
+                    }
+                    let mut denom = 0.0f32;
+                    for t in 0..n_tok {
+                        let a = (scores[t] - max_s).exp();
+                        denom += a;
+                        let vt_h = &x_vt[t * ch + h_off..t * ch + h_off + dh];
+                        for d in 0..dh {
+                            buf1[h_off + d][b] += a * vt_h[d];
+                        }
+                    }
+                    let inv_d = 1.0 / denom.max(1e-12);
+                    for d in 0..dh {
+                        buf1[h_off + d][b] *= inv_d;
+                    }
+                }
+            }
+            linear_batch16(&self.xattn_o_proj, buf1, buf2); // x_msg in buf2[d][b]
+
+            // Fuse: c2_in = c1 + x_msg + blk_msg
+            for d in 0..ch {
+                let row = &mut state[d];
+                for b in 0..count {
+                    row[b] += buf2[d][b] + blk_emb[(start + b) * ch + d];
+                }
+                for b in count..B {
+                    row[b] = 0.0;
+                }
+            }
+
+            // Round-2 residual decoder
+            layer_norm_batch16(&self.c2_block.norm1, state, buf1);
+            linear_batch16(&self.c2_block.fc1, buf1, buf2);
+            silu_batch16(buf2);
+            layer_norm_batch16(&self.c2_block.norm2, buf2, buf1);
+            linear_batch16(&self.c2_block.fc2, buf1, buf2);
+            for d in 0..ch {
+                for b in 0..B {
+                    state[d][b] += buf2[d][b];
+                }
+            }
+            layer_norm_batch16(&self.c2_out_norm, state, buf1);
+            let mut acc = [self.c2_out_proj.bias[0]; B];
+            for j in 0..ch {
+                let w = self.c2_out_proj.weight[j];
+                let xj = &buf1[j];
+                for b in 0..B {
+                    acc[b] += w * xj[b];
+                }
+            }
+            out_deltas[start..start + count].copy_from_slice(&acc[..count]);
+            start += count;
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AdaLNResBlockWeights {
+    pub norm1: LayerNormWeights,
+    pub fc1: LinearWeights,
+    pub norm2: LayerNormWeights,
+    pub fc2: LinearWeights,
+    pub ada: LinearWeights,
+}
+
+#[derive(Debug, Clone)]
+pub struct SplitBlockerWeights {
+    pub norm: LayerNormWeights,
+    pub proj: LinearWeights,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiffGameHeadWeights {
+    pub is_legal_raise: bool,
+    pub exact_xr_posterior: bool,
+    pub skew_rank: usize,
+    pub skew_u: LinearWeights,
+    pub skew_v: LinearWeights,
+    pub oop_strat: LinearWeights,
+    pub ip_strat: LinearWeights,
+    pub call_temp: f32,
+    pub game_scale: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct EquityDominanceWeights {
+    pub bin_in_proj: LinearWeights,
+    pub bin_pos: Vec<f32>,
+    pub conv_norm: LayerNormWeights,
+    pub conv_weight: Vec<f32>,
+    pub conv_bias: Vec<f32>,
+    pub conv_out: LinearWeights,
+    pub attn_norm: LayerNormWeights,
+    pub q_proj: LinearWeights,
+    pub k_proj: LinearWeights,
+    pub v_proj: LinearWeights,
+    pub o_proj: LinearWeights,
+    pub rel_bias: Vec<f32>,
+    pub ffn_norm: LayerNormWeights,
+    pub ffn_fc1: LinearWeights,
+    pub ffn_fc2: LinearWeights,
+    pub read_norm: LayerNormWeights,
+    pub read_proj: LinearWeights,
+    pub transfer_u: Option<LinearWeights>,
+    pub transfer_v: Option<LinearWeights>,
+}
+
+/// Next-Gen `PDRVN005` / `PDRVN006` (`EquityGridDominanceNet` / `v5_inv`):
+/// 32-Bin Equity-Ordered Dominance Transformer (1D grouped conv + 64x64 relative dominance bias)
+/// + O(1) continuous bilinear curve readout + Split-Card Blocker Hypergraph `[avg, |e0 - e1|]`
+/// + DiT-style AdaLN-Zero SPR conditioning + Dual Multiplicative-EQR / Additive-Bluff output head
+/// + optional (`PDRVN006`) Exact Anti-Symmetric `32x32` Strategic Transfer Matrix `T[i, j]` &
+/// Exact `SPR -> 0` zero-stack boundary gate (`spr / (spr + softplus(spr_scale))`).
+#[derive(Debug, Clone)]
+pub struct EquityGridDominanceModel {
+    pub global_in: usize,
+    pub combo_in: usize,
+    pub global_h: usize,
+    pub context_dim: usize,
+    pub combo_h: usize,
+    pub num_bins: usize,
+    pub num_heads: usize,
+    pub num_rounds: usize,
+    pub use_invariants: bool,
+    pub is_polar: bool,
+    pub spr_scale: f32,
+    pub street_tag: u32,
+    pub g_in_proj: LinearWeights,
+    pub g_in_norm: LayerNormWeights,
+    pub g_blocks: Vec<ResBlockWeights>,
+    pub g_out_norm: LayerNormWeights,
+    pub g_out_proj: LinearWeights,
+    pub c1_g_proj: LinearWeights,
+    pub c1_f_proj: LinearWeights,
+    pub c1_spec_proj: Option<LinearWeights>,
+    pub c1_in_norm: LayerNormWeights,
+    pub c1_block: AdaLNResBlockWeights,
+    pub blockers: Vec<SplitBlockerWeights>,
+    pub dom_blocks: Vec<EquityDominanceWeights>,
+    pub dec_blocks: Vec<AdaLNResBlockWeights>,
+    pub out_norm: LayerNormWeights,
+    pub out_proj: LinearWeights,
+    pub diff_game: Option<DiffGameHeadWeights>,
+}
+
+fn read_adaln_block<R: Read>(r: &mut R, dim: usize, ctx_dim: usize) -> Result<AdaLNResBlockWeights, String> {
+    Ok(AdaLNResBlockWeights {
+        norm1: read_ln(r, dim)?,
+        fc1: read_linear(r, dim, dim)?,
+        norm2: read_ln(r, dim)?,
+        fc2: read_linear(r, dim, dim)?,
+        ada: read_linear(r, ctx_dim, dim * 3)?,
+    })
+}
+
+fn write_adaln_block<W: Write>(w: &mut W, b: &AdaLNResBlockWeights) -> Result<(), String> {
+    write_ln(w, &b.norm1)?;
+    write_linear(w, &b.fc1)?;
+    write_ln(w, &b.norm2)?;
+    write_linear(w, &b.fc2)?;
+    write_linear(w, &b.ada)
+}
+
+impl EquityGridDominanceModel {
+    pub fn read_after_magic<R: Read>(r: &mut R) -> Result<Self, String> {
+        Self::read_after_magic_versioned(r, false, false, false, false, false)
+    }
+
+    pub fn read_after_magic_v6<R: Read>(r: &mut R) -> Result<Self, String> {
+        Self::read_after_magic_versioned(r, true, false, false, false, false)
+    }
+
+    pub fn read_after_magic_v7<R: Read>(r: &mut R) -> Result<Self, String> {
+        Self::read_after_magic_versioned(r, true, true, false, false, false)
+    }
+
+    pub fn read_after_magic_v8<R: Read>(r: &mut R) -> Result<Self, String> {
+        Self::read_after_magic_versioned(r, true, true, true, false, false)
+    }
+
+    pub fn read_after_magic_v9<R: Read>(r: &mut R) -> Result<Self, String> {
+        Self::read_after_magic_versioned(r, true, true, true, true, false)
+    }
+
+    pub fn read_after_magic_v10<R: Read>(r: &mut R) -> Result<Self, String> {
+        Self::read_after_magic_versioned(r, true, true, true, true, true)
+    }
+
+    fn read_after_magic_versioned<R: Read>(
+        r: &mut R,
+        use_invariants: bool,
+        is_polar: bool,
+        has_diff_game: bool,
+        is_legal_raise: bool,
+        exact_xr_posterior: bool,
+    ) -> Result<Self, String> {
+        let global_in = read_u32(r)? as usize;
+        let combo_in = read_u32(r)? as usize;
+        let global_h = read_u32(r)? as usize;
+        let global_blocks = read_u32(r)? as usize;
+        let context_dim = read_u32(r)? as usize;
+        let combo_h = read_u32(r)? as usize;
+        let raw_bins = read_u32(r)? as usize;
+        let num_bins = if is_polar { raw_bins * 2 } else { raw_bins };
+        let num_heads = read_u32(r)? as usize;
+        let num_rounds = read_u32(r)? as usize;
+        let street_tag = read_u32(r)?;
+        let spr_scale = if use_invariants {
+            read_f32_vec(r, 1)?[0]
+        } else {
+            -1.25
+        };
+        if global_in != EQV2_GLOBAL_DIM || combo_in != EQV2_COMBO_DIM {
+            return Err(format!(
+                "unexpected pdrvn5/6/7 dims global_in={global_in} combo_in={combo_in}"
+            ));
+        }
+        if num_heads == 0 || combo_h % num_heads != 0 || raw_bins < 2 || num_rounds == 0 {
+            return Err(format!(
+                "invalid pdrvn5/6/7 config combo_h={combo_h} raw_bins={raw_bins} num_heads={num_heads} num_rounds={num_rounds}"
+            ));
+        }
+        let g_in_proj = read_linear(r, global_in, global_h)?;
+        let g_in_norm = read_ln(r, global_h)?;
+        let mut g_blocks = Vec::with_capacity(global_blocks);
+        for _ in 0..global_blocks {
+            g_blocks.push(ResBlockWeights {
+                norm1: read_ln(r, global_h)?,
+                fc1: read_linear(r, global_h, global_h)?,
+                norm2: read_ln(r, global_h)?,
+                fc2: read_linear(r, global_h, global_h)?,
+            });
+        }
+        let g_out_norm = read_ln(r, global_h)?;
+        let g_out_proj = read_linear(r, global_h, context_dim)?;
+
+        let c1_g_proj = read_linear(r, context_dim, combo_h)?;
+        let c1_f_proj = read_linear(r, combo_in, combo_h)?;
+        let c1_spec_proj = if is_polar {
+            let w = read_f32_vec(r, combo_h * 16)?;
+            Some(LinearWeights::new(16, combo_h, w, vec![0.0; combo_h]))
+        } else {
+            None
+        };
+        let c1_in_norm = read_ln(r, combo_h)?;
+        let c1_block = read_adaln_block(r, combo_h, context_dim)?;
+
+        let dh = combo_h / num_heads;
+        let read_in_mult = if is_polar { 3 } else { 2 };
+        let rel_len = if is_polar {
+            num_heads * 16 * (2 * raw_bins - 1)
+        } else {
+            num_heads * 4 * (2 * num_bins - 1)
+        };
+        let mut blockers = Vec::with_capacity(num_rounds);
+        let mut dom_blocks = Vec::with_capacity(num_rounds);
+        let mut dec_blocks = Vec::with_capacity(num_rounds);
+        for _ in 0..num_rounds {
+            blockers.push(SplitBlockerWeights {
+                norm: read_ln(r, combo_h * 2)?,
+                proj: read_linear(r, combo_h * 2, combo_h)?,
+            });
+            let bin_in_proj = read_linear(r, combo_h + 2, combo_h)?;
+            let bin_pos = read_f32_vec(r, 2 * num_bins * combo_h)?;
+            let conv_norm = read_ln(r, combo_h)?;
+            let conv_weight = read_f32_vec(r, combo_h * dh * 5)?;
+            let conv_bias = read_f32_vec(r, combo_h)?;
+            let conv_out = read_linear(r, combo_h, combo_h)?;
+            let attn_norm = read_ln(r, combo_h)?;
+            let q_proj = read_linear(r, combo_h, combo_h)?;
+            let k_proj = read_linear(r, combo_h, combo_h)?;
+            let v_proj = read_linear(r, combo_h, combo_h)?;
+            let o_proj = read_linear(r, combo_h, combo_h)?;
+            let rel_bias = read_f32_vec(r, rel_len)?;
+            let ffn_norm = read_ln(r, combo_h)?;
+            let ffn_fc1 = read_linear(r, combo_h, combo_h * 2)?;
+            let ffn_fc2 = read_linear(r, combo_h * 2, combo_h)?;
+            let read_norm = read_ln(r, combo_h * read_in_mult)?;
+            let read_proj = read_linear(r, combo_h * read_in_mult, combo_h)?;
+            let (transfer_u, transfer_v) = if is_polar {
+                let tr = read_u32(r)? as usize;
+                (Some(read_linear(r, combo_h, tr)?), Some(read_linear(r, combo_h, tr)?))
+            } else if use_invariants {
+                (Some(read_linear(r, combo_h, 16)?), Some(read_linear(r, combo_h, 16)?))
+            } else {
+                (None, None)
+            };
+            dom_blocks.push(EquityDominanceWeights {
+                bin_in_proj,
+                bin_pos,
+                conv_norm,
+                conv_weight,
+                conv_bias,
+                conv_out,
+                attn_norm,
+                q_proj,
+                k_proj,
+                v_proj,
+                o_proj,
+                rel_bias,
+                ffn_norm,
+                ffn_fc1,
+                ffn_fc2,
+                read_norm,
+                read_proj,
+                transfer_u,
+                transfer_v,
+            });
+            dec_blocks.push(read_adaln_block(r, combo_h, context_dim)?);
+        }
+        let out_norm = read_ln(r, combo_h)?;
+        let out_proj = read_linear(r, combo_h, 2)?;
+        let diff_game = if has_diff_game {
+            let skew_rank = read_u32(r)? as usize;
+            let skew_u = read_linear(r, combo_h, skew_rank)?;
+            let skew_v = read_linear(r, combo_h, skew_rank)?;
+            let strat_dim = if is_legal_raise { 13 } else { 7 };
+            let oop_strat = read_linear(r, combo_h, strat_dim)?;
+            let ip_strat = read_linear(r, combo_h, strat_dim)?;
+            let call_temp = read_f32_vec(r, 1)?[0];
+            let game_scale = read_f32_vec(r, 1)?[0];
+            Some(DiffGameHeadWeights {
+                is_legal_raise,
+                exact_xr_posterior,
+                skew_rank,
+                skew_u,
+                skew_v,
+                oop_strat,
+                ip_strat,
+                call_temp,
+                game_scale,
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            global_in,
+            combo_in,
+            global_h,
+            context_dim,
+            combo_h,
+            num_bins,
+            num_heads,
+            num_rounds,
+            use_invariants,
+            is_polar,
+            spr_scale,
+            street_tag,
+            g_in_proj,
+            g_in_norm,
+            g_blocks,
+            g_out_norm,
+            g_out_proj,
+            c1_g_proj,
+            c1_f_proj,
+            c1_spec_proj,
+            c1_in_norm,
+            c1_block,
+            blockers,
+            dom_blocks,
+            dec_blocks,
+            out_norm,
+            out_proj,
+            diff_game,
+        })
+    }
+
+    pub fn write_to<W: Write>(&self, w: &mut W) -> Result<(), String> {
+        let magic = if let Some(gh) = &self.diff_game {
+            if gh.exact_xr_posterior {
+                PDRVN10_MAGIC
+            } else if gh.is_legal_raise {
+                PDRVN9_MAGIC
+            } else {
+                PDRVN8_MAGIC
+            }
+        } else if self.is_polar {
+            PDRVN7_MAGIC
+        } else if self.use_invariants {
+            PDRVN6_MAGIC
+        } else {
+            PDRVN5_MAGIC
+        };
+        w.write_all(magic)
+            .map_err(|e| format!("write pdrvn5/6/7 magic failed: {e}"))?;
+        write_u32(w, self.global_in as u32)?;
+        write_u32(w, self.combo_in as u32)?;
+        write_u32(w, self.global_h as u32)?;
+        write_u32(w, self.g_blocks.len() as u32)?;
+        write_u32(w, self.context_dim as u32)?;
+        write_u32(w, self.combo_h as u32)?;
+        write_u32(w, if self.is_polar { (self.num_bins / 2) as u32 } else { self.num_bins as u32 })?;
+        write_u32(w, self.num_heads as u32)?;
+        write_u32(w, self.num_rounds as u32)?;
+        write_u32(w, self.street_tag)?;
+        if self.use_invariants {
+            write_f32_slice(w, &[self.spr_scale])?;
+        }
+
+        write_linear(w, &self.g_in_proj)?;
+        write_ln(w, &self.g_in_norm)?;
+        for b in &self.g_blocks {
+            write_ln(w, &b.norm1)?;
+            write_linear(w, &b.fc1)?;
+            write_ln(w, &b.norm2)?;
+            write_linear(w, &b.fc2)?;
+        }
+        write_ln(w, &self.g_out_norm)?;
+        write_linear(w, &self.g_out_proj)?;
+
+        write_linear(w, &self.c1_g_proj)?;
+        write_linear(w, &self.c1_f_proj)?;
+        if let Some(sp) = &self.c1_spec_proj {
+            write_f32_slice(w, &sp.weight)?;
+        }
+        write_ln(w, &self.c1_in_norm)?;
+        write_adaln_block(w, &self.c1_block)?;
+
+        for r in 0..self.num_rounds {
+            let bl = &self.blockers[r];
+            write_ln(w, &bl.norm)?;
+            write_linear(w, &bl.proj)?;
+            let dm = &self.dom_blocks[r];
+            write_linear(w, &dm.bin_in_proj)?;
+            write_f32_slice(w, &dm.bin_pos)?;
+            write_ln(w, &dm.conv_norm)?;
+            write_f32_slice(w, &dm.conv_weight)?;
+            write_f32_slice(w, &dm.conv_bias)?;
+            write_linear(w, &dm.conv_out)?;
+            write_ln(w, &dm.attn_norm)?;
+            write_linear(w, &dm.q_proj)?;
+            write_linear(w, &dm.k_proj)?;
+            write_linear(w, &dm.v_proj)?;
+            write_linear(w, &dm.o_proj)?;
+            write_f32_slice(w, &dm.rel_bias)?;
+            write_ln(w, &dm.ffn_norm)?;
+            write_linear(w, &dm.ffn_fc1)?;
+            write_linear(w, &dm.ffn_fc2)?;
+            write_ln(w, &dm.read_norm)?;
+            write_linear(w, &dm.read_proj)?;
+            if self.use_invariants {
+                if let (Some(tu), Some(tv)) = (&dm.transfer_u, &dm.transfer_v) {
+                    if self.is_polar {
+                        write_u32(w, tu.out_dim as u32)?;
+                    }
+                    write_linear(w, tu)?;
+                    write_linear(w, tv)?;
+                }
+            }
+            write_adaln_block(w, &self.dec_blocks[r])?;
+        }
+        write_ln(w, &self.out_norm)?;
+        write_linear(w, &self.out_proj)?;
+        if let Some(gh) = &self.diff_game {
+            write_u32(w, gh.skew_rank as u32)?;
+            write_linear(w, &gh.skew_u)?;
+            write_linear(w, &gh.skew_v)?;
+            write_linear(w, &gh.oop_strat)?;
+            write_linear(w, &gh.ip_strat)?;
+            write_f32_slice(w, &[gh.call_temp, gh.game_scale])?;
+        }
+        Ok(())
+    }
+
+    pub fn forward_global_ctx_into(
+        &self,
+        g_in: &[f32; EQV2_GLOBAL_DIM],
+        state: &mut Vec<f32>,
+        buf1: &mut Vec<f32>,
+        buf2: &mut Vec<f32>,
+        ctx: &mut Vec<f32>,
+        g_emb_out: &mut Vec<f32>,
+    ) {
+        let gh = self.global_h;
+        state.resize(gh, 0.0);
+        buf1.resize(gh, 0.0);
+        buf2.resize(gh, 0.0);
+        ctx.resize(self.context_dim, 0.0);
+        g_emb_out.resize(self.combo_h, 0.0);
+
+        linear_forward(&self.g_in_proj, g_in, buf1);
+        layer_norm_into(&self.g_in_norm, buf1, state);
+        silu_inplace(state);
+        for b in &self.g_blocks {
+            layer_norm_into(&b.norm1, state, buf1);
+            linear_forward(&b.fc1, buf1, buf2);
+            silu_inplace(buf2);
+            layer_norm_into(&b.norm2, buf2, buf1);
+            linear_forward(&b.fc2, buf1, buf2);
+            for (s, &d) in state.iter_mut().zip(buf2.iter()) {
+                *s += d;
+            }
+        }
+        layer_norm_into(&self.g_out_norm, state, buf1);
+        linear_forward(&self.g_out_proj, buf1, ctx);
+        linear_forward(&self.c1_g_proj, ctx, g_emb_out);
+    }
+
+    fn compute_blocker_spectrum_into(
+        own_combos: &[ComboWeight],
+        own_pos: &[(usize, usize)],
+        opp_combos: &[ComboWeight],
+        opp_pos: &[(usize, usize)],
+        opp_norm: &[f32; NUM_PRIVATE_COMBOS],
+        opp_eq: &[f32],
+        opp_slot: &mut Vec<i32>,
+        out_spec: &mut Vec<[f32; 16]>,
+    ) {
+        opp_slot.clear();
+        opp_slot.resize(NUM_PRIVATE_COMBOS, -1);
+        let mut r_sum = 0.0f32;
+        for &(_, idx) in opp_pos {
+            let r = opp_norm[idx];
+            if r > 0.0 {
+                r_sum += r;
+            }
+        }
+        let inv_r = 1.0 / r_sum.max(1e-8);
+        let mut tot_oct = [0.0f32; 8];
+        let mut card_oct = [[0.0f32; 8]; 52];
+        for (k, &(j, idx)) in opp_pos.iter().enumerate() {
+            opp_slot[idx] = k as i32;
+            let r = opp_norm[idx] * inv_r;
+            if r > 0.0 {
+                let pos = opp_eq[k].clamp(0.0, 1.0) * 7.0;
+                let q0 = pos.floor().clamp(0.0, 6.0) as usize;
+                let frac = (pos - q0 as f32).clamp(0.0, 1.0);
+                let w0 = r * (1.0 - frac);
+                let w1 = r * frac;
+                tot_oct[q0] += w0;
+                tot_oct[q0 + 1] += w1;
+                let cw = opp_combos[j];
+                let c0 = cw.first.index();
+                let c1 = cw.second.index();
+                card_oct[c0][q0] += w0;
+                card_oct[c0][q0 + 1] += w1;
+                card_oct[c1][q0] += w0;
+                card_oct[c1][q0 + 1] += w1;
+            }
+        }
+        for q in 0..8 {
+            tot_oct[q] = tot_oct[q].max(0.02);
+        }
+
+        out_spec.clear();
+        out_spec.resize(own_pos.len(), [0.0f32; 16]);
+        for (k, &(i, idx)) in own_pos.iter().enumerate() {
+            let cw = own_combos[i];
+            let c0 = cw.first.index();
+            let c1 = cw.second.index();
+            let mut same_oct = [0.0f32; 8];
+            let slot = opp_slot[idx];
+            if slot >= 0 {
+                let r = opp_norm[idx] * inv_r;
+                if r > 0.0 {
+                    let pos = opp_eq[slot as usize].clamp(0.0, 1.0) * 7.0;
+                    let q0 = pos.floor().clamp(0.0, 6.0) as usize;
+                    let frac = (pos - q0 as f32).clamp(0.0, 1.0);
+                    same_oct[q0] = r * (1.0 - frac);
+                    same_oct[q0 + 1] = r * frac;
+                }
+            }
+            let row = &mut out_spec[k];
+            for q in 0..8 {
+                let v0 = card_oct[c0][q];
+                let v1 = card_oct[c1][q];
+                let inv_d = 1.0 / tot_oct[q];
+                row[q] = ((v0 + v1 - same_oct[q]).max(0.0) * inv_d).clamp(0.0, 1.5);
+                row[8 + q] = ((v0 - v1).abs() * inv_d).clamp(0.0, 1.5);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_round1_adaln_into(
+        &self,
+        g_emb: &[f32],
+        ctx_silu: &[f32],
+        feats: &[[f32; EQV2_COMBO_DIM]],
+        spec_opt: Option<&[[f32; 16]]>,
+        out_emb: &mut Vec<f32>,
+        ada_mod: &mut Vec<f32>,
+        state: &mut Vec<[f32; 16]>,
+        buf1: &mut Vec<[f32; 16]>,
+        buf2: &mut Vec<[f32; 16]>,
+    ) {
+        let ch = self.combo_h;
+        const B: usize = 16;
+        ada_mod.resize(ch * 3, 0.0);
+        linear_forward(&self.c1_block.ada, ctx_silu, ada_mod);
+        let shift1 = &ada_mod[0..ch];
+        let scale1 = &ada_mod[ch..2 * ch];
+        let gate = &ada_mod[2 * ch..3 * ch];
+
+        out_emb.resize(feats.len() * ch, 0.0);
+        state.resize(ch, [0.0f32; B]);
+        buf1.resize(ch, [0.0f32; B]);
+        buf2.resize(ch, [0.0f32; B]);
+        let mut fin = [[0.0f32; B]; EQV2_COMBO_DIM];
+        let mut sin = [[0.0f32; B]; 16];
+
+        let mut start = 0usize;
+        while start < feats.len() {
+            let count = (feats.len() - start).min(B);
+            for k in 0..EQV2_COMBO_DIM {
+                for b in 0..count {
+                    fin[k][b] = feats[start + b][k];
+                }
+                for b in count..B {
+                    fin[k][b] = 0.0;
+                }
+            }
+            linear_batch16(&self.c1_f_proj, &fin, buf1);
+            if let (Some(sp), Some(spec)) = (&self.c1_spec_proj, spec_opt) {
+                for k in 0..16 {
+                    for b in 0..count {
+                        sin[k][b] = spec[start + b][k];
+                    }
+                    for b in count..B {
+                        sin[k][b] = 0.0;
+                    }
+                }
+                linear_batch16(sp, &sin, buf2);
+                for o in 0..ch {
+                    let g = g_emb[o];
+                    for b in 0..B {
+                        buf1[o][b] += buf2[o][b] + g;
+                    }
+                }
+            } else {
+                for o in 0..ch {
+                    let g = g_emb[o];
+                    for b in 0..B {
+                        buf1[o][b] += g;
+                    }
+                }
+            }
+            layer_norm_batch16(&self.c1_in_norm, buf1, state);
+            silu_batch16(state);
+
+            layer_norm_batch16(&self.c1_block.norm1, state, buf1);
+            for o in 0..ch {
+                let sc = 1.0 + scale1[o];
+                let sh = shift1[o];
+                for b in 0..B {
+                    buf1[o][b] = buf1[o][b] * sc + sh;
+                }
+            }
+            linear_batch16(&self.c1_block.fc1, buf1, buf2);
+            silu_batch16(buf2);
+            layer_norm_batch16(&self.c1_block.norm2, buf2, buf1);
+            linear_batch16(&self.c1_block.fc2, buf1, buf2);
+            for o in 0..ch {
+                let gt = 1.0 + gate[o];
+                for b in 0..B {
+                    state[o][b] += gt * buf2[o][b];
+                }
+            }
+            for b in 0..count {
+                let dst = &mut out_emb[(start + b) * ch..(start + b + 1) * ch];
+                for o in 0..ch {
+                    dst[o] = state[o][b];
+                }
+            }
+            start += count;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_split_blocker_into(
+        &self,
+        bl: &SplitBlockerWeights,
+        own_combos: &[ComboWeight],
+        own_pos: &[(usize, usize)],
+        opp_combos: &[ComboWeight],
+        opp_pos: &[(usize, usize)],
+        opp_norm: &[f32; NUM_PRIVATE_COMBOS],
+        opp_emb: &[f32],
+        opp_slot: &mut Vec<i32>,
+        card_emb: &mut Vec<f32>,
+        card_mass: &mut Vec<f32>,
+        out_blk: &mut Vec<f32>,
+        state2: &mut Vec<[f32; 16]>,
+        buf2_1: &mut Vec<[f32; 16]>,
+        buf2: &mut Vec<[f32; 16]>,
+    ) {
+        let ch = self.combo_h;
+        opp_slot.clear();
+        opp_slot.resize(NUM_PRIVATE_COMBOS, -1);
+        card_emb.clear();
+        card_emb.resize(52 * ch, 0.0);
+        card_mass.clear();
+        card_mass.resize(52, 0.0);
+
+        for (k, &(j, idx)) in opp_pos.iter().enumerate() {
+            opp_slot[idx] = k as i32;
+            let r = opp_norm[idx];
+            if r > 0.0 {
+                let cw = opp_combos[j];
+                let c0 = cw.first.index();
+                let c1 = cw.second.index();
+                card_mass[c0] += r;
+                card_mass[c1] += r;
+                let src = &opp_emb[k * ch..(k + 1) * ch];
+                let d0 = &mut card_emb[c0 * ch..(c0 + 1) * ch];
+                for d in 0..ch {
+                    d0[d] += r * src[d];
+                }
+                let d1 = &mut card_emb[c1 * ch..(c1 + 1) * ch];
+                for d in 0..ch {
+                    d1[d] += r * src[d];
+                }
+            }
+        }
+
+        const B: usize = 16;
+        out_blk.resize(own_pos.len() * ch, 0.0);
+        state2.resize(ch * 2, [0.0f32; B]);
+        buf2_1.resize(ch * 2, [0.0f32; B]);
+        buf2.resize(ch, [0.0f32; B]);
+
+        let mut start = 0usize;
+        while start < own_pos.len() {
+            let count = (own_pos.len() - start).min(B);
+            for d in 0..ch * 2 {
+                state2[d] = [0.0f32; B];
+            }
+            for b in 0..count {
+                let (i, idx) = own_pos[start + b];
+                let cw = own_combos[i];
+                let c0 = cw.first.index();
+                let c1 = cw.second.index();
+                let same_r = opp_norm[idx];
+                let half_r = 0.5 * same_r;
+                let m0 = (card_mass[c0] - half_r).max(0.0);
+                let m1 = (card_mass[c1] - half_r).max(0.0);
+                let b_mass = (card_mass[c0] + card_mass[c1] - same_r).max(0.0);
+                let s0 = &card_emb[c0 * ch..(c0 + 1) * ch];
+                let s1 = &card_emb[c1 * ch..(c1 + 1) * ch];
+                let slot = opp_slot[idx];
+                let same_emb = if same_r > 0.0 && slot >= 0 {
+                    Some(&opp_emb[(slot as usize) * ch..((slot as usize) + 1) * ch])
+                } else {
+                    None
+                };
+                let inv_m0 = if m0 > 1e-6 { 1.0 / m0 } else { 0.0 };
+                let inv_m1 = if m1 > 1e-6 { 1.0 / m1 } else { 0.0 };
+                let inv_bm = if b_mass > 1e-6 { 1.0 / b_mass } else { 0.0 };
+                for d in 0..ch {
+                    let sw = same_emb.map_or(0.0, |se| same_r * se[d]);
+                    let hw = 0.5 * sw;
+                    let e0 = if m0 > 1e-6 { (s0[d] - hw) * inv_m0 } else { 0.0 };
+                    let e1 = if m1 > 1e-6 { (s1[d] - hw) * inv_m1 } else { 0.0 };
+                    let bm = if b_mass > 1e-6 {
+                        (s0[d] + s1[d] - sw) * inv_bm
+                    } else {
+                        0.0
+                    };
+                    state2[d][b] = bm;
+                    state2[ch + d][b] = (e0 - e1).abs();
+                }
+            }
+            layer_norm_batch16(&bl.norm, state2, buf2_1);
+            linear_batch16(&bl.proj, buf2_1, buf2);
+            for b in 0..count {
+                let dst = &mut out_blk[(start + b) * ch..(start + b + 1) * ch];
+                for d in 0..ch {
+                    dst[d] = buf2[d][b];
+                }
+            }
+            start += count;
+        }
+    }
+
+    /// Exact `O(52 * nb^2 + N)` inclusion-exclusion `32x32` legal bin-pair density `Jn` +
+    /// marginals `(Jn_row, Jn_col)` for `PDRVN009` (`LegalRaiseDiffGameNet`):
+    ///     J[k, l] = clamp_min(m_O[k]*m_I[l] - sum_c C_O[c,k]*C_I[c,l] + sum_h A[h,k]*B[h,l], 0)
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_legal_bin_pair_mass_into(
+        &self,
+        oop_combos: &[ComboWeight],
+        oop_pos: &[(usize, usize)],
+        oop_norm: &[f32; NUM_PRIVATE_COMBOS],
+        eq_o: &[f32],
+        vol_o: &[f32],
+        ip_combos: &[ComboWeight],
+        ip_pos: &[(usize, usize)],
+        ip_norm: &[f32; NUM_PRIVATE_COMBOS],
+        eq_i: &[f32],
+        vol_i: &[f32],
+        ip_slot: &mut Vec<i32>,
+        jn_out: &mut Vec<f32>,
+        jn_row_out: &mut Vec<f32>,
+        jn_col_out: &mut Vec<f32>,
+    ) {
+        let nb = self.num_bins;
+        let be = nb / 2;
+        let max_b = (be - 2) as f32;
+        let mut ro_sum = 0.0f32;
+        for &(_, idx) in oop_pos {
+            ro_sum += oop_norm[idx];
+        }
+        let mut ri_sum = 0.0f32;
+        for &(_, idx) in ip_pos {
+            ri_sum += ip_norm[idx];
+        }
+        let inv_ro = 1.0 / ro_sum.max(1e-8);
+        let inv_ri = 1.0 / ri_sum.max(1e-8);
+
+        let mut m_o = vec![0.0f32; nb];
+        let mut m_i = vec![0.0f32; nb];
+        let mut c_o = vec![0.0f32; 52 * nb];
+        let mut c_i = vec![0.0f32; 52 * nb];
+
+        ip_slot.clear();
+        ip_slot.resize(NUM_PRIVATE_COMBOS, -1);
+        for (k, &(_, idx)) in ip_pos.iter().enumerate() {
+            ip_slot[idx] = k as i32;
+        }
+
+        // Accumulate m_O, C_O
+        for (k, &(i, idx)) in oop_pos.iter().enumerate() {
+            let r = oop_norm[idx] * inv_ro;
+            if r <= 0.0 {
+                continue;
+            }
+            let pos = eq_o[k].clamp(0.0, 1.0) * (be - 1) as f32;
+            let b0 = pos.floor().clamp(0.0, max_b) as usize;
+            let b1 = b0 + 1;
+            let fe = (pos - b0 as f32).clamp(0.0, 1.0);
+            let fv = vol_o[k].clamp(0.0, 1.0);
+            let ws = [
+                (b0, r * (1.0 - fe) * (1.0 - fv)),
+                (b1, r * fe * (1.0 - fv)),
+                (be + b0, r * (1.0 - fe) * fv),
+                (be + b1, r * fe * fv),
+            ];
+            let cw = oop_combos[i];
+            let c0 = cw.first.index() * nb;
+            let c1 = cw.second.index() * nb;
+            for (bi, w) in ws {
+                m_o[bi] += w;
+                c_o[c0 + bi] += w;
+                c_o[c1 + bi] += w;
+            }
+        }
+        // Accumulate m_I, C_I
+        for (k, &(i, idx)) in ip_pos.iter().enumerate() {
+            let r = ip_norm[idx] * inv_ri;
+            if r <= 0.0 {
+                continue;
+            }
+            let pos = eq_i[k].clamp(0.0, 1.0) * (be - 1) as f32;
+            let b0 = pos.floor().clamp(0.0, max_b) as usize;
+            let b1 = b0 + 1;
+            let fe = (pos - b0 as f32).clamp(0.0, 1.0);
+            let fv = vol_i[k].clamp(0.0, 1.0);
+            let ws = [
+                (b0, r * (1.0 - fe) * (1.0 - fv)),
+                (b1, r * fe * (1.0 - fv)),
+                (be + b0, r * (1.0 - fe) * fv),
+                (be + b1, r * fe * fv),
+            ];
+            let cw = ip_combos[i];
+            let c0 = cw.first.index() * nb;
+            let c1 = cw.second.index() * nb;
+            for (bi, w) in ws {
+                m_i[bi] += w;
+                c_i[c0 + bi] += w;
+                c_i[c1 + bi] += w;
+            }
+        }
+
+        // J = m_O * m_I^T - C_O^T * C_I + A^T * B
+        jn_out.clear();
+        jn_out.resize(nb * nb, 0.0);
+        for k in 0..nb {
+            let mok = m_o[k];
+            for l in 0..nb {
+                jn_out[k * nb + l] = mok * m_i[l];
+            }
+        }
+        for c in 0..52 {
+            let co_row = &c_o[c * nb..(c + 1) * nb];
+            let ci_row = &c_i[c * nb..(c + 1) * nb];
+            for k in 0..nb {
+                let cok = co_row[k];
+                if cok == 0.0 {
+                    continue;
+                }
+                let j_row = &mut jn_out[k * nb..(k + 1) * nb];
+                for l in 0..nb {
+                    j_row[l] -= cok * ci_row[l];
+                }
+            }
+        }
+        // Add same-combo double-subtraction correction + sum_h A[h, k] * B[h, l]
+        for (ko, &(_, idx)) in oop_pos.iter().enumerate() {
+            let ki = ip_slot[idx];
+            if ki < 0 {
+                continue;
+            }
+            let ki = ki as usize;
+            let ro = oop_norm[idx] * inv_ro;
+            let ri = ip_norm[idx] * inv_ri;
+            if ro <= 0.0 || ri <= 0.0 {
+                continue;
+            }
+            let po = eq_o[ko].clamp(0.0, 1.0) * (be - 1) as f32;
+            let bo0 = po.floor().clamp(0.0, max_b) as usize;
+            let feo = (po - bo0 as f32).clamp(0.0, 1.0);
+            let fvo = vol_o[ko].clamp(0.0, 1.0);
+            let ao = [
+                (bo0, ro * (1.0 - feo) * (1.0 - fvo)),
+                (bo0 + 1, ro * feo * (1.0 - fvo)),
+                (be + bo0, ro * (1.0 - feo) * fvo),
+                (be + bo0 + 1, ro * feo * fvo),
+            ];
+            let pi = eq_i[ki].clamp(0.0, 1.0) * (be - 1) as f32;
+            let bi0 = pi.floor().clamp(0.0, max_b) as usize;
+            let fei = (pi - bi0 as f32).clamp(0.0, 1.0);
+            let fvi = vol_i[ki].clamp(0.0, 1.0);
+            let bi_arr = [
+                (bi0, ri * (1.0 - fei) * (1.0 - fvi)),
+                (bi0 + 1, ri * fei * (1.0 - fvi)),
+                (be + bi0, ri * (1.0 - fei) * fvi),
+                (be + bi0 + 1, ri * fei * fvi),
+            ];
+            for (kb, wa) in ao {
+                for (lb, wb) in bi_arr {
+                    jn_out[kb * nb + lb] += wa * wb;
+                }
+            }
+        }
+
+        let mut j_tot = 0.0f32;
+        for v in jn_out.iter_mut() {
+            if *v < 0.0 {
+                *v = 0.0;
+            }
+            j_tot += *v;
+        }
+        let inv_tot = 1.0 / j_tot.max(1e-8);
+        jn_row_out.clear();
+        jn_row_out.resize(nb, 0.0);
+        jn_col_out.clear();
+        jn_col_out.resize(nb, 0.0);
+        for k in 0..nb {
+            let mut rsum = 0.0f32;
+            for l in 0..nb {
+                let v = jn_out[k * nb + l] * inv_tot;
+                jn_out[k * nb + l] = v;
+                rsum += v;
+                jn_col_out[l] += v;
+            }
+            jn_row_out[k] = rsum;
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn forward_dominance_block_into(
+        &self,
+        dm: &EquityDominanceWeights,
+        c_oop: &[f32],
+        c_ip: &[f32],
+        eq_o: &[f32],
+        eq_i: &[f32],
+        vol_o: Option<&[f32]>,
+        vol_i: Option<&[f32]>,
+        wo: &[f32],
+        wi: &[f32],
+        dom_oop: &mut Vec<f32>,
+        dom_ip: &mut Vec<f32>,
+        bin_mass: &mut Vec<f32>,
+        bin_mass_o: &mut Vec<f32>,
+        bin_mass_i: &mut Vec<f32>,
+        bin_emb: &mut Vec<f32>,
+        t_oop: &mut Vec<f32>,
+        t_ip: &mut Vec<f32>,
+        tokens: &mut Vec<f32>,
+        tok_cn: &mut Vec<f32>,
+        tok_cv: &mut Vec<f32>,
+        tok_q: &mut Vec<f32>,
+        tok_k: &mut Vec<f32>,
+        tok_v: &mut Vec<f32>,
+        tok_o: &mut Vec<f32>,
+        state: &mut Vec<[f32; 16]>,
+        buf1: &mut Vec<[f32; 16]>,
+        buf2: &mut Vec<[f32; 16]>,
+        state2: &mut Vec<[f32; 16]>,
+        buf2_1: &mut Vec<[f32; 16]>,
+        ffn_buf: &mut Vec<[f32; 16]>,
+    ) {
+        self.forward_dominance_block_with_legal_pair_into(
+            dm, c_oop, c_ip, eq_o, eq_i, vol_o, vol_i, wo, wi, None,
+            dom_oop, dom_ip, bin_mass, bin_mass_o, bin_mass_i, bin_emb, t_oop, t_ip,
+            tokens, tok_cn, tok_cv, tok_q, tok_k, tok_v, tok_o,
+            state, buf1, buf2, state2, buf2_1, ffn_buf,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_dominance_block_with_legal_pair_into(
+        &self,
+        dm: &EquityDominanceWeights,
+        c_oop: &[f32],
+        c_ip: &[f32],
+        eq_o: &[f32],
+        eq_i: &[f32],
+        vol_o: Option<&[f32]>,
+        vol_i: Option<&[f32]>,
+        wo: &[f32],
+        wi: &[f32],
+        legal_pair: Option<(&[f32], &[f32], &[f32])>,
+        dom_oop: &mut Vec<f32>,
+        dom_ip: &mut Vec<f32>,
+        bin_mass: &mut Vec<f32>,
+        bin_mass_o: &mut Vec<f32>,
+        bin_mass_i: &mut Vec<f32>,
+        bin_emb: &mut Vec<f32>,
+        t_oop: &mut Vec<f32>,
+        t_ip: &mut Vec<f32>,
+        tokens: &mut Vec<f32>,
+        tok_cn: &mut Vec<f32>,
+        tok_cv: &mut Vec<f32>,
+        tok_q: &mut Vec<f32>,
+        tok_k: &mut Vec<f32>,
+        tok_v: &mut Vec<f32>,
+        tok_o: &mut Vec<f32>,
+        state: &mut Vec<[f32; 16]>,
+        buf1: &mut Vec<[f32; 16]>,
+        buf2: &mut Vec<[f32; 16]>,
+        state2: &mut Vec<[f32; 16]>,
+        buf2_1: &mut Vec<[f32; 16]>,
+        ffn_buf: &mut Vec<[f32; 16]>,
+    ) {
+        let ch = self.combo_h;
+        let nb = self.num_bins;
+        let nh = self.num_heads;
+        let dh = ch / nh;
+        let n_tok = 2 * nb;
+        let scale = 1.0 / (dh as f32).sqrt();
+        let is_polar = self.is_polar;
+        let be = if is_polar { nb / 2 } else { nb };
+        const B: usize = 16;
+
+        tokens.resize(n_tok * ch, 0.0);
+        state2.resize(ch + 2, [0.0f32; B]);
+        buf1.resize(ch, [0.0f32; B]);
+
+        // Helper: soft-pool one side onto `nb` bins (1D equity OR 2D be x 2 polarity) + bin_in_proj + bin_pos
+        for (side, (c_side, eq_side, vol_side, w_side)) in [
+            (c_oop, eq_o, vol_o, wo),
+            (c_ip, eq_i, vol_i, wi),
+        ]
+        .iter()
+        .enumerate()
+        {
+            bin_mass.clear();
+            bin_mass.resize(nb, 0.0);
+            bin_emb.clear();
+            bin_emb.resize(nb * ch, 0.0);
+            let max_b = (be - 2) as f32;
+            if is_polar {
+                let vs = vol_side.expect("vol required for PDRVN007");
+                for i in 0..w_side.len() {
+                    let w = w_side[i];
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    let pos = eq_side[i].clamp(0.0, 1.0) * (be - 1) as f32;
+                    let b0 = pos.floor().clamp(0.0, max_b) as usize;
+                    let b1 = b0 + 1;
+                    let fe = (pos - b0 as f32).clamp(0.0, 1.0);
+                    let fv = vs[i].clamp(0.0, 1.0);
+                    let w00 = w * (1.0 - fe) * (1.0 - fv);
+                    let w10 = w * fe * (1.0 - fv);
+                    let w01 = w * (1.0 - fe) * fv;
+                    let w11 = w * fe * fv;
+                    bin_mass[b0] += w00;
+                    bin_mass[b1] += w10;
+                    bin_mass[be + b0] += w01;
+                    bin_mass[be + b1] += w11;
+                    let src = &c_side[i * ch..(i + 1) * ch];
+                    for &(bi, wb) in &[(b0, w00), (b1, w10), (be + b0, w01), (be + b1, w11)] {
+                        if wb > 0.0 {
+                            let dst = &mut bin_emb[bi * ch..(bi + 1) * ch];
+                            for d in 0..ch {
+                                dst[d] += wb * src[d];
+                            }
+                        }
+                    }
+                }
+            } else {
+                for i in 0..w_side.len() {
+                    let w = w_side[i];
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    let pos = eq_side[i].clamp(0.0, 1.0) * (nb - 1) as f32;
+                    let b0 = pos.floor().clamp(0.0, max_b) as usize;
+                    let b1 = b0 + 1;
+                    let frac = (pos - b0 as f32).clamp(0.0, 1.0);
+                    let w0 = w * (1.0 - frac);
+                    let w1 = w * frac;
+                    bin_mass[b0] += w0;
+                    bin_mass[b1] += w1;
+                    let src = &c_side[i * ch..(i + 1) * ch];
+                    let d0 = &mut bin_emb[b0 * ch..(b0 + 1) * ch];
+                    for d in 0..ch {
+                        d0[d] += w0 * src[d];
+                    }
+                    let d1 = &mut bin_emb[b1 * ch..(b1 + 1) * ch];
+                    for d in 0..ch {
+                        d1[d] += w1 * src[d];
+                    }
+                }
+            }
+            if side == 0 {
+                bin_mass_o.clear();
+                bin_mass_o.extend_from_slice(bin_mass);
+            } else {
+                bin_mass_i.clear();
+                bin_mass_i.extend_from_slice(bin_mass);
+            }
+
+            let tok_base = side * nb;
+            let mut b_start = 0usize;
+            while b_start < nb {
+                let count = (nb - b_start).min(B);
+                for d in 0..ch + 2 {
+                    state2[d] = [0.0f32; B];
+                }
+                for lane in 0..count {
+                    let bi = b_start + lane;
+                    let m = bin_mass[bi];
+                    let valid = if m > 1e-6 { 1.0 } else { 0.0 };
+                    if m > 1e-6 {
+                        let inv_m = 1.0 / m;
+                        let src = &bin_emb[bi * ch..(bi + 1) * ch];
+                        for d in 0..ch {
+                            state2[d][lane] = src[d] * inv_m;
+                        }
+                    }
+                    state2[ch][lane] = (m * nb as f32).ln_1p() / 3.0;
+                    state2[ch + 1][lane] = valid;
+                }
+                linear_batch16(&dm.bin_in_proj, &state2[..ch + 2], buf1);
+                for lane in 0..count {
+                    let ti = tok_base + b_start + lane;
+                    let dst = &mut tokens[ti * ch..(ti + 1) * ch];
+                    let pos_row = &dm.bin_pos[ti * ch..(ti + 1) * ch];
+                    for d in 0..ch {
+                        dst[d] = buf1[d][lane] + pos_row[d];
+                    }
+                }
+                b_start += count;
+            }
+        }
+
+        // 1. Pre-LN + Grouped 1D Conv (kernel=5, padding=2, groups=nh) separately per lane
+        tok_cn.resize(n_tok * ch, 0.0);
+        tok_cv.clear();
+        tok_cv.resize(n_tok * ch, 0.0);
+        state.resize(ch, [0.0f32; B]);
+        buf2.resize(ch, [0.0f32; B]);
+        let mut start = 0usize;
+        while start < n_tok {
+            let count = (n_tok - start).min(B);
+            for d in 0..ch {
+                for b in 0..count {
+                    state[d][b] = tokens[(start + b) * ch + d];
+                }
+                for b in count..B {
+                    state[d][b] = 0.0;
+                }
+            }
+            layer_norm_batch16(&dm.conv_norm, state, buf1);
+            for b in 0..count {
+                let dst = &mut tok_cn[(start + b) * ch..(start + b + 1) * ch];
+                for d in 0..ch {
+                    dst[d] = buf1[d][b];
+                }
+            }
+            start += count;
+        }
+        let n_lanes = if is_polar { 4usize } else { 2usize };
+        for lane_id in 0..n_lanes {
+            let base = lane_id * be;
+            for bi in 0..be {
+                let out_slot = &mut tok_cv[(base + bi) * ch..(base + bi + 1) * ch];
+                for h in 0..nh {
+                    let h_off = h * dh;
+                    for oc_rel in 0..dh {
+                        let oc = h_off + oc_rel;
+                        let mut acc = dm.conv_bias[oc];
+                        let w_oc = &dm.conv_weight[oc * dh * 5..(oc + 1) * dh * 5];
+                        for k in 0..5usize {
+                            let src_i = bi as isize + k as isize - 2;
+                            if src_i >= 0 && (src_i as usize) < be {
+                                let in_slot = &tok_cn[(base + src_i as usize) * ch + h_off..];
+                                for ic in 0..dh {
+                                    acc += w_oc[ic * 5 + k] * in_slot[ic];
+                                }
+                            }
+                        }
+                        out_slot[oc] = acc / (1.0 + (-acc).exp());
+                    }
+                }
+            }
+        }
+        start = 0;
+        while start < n_tok {
+            let count = (n_tok - start).min(B);
+            for d in 0..ch {
+                for b in 0..count {
+                    state[d][b] = tok_cv[(start + b) * ch + d];
+                }
+                for b in count..B {
+                    state[d][b] = 0.0;
+                }
+            }
+            linear_batch16(&dm.conv_out, state, buf1);
+            for b in 0..count {
+                let dst = &mut tokens[(start + b) * ch..(start + b + 1) * ch];
+                for d in 0..ch {
+                    dst[d] += buf1[d][b];
+                }
+            }
+            start += count;
+        }
+
+        // 2. Full 2B x 2B Relative-Dominance Transformer (1D or 2D Polar)
+        tok_q.resize(n_tok * ch, 0.0);
+        tok_k.resize(n_tok * ch, 0.0);
+        tok_v.resize(n_tok * ch, 0.0);
+        tok_o.clear();
+        tok_o.resize(n_tok * ch, 0.0);
+        start = 0;
+        while start < n_tok {
+            let count = (n_tok - start).min(B);
+            for d in 0..ch {
+                for b in 0..count {
+                    state[d][b] = tokens[(start + b) * ch + d];
+                }
+                for b in count..B {
+                    state[d][b] = 0.0;
+                }
+            }
+            layer_norm_batch16(&dm.attn_norm, state, buf1);
+            linear_batch16(&dm.q_proj, buf1, buf2);
+            for b in 0..count {
+                let dst = &mut tok_q[(start + b) * ch..(start + b + 1) * ch];
+                for d in 0..ch {
+                    dst[d] = buf2[d][b];
+                }
+            }
+            linear_batch16(&dm.k_proj, buf1, buf2);
+            for b in 0..count {
+                let dst = &mut tok_k[(start + b) * ch..(start + b + 1) * ch];
+                for d in 0..ch {
+                    dst[d] = buf2[d][b];
+                }
+            }
+            linear_batch16(&dm.v_proj, buf1, buf2);
+            for b in 0..count {
+                let dst = &mut tok_v[(start + b) * ch..(start + b + 1) * ch];
+                for d in 0..ch {
+                    dst[d] = buf2[d][b];
+                }
+            }
+            start += count;
+        }
+
+        let rel_stride = 2 * be - 1;
+        let n_pairs = n_lanes * n_lanes;
+        let mut scores = [0.0f32; 128];
+        debug_assert!(n_tok <= 128);
+        for h in 0..nh {
+            let h_off = h * dh;
+            let rb_h = &dm.rel_bias[h * n_pairs * rel_stride..(h + 1) * n_pairs * rel_stride];
+            for i in 0..n_tok {
+                let qi = &tok_q[i * ch + h_off..i * ch + h_off + dh];
+                let li = i / be;
+                let bi = i % be;
+                let mut max_s = f32::NEG_INFINITY;
+                for j in 0..n_tok {
+                    let kj = &tok_k[j * ch + h_off..j * ch + h_off + dh];
+                    let lj = j / be;
+                    let bj = j % be;
+                    let pair = li * n_lanes + lj;
+                    let diff_idx = bi + be - 1 - bj;
+                    let mut dot = 0.0f32;
+                    for d in 0..dh {
+                        dot += qi[d] * kj[d];
+                    }
+                    let s = dot * scale + rb_h[pair * rel_stride + diff_idx];
+                    scores[j] = s;
+                    if s > max_s {
+                        max_s = s;
+                    }
+                }
+                let mut denom = 0.0f32;
+                let dst = &mut tok_o[i * ch + h_off..i * ch + h_off + dh];
+                for j in 0..n_tok {
+                    let a = (scores[j] - max_s).exp();
+                    denom += a;
+                    let vj = &tok_v[j * ch + h_off..j * ch + h_off + dh];
+                    for d in 0..dh {
+                        dst[d] += a * vj[d];
+                    }
+                }
+                let inv_d = 1.0 / denom.max(1e-12);
+                for d in 0..dh {
+                    dst[d] *= inv_d;
+                }
+            }
+        }
+
+        // 3. o_proj + residual + Pre-LN SiLU FFN + residual
+        ffn_buf.resize(ch * 2, [0.0f32; B]);
+        start = 0;
+        while start < n_tok {
+            let count = (n_tok - start).min(B);
+            for d in 0..ch {
+                for b in 0..count {
+                    state[d][b] = tok_o[(start + b) * ch + d];
+                }
+                for b in count..B {
+                    state[d][b] = 0.0;
+                }
+            }
+            linear_batch16(&dm.o_proj, state, buf1);
+            for d in 0..ch {
+                for b in 0..count {
+                    let v = tokens[(start + b) * ch + d] + buf1[d][b];
+                    tokens[(start + b) * ch + d] = v;
+                    state[d][b] = v;
+                }
+                for b in count..B {
+                    state[d][b] = 0.0;
+                }
+            }
+            layer_norm_batch16(&dm.ffn_norm, state, buf1);
+            linear_batch16(&dm.ffn_fc1, buf1, ffn_buf);
+            silu_batch16(ffn_buf);
+            linear_batch16(&dm.ffn_fc2, ffn_buf, buf2);
+            for b in 0..count {
+                let dst = &mut tokens[(start + b) * ch..(start + b + 1) * ch];
+                for d in 0..ch {
+                    dst[d] += buf2[d][b];
+                }
+            }
+            start += count;
+        }
+
+        // 4. O(1)-per-combo continuous interpolation readout (2-way for v5/v6, 3-way 2D bilinear for v7!)
+        let curve_o = &tokens[..nb * ch];
+        let curve_i = &tokens[nb * ch..];
+        let read_dim = if is_polar { ch * 3 } else { ch * 2 };
+        state2.resize(read_dim, [0.0f32; B]);
+        buf2_1.resize(read_dim, [0.0f32; B]);
+        let max_b = (be - 2) as f32;
+
+        for (eq_side, vol_side, own_curve, opp_curve, out_dom) in [
+            (eq_o, vol_o, curve_o, curve_i, dom_oop),
+            (eq_i, vol_i, curve_i, curve_o, dom_ip),
+        ] {
+            let n = eq_side.len();
+            out_dom.resize(n * ch, 0.0);
+            let mut s_i = 0usize;
+            while s_i < n {
+                let count = (n - s_i).min(B);
+                for d in 0..read_dim {
+                    state2[d] = [0.0f32; B];
+                }
+                if is_polar {
+                    let vs = vol_side.expect("vol required for PDRVN007");
+                    for lane in 0..count {
+                        let pos = eq_side[s_i + lane].clamp(0.0, 1.0) * (be - 1) as f32;
+                        let b0 = pos.floor().clamp(0.0, max_b) as usize;
+                        let b1 = b0 + 1;
+                        let fe = (pos - b0 as f32).clamp(0.0, 1.0);
+                        let w0 = 1.0 - fe;
+                        let fv = vs[s_i + lane].clamp(0.0, 1.0);
+                        let mv = 1.0 - fv;
+                        let os0 = &own_curve[b0 * ch..(b0 + 1) * ch];
+                        let os1 = &own_curve[b1 * ch..(b1 + 1) * ch];
+                        let od0 = &own_curve[(be + b0) * ch..(be + b0 + 1) * ch];
+                        let od1 = &own_curve[(be + b1) * ch..(be + b1 + 1) * ch];
+                        let ps0 = &opp_curve[b0 * ch..(b0 + 1) * ch];
+                        let ps1 = &opp_curve[b1 * ch..(b1 + 1) * ch];
+                        let pd0 = &opp_curve[(be + b0) * ch..(be + b0 + 1) * ch];
+                        let pd1 = &opp_curve[(be + b1) * ch..(be + b1 + 1) * ch];
+                        for d in 0..ch {
+                            let own_s = os0[d] * w0 + os1[d] * fe;
+                            let own_d = od0[d] * w0 + od1[d] * fe;
+                            state2[d][lane] = own_s * mv + own_d * fv;
+                            state2[ch + d][lane] = ps0[d] * w0 + ps1[d] * fe;
+                            state2[2 * ch + d][lane] = pd0[d] * w0 + pd1[d] * fe;
+                        }
+                    }
+                } else {
+                    for lane in 0..count {
+                        let pos = eq_side[s_i + lane].clamp(0.0, 1.0) * (nb - 1) as f32;
+                        let b0 = pos.floor().clamp(0.0, max_b) as usize;
+                        let b1 = b0 + 1;
+                        let frac = (pos - b0 as f32).clamp(0.0, 1.0);
+                        let w0 = 1.0 - frac;
+                        let o0 = &own_curve[b0 * ch..(b0 + 1) * ch];
+                        let o1 = &own_curve[b1 * ch..(b1 + 1) * ch];
+                        let p0 = &opp_curve[b0 * ch..(b0 + 1) * ch];
+                        let p1 = &opp_curve[b1 * ch..(b1 + 1) * ch];
+                        for d in 0..ch {
+                            state2[d][lane] = o0[d] * w0 + o1[d] * frac;
+                            state2[ch + d][lane] = p0[d] * w0 + p1[d] * frac;
+                        }
+                    }
+                }
+                layer_norm_batch16(&dm.read_norm, &state2[..read_dim], &mut buf2_1[..read_dim]);
+                linear_batch16(&dm.read_proj, &buf2_1[..read_dim], buf2);
+                for lane in 0..count {
+                    let dst = &mut out_dom[(s_i + lane) * ch..(s_i + lane + 1) * ch];
+                    for d in 0..ch {
+                        dst[d] = buf2[d][lane];
+                    }
+                }
+                s_i += count;
+            }
+        }
+
+        // 5. Optional Exact Anti-Symmetric Strategic Transfer Matrix T[i, j] (PDRVN006 / PDRVN007):
+        // sum_c w_o[c] * t_o[c] + sum_c' w_i[c'] * t_i[c'] == 0 identically!
+        if let (Some(tu), Some(tv)) = (&dm.transfer_u, &dm.transfer_v) {
+            let r_dim = tu.out_dim;
+            let mut uo = vec![0.0f32; nb * r_dim];
+            let mut vi = vec![0.0f32; nb * r_dim];
+            for bi in 0..nb {
+                linear_forward(tu, &curve_o[bi * ch..(bi + 1) * ch], &mut uo[bi * r_dim..(bi + 1) * r_dim]);
+                linear_forward(tv, &curve_i[bi * ch..(bi + 1) * ch], &mut vi[bi * r_dim..(bi + 1) * r_dim]);
+            }
+            let scale_t = 1.0 / (r_dim as f32).sqrt();
+            let mut t_bin_o = vec![0.0f32; nb];
+            let mut t_bin_i = vec![0.0f32; nb];
+            if let Some((jn, jn_row, jn_col)) = legal_pair {
+                let exact_masked = self
+                    .diff_game
+                    .as_ref()
+                    .is_some_and(|g| g.exact_xr_posterior);
+                for i in 0..nb {
+                    let ui = &uo[i * r_dim..(i + 1) * r_dim];
+                    let mut acc_o = 0.0f32;
+                    for j in 0..nb {
+                        let vj = &vi[j * r_dim..(j + 1) * r_dim];
+                        let mut dot = 0.0f32;
+                        for r in 0..r_dim {
+                            dot += ui[r] * vj[r];
+                        }
+                        let jt = jn[i * nb + j] * (dot * scale_t);
+                        acc_o += jt;
+                        t_bin_i[j] -= jt;
+                    }
+                    t_bin_o[i] = if exact_masked {
+                        if jn_row[i] > 0.0 {
+                            acc_o / jn_row[i]
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        acc_o / jn_row[i].max(1e-7)
+                    };
+                }
+                for j in 0..nb {
+                    if exact_masked {
+                        t_bin_i[j] = if jn_col[j] > 0.0 {
+                            t_bin_i[j] / jn_col[j]
+                        } else {
+                            0.0
+                        };
+                    } else {
+                        t_bin_i[j] /= jn_col[j].max(1e-7);
+                    }
+                }
+            } else {
+                for i in 0..nb {
+                    let ui = &uo[i * r_dim..(i + 1) * r_dim];
+                    let mo_i = bin_mass_o[i];
+                    let mut acc_o = 0.0f32;
+                    for j in 0..nb {
+                        let vj = &vi[j * r_dim..(j + 1) * r_dim];
+                        let mut dot = 0.0f32;
+                        for r in 0..r_dim {
+                            dot += ui[r] * vj[r];
+                        }
+                        let tij = dot * scale_t;
+                        acc_o += tij * bin_mass_i[j];
+                        t_bin_i[j] -= tij * mo_i;
+                    }
+                    t_bin_o[i] = acc_o;
+                }
+            }
+            if is_polar {
+                let vo = vol_o.expect("vol_o required for PDRVN007");
+                let vi_s = vol_i.expect("vol_i required for PDRVN007");
+                for (k, &eqv) in eq_o.iter().enumerate() {
+                    let pos = eqv.clamp(0.0, 1.0) * (be - 1) as f32;
+                    let b0 = pos.floor().clamp(0.0, max_b) as usize;
+                    let fe = (pos - b0 as f32).clamp(0.0, 1.0);
+                    let fv = vo[k].clamp(0.0, 1.0);
+                    let ts = t_bin_o[b0] * (1.0 - fe) + t_bin_o[b0 + 1] * fe;
+                    let td = t_bin_o[be + b0] * (1.0 - fe) + t_bin_o[be + b0 + 1] * fe;
+                    t_oop[k] += ts * (1.0 - fv) + td * fv;
+                }
+                for (k, &eqv) in eq_i.iter().enumerate() {
+                    let pos = eqv.clamp(0.0, 1.0) * (be - 1) as f32;
+                    let b0 = pos.floor().clamp(0.0, max_b) as usize;
+                    let fe = (pos - b0 as f32).clamp(0.0, 1.0);
+                    let fv = vi_s[k].clamp(0.0, 1.0);
+                    let ts = t_bin_i[b0] * (1.0 - fe) + t_bin_i[b0 + 1] * fe;
+                    let td = t_bin_i[be + b0] * (1.0 - fe) + t_bin_i[be + b0 + 1] * fe;
+                    t_ip[k] += ts * (1.0 - fv) + td * fv;
+                }
+            } else {
+                for (k, &eqv) in eq_o.iter().enumerate() {
+                    let pos = eqv.clamp(0.0, 1.0) * (nb - 1) as f32;
+                    let b0 = pos.floor().clamp(0.0, max_b) as usize;
+                    let frac = (pos - b0 as f32).clamp(0.0, 1.0);
+                    t_oop[k] += t_bin_o[b0] * (1.0 - frac) + t_bin_o[b0 + 1] * frac;
+                }
+                for (k, &eqv) in eq_i.iter().enumerate() {
+                    let pos = eqv.clamp(0.0, 1.0) * (nb - 1) as f32;
+                    let b0 = pos.floor().clamp(0.0, max_b) as usize;
+                    let frac = (pos - b0 as f32).clamp(0.0, 1.0);
+                    t_ip[k] += t_bin_i[b0] * (1.0 - frac) + t_bin_i[b0 + 1] * frac;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_diff_game_into(
+        &self,
+        gh: &DiffGameHeadWeights,
+        tokens: &[f32],
+        mass_o: &[f32],
+        mass_i: &[f32],
+        eq_o: &[f32],
+        eq_i: &[f32],
+        vol_o: &[f32],
+        vol_i: &[f32],
+        spr_val: f32,
+        out_oop: &mut [f32],
+        out_ip: &mut [f32],
+    ) {
+        let ch = self.combo_h;
+        let nb = self.num_bins;
+        let be = nb / 2;
+        let r_dim = gh.skew_rank;
+        let curve_o = &tokens[..nb * ch];
+        let curve_i = &tokens[nb * ch..];
+        let s = spr_val.clamp(0.0, 8.0);
+        if s <= 0.0 {
+            return;
+        }
+        let softplus = |x: f32| if x > 20.0 { x } else { x.exp().ln_1p() };
+        let sigmoid = |x: f32| 1.0 / (1.0 + (-x).exp());
+
+        // 1. Pairwise showdown win matrix W[k, l] = sigmoid(6*(e_k - e_l) + uo[k].vi[l]/sqrt(R))
+        let mut uo = vec![0.0f32; nb * r_dim];
+        let mut vi = vec![0.0f32; nb * r_dim];
+        let mut lo = vec![[0.0f32; 7]; nb];
+        let mut li = vec![[0.0f32; 7]; nb];
+        for b in 0..nb {
+            linear_forward(&gh.skew_u, &curve_o[b * ch..(b + 1) * ch], &mut uo[b * r_dim..(b + 1) * r_dim]);
+            linear_forward(&gh.skew_v, &curve_i[b * ch..(b + 1) * ch], &mut vi[b * r_dim..(b + 1) * r_dim]);
+            linear_forward(&gh.oop_strat, &curve_o[b * ch..(b + 1) * ch], &mut lo[b]);
+            linear_forward(&gh.ip_strat, &curve_i[b * ch..(b + 1) * ch], &mut li[b]);
+        }
+        let mut eq_centers = vec![0.0f32; nb];
+        let inv_bem1 = 1.0 / (be - 1) as f32;
+        for b in 0..nb {
+            eq_centers[b] = (b % be) as f32 * inv_bem1;
+        }
+        let scale_r = 1.0 / (r_dim as f32).sqrt();
+        let mut w_mat = vec![0.0f32; nb * nb];
+        for k in 0..nb {
+            let uk = &uo[k * r_dim..(k + 1) * r_dim];
+            let ek = eq_centers[k];
+            for l in 0..nb {
+                let vl = &vi[l * r_dim..(l + 1) * r_dim];
+                let mut dot = 0.0f32;
+                for r in 0..r_dim {
+                    dot += uk[r] * vl[r];
+                }
+                w_mat[k * nb + l] = sigmoid(6.0 * (ek - eq_centers[l]) + dot * scale_r);
+            }
+        }
+
+        // 2. Legal stack-capped bet probabilities (deduplicating capped all-in branches at low SPR)
+        let bet_fracs = [0.33f32, 0.75, 1.50];
+        let mut b_sizes = [0.0f32; 3];
+        for a in 0..3 {
+            b_sizes[a] = bet_fracs[a].min(s);
+        }
+        let deltas = [
+            b_sizes[0],
+            (b_sizes[1] - b_sizes[0]).max(0.0),
+            (b_sizes[2] - b_sizes[1]).max(0.0),
+        ];
+        let mut m_legal = [0.0f32; 3];
+        for a in 0..3 {
+            m_legal[a] = deltas[a] / (deltas[a] + 0.02);
+        }
+        let mut pi_o_chk = vec![0.0f32; nb];
+        let mut pi_i_chk = vec![0.0f32; nb];
+        let mut pi_o_bets = vec![[0.0f32; 3]; nb];
+        let mut pi_i_bets = vec![[0.0f32; 3]; nb];
+        for b in 0..nb {
+            let mo_max = lo[b][0].max(lo[b][1]).max(lo[b][2]).max(lo[b][3]);
+            let eo = [
+                (lo[b][0] - mo_max).exp(),
+                (lo[b][1] - mo_max).exp(),
+                (lo[b][2] - mo_max).exp(),
+                (lo[b][3] - mo_max).exp(),
+            ];
+            let inv_eo = 1.0 / (eo[0] + eo[1] + eo[2] + eo[3]).max(1e-12);
+            let mut sum_o = 0.0f32;
+            for a in 0..3 {
+                let p = eo[a + 1] * inv_eo * m_legal[a];
+                pi_o_bets[b][a] = p;
+                sum_o += p;
+            }
+            pi_o_chk[b] = (1.0 - sum_o).clamp(0.0, 1.0);
+
+            let mi_max = li[b][0].max(li[b][1]).max(li[b][2]).max(li[b][3]);
+            let ei = [
+                (li[b][0] - mi_max).exp(),
+                (li[b][1] - mi_max).exp(),
+                (li[b][2] - mi_max).exp(),
+                (li[b][3] - mi_max).exp(),
+            ];
+            let inv_ei = 1.0 / (ei[0] + ei[1] + ei[2] + ei[3]).max(1e-12);
+            let mut sum_i = 0.0f32;
+            for a in 0..3 {
+                let p = ei[a + 1] * inv_ei * m_legal[a];
+                pi_i_bets[b][a] = p;
+                sum_i += p;
+            }
+            pi_i_chk[b] = (1.0 - sum_i).clamp(0.0, 1.0);
+        }
+
+        // 3. Exact extensive-form payoff G[k, l] with exact pot-odds best-response calling
+        let beta_call = (softplus(gh.call_temp) + 0.1) * 4.0;
+        let g_scale = softplus(gh.game_scale);
+        let mut g_mat = vec![0.0f32; nb * nb];
+        for k in 0..nb {
+            let pok = pi_o_chk[k];
+            for l in 0..nb {
+                g_mat[k * nb + l] = pok * pi_i_chk[l] * w_mat[k * nb + l];
+            }
+        }
+        let mut ro_a = vec![0.0f32; nb];
+        let mut ri_a = vec![0.0f32; nb];
+        let mut ci_call = vec![0.0f32; nb];
+        let mut co_call = vec![0.0f32; nb];
+        for a in 0..3 {
+            let ba = b_sizes[a];
+            let mult = 1.0 + 2.0 * ba;
+            let mut ro_tot = 0.0f32;
+            let mut ri_tot = 0.0f32;
+            for b in 0..nb {
+                ro_a[b] = mass_o[b] * pi_o_bets[b][a];
+                ri_a[b] = mass_i[b] * pi_i_bets[b][a];
+                ro_tot += ro_a[b];
+                ri_tot += ri_a[b];
+            }
+            let inv_ro = 1.0 / ro_tot.max(1e-6);
+            let inv_ri = 1.0 / ri_tot.max(1e-6);
+            for l in 0..nb {
+                let mut acc = 0.0f32;
+                for k in 0..nb {
+                    acc += ro_a[k] * (1.0 - w_mat[k * nb + l]);
+                }
+                let ev_call_i = mult * (acc * inv_ro) - ba;
+                ci_call[l] = sigmoid(beta_call * ev_call_i + li[l][4 + a]);
+            }
+            for k in 0..nb {
+                let mut acc = 0.0f32;
+                for l in 0..nb {
+                    acc += w_mat[k * nb + l] * ri_a[l];
+                }
+                let ev_call_o = mult * (acc * inv_ri) - ba;
+                co_call[k] = sigmoid(beta_call * ev_call_o + lo[k][4 + a]);
+            }
+            for k in 0..nb {
+                let p_ob = pi_o_bets[k][a];
+                let p_oc = pi_o_chk[k];
+                let c_ok = co_call[k];
+                for l in 0..nb {
+                    let wkl = w_mat[k * nb + l];
+                    let call_ev = mult * wkl - ba;
+                    let pay_ob = (1.0 - ci_call[l]) + ci_call[l] * call_ev;
+                    let pay_is = c_ok * call_ev;
+                    g_mat[k * nb + l] += p_ob * pay_ob + (p_oc * pi_i_bets[l][a]) * pay_is;
+                }
+            }
+        }
+
+        // 4. Exact zero-sum surplus S[k, l] = g_scale * (G[k, l] - W[k, l]) -> 2D bilinear readout
+        let mut g_bin_o = vec![0.0f32; nb];
+        let mut g_bin_i = vec![0.0f32; nb];
+        for k in 0..nb {
+            let mok = mass_o[k];
+            let mut acc_o = 0.0f32;
+            for l in 0..nb {
+                let skl = g_scale * (g_mat[k * nb + l] - w_mat[k * nb + l]);
+                acc_o += skl * mass_i[l];
+                g_bin_i[l] -= skl * mok;
+            }
+            g_bin_o[k] = acc_o;
+        }
+        let max_b = (be - 2) as f32;
+        for (k, &eqv) in eq_o.iter().enumerate() {
+            let pos = eqv.clamp(0.0, 1.0) * (be - 1) as f32;
+            let b0 = pos.floor().clamp(0.0, max_b) as usize;
+            let fe = (pos - b0 as f32).clamp(0.0, 1.0);
+            let fv = vol_o[k].clamp(0.0, 1.0);
+            let gs = g_bin_o[b0] * (1.0 - fe) + g_bin_o[b0 + 1] * fe;
+            let gd = g_bin_o[be + b0] * (1.0 - fe) + g_bin_o[be + b0 + 1] * fe;
+            out_oop[k] += gs * (1.0 - fv) + gd * fv;
+        }
+        for (k, &eqv) in eq_i.iter().enumerate() {
+            let pos = eqv.clamp(0.0, 1.0) * (be - 1) as f32;
+            let b0 = pos.floor().clamp(0.0, max_b) as usize;
+            let fe = (pos - b0 as f32).clamp(0.0, 1.0);
+            let fv = vol_i[k].clamp(0.0, 1.0);
+            let gs = g_bin_i[b0] * (1.0 - fe) + g_bin_i[b0 + 1] * fe;
+            let gd = g_bin_i[be + b0] * (1.0 - fe) + g_bin_i[be + b0 + 1] * fe;
+            out_ip[k] += gs * (1.0 - fv) + gd * fv;
+        }
+    }
+
+    /// `PDRVN009` Exact Legal-Pair + Single-Raise Extensive-Form Game Head (`Check/Bet -> Fold/Call/Raise -> Fold/Call`).
+    #[allow(clippy::too_many_arguments)]
+    fn forward_legal_raise_game_into(
+        &self,
+        gh: &DiffGameHeadWeights,
+        tokens: &[f32],
+        jn: &[f32],
+        jn_row: &[f32],
+        jn_col: &[f32],
+        eq_o: &[f32],
+        eq_i: &[f32],
+        vol_o: &[f32],
+        vol_i: &[f32],
+        spr_val: f32,
+        out_oop: &mut [f32],
+        out_ip: &mut [f32],
+    ) {
+        let ch = self.combo_h;
+        let nb = self.num_bins;
+        let be = nb / 2;
+        let r_dim = gh.skew_rank;
+        let curve_o = &tokens[..nb * ch];
+        let curve_i = &tokens[nb * ch..];
+        let s = spr_val.clamp(0.0, 8.0);
+        if s <= 0.0 {
+            return;
+        }
+        let softplus = |x: f32| if x > 20.0 { x } else { x.exp().ln_1p() };
+        let sigmoid = |x: f32| 1.0 / (1.0 + (-x).exp());
+
+        let mut uo = vec![0.0f32; nb * r_dim];
+        let mut vi = vec![0.0f32; nb * r_dim];
+        let mut lo = vec![[0.0f32; 13]; nb];
+        let mut li = vec![[0.0f32; 13]; nb];
+        for b in 0..nb {
+            linear_forward(&gh.skew_u, &curve_o[b * ch..(b + 1) * ch], &mut uo[b * r_dim..(b + 1) * r_dim]);
+            linear_forward(&gh.skew_v, &curve_i[b * ch..(b + 1) * ch], &mut vi[b * r_dim..(b + 1) * r_dim]);
+            linear_forward(&gh.oop_strat, &curve_o[b * ch..(b + 1) * ch], &mut lo[b]);
+            linear_forward(&gh.ip_strat, &curve_i[b * ch..(b + 1) * ch], &mut li[b]);
+        }
+        let mut eq_centers = vec![0.0f32; nb];
+        let inv_bem1 = 1.0 / (be - 1) as f32;
+        for b in 0..nb {
+            eq_centers[b] = (b % be) as f32 * inv_bem1;
+        }
+        let scale_r = 1.0 / (r_dim as f32).sqrt();
+        let mut w_mat = vec![0.0f32; nb * nb];
+        for k in 0..nb {
+            let uk = &uo[k * r_dim..(k + 1) * r_dim];
+            let ek = eq_centers[k];
+            for l in 0..nb {
+                let vl = &vi[l * r_dim..(l + 1) * r_dim];
+                let mut dot = 0.0f32;
+                for r in 0..r_dim {
+                    dot += uk[r] * vl[r];
+                }
+                w_mat[k * nb + l] = sigmoid(6.0 * (ek - eq_centers[l]) + dot * scale_r);
+            }
+        }
+
+        let bet_fracs = [0.33f32, 0.75, 1.50];
+        let mut b_sizes = [0.0f32; 3];
+        let mut r_sizes = [0.0f32; 3];
+        for a in 0..3 {
+            b_sizes[a] = bet_fracs[a].min(s);
+            r_sizes[a] = (b_sizes[a] * 2.5).min(s);
+        }
+        let deltas = [
+            b_sizes[0],
+            (b_sizes[1] - b_sizes[0]).max(0.0),
+            (b_sizes[2] - b_sizes[1]).max(0.0),
+        ];
+        let mut m_legal = [0.0f32; 3];
+        let mut mr_legal = [0.0f32; 3];
+        for a in 0..3 {
+            m_legal[a] = deltas[a] / (deltas[a] + 0.02);
+            let dr = (r_sizes[a] - b_sizes[a]).max(0.0);
+            mr_legal[a] = dr / (dr + 0.02);
+        }
+
+        let mut pi_o_chk = vec![0.0f32; nb];
+        let mut pi_i_chk = vec![0.0f32; nb];
+        let mut pi_o_bets = vec![[0.0f32; 3]; nb];
+        let mut pi_i_bets = vec![[0.0f32; 3]; nb];
+        for b in 0..nb {
+            let mo_max = lo[b][0].max(lo[b][1]).max(lo[b][2]).max(lo[b][3]);
+            let eo = [
+                (lo[b][0] - mo_max).exp(),
+                (lo[b][1] - mo_max).exp(),
+                (lo[b][2] - mo_max).exp(),
+                (lo[b][3] - mo_max).exp(),
+            ];
+            let inv_eo = 1.0 / (eo[0] + eo[1] + eo[2] + eo[3]).max(1e-12);
+            let mut sum_o = 0.0f32;
+            for a in 0..3 {
+                let p = eo[a + 1] * inv_eo * m_legal[a];
+                pi_o_bets[b][a] = p;
+                sum_o += p;
+            }
+            pi_o_chk[b] = (1.0 - sum_o).clamp(0.0, 1.0);
+
+            let mi_max = li[b][0].max(li[b][1]).max(li[b][2]).max(li[b][3]);
+            let ei = [
+                (li[b][0] - mi_max).exp(),
+                (li[b][1] - mi_max).exp(),
+                (li[b][2] - mi_max).exp(),
+                (li[b][3] - mi_max).exp(),
+            ];
+            let inv_ei = 1.0 / (ei[0] + ei[1] + ei[2] + ei[3]).max(1e-12);
+            let mut sum_i = 0.0f32;
+            for a in 0..3 {
+                let p = ei[a + 1] * inv_ei * m_legal[a];
+                pi_i_bets[b][a] = p;
+                sum_i += p;
+            }
+            pi_i_chk[b] = (1.0 - sum_i).clamp(0.0, 1.0);
+        }
+
+        let beta_call = (softplus(gh.call_temp) + 0.1) * 4.0;
+        let g_scale = softplus(gh.game_scale);
+        let mut g_mat = vec![0.0f32; nb * nb];
+        for k in 0..nb {
+            let pok = pi_o_chk[k];
+            for l in 0..nb {
+                g_mat[k * nb + l] = pok * pi_i_chk[l] * w_mat[k * nb + l];
+            }
+        }
+
+        let mut p_fold_i = vec![0.0f32; nb];
+        let mut p_call_i = vec![0.0f32; nb];
+        let mut p_raise_i = vec![0.0f32; nb];
+        let mut co_vs_r = vec![0.0f32; nb];
+        let mut p_call_o = vec![0.0f32; nb];
+        let mut p_xr_o = vec![0.0f32; nb];
+        let mut ci_vs_xr = vec![0.0f32; nb];
+
+        for a in 0..3 {
+            let ba = b_sizes[a];
+            let ra = r_sizes[a];
+            let mra = mr_legal[a];
+            let mult_b = 1.0 + 2.0 * ba;
+            let mult_r = 1.0 + 2.0 * ra;
+            let dr = ra - ba;
+
+            // Branch A: OOP bets ba -> IP Fold/Call/Raise ra -> OOP Fold/Call
+            for l in 0..nb {
+                let mut num = 0.0f32;
+                let mut den = 0.0f32;
+                for k in 0..nb {
+                    let pob = jn[k * nb + l] * pi_o_bets[k][a];
+                    den += pob;
+                    num += pob * (1.0 - w_mat[k * nb + l]);
+                }
+                let eq_i = num / den.max(1e-7);
+                let c_tot = sigmoid(beta_call * (mult_b * eq_i - ba) + li[l][4 + a]);
+                let rho = sigmoid(li[l][7 + a] - 1.5) * mra;
+                p_raise_i[l] = c_tot * rho;
+                p_call_i[l] = c_tot * (1.0 - rho);
+                p_fold_i[l] = 1.0 - c_tot;
+            }
+            for k in 0..nb {
+                let mut num = 0.0f32;
+                let mut den = 0.0f32;
+                for l in 0..nb {
+                    let pir = jn[k * nb + l] * p_raise_i[l];
+                    den += pir;
+                    num += pir * w_mat[k * nb + l];
+                }
+                let eq_o = num / den.max(1e-7);
+                co_vs_r[k] = sigmoid(beta_call * (mult_r * eq_o - dr) + lo[k][10 + a]);
+            }
+
+            // Branch B: OOP checks, IP stabs ba -> OOP Fold/Call/Check-Raise ra -> IP Fold/Call
+            for k in 0..nb {
+                let mut num = 0.0f32;
+                let mut den = 0.0f32;
+                for l in 0..nb {
+                    let pis = jn[k * nb + l] * pi_i_bets[l][a];
+                    den += pis;
+                    num += pis * w_mat[k * nb + l];
+                }
+                let eq_o = num / den.max(1e-7);
+                let c_tot = sigmoid(beta_call * (mult_b * eq_o - ba) + lo[k][4 + a]);
+                let rho = sigmoid(lo[k][7 + a] - 1.5) * mra;
+                p_xr_o[k] = c_tot * rho;
+                p_call_o[k] = c_tot * (1.0 - rho);
+            }
+            for l in 0..nb {
+                let mut num = 0.0f32;
+                let mut den = 0.0f32;
+                for k in 0..nb {
+                    let poxr = if gh.exact_xr_posterior {
+                        jn[k * nb + l] * pi_o_chk[k] * p_xr_o[k]
+                    } else {
+                        jn[k * nb + l] * p_xr_o[k]
+                    };
+                    den += poxr;
+                    num += poxr * (1.0 - w_mat[k * nb + l]);
+                }
+                let eq_i = num / den.max(1e-7);
+                ci_vs_xr[l] = sigmoid(beta_call * (mult_r * eq_i - dr) + li[l][10 + a]);
+            }
+
+            for k in 0..nb {
+                let p_ob = pi_o_bets[k][a];
+                let p_oc = pi_o_chk[k];
+                let co_r = co_vs_r[k];
+                let p_co = p_call_o[k];
+                let p_xo = p_xr_o[k];
+                for l in 0..nb {
+                    let wkl = w_mat[k * nb + l];
+                    let call_ev = mult_b * wkl - ba;
+                    let raise_call_ev = mult_r * wkl - ra;
+                    let pay_o_vs_r = (1.0 - co_r) * (-ba) + co_r * raise_call_ev;
+                    let pay_a = p_fold_i[l] + p_call_i[l] * call_ev + p_raise_i[l] * pay_o_vs_r;
+                    let pay_xr = (1.0 - ci_vs_xr[l]) * (1.0 + ba) + ci_vs_xr[l] * raise_call_ev;
+                    let pay_b = p_co * call_ev + p_xo * pay_xr;
+                    g_mat[k * nb + l] += p_ob * pay_a + (p_oc * pi_i_bets[l][a]) * pay_b;
+                }
+            }
+        }
+
+        let mut g_bin_o = vec![0.0f32; nb];
+        let mut g_bin_i = vec![0.0f32; nb];
+        for k in 0..nb {
+            let mut acc_o = 0.0f32;
+            for l in 0..nb {
+                let js = jn[k * nb + l] * g_scale * (g_mat[k * nb + l] - w_mat[k * nb + l]);
+                acc_o += js;
+                g_bin_i[l] -= js;
+            }
+            g_bin_o[k] = if gh.exact_xr_posterior {
+                if jn_row[k] > 0.0 {
+                    acc_o / jn_row[k]
+                } else {
+                    0.0
+                }
+            } else {
+                acc_o / jn_row[k].max(1e-7)
+            };
+        }
+        for l in 0..nb {
+            if gh.exact_xr_posterior {
+                g_bin_i[l] = if jn_col[l] > 0.0 {
+                    g_bin_i[l] / jn_col[l]
+                } else {
+                    0.0
+                };
+            } else {
+                g_bin_i[l] /= jn_col[l].max(1e-7);
+            }
+        }
+
+        let max_b = (be - 2) as f32;
+        for (k, &eqv) in eq_o.iter().enumerate() {
+            let pos = eqv.clamp(0.0, 1.0) * (be - 1) as f32;
+            let b0 = pos.floor().clamp(0.0, max_b) as usize;
+            let fe = (pos - b0 as f32).clamp(0.0, 1.0);
+            let fv = vol_o[k].clamp(0.0, 1.0);
+            let gs = g_bin_o[b0] * (1.0 - fe) + g_bin_o[b0 + 1] * fe;
+            let gd = g_bin_o[be + b0] * (1.0 - fe) + g_bin_o[be + b0 + 1] * fe;
+            out_oop[k] += gs * (1.0 - fv) + gd * fv;
+        }
+        for (k, &eqv) in eq_i.iter().enumerate() {
+            let pos = eqv.clamp(0.0, 1.0) * (be - 1) as f32;
+            let b0 = pos.floor().clamp(0.0, max_b) as usize;
+            let fe = (pos - b0 as f32).clamp(0.0, 1.0);
+            let fv = vol_i[k].clamp(0.0, 1.0);
+            let gs = g_bin_i[b0] * (1.0 - fe) + g_bin_i[b0 + 1] * fe;
+            let gd = g_bin_i[be + b0] * (1.0 - fe) + g_bin_i[be + b0 + 1] * fe;
+            out_ip[k] += gs * (1.0 - fv) + gd * fv;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_adaln_dec_inplace(
+        &self,
+        dec: &AdaLNResBlockWeights,
+        ctx_silu: &[f32],
+        c_emb: &mut [f32],
+        blk: &[f32],
+        dom: &[f32],
+        n: usize,
+        ada_mod: &mut Vec<f32>,
+        state: &mut Vec<[f32; 16]>,
+        buf1: &mut Vec<[f32; 16]>,
+        buf2: &mut Vec<[f32; 16]>,
+    ) {
+        let ch = self.combo_h;
+        const B: usize = 16;
+        ada_mod.resize(ch * 3, 0.0);
+        linear_forward(&dec.ada, ctx_silu, ada_mod);
+        let shift1 = &ada_mod[0..ch];
+        let scale1 = &ada_mod[ch..2 * ch];
+        let gate = &ada_mod[2 * ch..3 * ch];
+
+        state.resize(ch, [0.0f32; B]);
+        buf1.resize(ch, [0.0f32; B]);
+        buf2.resize(ch, [0.0f32; B]);
+
+        let mut start = 0usize;
+        while start < n {
+            let count = (n - start).min(B);
+            for d in 0..ch {
+                for b in 0..count {
+                    let k = (start + b) * ch + d;
+                    state[d][b] = c_emb[k] + blk[k] + dom[k];
+                }
+                for b in count..B {
+                    state[d][b] = 0.0;
+                }
+            }
+            layer_norm_batch16(&dec.norm1, state, buf1);
+            for d in 0..ch {
+                let sc = 1.0 + scale1[d];
+                let sh = shift1[d];
+                for b in 0..B {
+                    buf1[d][b] = buf1[d][b] * sc + sh;
+                }
+            }
+            linear_batch16(&dec.fc1, buf1, buf2);
+            silu_batch16(buf2);
+            layer_norm_batch16(&dec.norm2, buf2, buf1);
+            linear_batch16(&dec.fc2, buf1, buf2);
+            for d in 0..ch {
+                let gt = 1.0 + gate[d];
+                for b in 0..count {
+                    c_emb[(start + b) * ch + d] = state[d][b] + gt * buf2[d][b];
+                }
+            }
+            start += count;
+        }
+    }
+
+    fn forward_eqr_head_into(
+        &self,
+        c_emb: &[f32],
+        eq_side: &[f32],
+        t_side: Option<&[f32]>,
+        spr_gate: f32,
+        out_preds: &mut [f32],
+        state: &mut Vec<[f32; 16]>,
+        buf1: &mut Vec<[f32; 16]>,
+    ) {
+        let ch = self.combo_h;
+        let n = eq_side.len();
+        const B: usize = 16;
+        state.resize(ch, [0.0f32; B]);
+        buf1.resize(ch, [0.0f32; B]);
+        let w0 = &self.out_proj.weight[0..ch];
+        let w1 = &self.out_proj.weight[ch..2 * ch];
+        let b0 = self.out_proj.bias[0];
+        let b1 = self.out_proj.bias[1];
+
+        let mut start = 0usize;
+        while start < n {
+            let count = (n - start).min(B);
+            for d in 0..ch {
+                for b in 0..count {
+                    state[d][b] = c_emb[(start + b) * ch + d];
+                }
+                for b in count..B {
+                    state[d][b] = 0.0;
+                }
+            }
+            layer_norm_batch16(&self.out_norm, state, buf1);
+            let mut alpha = [b0; B];
+            let mut beta = [b1; B];
+            for j in 0..ch {
+                let wj0 = w0[j];
+                let wj1 = w1[j];
+                let xj = &buf1[j];
+                for b in 0..B {
+                    alpha[b] += wj0 * xj[b];
+                    beta[b] += wj1 * xj[b];
+                }
+            }
+            if let Some(ts) = t_side {
+                for b in 0..count {
+                    let k = start + b;
+                    let eqv = eq_side[k];
+                    out_preds[k] = eqv + spr_gate * (ts[k] + eqv * alpha[b] + beta[b]);
+                }
+            } else {
+                for b in 0..count {
+                    let k = start + b;
+                    out_preds[k] = eq_side[k] * (1.0 + alpha[b]) + beta[b];
+                }
+            }
+            start += count;
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ValueNetBackend {
+    FlatV1(ValueNetModel),
+    EquitySetV2(EquitySetValueNetModel),
+    TwoRoundDeepSetV3(TwoRoundDeepSetValueNetModel),
+    BlockerAttnV4(BlockerAttnValueNetModel),
+    EquityGridDominanceV5(EquityGridDominanceModel),
+}
+
+/// `pokedr_core::LeafValueEvaluator` backed by a trained `.pdrvn` Value Network (`PDRVN001`..`PDRVN005`)
+/// with exact structural zero-sum projection and sharded OOP/IP pair caching (halving forward passes).
 #[derive(Debug)]
 pub struct ValueNetLeafEvaluator {
-    model: ValueNetModel,
+    backend: ValueNetBackend,
+    cache: Vec<Mutex<HashMap<(u64, u64), CachedLeafPred>>>,
 }
 
 impl ValueNetLeafEvaluator {
     pub fn new(model: ValueNetModel) -> Self {
-        Self { model }
+        Self::from_backend(ValueNetBackend::FlatV1(model))
+    }
+
+    pub fn new_v2(model: EquitySetValueNetModel) -> Self {
+        Self::from_backend(ValueNetBackend::EquitySetV2(model))
+    }
+
+    pub fn new_v3(model: TwoRoundDeepSetValueNetModel) -> Self {
+        Self::from_backend(ValueNetBackend::TwoRoundDeepSetV3(model))
+    }
+
+    pub fn new_v4(model: BlockerAttnValueNetModel) -> Self {
+        Self::from_backend(ValueNetBackend::BlockerAttnV4(model))
+    }
+
+    pub fn new_v5(model: EquityGridDominanceModel) -> Self {
+        Self::from_backend(ValueNetBackend::EquityGridDominanceV5(model))
+    }
+
+    pub fn from_backend(backend: ValueNetBackend) -> Self {
+        let cache = (0..LEAF_CACHE_SHARDS)
+            .map(|_| Mutex::new(HashMap::with_capacity(64)))
+            .collect();
+        Self { backend, cache }
+    }
+
+    pub fn street_tag(&self) -> u32 {
+        match &self.backend {
+            ValueNetBackend::FlatV1(m) => m.street_tag,
+            ValueNetBackend::EquitySetV2(m) => m.street_tag,
+            ValueNetBackend::TwoRoundDeepSetV3(m) => m.street_tag,
+            ValueNetBackend::BlockerAttnV4(m) => m.street_tag,
+            ValueNetBackend::EquityGridDominanceV5(m) => m.street_tag,
+        }
     }
 
     pub fn load_file(path: impl AsRef<Path>) -> Result<Self, String> {
-        Ok(Self::new(ValueNetModel::load_file(path)?))
+        let file = File::open(path.as_ref())
+            .map_err(|e| format!("failed to open {}: {e}", path.as_ref().display()))?;
+        let mut reader = BufReader::new(file);
+        let mut magic = [0u8; 8];
+        reader
+            .read_exact(&mut magic)
+            .map_err(|e| format!("failed to read pdrvn magic: {e}"))?;
+        if &magic == PDRVN_MAGIC {
+            // Re-open or read from start via ValueNetModel::load_file
+            drop(reader);
+            Ok(Self::new(ValueNetModel::load_file(path)?))
+        } else if &magic == PDRVN2_MAGIC {
+            let model = EquitySetValueNetModel::read_after_magic(&mut reader)?;
+            Ok(Self::new_v2(model))
+        } else if &magic == PDRVN3_MAGIC {
+            let model = TwoRoundDeepSetValueNetModel::read_after_magic(&mut reader)?;
+            Ok(Self::new_v3(model))
+        } else if &magic == PDRVN4_MAGIC {
+            let model = BlockerAttnValueNetModel::read_after_magic(&mut reader)?;
+            Ok(Self::new_v4(model))
+        } else if &magic == PDRVN5_MAGIC {
+            let model = EquityGridDominanceModel::read_after_magic(&mut reader)?;
+            Ok(Self::new_v5(model))
+        } else if &magic == PDRVN6_MAGIC {
+            let model = EquityGridDominanceModel::read_after_magic_v6(&mut reader)?;
+            Ok(Self::new_v5(model))
+        } else if &magic == PDRVN7_MAGIC {
+            let model = EquityGridDominanceModel::read_after_magic_v7(&mut reader)?;
+            Ok(Self::new_v5(model))
+        } else if &magic == PDRVN8_MAGIC {
+            let model = EquityGridDominanceModel::read_after_magic_v8(&mut reader)?;
+            Ok(Self::new_v5(model))
+        } else if &magic == PDRVN9_MAGIC {
+            let model = EquityGridDominanceModel::read_after_magic_v9(&mut reader)?;
+            Ok(Self::new_v5(model))
+        } else if &magic == PDRVN10_MAGIC {
+            let model = EquityGridDominanceModel::read_after_magic_v10(&mut reader)?;
+            Ok(Self::new_v5(model))
+        } else {
+            Err(format!("unknown .pdrvn magic: {magic:?}"))
+        }
     }
 }
 
 impl LeafValueEvaluator for ValueNetLeafEvaluator {
     fn evaluate_leaf(&self, ctx: &LeafEvalContext<'_>, out: &mut [f32]) -> Result<(), String> {
-        out.fill(0.0);
+        match ctx.update_player {
+            Player::Oop => self.evaluate_leaf_inner(ctx, Some(out), None),
+            Player::Ip => self.evaluate_leaf_inner(ctx, None, Some(out)),
+        }
+    }
+
+    fn evaluate_leaf_both(
+        &self,
+        ctx: &LeafEvalContext<'_>,
+        out_oop: &mut [f32],
+        out_ip: &mut [f32],
+    ) -> Result<(), String> {
+        self.evaluate_leaf_inner(ctx, Some(out_oop), Some(out_ip))
+    }
+}
+
+impl ValueNetLeafEvaluator {
+    fn evaluate_leaf_inner(
+        &self,
+        ctx: &LeafEvalContext<'_>,
+        mut out_oop: Option<&mut [f32]>,
+        mut out_ip: Option<&mut [f32]>,
+    ) -> Result<(), String> {
+        if let Some(o) = out_oop.as_deref_mut() {
+            o.fill(0.0);
+        }
+        if let Some(o) = out_ip.as_deref_mut() {
+            o.fill(0.0);
+        }
         // Handle BestResponse/Profile evaluation where `own_reach` may be empty by falling back to initial weights.
         let oop_slice_len = ctx.oop_combos.len();
         let ip_slice_len = ctx.ip_combos.len();
@@ -294,8 +4411,46 @@ impl LeafValueEvaluator for ValueNetLeafEvaluator {
             }
         }
 
-        if oop_sum <= 1e-12 || ip_sum <= 1e-12 {
+        // Only return 0 CFV when the *opponent* has zero reach to this leaf.
+        // If `update_player` has zero reach (an off-equilibrium action branch in DCFR+),
+        // CFR STILL requires true counterfactual values against the opponent's live range!
+        let write_oop = out_oop.is_some() && ip_sum > 1e-12;
+        let write_ip = out_ip.is_some() && oop_sum > 1e-12;
+        if !write_oop && !write_ip {
             return Ok(());
+        }
+        let both_requested = write_oop && write_ip;
+        if oop_sum <= 1e-12 {
+            for cw in ctx.oop_combos {
+                if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
+                    continue;
+                }
+                if cw.weight > 0.0 {
+                    if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                        oop_norm[idx] = cw.weight;
+                        oop_sum += cw.weight;
+                    }
+                }
+            }
+            if oop_sum <= 1e-12 {
+                return Ok(());
+            }
+        }
+        if ip_sum <= 1e-12 {
+            for cw in ctx.ip_combos {
+                if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
+                    continue;
+                }
+                if cw.weight > 0.0 {
+                    if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                        ip_norm[idx] = cw.weight;
+                        ip_sum += cw.weight;
+                    }
+                }
+            }
+            if ip_sum <= 1e-12 {
+                return Ok(());
+            }
         }
         let inv_oop = 1.0 / oop_sum;
         let inv_ip = 1.0 / ip_sum;
@@ -321,85 +4476,1307 @@ impl LeafValueEvaluator for ValueNetLeafEvaluator {
         }
 
         let eff_stack = ctx.oop_stack.min(ctx.ip_stack);
-        let input = encode_pbs_input(ctx.board, ctx.pot, eff_stack, &oop_norm, &ip_norm);
-        let mut raw_out = vec![0.0f32; VNET_OUT_DIM];
-        self.model.forward(&input, &mut raw_out);
-        let pred_oop = &raw_out[..NUM_PRIVATE_COMBOS];
-        let pred_ip = &raw_out[NUM_PRIVATE_COMBOS..];
+        let pot_f = ctx.pot as f32;
+        let spr = eff_stack as f32 / pot_f.max(1.0);
+        let cache_key = if both_requested {
+            (0u64, 0u64)
+        } else {
+            leaf_pbs_hash128(
+                ctx.board,
+                ctx.pot,
+                eff_stack,
+                ctx.oop_combos,
+                ctx.ip_combos,
+                &oop_norm,
+                &ip_norm,
+            )
+        };
+        let shard_idx = (cache_key.0 as usize) & (LEAF_CACHE_SHARDS - 1);
 
-        // Exact non-blocked opponent mass per combo + total non-colliding pair mass M.
-        // Model outputs `pred_own[idx]`: conditional pot-fraction EV per non-blocked opponent mass.
-        let mut total_pair_mass = 0.0f32;
-        let mut ev_oop = 0.0f32;
-        for cw in ctx.oop_combos {
-            if let Some(idx) = combo_index_1326(cw.first, cw.second) {
-                let r_h = oop_norm[idx];
-                if r_h <= 0.0 {
-                    continue;
+        // Fast cache hit (used only in single-side / alternating / BestResponse calls;
+        // simultaneous `evaluate_leaf_both` skips hashing & Mutex completely!)
+        if !both_requested {
+            if let Ok(guard) = self.cache[shard_idx].lock() {
+                if let Some(hit) = guard.get(&cache_key) {
+                    if hit.pred_oop.len() == oop_slice_len && hit.pred_ip.len() == ip_slice_len {
+                        if write_oop {
+                            if let Some(out) = out_oop.as_deref_mut() {
+                                write_projected_cfv_indexed(
+                                    ctx.board,
+                                    ctx.oop_combos,
+                                    &hit.pred_oop,
+                                    &ip_norm,
+                                    &ip_card_sum,
+                                    ip_sum,
+                                    pot_f,
+                                    spr,
+                                    ctx.oop_total_commit as f32,
+                                    hit.shift,
+                                    out,
+                                );
+                            }
+                        }
+                        if write_ip {
+                            if let Some(out) = out_ip.as_deref_mut() {
+                                write_projected_cfv_indexed(
+                                    ctx.board,
+                                    ctx.ip_combos,
+                                    &hit.pred_ip,
+                                    &oop_norm,
+                                    &oop_card_sum,
+                                    oop_sum,
+                                    pot_f,
+                                    spr,
+                                    ctx.ip_total_commit as f32,
+                                    hit.shift,
+                                    out,
+                                );
+                            }
+                        }
+                        return Ok(());
+                    }
                 }
-                let m_ip = (1.0 - ip_card_sum[cw.first.index()] - ip_card_sum[cw.second.index()]
-                    + ip_norm[idx])
-                    .max(0.0);
-                total_pair_mass += r_h * m_ip;
-                ev_oop += r_h * m_ip * pred_oop[idx];
             }
         }
+
+        let mut pred_oop = vec![0.0f32; oop_slice_len];
+        let mut pred_ip = vec![0.0f32; ip_slice_len];
+        let mut total_pair_mass = 0.0f32;
+        let mut ev_oop = 0.0f32;
         let mut ev_ip = 0.0f32;
-        for cw in ctx.ip_combos {
-            if let Some(idx) = combo_index_1326(cw.first, cw.second) {
-                let r_v = ip_norm[idx];
-                if r_v > 0.0 {
-                    let m_oop = (1.0
-                        - oop_card_sum[cw.first.index()]
-                        - oop_card_sum[cw.second.index()]
-                        + oop_norm[idx])
-                        .max(0.0);
-                    ev_ip += r_v * m_oop * pred_ip[idx];
+
+        match &self.backend {
+            ValueNetBackend::FlatV1(model) => {
+                let input = encode_pbs_input(ctx.board, ctx.pot, eff_stack, &oop_norm, &ip_norm);
+                let mut hidden = vec![0.0f32; model.hidden_dim];
+                model.forward_trunk(&input, &mut hidden);
+
+                for (i, cw) in ctx.oop_combos.iter().enumerate() {
+                    if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
+                        continue;
+                    }
+                    if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                        let p = model.project_out_row(&hidden, idx);
+                        pred_oop[i] = p;
+                        let r_h = oop_norm[idx];
+                        if r_h > 0.0 {
+                            let m_ip = (1.0
+                                - ip_card_sum[cw.first.index()]
+                                - ip_card_sum[cw.second.index()]
+                                + ip_norm[idx])
+                                .max(0.0);
+                            total_pair_mass += r_h * m_ip;
+                            ev_oop += r_h * m_ip * p;
+                        }
+                    }
                 }
+                for (j, cw) in ctx.ip_combos.iter().enumerate() {
+                    if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
+                        continue;
+                    }
+                    if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                        let p = model.project_out_row(&hidden, NUM_PRIVATE_COMBOS + idx);
+                        pred_ip[j] = p;
+                        let r_v = ip_norm[idx];
+                        if r_v > 0.0 {
+                            let m_oop = (1.0
+                                - oop_card_sum[cw.first.index()]
+                                - oop_card_sum[cw.second.index()]
+                                + oop_norm[idx])
+                                .max(0.0);
+                            ev_ip += r_v * m_oop * p;
+                        }
+                    }
+                }
+            }
+            ValueNetBackend::EquitySetV2(model) => {
+                let eq_feat = compute_exact_equity_features_for_combos(
+                    ctx.board,
+                    &oop_norm,
+                    &ip_norm,
+                    Some((ctx.oop_combos, ctx.ip_combos)),
+                )?;
+                let oop_stats =
+                    OpponentRemovalStats::from_range(ctx.oop_combos, &oop_norm, &eq_feat.eq_oop);
+                let ip_stats =
+                    OpponentRemovalStats::from_range(ctx.ip_combos, &ip_norm, &eq_feat.eq_ip);
+                let (g_in, pm) = encode_eqv2_global(
+                    ctx.board.cards().len(),
+                    ctx.pot,
+                    eff_stack,
+                    ctx.oop_combos,
+                    ctx.ip_combos,
+                    &oop_norm,
+                    &ip_norm,
+                    &eq_feat,
+                    &oop_stats,
+                    &ip_stats,
+                );
+                total_pair_mass = pm;
+                if total_pair_mass <= 1e-12 {
+                    return Ok(());
+                }
+                let spr_feat = g_in[47];
+                VNET2_SCRATCH.with(|cell| {
+                    let mut guard = cell.borrow_mut();
+                    let EqV2Scratch {
+                        g_state,
+                        g_buf1,
+                        g_buf2,
+                        g_ctx,
+                        g_emb,
+                        c_state,
+                        c_buf1,
+                        c_buf2,
+                        oop_pos,
+                        oop_feats,
+                        ip_pos,
+                        ip_feats,
+                        oop_deltas,
+                        ip_deltas,
+                        ..
+                    } = &mut *guard;
+
+                    model.forward_global_emb_into(&g_in, g_state, g_buf1, g_buf2, g_ctx, g_emb);
+
+                    oop_pos.clear();
+                    oop_feats.clear();
+                    for (i, cw) in ctx.oop_combos.iter().enumerate() {
+                        if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
+                            continue;
+                        }
+                        if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                            oop_pos.push((i, idx));
+                            oop_feats.push(encode_eqv2_combo(
+                                cw.first,
+                                cw.second,
+                                idx,
+                                false,
+                                spr_feat,
+                                &oop_norm,
+                                &ip_norm,
+                                &eq_feat.eq_oop,
+                                &eq_feat.eq_ip,
+                                &eq_feat.std_oop,
+                                &eq_feat.nut_oop,
+                                &ip_stats,
+                            ));
+                        }
+                    }
+
+                    ip_pos.clear();
+                    ip_feats.clear();
+                    for (j, cw) in ctx.ip_combos.iter().enumerate() {
+                        if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
+                            continue;
+                        }
+                        if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                            ip_pos.push((j, idx));
+                            ip_feats.push(encode_eqv2_combo(
+                                cw.first,
+                                cw.second,
+                                idx,
+                                true,
+                                spr_feat,
+                                &ip_norm,
+                                &oop_norm,
+                                &eq_feat.eq_ip,
+                                &eq_feat.eq_oop,
+                                &eq_feat.std_ip,
+                                &eq_feat.nut_ip,
+                                &oop_stats,
+                            ));
+                        }
+                    }
+
+                    oop_deltas.resize(oop_feats.len(), 0.0);
+                    ip_deltas.resize(ip_feats.len(), 0.0);
+                    model.forward_combos_batched_with_scratch(
+                        g_emb,
+                        oop_feats,
+                        oop_deltas,
+                        c_state,
+                        c_buf1,
+                        c_buf2,
+                    );
+                    model.forward_combos_batched_with_scratch(
+                        g_emb,
+                        ip_feats,
+                        ip_deltas,
+                        c_state,
+                        c_buf1,
+                        c_buf2,
+                    );
+
+                    for (k, &(i, idx)) in oop_pos.iter().enumerate() {
+                        let p = eq_feat.eq_oop[idx] + oop_deltas[k];
+                        pred_oop[i] = p;
+                        let r_h = oop_norm[idx];
+                        if r_h > 0.0 {
+                            let m_ip = oop_feats[k][5];
+                            ev_oop += r_h * m_ip * p;
+                        }
+                    }
+                    for (k, &(j, idx)) in ip_pos.iter().enumerate() {
+                        let p = eq_feat.eq_ip[idx] + ip_deltas[k];
+                        pred_ip[j] = p;
+                        let r_v = ip_norm[idx];
+                        if r_v > 0.0 {
+                            let m_oop = ip_feats[k][5];
+                            ev_ip += r_v * m_oop * p;
+                        }
+                    }
+                });
+            }
+            ValueNetBackend::TwoRoundDeepSetV3(model) => {
+                let eq_feat = compute_exact_equity_features_for_combos(
+                    ctx.board,
+                    &oop_norm,
+                    &ip_norm,
+                    Some((ctx.oop_combos, ctx.ip_combos)),
+                )?;
+                let oop_stats =
+                    OpponentRemovalStats::from_range(ctx.oop_combos, &oop_norm, &eq_feat.eq_oop);
+                let ip_stats =
+                    OpponentRemovalStats::from_range(ctx.ip_combos, &ip_norm, &eq_feat.eq_ip);
+                let (g_in, pm) = encode_eqv2_global(
+                    ctx.board.cards().len(),
+                    ctx.pot,
+                    eff_stack,
+                    ctx.oop_combos,
+                    ctx.ip_combos,
+                    &oop_norm,
+                    &ip_norm,
+                    &eq_feat,
+                    &oop_stats,
+                    &ip_stats,
+                );
+                total_pair_mass = pm;
+                if total_pair_mass <= 1e-12 {
+                    return Ok(());
+                }
+                let spr_feat = g_in[47];
+                let ch = model.combo_h;
+                VNET2_SCRATCH.with(|cell| {
+                    let mut guard = cell.borrow_mut();
+                    let EqV2Scratch {
+                        g_state,
+                        g_buf1,
+                        g_buf2,
+                        g_ctx,
+                        g_emb,
+                        c_state,
+                        c_buf1,
+                        c_buf2,
+                        oop_pos,
+                        oop_feats,
+                        ip_pos,
+                        ip_feats,
+                        oop_deltas,
+                        ip_deltas,
+                        c1_oop,
+                        c1_ip,
+                        pool_in,
+                        pool_ln,
+                        pool_h,
+                        pool_ctx,
+                    } = &mut *guard;
+
+                    model.forward_global_emb_into(&g_in, g_state, g_buf1, g_buf2, g_ctx, g_emb);
+
+                    oop_pos.clear();
+                    oop_feats.clear();
+                    for (i, cw) in ctx.oop_combos.iter().enumerate() {
+                        if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
+                            continue;
+                        }
+                        if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                            oop_pos.push((i, idx));
+                            oop_feats.push(encode_eqv2_combo(
+                                cw.first,
+                                cw.second,
+                                idx,
+                                false,
+                                spr_feat,
+                                &oop_norm,
+                                &ip_norm,
+                                &eq_feat.eq_oop,
+                                &eq_feat.eq_ip,
+                                &eq_feat.std_oop,
+                                &eq_feat.nut_oop,
+                                &ip_stats,
+                            ));
+                        }
+                    }
+
+                    ip_pos.clear();
+                    ip_feats.clear();
+                    for (j, cw) in ctx.ip_combos.iter().enumerate() {
+                        if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
+                            continue;
+                        }
+                        if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                            ip_pos.push((j, idx));
+                            ip_feats.push(encode_eqv2_combo(
+                                cw.first,
+                                cw.second,
+                                idx,
+                                true,
+                                spr_feat,
+                                &ip_norm,
+                                &oop_norm,
+                                &eq_feat.eq_ip,
+                                &eq_feat.eq_oop,
+                                &eq_feat.std_ip,
+                                &eq_feat.nut_ip,
+                                &oop_stats,
+                            ));
+                        }
+                    }
+
+                    // Round 1 per-combo embeddings
+                    model.forward_round1_into(g_emb, oop_feats, c1_oop, c_state, c_buf1, c_buf2);
+                    model.forward_round1_into(g_emb, ip_feats, c1_ip, c_state, c_buf1, c_buf2);
+
+                    // Exact reach-weighted Cross-Range DeepSet pooling: [mo, mi, so, si]
+                    pool_in.clear();
+                    pool_in.resize(ch * 4, 0.0);
+                    let mut wo_sum = 0.0f32;
+                    for (k, &(_, idx)) in oop_pos.iter().enumerate() {
+                        let w = oop_norm[idx] * oop_feats[k][5];
+                        if w > 0.0 {
+                            wo_sum += w;
+                            let emb = &c1_oop[k * ch..(k + 1) * ch];
+                            for d in 0..ch {
+                                pool_in[d] += w * emb[d];
+                            }
+                        }
+                    }
+                    let inv_wo = 1.0 / wo_sum.max(1e-8);
+                    for d in 0..ch {
+                        pool_in[d] *= inv_wo;
+                    }
+                    let mut wi_sum = 0.0f32;
+                    for (k, &(_, idx)) in ip_pos.iter().enumerate() {
+                        let w = ip_norm[idx] * ip_feats[k][5];
+                        if w > 0.0 {
+                            wi_sum += w;
+                            let emb = &c1_ip[k * ch..(k + 1) * ch];
+                            for d in 0..ch {
+                                pool_in[ch + d] += w * emb[d];
+                            }
+                        }
+                    }
+                    let inv_wi = 1.0 / wi_sum.max(1e-8);
+                    for d in 0..ch {
+                        pool_in[ch + d] *= inv_wi;
+                    }
+                    for (k, &(_, idx)) in oop_pos.iter().enumerate() {
+                        let w = oop_norm[idx] * oop_feats[k][5] * inv_wo;
+                        if w > 0.0 {
+                            let emb = &c1_oop[k * ch..(k + 1) * ch];
+                            for d in 0..ch {
+                                let diff = emb[d] - pool_in[d];
+                                pool_in[2 * ch + d] += w * diff * diff;
+                            }
+                        }
+                    }
+                    for d in 0..ch {
+                        pool_in[2 * ch + d] = (pool_in[2 * ch + d] + 1e-6).sqrt();
+                    }
+                    for (k, &(_, idx)) in ip_pos.iter().enumerate() {
+                        let w = ip_norm[idx] * ip_feats[k][5] * inv_wi;
+                        if w > 0.0 {
+                            let emb = &c1_ip[k * ch..(k + 1) * ch];
+                            for d in 0..ch {
+                                let diff = emb[d] - pool_in[ch + d];
+                                pool_in[3 * ch + d] += w * diff * diff;
+                            }
+                        }
+                    }
+                    for d in 0..ch {
+                        pool_in[3 * ch + d] = (pool_in[3 * ch + d] + 1e-6).sqrt();
+                    }
+
+                    pool_ln.resize(ch * 4, 0.0);
+                    pool_h.resize(ch, 0.0);
+                    pool_ctx.resize(ch, 0.0);
+                    layer_norm_into(&model.pool_norm, pool_in, pool_ln);
+                    linear_forward(&model.pool_fc1, pool_ln, pool_h);
+                    silu_inplace(pool_h);
+                    linear_forward(&model.pool_fc2, pool_h, pool_ctx);
+
+                    // Round 2 cross-range conditioned decoding
+                    oop_deltas.resize(oop_feats.len(), 0.0);
+                    ip_deltas.resize(ip_feats.len(), 0.0);
+                    model.forward_round2_into(
+                        c1_oop,
+                        oop_feats.len(),
+                        pool_ctx,
+                        oop_deltas,
+                        c_state,
+                        c_buf1,
+                        c_buf2,
+                    );
+                    model.forward_round2_into(
+                        c1_ip,
+                        ip_feats.len(),
+                        pool_ctx,
+                        ip_deltas,
+                        c_state,
+                        c_buf1,
+                        c_buf2,
+                    );
+
+                    for (k, &(i, idx)) in oop_pos.iter().enumerate() {
+                        let p = eq_feat.eq_oop[idx] + oop_deltas[k];
+                        pred_oop[i] = p;
+                        let r_h = oop_norm[idx];
+                        if r_h > 0.0 {
+                            let m_ip = oop_feats[k][5];
+                            ev_oop += r_h * m_ip * p;
+                        }
+                    }
+                    for (k, &(j, idx)) in ip_pos.iter().enumerate() {
+                        let p = eq_feat.eq_ip[idx] + ip_deltas[k];
+                        pred_ip[j] = p;
+                        let r_v = ip_norm[idx];
+                        if r_v > 0.0 {
+                            let m_oop = ip_feats[k][5];
+                            ev_ip += r_v * m_oop * p;
+                        }
+                    }
+                });
+            }
+            ValueNetBackend::BlockerAttnV4(model) => {
+                let eq_feat = compute_exact_equity_features_for_combos(
+                    ctx.board,
+                    &oop_norm,
+                    &ip_norm,
+                    Some((ctx.oop_combos, ctx.ip_combos)),
+                )?;
+                let oop_stats =
+                    OpponentRemovalStats::from_range(ctx.oop_combos, &oop_norm, &eq_feat.eq_oop);
+                let ip_stats =
+                    OpponentRemovalStats::from_range(ctx.ip_combos, &ip_norm, &eq_feat.eq_ip);
+                let (g_in, pm) = encode_eqv2_global(
+                    ctx.board.cards().len(),
+                    ctx.pot,
+                    eff_stack,
+                    ctx.oop_combos,
+                    ctx.ip_combos,
+                    &oop_norm,
+                    &ip_norm,
+                    &eq_feat,
+                    &oop_stats,
+                    &ip_stats,
+                );
+                total_pair_mass = pm;
+                if total_pair_mass <= 1e-12 {
+                    return Ok(());
+                }
+                let spr_feat = g_in[47];
+                let ch = model.combo_h;
+                let kt = model.num_tokens;
+                let n_tok = kt * 2;
+                VNET2_SCRATCH.with(|cell2| {
+                    VNET4_SCRATCH.with(|cell4| {
+                        let mut g2 = cell2.borrow_mut();
+                        let mut g4_guard = cell4.borrow_mut();
+                        let g4 = &mut *g4_guard;
+                        let EqV2Scratch {
+                            g_state,
+                            g_buf1,
+                            g_buf2,
+                            g_ctx,
+                            g_emb,
+                            c_state,
+                            c_buf1,
+                            c_buf2,
+                            oop_pos,
+                            oop_feats,
+                            ip_pos,
+                            ip_feats,
+                            oop_deltas,
+                            ip_deltas,
+                            ..
+                        } = &mut *g2;
+
+                        model.forward_global_emb_into(&g_in, g_state, g_buf1, g_buf2, g_ctx, g_emb);
+
+                        oop_pos.clear();
+                        oop_feats.clear();
+                        for (i, cw) in ctx.oop_combos.iter().enumerate() {
+                            if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
+                                continue;
+                            }
+                            if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                                oop_pos.push((i, idx));
+                                oop_feats.push(encode_eqv2_combo(
+                                    cw.first,
+                                    cw.second,
+                                    idx,
+                                    false,
+                                    spr_feat,
+                                    &oop_norm,
+                                    &ip_norm,
+                                    &eq_feat.eq_oop,
+                                    &eq_feat.eq_ip,
+                                    &eq_feat.std_oop,
+                                    &eq_feat.nut_oop,
+                                    &ip_stats,
+                                ));
+                            }
+                        }
+
+                        ip_pos.clear();
+                        ip_feats.clear();
+                        for (j, cw) in ctx.ip_combos.iter().enumerate() {
+                            if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
+                                continue;
+                            }
+                            if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                                ip_pos.push((j, idx));
+                                ip_feats.push(encode_eqv2_combo(
+                                    cw.first,
+                                    cw.second,
+                                    idx,
+                                    true,
+                                    spr_feat,
+                                    &ip_norm,
+                                    &oop_norm,
+                                    &eq_feat.eq_ip,
+                                    &eq_feat.eq_oop,
+                                    &eq_feat.std_ip,
+                                    &eq_feat.nut_ip,
+                                    &oop_stats,
+                                ));
+                            }
+                        }
+
+                        // Round-1 per-combo embeddings
+                        model.forward_round1_into(
+                            g_emb,
+                            oop_feats,
+                            &mut g4.c1_oop,
+                            c_state,
+                            c_buf1,
+                            c_buf2,
+                        );
+                        model.forward_round1_into(
+                            g_emb,
+                            ip_feats,
+                            &mut g4.c1_ip,
+                            c_state,
+                            c_buf1,
+                            c_buf2,
+                        );
+
+                        // Exact 52-card blocker hypergraph messages
+                        model.forward_blocker_hypergraph_into(
+                            ctx.oop_combos,
+                            oop_pos,
+                            ctx.ip_combos,
+                            ip_pos,
+                            &ip_norm,
+                            &g4.c1_ip,
+                            &mut g4.ip_slot,
+                            &mut g4.card_emb,
+                            &mut g4.card_mass,
+                            &mut g4.blk_oop,
+                            c_state,
+                            c_buf1,
+                            c_buf2,
+                        );
+                        model.forward_blocker_hypergraph_into(
+                            ctx.ip_combos,
+                            ip_pos,
+                            ctx.oop_combos,
+                            oop_pos,
+                            &oop_norm,
+                            &g4.c1_oop,
+                            &mut g4.oop_slot,
+                            &mut g4.card_emb,
+                            &mut g4.card_mass,
+                            &mut g4.blk_ip,
+                            c_state,
+                            c_buf1,
+                            c_buf2,
+                        );
+
+                        // Normalized reach weights for measure-consistent PMA
+                        g4.wo.clear();
+                        let mut wo_sum = 0.0f32;
+                        for (k, &(_, idx)) in oop_pos.iter().enumerate() {
+                            let w = oop_norm[idx] * oop_feats[k][5];
+                            g4.wo.push(w);
+                            wo_sum += w;
+                        }
+                        let inv_wo = 1.0 / wo_sum.max(1e-8);
+                        for w in &mut g4.wo {
+                            *w *= inv_wo;
+                        }
+                        g4.wi.clear();
+                        let mut wi_sum = 0.0f32;
+                        for (k, &(_, idx)) in ip_pos.iter().enumerate() {
+                            let w = ip_norm[idx] * ip_feats[k][5];
+                            g4.wi.push(w);
+                            wi_sum += w;
+                        }
+                        let inv_wi = 1.0 / wi_sum.max(1e-8);
+                        for w in &mut g4.wi {
+                            *w *= inv_wi;
+                        }
+
+                        // PMA -> 2K range tokens -> 2K x 2K Cross-Range Transformer
+                        g4.tokens.resize(n_tok * ch, 0.0);
+                        model.forward_pma_side_into(
+                            &model.pma_q_oop,
+                            &g4.c1_oop,
+                            &g4.wo,
+                            &mut g4.tokens[..kt * ch],
+                            &mut g4.pma_k,
+                            &mut g4.pma_v,
+                            &mut g4.pma_scores,
+                            &mut g4.pma_tmp,
+                            c_state,
+                            c_buf1,
+                            c_buf2,
+                        );
+                        model.forward_pma_side_into(
+                            &model.pma_q_ip,
+                            &g4.c1_ip,
+                            &g4.wi,
+                            &mut g4.tokens[kt * ch..n_tok * ch],
+                            &mut g4.pma_k,
+                            &mut g4.pma_v,
+                            &mut g4.pma_scores,
+                            &mut g4.pma_tmp,
+                            c_state,
+                            c_buf1,
+                            c_buf2,
+                        );
+                        model.forward_token_transformer_into(
+                            &mut g4.tokens,
+                            n_tok,
+                            &mut g4.tok_q,
+                            &mut g4.tok_k,
+                            &mut g4.tok_v,
+                            &mut g4.tok_o,
+                            c_state,
+                            c_buf1,
+                            c_buf2,
+                            &mut g4.ffn_buf,
+                        );
+                        model.forward_xattn_kv_into(
+                            &g4.tokens,
+                            n_tok,
+                            &mut g4.x_kt,
+                            &mut g4.x_vt,
+                            c_state,
+                            c_buf1,
+                            c_buf2,
+                        );
+
+                        // Fused Per-Combo Cross-Attention Readout + Blocker Fusion + Round-2 Decoder
+                        oop_deltas.resize(oop_feats.len(), 0.0);
+                        ip_deltas.resize(ip_feats.len(), 0.0);
+                        model.forward_xattn_and_round2_into(
+                            &g4.c1_oop,
+                            &g4.blk_oop,
+                            oop_feats.len(),
+                            n_tok,
+                            &g4.x_kt,
+                            &g4.x_vt,
+                            oop_deltas,
+                            c_state,
+                            c_buf1,
+                            c_buf2,
+                        );
+                        model.forward_xattn_and_round2_into(
+                            &g4.c1_ip,
+                            &g4.blk_ip,
+                            ip_feats.len(),
+                            n_tok,
+                            &g4.x_kt,
+                            &g4.x_vt,
+                            ip_deltas,
+                            c_state,
+                            c_buf1,
+                            c_buf2,
+                        );
+
+                        for (k, &(i, idx)) in oop_pos.iter().enumerate() {
+                            let p = eq_feat.eq_oop[idx] + oop_deltas[k];
+                            pred_oop[i] = p;
+                            let r_h = oop_norm[idx];
+                            if r_h > 0.0 {
+                                let m_ip = oop_feats[k][5];
+                                ev_oop += r_h * m_ip * p;
+                            }
+                        }
+                        for (k, &(j, idx)) in ip_pos.iter().enumerate() {
+                            let p = eq_feat.eq_ip[idx] + ip_deltas[k];
+                            pred_ip[j] = p;
+                            let r_v = ip_norm[idx];
+                            if r_v > 0.0 {
+                                let m_oop = ip_feats[k][5];
+                                ev_ip += r_v * m_oop * p;
+                            }
+                        }
+                    });
+                });
+            }
+            ValueNetBackend::EquityGridDominanceV5(model) => {
+                let eq_feat = compute_exact_equity_features_for_combos(
+                    ctx.board,
+                    &oop_norm,
+                    &ip_norm,
+                    Some((ctx.oop_combos, ctx.ip_combos)),
+                )?;
+                let oop_stats =
+                    OpponentRemovalStats::from_range(ctx.oop_combos, &oop_norm, &eq_feat.eq_oop);
+                let ip_stats =
+                    OpponentRemovalStats::from_range(ctx.ip_combos, &ip_norm, &eq_feat.eq_ip);
+                let (g_in, pm) = encode_eqv2_global(
+                    ctx.board.cards().len(),
+                    ctx.pot,
+                    eff_stack,
+                    ctx.oop_combos,
+                    ctx.ip_combos,
+                    &oop_norm,
+                    &ip_norm,
+                    &eq_feat,
+                    &oop_stats,
+                    &ip_stats,
+                );
+                total_pair_mass = pm;
+                if total_pair_mass <= 1e-12 {
+                    return Ok(());
+                }
+                let spr_feat = g_in[47];
+                VNET2_SCRATCH.with(|cell2| {
+                    VNET5_SCRATCH.with(|cell5| {
+                        let mut g2 = cell2.borrow_mut();
+                        let mut g5_guard = cell5.borrow_mut();
+                        let g5 = &mut *g5_guard;
+                        let EqV2Scratch {
+                            g_state,
+                            g_buf1,
+                            g_buf2,
+                            g_ctx,
+                            g_emb,
+                            c_state,
+                            c_buf1,
+                            c_buf2,
+                            oop_pos,
+                            oop_feats,
+                            ip_pos,
+                            ip_feats,
+                            oop_deltas,
+                            ip_deltas,
+                            ..
+                        } = &mut *g2;
+
+                        model.forward_global_ctx_into(&g_in, g_state, g_buf1, g_buf2, g_ctx, g_emb);
+                        g5.ctx_silu.clear();
+                        g5.ctx_silu.extend_from_slice(g_ctx);
+                        silu_inplace(&mut g5.ctx_silu);
+
+                        oop_pos.clear();
+                        oop_feats.clear();
+                        g5.eq_o.clear();
+                        for (i, cw) in ctx.oop_combos.iter().enumerate() {
+                            if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
+                                continue;
+                            }
+                            if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                                oop_pos.push((i, idx));
+                                g5.eq_o.push(eq_feat.eq_oop[idx]);
+                                oop_feats.push(encode_eqv2_combo(
+                                    cw.first,
+                                    cw.second,
+                                    idx,
+                                    false,
+                                    spr_feat,
+                                    &oop_norm,
+                                    &ip_norm,
+                                    &eq_feat.eq_oop,
+                                    &eq_feat.eq_ip,
+                                    &eq_feat.std_oop,
+                                    &eq_feat.nut_oop,
+                                    &ip_stats,
+                                ));
+                            }
+                        }
+
+                        ip_pos.clear();
+                        ip_feats.clear();
+                        g5.eq_i.clear();
+                        for (j, cw) in ctx.ip_combos.iter().enumerate() {
+                            if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
+                                continue;
+                            }
+                            if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                                ip_pos.push((j, idx));
+                                g5.eq_i.push(eq_feat.eq_ip[idx]);
+                                ip_feats.push(encode_eqv2_combo(
+                                    cw.first,
+                                    cw.second,
+                                    idx,
+                                    true,
+                                    spr_feat,
+                                    &ip_norm,
+                                    &oop_norm,
+                                    &eq_feat.eq_ip,
+                                    &eq_feat.eq_oop,
+                                    &eq_feat.std_ip,
+                                    &eq_feat.nut_ip,
+                                    &oop_stats,
+                                ));
+                            }
+                        }
+
+                        g5.wo.clear();
+                        let mut wo_sum = 0.0f32;
+                        for (k, &(_, idx)) in oop_pos.iter().enumerate() {
+                            let w = oop_norm[idx] * oop_feats[k][5];
+                            g5.wo.push(w);
+                            wo_sum += w;
+                        }
+                        let inv_wo = 1.0 / wo_sum.max(1e-8);
+                        for w in &mut g5.wo {
+                            *w *= inv_wo;
+                        }
+                        g5.wi.clear();
+                        let mut wi_sum = 0.0f32;
+                        for (k, &(_, idx)) in ip_pos.iter().enumerate() {
+                            let w = ip_norm[idx] * ip_feats[k][5];
+                            g5.wi.push(w);
+                            wi_sum += w;
+                        }
+                        let inv_wi = 1.0 / wi_sum.max(1e-8);
+                        for w in &mut g5.wi {
+                            *w *= inv_wi;
+                        }
+
+                        // Optional PDRVN007 exact 52x8 blocker spectra & volatility coords
+                        let (spec_o_opt, spec_i_opt, vol_o_opt, vol_i_opt) = if model.is_polar {
+                            EquityGridDominanceModel::compute_blocker_spectrum_into(
+                                ctx.oop_combos,
+                                oop_pos,
+                                ctx.ip_combos,
+                                ip_pos,
+                                &ip_norm,
+                                &g5.eq_i,
+                                &mut g5.ip_slot,
+                                &mut g5.spec_oop,
+                            );
+                            EquityGridDominanceModel::compute_blocker_spectrum_into(
+                                ctx.ip_combos,
+                                ip_pos,
+                                ctx.oop_combos,
+                                oop_pos,
+                                &oop_norm,
+                                &g5.eq_o,
+                                &mut g5.oop_slot,
+                                &mut g5.spec_ip,
+                            );
+                            g5.vol_o.clear();
+                            for f in oop_feats.iter() {
+                                g5.vol_o.push(((f[3] - 0.10) / 0.22).clamp(0.0, 1.0));
+                            }
+                            g5.vol_i.clear();
+                            for f in ip_feats.iter() {
+                                g5.vol_i.push(((f[3] - 0.10) / 0.22).clamp(0.0, 1.0));
+                            }
+                            (
+                                Some(g5.spec_oop.as_slice()),
+                                Some(g5.spec_ip.as_slice()),
+                                Some(g5.vol_o.as_slice()),
+                                Some(g5.vol_i.as_slice()),
+                            )
+                        } else {
+                            (None, None, None, None)
+                        };
+
+                        // Round-1 AdaLN combo encoder
+                        model.forward_round1_adaln_into(
+                            g_emb,
+                            &g5.ctx_silu,
+                            oop_feats,
+                            spec_o_opt,
+                            &mut g5.c_oop,
+                            &mut g5.ada_mod,
+                            c_state,
+                            c_buf1,
+                            c_buf2,
+                        );
+                        model.forward_round1_adaln_into(
+                            g_emb,
+                            &g5.ctx_silu,
+                            ip_feats,
+                            spec_i_opt,
+                            &mut g5.c_ip,
+                            &mut g5.ada_mod,
+                            c_state,
+                            c_buf1,
+                            c_buf2,
+                        );
+
+                        // Stacked rounds of (Split-Card Blocker + 32-Bin Equity Dominance + AdaLN Decoder)
+                        g5.t_oop.clear();
+                        g5.t_oop.resize(oop_feats.len(), 0.0);
+                        g5.t_ip.clear();
+                        g5.t_ip.resize(ip_feats.len(), 0.0);
+                        let use_legal_pair = model.diff_game.as_ref().is_some_and(|gh| gh.is_legal_raise);
+                        if use_legal_pair {
+                            model.compute_legal_bin_pair_mass_into(
+                                ctx.oop_combos,
+                                oop_pos,
+                                &oop_norm,
+                                &g5.eq_o,
+                                &g5.vol_o,
+                                ctx.ip_combos,
+                                ip_pos,
+                                &ip_norm,
+                                &g5.eq_i,
+                                &g5.vol_i,
+                                &mut g5.ip_slot,
+                                &mut g5.jn,
+                                &mut g5.jn_row,
+                                &mut g5.jn_col,
+                            );
+                        }
+                        let legal_pair_opt = if use_legal_pair {
+                            Some((g5.jn.as_slice(), g5.jn_row.as_slice(), g5.jn_col.as_slice()))
+                        } else {
+                            None
+                        };
+                        for r in 0..model.num_rounds {
+                            model.forward_split_blocker_into(
+                                &model.blockers[r],
+                                ctx.oop_combos,
+                                oop_pos,
+                                ctx.ip_combos,
+                                ip_pos,
+                                &ip_norm,
+                                &g5.c_ip,
+                                &mut g5.ip_slot,
+                                &mut g5.card_emb,
+                                &mut g5.card_mass,
+                                &mut g5.blk_oop,
+                                &mut g5.state2,
+                                &mut g5.buf2_1,
+                                c_buf2,
+                            );
+                            model.forward_split_blocker_into(
+                                &model.blockers[r],
+                                ctx.ip_combos,
+                                ip_pos,
+                                ctx.oop_combos,
+                                oop_pos,
+                                &oop_norm,
+                                &g5.c_oop,
+                                &mut g5.oop_slot,
+                                &mut g5.card_emb,
+                                &mut g5.card_mass,
+                                &mut g5.blk_ip,
+                                &mut g5.state2,
+                                &mut g5.buf2_1,
+                                c_buf2,
+                            );
+                            model.forward_dominance_block_with_legal_pair_into(
+                                &model.dom_blocks[r],
+                                &g5.c_oop,
+                                &g5.c_ip,
+                                &g5.eq_o,
+                                &g5.eq_i,
+                                vol_o_opt,
+                                vol_i_opt,
+                                &g5.wo,
+                                &g5.wi,
+                                legal_pair_opt,
+                                &mut g5.dom_oop,
+                                &mut g5.dom_ip,
+                                &mut g5.bin_mass,
+                                &mut g5.bin_mass_o,
+                                &mut g5.bin_mass_i,
+                                &mut g5.bin_emb,
+                                &mut g5.t_oop,
+                                &mut g5.t_ip,
+                                &mut g5.tokens,
+                                &mut g5.tok_cn,
+                                &mut g5.tok_cv,
+                                &mut g5.tok_q,
+                                &mut g5.tok_k,
+                                &mut g5.tok_v,
+                                &mut g5.tok_o,
+                                c_state,
+                                c_buf1,
+                                c_buf2,
+                                &mut g5.state2,
+                                &mut g5.buf2_1,
+                                &mut g5.ffn_buf,
+                            );
+                            model.forward_adaln_dec_inplace(
+                                &model.dec_blocks[r],
+                                &g5.ctx_silu,
+                                &mut g5.c_oop,
+                                &g5.blk_oop,
+                                &g5.dom_oop,
+                                oop_feats.len(),
+                                &mut g5.ada_mod,
+                                c_state,
+                                c_buf1,
+                                c_buf2,
+                            );
+                            model.forward_adaln_dec_inplace(
+                                &model.dec_blocks[r],
+                                &g5.ctx_silu,
+                                &mut g5.c_ip,
+                                &g5.blk_ip,
+                                &g5.dom_ip,
+                                ip_feats.len(),
+                                &mut g5.ada_mod,
+                                c_state,
+                                c_buf1,
+                                c_buf2,
+                            );
+                        }
+
+                        // Dual EQR + Bluff output head (+ optional PDRVN006 Anti-Symmetric Transfer + SPR->0 Gate)
+                        oop_deltas.resize(oop_feats.len(), 0.0);
+                        ip_deltas.resize(ip_feats.len(), 0.0);
+                        let (t_o_opt, t_i_opt, spr_gate) = if model.use_invariants {
+                            let spr_v = ((spr_feat * 4.0).clamp(-2.0, 6.0).exp_m1()).max(0.0);
+                            let c_pos = if model.spr_scale > 20.0 {
+                                model.spr_scale
+                            } else {
+                                model.spr_scale.exp().ln_1p()
+                            } + 1e-4;
+                            (Some(g5.t_oop.as_slice()), Some(g5.t_ip.as_slice()), spr_v / (spr_v + c_pos))
+                        } else {
+                            (None, None, 1.0)
+                        };
+                        model.forward_eqr_head_into(&g5.c_oop, &g5.eq_o, t_o_opt, spr_gate, oop_deltas, c_state, c_buf1);
+                        model.forward_eqr_head_into(&g5.c_ip, &g5.eq_i, t_i_opt, spr_gate, ip_deltas, c_state, c_buf1);
+                        if let Some(gh) = &model.diff_game {
+                            let spr_v = ((spr_feat * 4.0).clamp(-2.0, 6.0).exp_m1()).max(0.0);
+                            if gh.is_legal_raise {
+                                model.forward_legal_raise_game_into(
+                                    gh,
+                                    &g5.tokens,
+                                    &g5.jn,
+                                    &g5.jn_row,
+                                    &g5.jn_col,
+                                    &g5.eq_o,
+                                    &g5.eq_i,
+                                    &g5.vol_o,
+                                    &g5.vol_i,
+                                    spr_v,
+                                    oop_deltas,
+                                    ip_deltas,
+                                );
+                            } else {
+                                model.forward_diff_game_into(
+                                    gh,
+                                    &g5.tokens,
+                                    &g5.bin_mass_o,
+                                    &g5.bin_mass_i,
+                                    &g5.eq_o,
+                                    &g5.eq_i,
+                                    &g5.vol_o,
+                                    &g5.vol_i,
+                                    spr_v,
+                                    oop_deltas,
+                                    ip_deltas,
+                                );
+                            }
+                        }
+
+                        for (k, &(i, idx)) in oop_pos.iter().enumerate() {
+                            let p = oop_deltas[k];
+                            pred_oop[i] = p;
+                            let r_h = oop_norm[idx];
+                            if r_h > 0.0 {
+                                let m_ip = oop_feats[k][5];
+                                ev_oop += r_h * m_ip * p;
+                            }
+                        }
+                        for (k, &(j, idx)) in ip_pos.iter().enumerate() {
+                            let p = ip_deltas[k];
+                            pred_ip[j] = p;
+                            let r_v = ip_norm[idx];
+                            if r_v > 0.0 {
+                                let m_oop = ip_feats[k][5];
+                                ev_ip += r_v * m_oop * p;
+                            }
+                        }
+                    });
+                });
             }
         }
 
         if total_pair_mass <= 1e-12 {
             return Ok(());
         }
-        // DeepStack zero-sum projection in conditional EV space:
-        // subtracting `shift` from both sides guarantees ev_oop' + ev_ip' == total_pair_mass.
-        let shift = 0.5 * (ev_oop + ev_ip - total_pair_mass) / total_pair_mass;
+        // Box-constrained exact zero-sum projection in conditional EV space:
+        // Find shift delta* such that:
+        //   sum_i w_o[i] * clamp(pred_oop[i] - delta*, 0, 1 + spr)
+        // + sum_j w_i[j] * clamp(pred_ip[j]  - delta*, 0, 1 + spr) == total_pair_mass.
+        // Fast path: closed-form shift when no positive-weight combo clips!
+        let max_cond = 1.0 + spr;
+        let mut shift = 0.5 * (ev_oop + ev_ip - total_pair_mass) / total_pair_mass;
+        let mut any_clipped = false;
+        for (i, cw) in ctx.oop_combos.iter().enumerate() {
+            if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
+                continue;
+            }
+            if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                if oop_norm[idx] > 0.0 {
+                    let v = pred_oop[i] - shift;
+                    if v < 0.0 || v > max_cond {
+                        any_clipped = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !any_clipped {
+            for (j, cw) in ctx.ip_combos.iter().enumerate() {
+                if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
+                    continue;
+                }
+                if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                    if ip_norm[idx] > 0.0 {
+                        let v = pred_ip[j] - shift;
+                        if v < 0.0 || v > max_cond {
+                            any_clipped = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if any_clipped {
+            let eval_clamped_sum = |d: f32| -> f32 {
+                let mut s = 0.0f32;
+                for (i, cw) in ctx.oop_combos.iter().enumerate() {
+                    if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
+                        continue;
+                    }
+                    if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                        let r = oop_norm[idx];
+                        if r > 0.0 {
+                            let m_opp = (1.0 - ip_card_sum[cw.first.index()] - ip_card_sum[cw.second.index()]
+                                + ip_norm[idx])
+                                .max(0.0);
+                            s += r * m_opp * (pred_oop[i] - d).clamp(0.0, max_cond);
+                        }
+                    }
+                }
+                for (j, cw) in ctx.ip_combos.iter().enumerate() {
+                    if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
+                        continue;
+                    }
+                    if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                        let r = ip_norm[idx];
+                        if r > 0.0 {
+                            let m_opp = (1.0 - oop_card_sum[cw.first.index()] - oop_card_sum[cw.second.index()]
+                                + oop_norm[idx])
+                                .max(0.0);
+                            s += r * m_opp * (pred_ip[j] - d).clamp(0.0, max_cond);
+                        }
+                    }
+                }
+                s
+            };
+            // Monotone non-increasing in d: bracket [lo, hi] where f(lo) >= M >= f(hi)
+            let mut lo = shift - 0.5;
+            let mut hi = shift + 0.5;
+            for _ in 0..8 {
+                if eval_clamped_sum(lo) >= total_pair_mass {
+                    break;
+                }
+                lo -= hi - lo;
+            }
+            for _ in 0..8 {
+                if eval_clamped_sum(hi) <= total_pair_mass {
+                    break;
+                }
+                hi += hi - lo;
+            }
+            for _ in 0..20 {
+                let mid = 0.5 * (lo + hi);
+                if eval_clamped_sum(mid) > total_pair_mass {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            shift = 0.5 * (lo + hi);
+        }
 
-        let pot_f = ctx.pot as f32;
-        let spr = eff_stack as f32 / pot_f.max(1.0);
-        let own_commit = match ctx.update_player {
-            Player::Oop => ctx.oop_total_commit,
-            Player::Ip => ctx.ip_total_commit,
-        } as f32;
+        if write_oop {
+            if let Some(out) = out_oop.as_deref_mut() {
+                write_projected_cfv_indexed(
+                    ctx.board,
+                    ctx.oop_combos,
+                    &pred_oop,
+                    &ip_norm,
+                    &ip_card_sum,
+                    ip_sum,
+                    pot_f,
+                    spr,
+                    ctx.oop_total_commit as f32,
+                    shift,
+                    out,
+                );
+            }
+        }
+        if write_ip {
+            if let Some(out) = out_ip.as_deref_mut() {
+                write_projected_cfv_indexed(
+                    ctx.board,
+                    ctx.ip_combos,
+                    &pred_ip,
+                    &oop_norm,
+                    &oop_card_sum,
+                    oop_sum,
+                    pot_f,
+                    spr,
+                    ctx.ip_total_commit as f32,
+                    shift,
+                    out,
+                );
+            }
+        }
 
-        let (own_combos, pred_own, opp_norm, opp_card_sum, opp_sum) = match ctx.update_player {
-            Player::Oop => (ctx.oop_combos, pred_oop, &ip_norm, &ip_card_sum, ip_sum),
-            Player::Ip => (ctx.ip_combos, pred_ip, &oop_norm, &oop_card_sum, oop_sum),
-        };
-
-        write_projected_cfv(
-            ctx.board,
-            own_combos,
-            pred_own,
-            opp_norm,
-            opp_card_sum,
-            opp_sum,
-            pot_f,
-            spr,
-            own_commit,
-            shift,
-            out,
-        );
+        if !both_requested {
+            if let Ok(mut guard) = self.cache[shard_idx].lock() {
+                if guard.len() >= LEAF_CACHE_MAX_PER_SHARD {
+                    guard.clear();
+                }
+                guard.insert(
+                    cache_key,
+                    CachedLeafPred {
+                        pred_oop,
+                        pred_ip,
+                        shift,
+                    },
+                );
+            }
+        }
         Ok(())
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_projected_cfv(
+fn write_projected_cfv_indexed(
     board: &Board,
     own_combos: &[ComboWeight],
-    pred_own: &[f32],
+    pred_own_active: &[f32],
     opp_norm: &[f32; NUM_PRIVATE_COMBOS],
     opp_card_sum: &[f32; 52],
     opp_sum: f32,
@@ -422,16 +5799,396 @@ fn write_projected_cfv(
         let m_opp = (1.0 - opp_card_sum[cw.first.index()] - opp_card_sum[cw.second.index()]
             + opp_norm[idx])
             .max(0.0);
-        let cond_ev = (pred_own[idx] - shift).clamp(0.0, max_cond);
+        let cond_ev = (pred_own_active[i] - shift).clamp(0.0, max_cond);
         out[i] = opp_sum * m_opp * (pot_f * cond_ev - own_commit);
     }
+}
+
+#[inline(always)]
+fn fast_rcp_f32(x: f32) -> f32 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+    unsafe {
+        use std::arch::x86_64::*;
+        let xv = _mm_set_ss(x);
+        let r0 = _mm_rcp14_ss(xv, xv);
+        // 1 Newton-Raphson step: r1 = r0 * (2 - x * r0) -> 23-bit exact
+        let two = _mm_set_ss(2.0);
+        let r1 = _mm_mul_ss(r0, _mm_fnmadd_ss(xv, r0, two));
+        _mm_cvtss_f32(r1)
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
+    {
+        1.0 / x
+    }
+}
+
+#[inline(always)]
+fn fast_rsqrt_f32(x: f32) -> f32 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+    unsafe {
+        use std::arch::x86_64::*;
+        let xv = _mm_set_ss(x);
+        let r0 = _mm_rsqrt14_ss(xv, xv);
+        let half = _mm_set_ss(0.5);
+        let three = _mm_set_ss(3.0);
+        let r2 = _mm_mul_ss(r0, r0);
+        let r1 = _mm_mul_ss(_mm_mul_ss(half, r0), _mm_fnmadd_ss(xv, r2, three));
+        _mm_cvtss_f32(r1)
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
+    {
+        1.0 / x.sqrt()
+    }
+}
+
+#[inline(always)]
+fn fast_exp_neg(v: f32) -> f32 {
+    // Fast branchless AVX-512 auto-vectorizable exp(-v) (max rel err < 2e-4 across [-40, 40]).
+    let x = (-v).clamp(-80.0, 80.0);
+    let t = x * std::f32::consts::LOG2_E;
+    let fi = t.floor();
+    let f = t - fi;
+    let p = 1.0 + f * (0.693_147_2 + f * (0.240_226_5 + f * 0.055_504_1));
+    let bits = ((fi as i32 + 127) as u32) << 23;
+    p * f32::from_bits(bits)
 }
 
 #[inline]
 fn silu_inplace(xs: &mut [f32]) {
     for x in xs {
         let v = *x;
-        *x = v / (1.0 + (-v).exp());
+        *x = v * fast_rcp_f32(1.0 + fast_exp_neg(v));
+    }
+}
+
+#[inline]
+fn silu_batch16(xs: &mut [[f32; 16]]) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+    unsafe {
+        use std::arch::x86_64::*;
+        let v_neg80 = _mm512_set1_ps(-80.0);
+        let v_pos80 = _mm512_set1_ps(80.0);
+        let v_log2e = _mm512_set1_ps(std::f32::consts::LOG2_E);
+        let v_one = _mm512_set1_ps(1.0);
+        let v_two = _mm512_set1_ps(2.0);
+        let v_c1 = _mm512_set1_ps(0.693_147_2);
+        let v_c2 = _mm512_set1_ps(0.240_226_5);
+        let v_c3 = _mm512_set1_ps(0.055_504_1);
+        let v_127 = _mm512_set1_epi32(127);
+        let v_zero = _mm512_setzero_ps();
+        for row in xs.iter_mut() {
+            let v = _mm512_loadu_ps(row.as_ptr());
+            let neg_v = _mm512_sub_ps(v_zero, v);
+            let x = _mm512_min_ps(_mm512_max_ps(neg_v, v_neg80), v_pos80);
+            let t = _mm512_mul_ps(x, v_log2e);
+            let fi = _mm512_roundscale_ps::<0x09>(t); // floor, no exceptions
+            let f = _mm512_sub_ps(t, fi);
+            let p = _mm512_fmadd_ps(f, v_c3, v_c2);
+            let p = _mm512_fmadd_ps(f, p, v_c1);
+            let p = _mm512_fmadd_ps(f, p, v_one);
+            let exp_bits = _mm512_slli_epi32::<23>(_mm512_add_epi32(_mm512_cvttps_epi32(fi), v_127));
+            let exp_neg = _mm512_mul_ps(p, _mm512_castsi512_ps(exp_bits));
+            let denom = _mm512_add_ps(v_one, exp_neg);
+            let r0 = _mm512_rcp14_ps(denom);
+            let r1 = _mm512_mul_ps(r0, _mm512_fnmadd_ps(denom, r0, v_two));
+            _mm512_storeu_ps(row.as_mut_ptr(), _mm512_mul_ps(v, r1));
+        }
+        return;
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
+    for row in xs {
+        for v in row.iter_mut() {
+            let x = *v;
+            *v = x / (1.0 + fast_exp_neg(x));
+        }
+    }
+}
+
+fn layer_norm_batch16(ln: &LayerNormWeights, x: &[[f32; 16]], out: &mut [[f32; 16]]) {
+    let n = x.len() as f32;
+    let inv_n = 1.0 / n;
+    let mut mean = [0.0f32; 16];
+    for row in x {
+        for b in 0..16 {
+            mean[b] += row[b];
+        }
+    }
+    for b in 0..16 {
+        mean[b] *= inv_n;
+    }
+    let mut var = [0.0f32; 16];
+    for row in x {
+        for b in 0..16 {
+            let d = row[b] - mean[b];
+            var[b] += d * d;
+        }
+    }
+    let mut inv_std = [0.0f32; 16];
+    for b in 0..16 {
+        inv_std[b] = fast_rsqrt_f32(var[b] * inv_n + 1e-5);
+    }
+    for i in 0..x.len() {
+        let w = ln.weight[i];
+        let bias = ln.bias[i];
+        let xi = &x[i];
+        let oi = &mut out[i];
+        for b in 0..16 {
+            oi[b] = (xi[b] - mean[b]) * inv_std[b] * w + bias;
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512bf16"))]
+#[target_feature(enable = "avx512f,avx512bw,avx512bf16")]
+unsafe fn linear_batch16_bf16(lin: &LinearWeights, x: &[[f32; 16]], out: &mut [[f32; 16]]) {
+    use std::arch::asm;
+    use std::arch::x86_64::*;
+    unsafe {
+        let in_dim = lin.in_dim;
+        let out_dim = lin.out_dim;
+        let k2 = (in_dim + 1) / 2;
+
+        // Pack pairs of consecutive channels [2k, 2k+1] into BF16 u32 lanes for 16 combos:
+        // Zero dynamic range loss — matches Blackwell BF16 training precision natively!
+        let mut x_packed = [[0u32; 16]; 128]; // supports up to in_dim = 256
+        debug_assert!(k2 <= 128);
+        let v_round = _mm512_set1_epi32(0x7FFF);
+        let v_one = _mm512_set1_epi32(1);
+        let v_zero = _mm512_setzero_si512();
+        for k in 0..k2 {
+            let j0 = k * 2;
+            let b0 = _mm512_castps_si512(_mm512_loadu_ps(x[j0].as_ptr()));
+            let r0 = _mm512_add_epi32(b0, _mm512_add_epi32(v_round, _mm512_and_si512(_mm512_srli_epi32::<16>(b0), v_one)));
+            let lo = _mm512_srli_epi32::<16>(r0);
+            let hi = if j0 + 1 < in_dim {
+                let b1 = _mm512_castps_si512(_mm512_loadu_ps(x[j0 + 1].as_ptr()));
+                let r1 = _mm512_add_epi32(b1, _mm512_add_epi32(v_round, _mm512_and_si512(_mm512_srli_epi32::<16>(b1), v_one)));
+                _mm512_and_si512(r1, _mm512_set1_epi32(0xFFFF_0000u32 as i32))
+            } else {
+                v_zero
+            };
+            _mm512_storeu_si512(x_packed[k].as_mut_ptr() as *mut __m512i, _mm512_or_si512(lo, hi));
+        }
+
+        // 8-row output-blocked AVX-512 BF16 GEMM (`vdpbf16ps`): 32 BF16 MACs/instruction in FP32!
+        let w32 = &lin.bf16.w_bf16_u32;
+        let bias = &lin.bias;
+        let mut o = 0usize;
+        while o + 8 <= out_dim {
+            let mut a0 = _mm512_set1_ps(bias[o]);
+            let mut a1 = _mm512_set1_ps(bias[o + 1]);
+            let mut a2 = _mm512_set1_ps(bias[o + 2]);
+            let mut a3 = _mm512_set1_ps(bias[o + 3]);
+            let mut a4 = _mm512_set1_ps(bias[o + 4]);
+            let mut a5 = _mm512_set1_ps(bias[o + 5]);
+            let mut a6 = _mm512_set1_ps(bias[o + 6]);
+            let mut a7 = _mm512_set1_ps(bias[o + 7]);
+
+            let base = o * k2;
+            for k in 0..k2 {
+                let xv = _mm512_loadu_si512(x_packed[k].as_ptr() as *const __m512i);
+                let w0 = _mm512_set1_epi32(*w32.get_unchecked(base + k) as i32);
+                let w1 = _mm512_set1_epi32(*w32.get_unchecked(base + k2 + k) as i32);
+                let w2 = _mm512_set1_epi32(*w32.get_unchecked(base + 2 * k2 + k) as i32);
+                let w3 = _mm512_set1_epi32(*w32.get_unchecked(base + 3 * k2 + k) as i32);
+                let w4 = _mm512_set1_epi32(*w32.get_unchecked(base + 4 * k2 + k) as i32);
+                let w5 = _mm512_set1_epi32(*w32.get_unchecked(base + 5 * k2 + k) as i32);
+                let w6 = _mm512_set1_epi32(*w32.get_unchecked(base + 6 * k2 + k) as i32);
+                let w7 = _mm512_set1_epi32(*w32.get_unchecked(base + 7 * k2 + k) as i32);
+                asm!(
+                    "vdpbf16ps {a0}, {x}, {w0}",
+                    "vdpbf16ps {a1}, {x}, {w1}",
+                    "vdpbf16ps {a2}, {x}, {w2}",
+                    "vdpbf16ps {a3}, {x}, {w3}",
+                    "vdpbf16ps {a4}, {x}, {w4}",
+                    "vdpbf16ps {a5}, {x}, {w5}",
+                    "vdpbf16ps {a6}, {x}, {w6}",
+                    "vdpbf16ps {a7}, {x}, {w7}",
+                    a0 = inout(zmm_reg) a0,
+                    a1 = inout(zmm_reg) a1,
+                    a2 = inout(zmm_reg) a2,
+                    a3 = inout(zmm_reg) a3,
+                    a4 = inout(zmm_reg) a4,
+                    a5 = inout(zmm_reg) a5,
+                    a6 = inout(zmm_reg) a6,
+                    a7 = inout(zmm_reg) a7,
+                    x = in(zmm_reg) xv,
+                    w0 = in(zmm_reg) w0,
+                    w1 = in(zmm_reg) w1,
+                    w2 = in(zmm_reg) w2,
+                    w3 = in(zmm_reg) w3,
+                    w4 = in(zmm_reg) w4,
+                    w5 = in(zmm_reg) w5,
+                    w6 = in(zmm_reg) w6,
+                    w7 = in(zmm_reg) w7,
+                    options(pure, nomem, nostack),
+                );
+            }
+            _mm512_storeu_ps(out[o].as_mut_ptr(), a0);
+            _mm512_storeu_ps(out[o + 1].as_mut_ptr(), a1);
+            _mm512_storeu_ps(out[o + 2].as_mut_ptr(), a2);
+            _mm512_storeu_ps(out[o + 3].as_mut_ptr(), a3);
+            _mm512_storeu_ps(out[o + 4].as_mut_ptr(), a4);
+            _mm512_storeu_ps(out[o + 5].as_mut_ptr(), a5);
+            _mm512_storeu_ps(out[o + 6].as_mut_ptr(), a6);
+            _mm512_storeu_ps(out[o + 7].as_mut_ptr(), a7);
+            o += 8;
+        }
+        while o < out_dim {
+            let mut a0 = _mm512_set1_ps(bias[o]);
+            let base = o * k2;
+            for k in 0..k2 {
+                let xv = _mm512_loadu_si512(x_packed[k].as_ptr() as *const __m512i);
+                let w0 = _mm512_set1_epi32(*w32.get_unchecked(base + k) as i32);
+                asm!(
+                    "vdpbf16ps {a0}, {x}, {w0}",
+                    a0 = inout(zmm_reg) a0,
+                    x = in(zmm_reg) xv,
+                    w0 = in(zmm_reg) w0,
+                    options(pure, nomem, nostack),
+                );
+            }
+            _mm512_storeu_ps(out[o].as_mut_ptr(), a0);
+            o += 1;
+        }
+    }
+}
+
+fn linear_batch16(lin: &LinearWeights, x: &[[f32; 16]], out: &mut [[f32; 16]]) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512bf16"))]
+    if lin.in_dim >= 16 && lin.out_dim >= 8 && lin.in_dim <= 256 {
+        unsafe {
+            linear_batch16_bf16(lin, x, out);
+        }
+        return;
+    }
+    // Fallback: 4-row output register blocking for FP32 AVX-512 FMA
+    let in_dim = lin.in_dim;
+    let out_dim = lin.out_dim;
+    let mut o = 0usize;
+    while o + 4 <= out_dim {
+        let r0 = &lin.weight[o * in_dim..(o + 1) * in_dim];
+        let r1 = &lin.weight[(o + 1) * in_dim..(o + 2) * in_dim];
+        let r2 = &lin.weight[(o + 2) * in_dim..(o + 3) * in_dim];
+        let r3 = &lin.weight[(o + 3) * in_dim..(o + 4) * in_dim];
+        let mut a0 = [lin.bias[o]; 16];
+        let mut a1 = [lin.bias[o + 1]; 16];
+        let mut a2 = [lin.bias[o + 2]; 16];
+        let mut a3 = [lin.bias[o + 3]; 16];
+        for j in 0..in_dim {
+            let w0 = r0[j];
+            let w1 = r1[j];
+            let w2 = r2[j];
+            let w3 = r3[j];
+            let xj = &x[j];
+            for b in 0..16 {
+                let xv = xj[b];
+                a0[b] += w0 * xv;
+                a1[b] += w1 * xv;
+                a2[b] += w2 * xv;
+                a3[b] += w3 * xv;
+            }
+        }
+        out[o] = a0;
+        out[o + 1] = a1;
+        out[o + 2] = a2;
+        out[o + 3] = a3;
+        o += 4;
+    }
+    while o < out_dim {
+        let row = &lin.weight[o * in_dim..(o + 1) * in_dim];
+        let mut acc = [lin.bias[o]; 16];
+        for j in 0..in_dim {
+            let w = row[j];
+            let xj = &x[j];
+            for b in 0..16 {
+                acc[b] += w * xj[b];
+            }
+        }
+        out[o] = acc;
+        o += 1;
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512bf16"))]
+#[target_feature(enable = "avx512f,avx512bw,avx512bf16")]
+unsafe fn linear_forward_bf16(lin: &LinearWeights, x: &[f32], out: &mut [f32]) {
+    use std::arch::asm;
+    use std::arch::x86_64::*;
+    unsafe {
+        let in_dim = lin.in_dim;
+        let out_dim = lin.out_dim;
+        let in_pad32 = lin.bf16.in_pad32;
+        let chunks = in_pad32 / 32;
+
+        let mut x_bf16 = [0u16; 1024]; // supports up to in_dim = 1024
+        debug_assert!(in_pad32 <= 1024);
+        for j in 0..in_dim {
+            x_bf16[j] = f32_to_bf16(x[j]);
+        }
+
+        let w_bf16 = &lin.bf16.w_bf16;
+        let bias = &lin.bias;
+        let xp = x_bf16.as_ptr();
+
+        let mut o = 0usize;
+        while o + 4 <= out_dim {
+            let mut a0 = _mm512_setzero_ps();
+            let mut a1 = _mm512_setzero_ps();
+            let mut a2 = _mm512_setzero_ps();
+            let mut a3 = _mm512_setzero_ps();
+            let p0 = w_bf16.as_ptr().add(o * in_pad32);
+            let p1 = w_bf16.as_ptr().add((o + 1) * in_pad32);
+            let p2 = w_bf16.as_ptr().add((o + 2) * in_pad32);
+            let p3 = w_bf16.as_ptr().add((o + 3) * in_pad32);
+            for c in 0..chunks {
+                let off = c * 32;
+                let xv = _mm512_loadu_si512(xp.add(off) as *const __m512i);
+                let w0 = _mm512_loadu_si512(p0.add(off) as *const __m512i);
+                let w1 = _mm512_loadu_si512(p1.add(off) as *const __m512i);
+                let w2 = _mm512_loadu_si512(p2.add(off) as *const __m512i);
+                let w3 = _mm512_loadu_si512(p3.add(off) as *const __m512i);
+                asm!(
+                    "vdpbf16ps {a0}, {x}, {w0}",
+                    "vdpbf16ps {a1}, {x}, {w1}",
+                    "vdpbf16ps {a2}, {x}, {w2}",
+                    "vdpbf16ps {a3}, {x}, {w3}",
+                    a0 = inout(zmm_reg) a0,
+                    a1 = inout(zmm_reg) a1,
+                    a2 = inout(zmm_reg) a2,
+                    a3 = inout(zmm_reg) a3,
+                    x = in(zmm_reg) xv,
+                    w0 = in(zmm_reg) w0,
+                    w1 = in(zmm_reg) w1,
+                    w2 = in(zmm_reg) w2,
+                    w3 = in(zmm_reg) w3,
+                    options(pure, nomem, nostack),
+                );
+            }
+            out[o] = bias[o] + _mm512_reduce_add_ps(a0);
+            out[o + 1] = bias[o + 1] + _mm512_reduce_add_ps(a1);
+            out[o + 2] = bias[o + 2] + _mm512_reduce_add_ps(a2);
+            out[o + 3] = bias[o + 3] + _mm512_reduce_add_ps(a3);
+            o += 4;
+        }
+        while o < out_dim {
+            let mut a0 = _mm512_setzero_ps();
+            let p0 = w_bf16.as_ptr().add(o * in_pad32);
+            for c in 0..chunks {
+                let off = c * 32;
+                let xv = _mm512_loadu_si512(xp.add(off) as *const __m512i);
+                let w0 = _mm512_loadu_si512(p0.add(off) as *const __m512i);
+                asm!(
+                    "vdpbf16ps {a0}, {x}, {w0}",
+                    a0 = inout(zmm_reg) a0,
+                    x = in(zmm_reg) xv,
+                    w0 = in(zmm_reg) w0,
+                    options(pure, nomem, nostack),
+                );
+            }
+            out[o] = bias[o] + _mm512_reduce_add_ps(a0);
+            o += 1;
+        }
     }
 }
 
@@ -481,32 +6238,39 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     rem
 }
 
-fn linear_forward(lin: &LinearWeights, x: &[f32], out: &mut [f32]) {
-    let in_dim = lin.in_dim;
-    for (row_idx, (o, &b)) in out.iter_mut().zip(&lin.bias).enumerate() {
-        let row = &lin.weight[row_idx * in_dim..(row_idx + 1) * in_dim];
-        *o = b + dot_f32(row, x);
+#[inline]
+fn axpy_f32(dst: &mut [f32], src: &[f32], scale: f32) {
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d += s * scale;
     }
 }
 
-fn linear_forward_sparse(lin: &LinearWeights, x: &[f32], out: &mut [f32]) {
-    let in_dim = lin.in_dim;
-    let nz: Vec<(usize, f32)> = x
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &v)| (v != 0.0).then_some((i, v)))
-        .collect();
-    if nz.len() * 3 >= in_dim {
-        linear_forward(lin, x, out);
+fn linear_forward(lin: &LinearWeights, x: &[f32], out: &mut [f32]) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512bf16"))]
+    if lin.in_dim >= 32 && lin.out_dim >= 16 && lin.bf16.in_pad32 <= 1024 {
+        unsafe {
+            linear_forward_bf16(lin, x, out);
+        }
         return;
     }
-    for (row_idx, (o, &b)) in out.iter_mut().zip(&lin.bias).enumerate() {
-        let row = &lin.weight[row_idx * in_dim..(row_idx + 1) * in_dim];
-        let mut acc = b;
-        for &(i, v) in &nz {
-            acc += row[i] * v;
-        }
-        *o = acc;
+    let in_dim = lin.in_dim;
+    let out_dim = lin.out_dim;
+    let mut o = 0usize;
+    while o + 4 <= out_dim {
+        let r0 = &lin.weight[o * in_dim..(o + 1) * in_dim];
+        let r1 = &lin.weight[(o + 1) * in_dim..(o + 2) * in_dim];
+        let r2 = &lin.weight[(o + 2) * in_dim..(o + 3) * in_dim];
+        let r3 = &lin.weight[(o + 3) * in_dim..(o + 4) * in_dim];
+        out[o] = lin.bias[o] + dot_f32(r0, x);
+        out[o + 1] = lin.bias[o + 1] + dot_f32(r1, x);
+        out[o + 2] = lin.bias[o + 2] + dot_f32(r2, x);
+        out[o + 3] = lin.bias[o + 3] + dot_f32(r3, x);
+        o += 4;
+    }
+    while o < out_dim {
+        let row = &lin.weight[o * in_dim..(o + 1) * in_dim];
+        out[o] = lin.bias[o] + dot_f32(row, x);
+        o += 1;
     }
 }
 
@@ -555,12 +6319,9 @@ fn write_ln<W: Write>(w: &mut W, ln: &LayerNormWeights) -> Result<(), String> {
 }
 
 fn read_linear<R: Read>(r: &mut R, in_dim: usize, out_dim: usize) -> Result<LinearWeights, String> {
-    Ok(LinearWeights {
-        in_dim,
-        out_dim,
-        weight: read_f32_vec(r, in_dim * out_dim)?,
-        bias: read_f32_vec(r, out_dim)?,
-    })
+    let weight = read_f32_vec(r, in_dim * out_dim)?;
+    let bias = read_f32_vec(r, out_dim)?;
+    Ok(LinearWeights::new(in_dim, out_dim, weight, bias))
 }
 
 fn write_linear<W: Write>(w: &mut W, lin: &LinearWeights) -> Result<(), String> {
@@ -626,5 +6387,1450 @@ mod tests {
             "value-net leaf solver should converge cleanly: {}",
             exp.exploitability_bb_per_100
         );
+
+        // Also verify PDRVN002 (EquitySetValueNetModel) roundtrip + exact equity residual solver
+        let v2 = EquitySetValueNetModel::neutral_test_model(5);
+        let tmp_v2 = std::env::temp_dir().join("pokedr_vnet_v2_test.pdrvn");
+        {
+            let mut f = File::create(&tmp_v2).unwrap();
+            v2.write_to(&mut f).unwrap();
+        }
+        let eval_v2 = Arc::new(ValueNetLeafEvaluator::load_file(&tmp_v2).unwrap());
+        let _ = std::fs::remove_file(&tmp_v2);
+        let board_r = Board::from_str("As7h2c9d").unwrap();
+        let oop_r = RangeSpec::from_str("AA,KK,TT").unwrap();
+        let ip_r = RangeSpec::from_str("AA,QQ,99").unwrap();
+        let tree_v2 = TreeBuilder::new(TreeTemplate {
+            action_abstraction: ActionAbstraction::conservative_default(),
+            chance_expansion: ChanceExpansion::Isomorphic,
+        })
+        .unwrap()
+        .build_with_depth_limit(
+            Spot {
+                board: board_r,
+                pot: 650,
+                effective_stack: 3000,
+                oop_range: oop_r.clone(),
+                ip_range: ip_r.clone(),
+                first_player: Player::Oop,
+            },
+            DepthLimit::BeforeChance(Street::Turn),
+        )
+        .unwrap();
+        let mut solver_v2 =
+            NodeLocalCfrSolver::new_with_leaf_evaluator(tree_v2.clone(), oop_r.clone(), ip_r.clone(), Some(eval_v2.clone()))
+                .unwrap();
+        solver_v2.set_simultaneous_leaf_updates(false);
+        let config_v2 = RealCfrConfig {
+            iterations: 256,
+            variant: RealCfrVariant::DcfrPlus {
+                alpha: 1.5,
+                gamma: 2.0,
+            },
+            average_strategy: RealCfrAverageStrategy::ReachWeighted,
+        };
+        solver_v2.run_with_progress(config_v2, |_| {}).unwrap();
+        let exp_v2 = solver_v2.exploitability(0).unwrap();
+        assert!(
+            exp_v2.exploitability_bb_per_100 < 1.5,
+            "PDRVN002 equity-set leaf solver should converge cleanly: {}",
+            exp_v2.exploitability_bb_per_100
+        );
+        // Also verify simultaneous `evaluate_leaf_both` fast path converges cleanly on the same spot
+        let mut solver_v2_sim =
+            NodeLocalCfrSolver::new_with_leaf_evaluator(tree_v2, oop_r, ip_r, Some(eval_v2))
+                .unwrap();
+        solver_v2_sim.run_with_progress(config_v2, |_| {}).unwrap();
+        let exp_v2_sim = solver_v2_sim.exploitability(0).unwrap();
+        assert!(
+            exp_v2_sim.exploitability_bb_per_100 < 4.0,
+            "PDRVN002 simultaneous leaf solver should converge cleanly: {}",
+            exp_v2_sim.exploitability_bb_per_100
+        );
+    }
+
+    #[test]
+    fn zero_delta_pdrvn2_matches_exact_showdown_leaf_on_flop_after_chance() {
+        let oop = RangeSpec::from_str("AA,KK,QQ,JJ,TT,99,88,77,AKs,AQs,AJs,KQs,AKo").unwrap();
+        let ip = RangeSpec::from_str("AA,KK,QQ,JJ,TT,99,AKs,AQs,AJs,KQs,AKo,AQo").unwrap();
+        for &(name, depth, board_s, iso, iters) in &[
+            ("Turn BeforeChance", DepthLimit::BeforeChance(Street::Turn), "JsJd2h4s", ChanceExpansion::Enumerate, 16u32),
+            ("Flop AfterChance Iso", DepthLimit::AfterChance(Street::Turn), "JsJd2h", ChanceExpansion::Isomorphic, 16u32),
+            ("Flop BeforeChance Exact1176", DepthLimit::BeforeChance(Street::Flop), "JsJd2h", ChanceExpansion::Isomorphic, 16u32),
+        ] {
+            let board = Board::from_str(board_s).unwrap();
+            let spot = Spot {
+                board: board.clone(),
+                pot: 4800,
+                effective_stack: 17600,
+                oop_range: oop.clone(),
+                ip_range: ip.clone(),
+                first_player: Player::Oop,
+            };
+            let template = TreeTemplate {
+                action_abstraction: ActionAbstraction::conservative_default(),
+                chance_expansion: iso,
+            };
+            let tree_exact = TreeBuilder::new(template.clone())
+                .unwrap()
+                .build_with_depth_limit(spot.clone(), depth)
+                .unwrap();
+            let tree_v2 = TreeBuilder::new(template)
+                .unwrap()
+                .build_with_depth_limit(spot, depth)
+                .unwrap();
+            let cfg = RealCfrConfig {
+                iterations: iters,
+                variant: RealCfrVariant::DcfrPlus {
+                    alpha: 1.5,
+                    gamma: 2.0,
+                },
+                average_strategy: RealCfrAverageStrategy::ReachWeighted,
+            };
+            let mut s_exact =
+                NodeLocalCfrSolver::new_with_leaf_evaluator(tree_exact, oop.clone(), ip.clone(), None)
+                    .unwrap();
+            s_exact.run_with_progress(cfg, |_| {}).unwrap();
+            let (oop_e, ip_e) = s_exact.root_cfv().unwrap();
+
+            let eval_v2 = Arc::new(ValueNetLeafEvaluator::new_v2(
+                EquitySetValueNetModel::neutral_test_model(4),
+            ));
+            let mut s_v2 = NodeLocalCfrSolver::new_with_leaf_evaluator(
+                tree_v2,
+                oop.clone(),
+                ip.clone(),
+                Some(eval_v2),
+            )
+            .unwrap();
+            // Match s_exact's alternating update schedule for exact iter-16 trajectory parity.
+            s_v2.set_simultaneous_leaf_updates(false);
+            s_v2.run_with_progress(cfg, |_| {}).unwrap();
+            let (oop_v, ip_v) = s_v2.root_cfv().unwrap();
+
+            let max_diff_oop = oop_e.iter().zip(&oop_v).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let max_diff_ip = ip_e.iter().zip(&ip_v).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(
+                max_diff_oop < 2.0 && max_diff_ip < 2.0,
+                "{name}: zero-delta PDRVN002 must match exact showdown leaf! max_diff_oop={max_diff_oop}, max_diff_ip={max_diff_ip}"
+            );
+
+            // Also verify PDRVN003 roundtrip + exact showdown-leaf parity when delta == 0
+            let v3 = TwoRoundDeepSetValueNetModel::neutral_test_model(4);
+            let mut buf3 = Vec::new();
+            v3.write_to(&mut buf3).unwrap();
+            assert_eq!(&buf3[..8], PDRVN3_MAGIC);
+            let v3_loaded = TwoRoundDeepSetValueNetModel::read_after_magic(&mut &buf3[8..]).unwrap();
+            let eval_v3 = Arc::new(ValueNetLeafEvaluator::new_v3(v3_loaded));
+            let tree_v3 = TreeBuilder::new(TreeTemplate {
+                action_abstraction: ActionAbstraction::conservative_default(),
+                chance_expansion: iso,
+            })
+            .unwrap()
+            .build_with_depth_limit(
+                Spot {
+                    board,
+                    pot: 4800,
+                    effective_stack: 17600,
+                    oop_range: oop.clone(),
+                    ip_range: ip.clone(),
+                    first_player: Player::Oop,
+                },
+                depth,
+            )
+            .unwrap();
+            let mut s_v3 = NodeLocalCfrSolver::new_with_leaf_evaluator(
+                tree_v3,
+                oop.clone(),
+                ip.clone(),
+                Some(eval_v3),
+            )
+            .unwrap();
+            s_v3.set_simultaneous_leaf_updates(false);
+            s_v3.run_with_progress(cfg, |_| {}).unwrap();
+            let (oop_v3, ip_v3) = s_v3.root_cfv().unwrap();
+            let max_diff_oop3 = oop_e.iter().zip(&oop_v3).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let max_diff_ip3 = ip_e.iter().zip(&ip_v3).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(
+                max_diff_oop3 < 2.0 && max_diff_ip3 < 2.0,
+                "{name}: zero-delta PDRVN003 must match exact showdown leaf! max_diff_oop={max_diff_oop3}, max_diff_ip={max_diff_ip3}"
+            );
+
+            // Also verify PDRVN004 roundtrip + exact showdown-leaf parity when delta == 0
+            let v4 = BlockerAttnValueNetModel::neutral_test_model(4);
+            let mut buf4 = Vec::new();
+            v4.write_to(&mut buf4).unwrap();
+            assert_eq!(&buf4[..8], PDRVN4_MAGIC);
+            let v4_loaded = BlockerAttnValueNetModel::read_after_magic(&mut &buf4[8..]).unwrap();
+            let eval_v4 = Arc::new(ValueNetLeafEvaluator::new_v4(v4_loaded));
+            let tree_v4 = TreeBuilder::new(TreeTemplate {
+                action_abstraction: ActionAbstraction::conservative_default(),
+                chance_expansion: iso,
+            })
+            .unwrap()
+            .build_with_depth_limit(
+                Spot {
+                    board: Board::from_str(board_s).unwrap(),
+                    pot: 4800,
+                    effective_stack: 17600,
+                    oop_range: oop.clone(),
+                    ip_range: ip.clone(),
+                    first_player: Player::Oop,
+                },
+                depth,
+            )
+            .unwrap();
+            let mut s_v4 = NodeLocalCfrSolver::new_with_leaf_evaluator(
+                tree_v4,
+                oop.clone(),
+                ip.clone(),
+                Some(eval_v4),
+            )
+            .unwrap();
+            s_v4.set_simultaneous_leaf_updates(false);
+            s_v4.run_with_progress(cfg, |_| {}).unwrap();
+            let (oop_v4, ip_v4) = s_v4.root_cfv().unwrap();
+            let max_diff_oop4 = oop_e.iter().zip(&oop_v4).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let max_diff_ip4 = ip_e.iter().zip(&ip_v4).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(
+                max_diff_oop4 < 2.0 && max_diff_ip4 < 2.0,
+                "{name}: zero-delta PDRVN004 must match exact showdown leaf! max_diff_oop={max_diff_oop4}, max_diff_ip={max_diff_ip4}"
+            );
+        }
+    }
+
+    #[test]
+    fn pdrvn3_matches_pytorch_reference_on_flop_v3_c48() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../work/models/flop_v3_c48.pdrvn");
+        if !path.exists() {
+            return;
+        }
+        let mut f = BufReader::new(File::open(&path).unwrap());
+        let mut magic = [0u8; 8];
+        f.read_exact(&mut magic).unwrap();
+        assert_eq!(&magic, PDRVN3_MAGIC);
+        let model = TwoRoundDeepSetValueNetModel::read_after_magic(&mut f).unwrap();
+        let ch = model.combo_h;
+
+        let mut g_in = [0.0f32; EQV2_GLOBAL_DIM];
+        for i in 0..EQV2_GLOBAL_DIM {
+            g_in[i] = -0.5 + (i as f32) / ((EQV2_GLOBAL_DIM - 1) as f32);
+        }
+        let mut oop_feats = [[0.0f32; EQV2_COMBO_DIM]; 4];
+        let mut ip_feats = [[0.0f32; EQV2_COMBO_DIM]; 4];
+        let mut wo = [0.0f32; 4];
+        let mut wi = [0.0f32; 4];
+        for k in 0..4 {
+            let bo = 0.1 * (k as f32 + 1.0);
+            let bi = 0.15 * (k as f32 + 1.0);
+            for j in 0..EQV2_COMBO_DIM {
+                oop_feats[k][j] = bo + 0.75 * (j as f32) / ((EQV2_COMBO_DIM - 1) as f32);
+                ip_feats[k][j] = bi + 0.75 * (j as f32) / ((EQV2_COMBO_DIM - 1) as f32);
+            }
+            wo[k] = 0.1 * (k as f32 + 1.0);
+            wi[k] = 0.2 * (4.0 - k as f32);
+        }
+
+        let (mut gs, mut gb1, mut gb2, mut gctx, mut gemb) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        model.forward_global_emb_into(&g_in, &mut gs, &mut gb1, &mut gb2, &mut gctx, &mut gemb);
+        let (mut cs, mut cb1, mut cb2) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut c1_o, mut c1_i) = (Vec::new(), Vec::new());
+        model.forward_round1_into(&gemb, &oop_feats, &mut c1_o, &mut cs, &mut cb1, &mut cb2);
+        model.forward_round1_into(&gemb, &ip_feats, &mut c1_i, &mut cs, &mut cb1, &mut cb2);
+
+        let mut pool_in = vec![0.0f32; ch * 4];
+        let wo_sum: f32 = wo.iter().sum();
+        let wi_sum: f32 = wi.iter().sum();
+        for k in 0..4 {
+            for d in 0..ch {
+                pool_in[d] += (wo[k] / wo_sum) * c1_o[k * ch + d];
+                pool_in[ch + d] += (wi[k] / wi_sum) * c1_i[k * ch + d];
+            }
+        }
+        for k in 0..4 {
+            for d in 0..ch {
+                let do_ = c1_o[k * ch + d] - pool_in[d];
+                let di_ = c1_i[k * ch + d] - pool_in[ch + d];
+                pool_in[2 * ch + d] += (wo[k] / wo_sum) * do_ * do_;
+                pool_in[3 * ch + d] += (wi[k] / wi_sum) * di_ * di_;
+            }
+        }
+        for d in 0..ch {
+            pool_in[2 * ch + d] = (pool_in[2 * ch + d] + 1e-6).sqrt();
+            pool_in[3 * ch + d] = (pool_in[3 * ch + d] + 1e-6).sqrt();
+        }
+        let mut pool_ln = vec![0.0f32; ch * 4];
+        let mut pool_h = vec![0.0f32; ch];
+        let mut pool_ctx = vec![0.0f32; ch];
+        layer_norm_into(&model.pool_norm, &pool_in, &mut pool_ln);
+        linear_forward(&model.pool_fc1, &pool_ln, &mut pool_h);
+        silu_inplace(&mut pool_h);
+        linear_forward(&model.pool_fc2, &pool_h, &mut pool_ctx);
+
+        let mut do_out = [0.0f32; 4];
+        let mut di_out = [0.0f32; 4];
+        model.forward_round2_into(&c1_o, 4, &pool_ctx, &mut do_out, &mut cs, &mut cb1, &mut cb2);
+        model.forward_round2_into(&c1_i, 4, &pool_ctx, &mut di_out, &mut cs, &mut cb1, &mut cb2);
+
+        let ref_o = [-0.131974f32, 0.176692, 0.37864, 0.506338];
+        let ref_i = [0.036834f32, 0.37864, 0.552483, 0.650159];
+        for k in 0..4 {
+            assert!(
+                (do_out[k] - ref_o[k]).abs() < 2.5e-3,
+                "OOP delta[{k}] mismatch: rust={} pytorch={}",
+                do_out[k],
+                ref_o[k]
+            );
+            assert!(
+                (di_out[k] - ref_i[k]).abs() < 2.5e-3,
+                "IP delta[{k}] mismatch: rust={} pytorch={}",
+                di_out[k],
+                ref_i[k]
+            );
+        }
+    }
+
+    #[test]
+    fn pdrvn4_matches_pytorch_reference() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../work/models/pdrvn4_parity_test.pdrvn");
+        if !path.exists() {
+            return;
+        }
+        let mut f = BufReader::new(File::open(&path).unwrap());
+        let mut magic = [0u8; 8];
+        f.read_exact(&mut magic).unwrap();
+        assert_eq!(&magic, PDRVN4_MAGIC);
+        let model = BlockerAttnValueNetModel::read_after_magic(&mut f).unwrap();
+
+        let all = crate::belief::all_1326_combos();
+        let o_idx = [0usize, 10, 50, 100];
+        let i_idx = [0usize, 20, 51, 200];
+        let o_rw = [0.15f32, 0.25, 0.35, 0.25];
+        let i_rw = [0.30f32, 0.20, 0.10, 0.40];
+        let o_ww = [0.10f32, 0.20, 0.30, 0.40];
+        let i_ww = [0.40f32, 0.30, 0.20, 0.10];
+
+        let mut g_in = [0.0f32; EQV2_GLOBAL_DIM];
+        for i in 0..EQV2_GLOBAL_DIM {
+            g_in[i] = -0.5 + (i as f32) / ((EQV2_GLOBAL_DIM - 1) as f32);
+        }
+        let mut oop_combos = Vec::new();
+        let mut ip_combos = Vec::new();
+        let mut oop_pos = Vec::new();
+        let mut ip_pos = Vec::new();
+        let mut oop_feats = [[0.0f32; EQV2_COMBO_DIM]; 4];
+        let mut ip_feats = [[0.0f32; EQV2_COMBO_DIM]; 4];
+        let mut oop_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+        let mut ip_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+
+        for (k, &idx) in o_idx.iter().enumerate() {
+            let (c1, c2) = all[idx];
+            oop_combos.push(ComboWeight { first: c1, second: c2, weight: o_rw[k] });
+            oop_pos.push((k, idx));
+            oop_norm[idx] = o_rw[k];
+            for j in 0..EQV2_COMBO_DIM {
+                oop_feats[k][j] = 0.1 * (k as f32 + 1.0) + 0.75 * (j as f32) / ((EQV2_COMBO_DIM - 1) as f32);
+            }
+        }
+        for (k, &idx) in i_idx.iter().enumerate() {
+            let (c1, c2) = all[idx];
+            ip_combos.push(ComboWeight { first: c1, second: c2, weight: i_rw[k] });
+            ip_pos.push((k, idx));
+            ip_norm[idx] = i_rw[k];
+            for j in 0..EQV2_COMBO_DIM {
+                ip_feats[k][j] = 0.15 * (k as f32 + 1.0) + 0.75 * (j as f32) / ((EQV2_COMBO_DIM - 1) as f32);
+            }
+        }
+
+        let ch = model.combo_h;
+        let kt = model.num_tokens;
+        let n_tok = kt * 2;
+        let (mut gs, mut gb1, mut gb2, mut gctx, mut gemb) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        model.forward_global_emb_into(&g_in, &mut gs, &mut gb1, &mut gb2, &mut gctx, &mut gemb);
+        let (mut cs, mut cb1, mut cb2) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut c1_o, mut c1_i) = (Vec::new(), Vec::new());
+        model.forward_round1_into(&gemb, &oop_feats, &mut c1_o, &mut cs, &mut cb1, &mut cb2);
+        model.forward_round1_into(&gemb, &ip_feats, &mut c1_i, &mut cs, &mut cb1, &mut cb2);
+
+        let (mut slot, mut cemb, mut cmass, mut blk_o, mut blk_i) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        model.forward_blocker_hypergraph_into(
+            &oop_combos, &oop_pos, &ip_combos, &ip_pos, &ip_norm, &c1_i,
+            &mut slot, &mut cemb, &mut cmass, &mut blk_o, &mut cs, &mut cb1, &mut cb2,
+        );
+        model.forward_blocker_hypergraph_into(
+            &ip_combos, &ip_pos, &oop_combos, &oop_pos, &oop_norm, &c1_o,
+            &mut slot, &mut cemb, &mut cmass, &mut blk_i, &mut cs, &mut cb1, &mut cb2,
+        );
+
+        let mut tokens = vec![0.0f32; n_tok * ch];
+        let (mut pk, mut pv, mut psc, mut ptmp) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        model.forward_pma_side_into(
+            &model.pma_q_oop, &c1_o, &o_ww, &mut tokens[..kt * ch],
+            &mut pk, &mut pv, &mut psc, &mut ptmp, &mut cs, &mut cb1, &mut cb2,
+        );
+        model.forward_pma_side_into(
+            &model.pma_q_ip, &c1_i, &i_ww, &mut tokens[kt * ch..],
+            &mut pk, &mut pv, &mut psc, &mut ptmp, &mut cs, &mut cb1, &mut cb2,
+        );
+        let (mut tq, mut tk, mut tv, mut to, mut ffn) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        model.forward_token_transformer_into(
+            &mut tokens, n_tok, &mut tq, &mut tk, &mut tv, &mut to,
+            &mut cs, &mut cb1, &mut cb2, &mut ffn,
+        );
+        let (mut xkt, mut xvt) = (Vec::new(), Vec::new());
+        model.forward_xattn_kv_into(&tokens, n_tok, &mut xkt, &mut xvt, &mut cs, &mut cb1, &mut cb2);
+
+        let mut do_out = [0.0f32; 4];
+        let mut di_out = [0.0f32; 4];
+        model.forward_xattn_and_round2_into(
+            &c1_o, &blk_o, 4, n_tok, &xkt, &xvt, &mut do_out, &mut cs, &mut cb1, &mut cb2,
+        );
+        model.forward_xattn_and_round2_into(
+            &c1_i, &blk_i, 4, n_tok, &xkt, &xvt, &mut di_out, &mut cs, &mut cb1, &mut cb2,
+        );
+
+        let ref_o = [-1.144944f32, -1.217567, -1.255507, -1.284099];
+        let ref_i = [-1.154550f32, -1.243266, -1.257548, 0.465808];
+        for k in 0..4 {
+            assert!(
+                (do_out[k] - ref_o[k]).abs() < 6e-3,
+                "PDRVN004 OOP delta[{k}] mismatch: rust={} pytorch={}",
+                do_out[k],
+                ref_o[k]
+            );
+            assert!(
+                (di_out[k] - ref_i[k]).abs() < 6e-3,
+                "PDRVN004 IP delta[{k}] mismatch: rust={} pytorch={}",
+                di_out[k],
+                ref_i[k]
+            );
+        }
+    }
+
+    #[test]
+    fn pdrvn5_matches_pytorch_reference() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../work/models/pdrvn5_parity_test.pdrvn");
+        if !path.exists() {
+            return;
+        }
+        let mut f = BufReader::new(File::open(&path).unwrap());
+        let mut magic = [0u8; 8];
+        f.read_exact(&mut magic).unwrap();
+        assert_eq!(&magic, PDRVN5_MAGIC);
+        let model = EquityGridDominanceModel::read_after_magic(&mut f).unwrap();
+
+        // Also test roundtrip write_to -> read_after_magic
+        let mut rt_buf = Vec::new();
+        model.write_to(&mut rt_buf).unwrap();
+        assert_eq!(&rt_buf[..8], PDRVN5_MAGIC);
+        let model = EquityGridDominanceModel::read_after_magic(&mut &rt_buf[8..]).unwrap();
+
+        let all = crate::belief::all_1326_combos();
+        let o_idx = [0usize, 10, 50, 100];
+        let i_idx = [0usize, 20, 51, 200];
+        let o_rw = [0.15f32, 0.25, 0.35, 0.25];
+        let i_rw = [0.30f32, 0.20, 0.10, 0.40];
+        let o_ww = [0.10f32, 0.20, 0.30, 0.40];
+        let i_ww = [0.40f32, 0.30, 0.20, 0.10];
+        let o_eq = [0.12f32, 0.43, 0.71, 0.94];
+        let i_eq = [0.88f32, 0.55, 0.31, 0.09];
+
+        let mut g_in = [0.0f32; EQV2_GLOBAL_DIM];
+        for i in 0..EQV2_GLOBAL_DIM {
+            g_in[i] = -0.5 + (i as f32) / ((EQV2_GLOBAL_DIM - 1) as f32);
+        }
+        let mut oop_combos = Vec::new();
+        let mut ip_combos = Vec::new();
+        let mut oop_pos = Vec::new();
+        let mut ip_pos = Vec::new();
+        let mut oop_feats = [[0.0f32; EQV2_COMBO_DIM]; 4];
+        let mut ip_feats = [[0.0f32; EQV2_COMBO_DIM]; 4];
+        let mut oop_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+        let mut ip_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+
+        for (k, &idx) in o_idx.iter().enumerate() {
+            let (c1, c2) = all[idx];
+            oop_combos.push(ComboWeight { first: c1, second: c2, weight: o_rw[k] });
+            oop_pos.push((k, idx));
+            oop_norm[idx] = o_rw[k];
+            for j in 0..EQV2_COMBO_DIM {
+                oop_feats[k][j] = 0.1 * (k as f32 + 1.0) + 0.75 * (j as f32) / ((EQV2_COMBO_DIM - 1) as f32);
+            }
+        }
+        for (k, &idx) in i_idx.iter().enumerate() {
+            let (c1, c2) = all[idx];
+            ip_combos.push(ComboWeight { first: c1, second: c2, weight: i_rw[k] });
+            ip_pos.push((k, idx));
+            ip_norm[idx] = i_rw[k];
+            for j in 0..EQV2_COMBO_DIM {
+                ip_feats[k][j] = 0.15 * (k as f32 + 1.0) + 0.75 * (j as f32) / ((EQV2_COMBO_DIM - 1) as f32);
+            }
+        }
+
+        let (mut gs, mut gb1, mut gb2, mut gctx, mut gemb) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        model.forward_global_ctx_into(&g_in, &mut gs, &mut gb1, &mut gb2, &mut gctx, &mut gemb);
+        let mut ctx_silu = gctx.clone();
+        silu_inplace(&mut ctx_silu);
+
+        let mut g5 = V5Scratch::default();
+        let (mut cs, mut cb1, mut cb2) = (Vec::new(), Vec::new(), Vec::new());
+        model.forward_round1_adaln_into(&gemb, &ctx_silu, &oop_feats, None, &mut g5.c_oop, &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2);
+        model.forward_round1_adaln_into(&gemb, &ctx_silu, &ip_feats, None, &mut g5.c_ip, &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2);
+
+        for r in 0..model.num_rounds {
+            model.forward_split_blocker_into(
+                &model.blockers[r], &oop_combos, &oop_pos, &ip_combos, &ip_pos, &ip_norm, &g5.c_ip,
+                &mut g5.ip_slot, &mut g5.card_emb, &mut g5.card_mass, &mut g5.blk_oop,
+                &mut g5.state2, &mut g5.buf2_1, &mut cb2,
+            );
+            model.forward_split_blocker_into(
+                &model.blockers[r], &ip_combos, &ip_pos, &oop_combos, &oop_pos, &oop_norm, &g5.c_oop,
+                &mut g5.oop_slot, &mut g5.card_emb, &mut g5.card_mass, &mut g5.blk_ip,
+                &mut g5.state2, &mut g5.buf2_1, &mut cb2,
+            );
+            model.forward_dominance_block_into(
+                &model.dom_blocks[r], &g5.c_oop, &g5.c_ip, &o_eq, &i_eq, None, None, &o_ww, &i_ww,
+                &mut g5.dom_oop, &mut g5.dom_ip, &mut g5.bin_mass, &mut g5.bin_mass_o, &mut g5.bin_mass_i,
+                &mut g5.bin_emb, &mut g5.t_oop, &mut g5.t_ip,
+                &mut g5.tokens, &mut g5.tok_cn, &mut g5.tok_cv, &mut g5.tok_q, &mut g5.tok_k,
+                &mut g5.tok_v, &mut g5.tok_o, &mut cs, &mut cb1, &mut cb2,
+                &mut g5.state2, &mut g5.buf2_1, &mut g5.ffn_buf,
+            );
+            model.forward_adaln_dec_inplace(
+                &model.dec_blocks[r], &ctx_silu, &mut g5.c_oop, &g5.blk_oop, &g5.dom_oop, 4,
+                &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2,
+            );
+            model.forward_adaln_dec_inplace(
+                &model.dec_blocks[r], &ctx_silu, &mut g5.c_ip, &g5.blk_ip, &g5.dom_ip, 4,
+                &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2,
+            );
+        }
+
+        let mut po = [0.0f32; 4];
+        let mut pi = [0.0f32; 4];
+        model.forward_eqr_head_into(&g5.c_oop, &o_eq, None, 1.0, &mut po, &mut cs, &mut cb1);
+        model.forward_eqr_head_into(&g5.c_ip, &i_eq, None, 1.0, &mut pi, &mut cs, &mut cb1);
+
+        let ref_o = [1.324521f32, 3.153854, 3.010903, 1.434026];
+        let ref_i = [2.501021f32, 3.121855, 2.751283, 0.653607];
+        for k in 0..4 {
+            assert!(
+                (po[k] - ref_o[k]).abs() < 1.5e-2,
+                "PDRVN005 OOP pred[{k}] mismatch: rust={} pytorch={}",
+                po[k],
+                ref_o[k]
+            );
+            assert!(
+                (pi[k] - ref_i[k]).abs() < 1.5e-2,
+                "PDRVN005 IP pred[{k}] mismatch: rust={} pytorch={}",
+                pi[k],
+                ref_i[k]
+            );
+        }
+    }
+
+    #[test]
+    fn pdrvn6_matches_pytorch_reference() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../work/models/pdrvn6_parity_test.pdrvn");
+        if !path.exists() {
+            return;
+        }
+        let mut f = BufReader::new(File::open(&path).unwrap());
+        let mut magic = [0u8; 8];
+        f.read_exact(&mut magic).unwrap();
+        assert_eq!(&magic, PDRVN6_MAGIC);
+        let model = EquityGridDominanceModel::read_after_magic_v6(&mut f).unwrap();
+
+        let mut rt_buf = Vec::new();
+        model.write_to(&mut rt_buf).unwrap();
+        assert_eq!(&rt_buf[..8], PDRVN6_MAGIC);
+        let model = EquityGridDominanceModel::read_after_magic_v6(&mut &rt_buf[8..]).unwrap();
+
+        let all = crate::belief::all_1326_combos();
+        let o_idx = [0usize, 10, 50, 100];
+        let i_idx = [0usize, 20, 51, 200];
+        let o_rw = [0.15f32, 0.25, 0.35, 0.25];
+        let i_rw = [0.30f32, 0.20, 0.10, 0.40];
+        let o_ww = [0.10f32, 0.20, 0.30, 0.40];
+        let i_ww = [0.40f32, 0.30, 0.20, 0.10];
+        let o_eq = [0.12f32, 0.43, 0.71, 0.94];
+        let i_eq = [0.88f32, 0.55, 0.31, 0.09];
+
+        let mut g_in = [0.0f32; EQV2_GLOBAL_DIM];
+        for i in 0..EQV2_GLOBAL_DIM {
+            g_in[i] = -0.5 + (i as f32) / ((EQV2_GLOBAL_DIM - 1) as f32);
+        }
+        g_in[47] = 0.5; // SPR = expm1(2.0) = 6.389
+        let mut oop_combos = Vec::new();
+        let mut ip_combos = Vec::new();
+        let mut oop_pos = Vec::new();
+        let mut ip_pos = Vec::new();
+        let mut oop_feats = [[0.0f32; EQV2_COMBO_DIM]; 4];
+        let mut ip_feats = [[0.0f32; EQV2_COMBO_DIM]; 4];
+        let mut oop_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+        let mut ip_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+        for (k, &idx) in o_idx.iter().enumerate() {
+            let (c1, c2) = all[idx];
+            oop_combos.push(ComboWeight { first: c1, second: c2, weight: o_rw[k] });
+            oop_pos.push((k, idx));
+            oop_norm[idx] = o_rw[k];
+            for j in 0..EQV2_COMBO_DIM {
+                oop_feats[k][j] = 0.1 * (k as f32 + 1.0) + 0.75 * (j as f32) / ((EQV2_COMBO_DIM - 1) as f32);
+            }
+        }
+        for (k, &idx) in i_idx.iter().enumerate() {
+            let (c1, c2) = all[idx];
+            ip_combos.push(ComboWeight { first: c1, second: c2, weight: i_rw[k] });
+            ip_pos.push((k, idx));
+            ip_norm[idx] = i_rw[k];
+            for j in 0..EQV2_COMBO_DIM {
+                ip_feats[k][j] = 0.15 * (k as f32 + 1.0) + 0.75 * (j as f32) / ((EQV2_COMBO_DIM - 1) as f32);
+            }
+        }
+
+        let (mut gs, mut gb1, mut gb2, mut gctx, mut gemb) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        model.forward_global_ctx_into(&g_in, &mut gs, &mut gb1, &mut gb2, &mut gctx, &mut gemb);
+        let mut ctx_silu = gctx.clone();
+        silu_inplace(&mut ctx_silu);
+
+        let mut g5 = V5Scratch::default();
+        g5.t_oop.resize(4, 0.0);
+        g5.t_ip.resize(4, 0.0);
+        let (mut cs, mut cb1, mut cb2) = (Vec::new(), Vec::new(), Vec::new());
+        model.forward_round1_adaln_into(&gemb, &ctx_silu, &oop_feats, None, &mut g5.c_oop, &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2);
+        model.forward_round1_adaln_into(&gemb, &ctx_silu, &ip_feats, None, &mut g5.c_ip, &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2);
+
+        model.forward_split_blocker_into(
+            &model.blockers[0], &oop_combos, &oop_pos, &ip_combos, &ip_pos, &ip_norm, &g5.c_ip,
+            &mut g5.ip_slot, &mut g5.card_emb, &mut g5.card_mass, &mut g5.blk_oop,
+            &mut g5.state2, &mut g5.buf2_1, &mut cb2,
+        );
+        model.forward_split_blocker_into(
+            &model.blockers[0], &ip_combos, &ip_pos, &oop_combos, &oop_pos, &oop_norm, &g5.c_oop,
+            &mut g5.oop_slot, &mut g5.card_emb, &mut g5.card_mass, &mut g5.blk_ip,
+            &mut g5.state2, &mut g5.buf2_1, &mut cb2,
+        );
+        model.forward_dominance_block_into(
+            &model.dom_blocks[0], &g5.c_oop, &g5.c_ip, &o_eq, &i_eq, None, None, &o_ww, &i_ww,
+            &mut g5.dom_oop, &mut g5.dom_ip, &mut g5.bin_mass, &mut g5.bin_mass_o, &mut g5.bin_mass_i,
+            &mut g5.bin_emb, &mut g5.t_oop, &mut g5.t_ip,
+            &mut g5.tokens, &mut g5.tok_cn, &mut g5.tok_cv, &mut g5.tok_q, &mut g5.tok_k,
+            &mut g5.tok_v, &mut g5.tok_o, &mut cs, &mut cb1, &mut cb2,
+            &mut g5.state2, &mut g5.buf2_1, &mut g5.ffn_buf,
+        );
+        model.forward_adaln_dec_inplace(
+            &model.dec_blocks[0], &ctx_silu, &mut g5.c_oop, &g5.blk_oop, &g5.dom_oop, 4,
+            &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2,
+        );
+        model.forward_adaln_dec_inplace(
+            &model.dec_blocks[0], &ctx_silu, &mut g5.c_ip, &g5.blk_ip, &g5.dom_ip, 4,
+            &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2,
+        );
+
+        let spr_v = ((g_in[47] * 4.0).clamp(-2.0, 6.0).exp_m1()).max(0.0);
+        let c_pos = model.spr_scale.exp().ln_1p() + 1e-4;
+        let spr_gate = spr_v / (spr_v + c_pos);
+        let mut po = [0.0f32; 4];
+        let mut pi = [0.0f32; 4];
+        model.forward_eqr_head_into(&g5.c_oop, &o_eq, Some(&g5.t_oop), spr_gate, &mut po, &mut cs, &mut cb1);
+        model.forward_eqr_head_into(&g5.c_ip, &i_eq, Some(&g5.t_ip), spr_gate, &mut pi, &mut cs, &mut cb1);
+
+        let ref_o = [-1.356262f32, -0.513454, -0.719774, -2.061963];
+        let ref_i = [1.806031f32, 0.594947, 0.553741, -0.578766];
+        for k in 0..4 {
+            assert!(
+                (po[k] - ref_o[k]).abs() < 1.5e-2,
+                "PDRVN006 OOP pred[{k}] mismatch: rust={} pytorch={}",
+                po[k],
+                ref_o[k]
+            );
+            assert!(
+                (pi[k] - ref_i[k]).abs() < 1.5e-2,
+                "PDRVN006 IP pred[{k}] mismatch: rust={} pytorch={}",
+                pi[k],
+                ref_i[k]
+            );
+        }
+    }
+
+    #[test]
+    fn pdrvn7_matches_pytorch_reference() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../work/pdrvn7_parity_test.pdrvn");
+        if !path.exists() {
+            return;
+        }
+        let mut f = BufReader::new(File::open(&path).unwrap());
+        let mut magic = [0u8; 8];
+        f.read_exact(&mut magic).unwrap();
+        assert_eq!(&magic, PDRVN7_MAGIC);
+        let model = EquityGridDominanceModel::read_after_magic_v7(&mut f).unwrap();
+
+        let mut rt_buf = Vec::new();
+        model.write_to(&mut rt_buf).unwrap();
+        assert_eq!(&rt_buf[..8], PDRVN7_MAGIC);
+        let model = EquityGridDominanceModel::read_after_magic_v7(&mut &rt_buf[8..]).unwrap();
+        assert!(model.is_polar && model.use_invariants && model.num_rounds == 2);
+
+        let all = crate::belief::all_1326_combos();
+        let o_idx = [0usize, 10, 50, 100];
+        let i_idx = [0usize, 20, 51, 200];
+        let o_rw = [0.15f32, 0.25, 0.35, 0.25];
+        let i_rw = [0.30f32, 0.20, 0.10, 0.40];
+        let o_ww = [0.10f32, 0.20, 0.30, 0.40];
+        let i_ww = [0.40f32, 0.30, 0.20, 0.10];
+        let o_eq = [0.12f32, 0.43, 0.71, 0.94];
+        let i_eq = [0.88f32, 0.55, 0.31, 0.09];
+        let o_std = [0.05f32, 0.18, 0.35, 0.11];
+        let i_std = [0.38f32, 0.24, 0.08, 0.29];
+
+        let mut g_in = [0.0f32; EQV2_GLOBAL_DIM];
+        for i in 0..EQV2_GLOBAL_DIM {
+            g_in[i] = -0.5 + (i as f32) / ((EQV2_GLOBAL_DIM - 1) as f32);
+        }
+        g_in[47] = 0.5;
+        let mut oop_combos = Vec::new();
+        let mut ip_combos = Vec::new();
+        let mut oop_pos = Vec::new();
+        let mut ip_pos = Vec::new();
+        let mut oop_feats = [[0.0f32; EQV2_COMBO_DIM]; 4];
+        let mut ip_feats = [[0.0f32; EQV2_COMBO_DIM]; 4];
+        let mut oop_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+        let mut ip_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+        for (k, &idx) in o_idx.iter().enumerate() {
+            let (c1, c2) = all[idx];
+            oop_combos.push(ComboWeight { first: c1, second: c2, weight: o_rw[k] });
+            oop_pos.push((k, idx));
+            oop_norm[idx] = o_rw[k];
+            for j in 0..EQV2_COMBO_DIM {
+                oop_feats[k][j] = 0.1 * (k as f32 + 1.0) + 0.75 * (j as f32) / ((EQV2_COMBO_DIM - 1) as f32);
+            }
+            oop_feats[k][3] = o_std[k];
+        }
+        for (k, &idx) in i_idx.iter().enumerate() {
+            let (c1, c2) = all[idx];
+            ip_combos.push(ComboWeight { first: c1, second: c2, weight: i_rw[k] });
+            ip_pos.push((k, idx));
+            ip_norm[idx] = i_rw[k];
+            for j in 0..EQV2_COMBO_DIM {
+                ip_feats[k][j] = 0.15 * (k as f32 + 1.0) + 0.75 * (j as f32) / ((EQV2_COMBO_DIM - 1) as f32);
+            }
+            ip_feats[k][3] = i_std[k];
+        }
+
+        let (mut gs, mut gb1, mut gb2, mut gctx, mut gemb) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        model.forward_global_ctx_into(&g_in, &mut gs, &mut gb1, &mut gb2, &mut gctx, &mut gemb);
+        let mut ctx_silu = gctx.clone();
+        silu_inplace(&mut ctx_silu);
+
+        let mut g5 = V5Scratch::default();
+        g5.t_oop.resize(4, 0.0);
+        g5.t_ip.resize(4, 0.0);
+        EquityGridDominanceModel::compute_blocker_spectrum_into(
+            &oop_combos, &oop_pos, &ip_combos, &ip_pos, &ip_norm, &i_eq, &mut g5.ip_slot, &mut g5.spec_oop,
+        );
+        EquityGridDominanceModel::compute_blocker_spectrum_into(
+            &ip_combos, &ip_pos, &oop_combos, &oop_pos, &oop_norm, &o_eq, &mut g5.oop_slot, &mut g5.spec_ip,
+        );
+        let vol_o: Vec<f32> = o_std.iter().map(|&s| ((s - 0.10) / 0.22).clamp(0.0, 1.0)).collect();
+        let vol_i: Vec<f32> = i_std.iter().map(|&s| ((s - 0.10) / 0.22).clamp(0.0, 1.0)).collect();
+        let (mut cs, mut cb1, mut cb2) = (Vec::new(), Vec::new(), Vec::new());
+        model.forward_round1_adaln_into(&gemb, &ctx_silu, &oop_feats, Some(&g5.spec_oop), &mut g5.c_oop, &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2);
+        model.forward_round1_adaln_into(&gemb, &ctx_silu, &ip_feats, Some(&g5.spec_ip), &mut g5.c_ip, &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2);
+
+        for r in 0..model.num_rounds {
+            model.forward_split_blocker_into(
+                &model.blockers[r], &oop_combos, &oop_pos, &ip_combos, &ip_pos, &ip_norm, &g5.c_ip,
+                &mut g5.ip_slot, &mut g5.card_emb, &mut g5.card_mass, &mut g5.blk_oop,
+                &mut g5.state2, &mut g5.buf2_1, &mut cb2,
+            );
+            model.forward_split_blocker_into(
+                &model.blockers[r], &ip_combos, &ip_pos, &oop_combos, &oop_pos, &oop_norm, &g5.c_oop,
+                &mut g5.oop_slot, &mut g5.card_emb, &mut g5.card_mass, &mut g5.blk_ip,
+                &mut g5.state2, &mut g5.buf2_1, &mut cb2,
+            );
+            model.forward_dominance_block_into(
+                &model.dom_blocks[r], &g5.c_oop, &g5.c_ip, &o_eq, &i_eq, Some(&vol_o), Some(&vol_i), &o_ww, &i_ww,
+                &mut g5.dom_oop, &mut g5.dom_ip, &mut g5.bin_mass, &mut g5.bin_mass_o, &mut g5.bin_mass_i,
+                &mut g5.bin_emb, &mut g5.t_oop, &mut g5.t_ip,
+                &mut g5.tokens, &mut g5.tok_cn, &mut g5.tok_cv, &mut g5.tok_q, &mut g5.tok_k,
+                &mut g5.tok_v, &mut g5.tok_o, &mut cs, &mut cb1, &mut cb2,
+                &mut g5.state2, &mut g5.buf2_1, &mut g5.ffn_buf,
+            );
+            model.forward_adaln_dec_inplace(
+                &model.dec_blocks[r], &ctx_silu, &mut g5.c_oop, &g5.blk_oop, &g5.dom_oop, 4,
+                &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2,
+            );
+            model.forward_adaln_dec_inplace(
+                &model.dec_blocks[r], &ctx_silu, &mut g5.c_ip, &g5.blk_ip, &g5.dom_ip, 4,
+                &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2,
+            );
+        }
+
+        // Exact 2D bilinear transfer zero-sum check
+        let zs_t: f32 = o_ww.iter().zip(g5.t_oop.iter()).map(|(w, t)| w * t).sum::<f32>()
+            + i_ww.iter().zip(g5.t_ip.iter()).map(|(w, t)| w * t).sum::<f32>();
+        assert!(zs_t.abs() < 1e-5, "PDRVN007 transfer not zero-sum: {zs_t}");
+
+        let spr_v = ((g_in[47] * 4.0).clamp(-2.0, 6.0).exp_m1()).max(0.0);
+        let c_pos = model.spr_scale.exp().ln_1p() + 1e-4;
+        let spr_gate = spr_v / (spr_v + c_pos);
+        let mut po = [0.0f32; 4];
+        let mut pi = [0.0f32; 4];
+        model.forward_eqr_head_into(&g5.c_oop, &o_eq, Some(&g5.t_oop), spr_gate, &mut po, &mut cs, &mut cb1);
+        model.forward_eqr_head_into(&g5.c_ip, &i_eq, Some(&g5.t_ip), spr_gate, &mut pi, &mut cs, &mut cb1);
+
+        let ref_o = [1.4829438f32, 1.6535072, 1.2184846, 1.7923405];
+        let ref_i = [1.5008874f32, 0.3128581, 0.9707907, 0.7775799];
+        for k in 0..4 {
+            assert!(
+                (po[k] - ref_o[k]).abs() < 1.5e-2,
+                "PDRVN007 OOP pred[{k}] mismatch: rust={} pytorch={}",
+                po[k],
+                ref_o[k]
+            );
+            assert!(
+                (pi[k] - ref_i[k]).abs() < 1.5e-2,
+                "PDRVN007 IP pred[{k}] mismatch: rust={} pytorch={}",
+                pi[k],
+                ref_i[k]
+            );
+        }
+    }
+
+    #[test]
+    fn pdrvn8_matches_pytorch_reference() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../work/pdrvn8_parity_test.pdrvn");
+        if !path.exists() {
+            return;
+        }
+        let mut f = BufReader::new(File::open(&path).unwrap());
+        let mut magic = [0u8; 8];
+        f.read_exact(&mut magic).unwrap();
+        assert_eq!(&magic, PDRVN8_MAGIC);
+        let model = EquityGridDominanceModel::read_after_magic_v8(&mut f).unwrap();
+
+        let mut rt_buf = Vec::new();
+        model.write_to(&mut rt_buf).unwrap();
+        assert_eq!(&rt_buf[..8], PDRVN8_MAGIC);
+        let model = EquityGridDominanceModel::read_after_magic_v8(&mut &rt_buf[8..]).unwrap();
+        assert!(model.diff_game.is_some() && model.is_polar && model.num_rounds == 2);
+
+        let all = crate::belief::all_1326_combos();
+        let o_idx = [0usize, 10, 50, 100];
+        let i_idx = [0usize, 20, 51, 200];
+        let o_rw = [0.15f32, 0.25, 0.35, 0.25];
+        let i_rw = [0.30f32, 0.20, 0.10, 0.40];
+        let o_ww = [0.10f32, 0.20, 0.30, 0.40];
+        let i_ww = [0.40f32, 0.30, 0.20, 0.10];
+        let o_eq = [0.12f32, 0.43, 0.71, 0.94];
+        let i_eq = [0.88f32, 0.55, 0.31, 0.09];
+        let o_std = [0.05f32, 0.18, 0.35, 0.11];
+        let i_std = [0.38f32, 0.24, 0.08, 0.29];
+
+        let mut g_in = [0.0f32; EQV2_GLOBAL_DIM];
+        for i in 0..EQV2_GLOBAL_DIM {
+            g_in[i] = -0.5 + (i as f32) / ((EQV2_GLOBAL_DIM - 1) as f32);
+        }
+        g_in[47] = 0.5;
+        let mut oop_combos = Vec::new();
+        let mut ip_combos = Vec::new();
+        let mut oop_pos = Vec::new();
+        let mut ip_pos = Vec::new();
+        let mut oop_feats = [[0.0f32; EQV2_COMBO_DIM]; 4];
+        let mut ip_feats = [[0.0f32; EQV2_COMBO_DIM]; 4];
+        let mut oop_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+        let mut ip_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+        for (k, &idx) in o_idx.iter().enumerate() {
+            let (c1, c2) = all[idx];
+            oop_combos.push(ComboWeight { first: c1, second: c2, weight: o_rw[k] });
+            oop_pos.push((k, idx));
+            oop_norm[idx] = o_rw[k];
+            for j in 0..EQV2_COMBO_DIM {
+                oop_feats[k][j] = 0.1 * (k as f32 + 1.0) + 0.75 * (j as f32) / ((EQV2_COMBO_DIM - 1) as f32);
+            }
+            oop_feats[k][3] = o_std[k];
+        }
+        for (k, &idx) in i_idx.iter().enumerate() {
+            let (c1, c2) = all[idx];
+            ip_combos.push(ComboWeight { first: c1, second: c2, weight: i_rw[k] });
+            ip_pos.push((k, idx));
+            ip_norm[idx] = i_rw[k];
+            for j in 0..EQV2_COMBO_DIM {
+                ip_feats[k][j] = 0.15 * (k as f32 + 1.0) + 0.75 * (j as f32) / ((EQV2_COMBO_DIM - 1) as f32);
+            }
+            ip_feats[k][3] = i_std[k];
+        }
+
+        let (mut gs, mut gb1, mut gb2, mut gctx, mut gemb) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        model.forward_global_ctx_into(&g_in, &mut gs, &mut gb1, &mut gb2, &mut gctx, &mut gemb);
+        let mut ctx_silu = gctx.clone();
+        silu_inplace(&mut ctx_silu);
+
+        let mut g5 = V5Scratch::default();
+        g5.t_oop.resize(4, 0.0);
+        g5.t_ip.resize(4, 0.0);
+        EquityGridDominanceModel::compute_blocker_spectrum_into(
+            &oop_combos, &oop_pos, &ip_combos, &ip_pos, &ip_norm, &i_eq, &mut g5.ip_slot, &mut g5.spec_oop,
+        );
+        EquityGridDominanceModel::compute_blocker_spectrum_into(
+            &ip_combos, &ip_pos, &oop_combos, &oop_pos, &oop_norm, &o_eq, &mut g5.oop_slot, &mut g5.spec_ip,
+        );
+        let vol_o: Vec<f32> = o_std.iter().map(|&s| ((s - 0.10) / 0.22).clamp(0.0, 1.0)).collect();
+        let vol_i: Vec<f32> = i_std.iter().map(|&s| ((s - 0.10) / 0.22).clamp(0.0, 1.0)).collect();
+        let (mut cs, mut cb1, mut cb2) = (Vec::new(), Vec::new(), Vec::new());
+        model.forward_round1_adaln_into(&gemb, &ctx_silu, &oop_feats, Some(&g5.spec_oop), &mut g5.c_oop, &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2);
+        model.forward_round1_adaln_into(&gemb, &ctx_silu, &ip_feats, Some(&g5.spec_ip), &mut g5.c_ip, &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2);
+
+        for r in 0..model.num_rounds {
+            model.forward_split_blocker_into(
+                &model.blockers[r], &oop_combos, &oop_pos, &ip_combos, &ip_pos, &ip_norm, &g5.c_ip,
+                &mut g5.ip_slot, &mut g5.card_emb, &mut g5.card_mass, &mut g5.blk_oop,
+                &mut g5.state2, &mut g5.buf2_1, &mut cb2,
+            );
+            model.forward_split_blocker_into(
+                &model.blockers[r], &ip_combos, &ip_pos, &oop_combos, &oop_pos, &oop_norm, &g5.c_oop,
+                &mut g5.oop_slot, &mut g5.card_emb, &mut g5.card_mass, &mut g5.blk_ip,
+                &mut g5.state2, &mut g5.buf2_1, &mut cb2,
+            );
+            model.forward_dominance_block_into(
+                &model.dom_blocks[r], &g5.c_oop, &g5.c_ip, &o_eq, &i_eq, Some(&vol_o), Some(&vol_i), &o_ww, &i_ww,
+                &mut g5.dom_oop, &mut g5.dom_ip, &mut g5.bin_mass, &mut g5.bin_mass_o, &mut g5.bin_mass_i,
+                &mut g5.bin_emb, &mut g5.t_oop, &mut g5.t_ip,
+                &mut g5.tokens, &mut g5.tok_cn, &mut g5.tok_cv, &mut g5.tok_q, &mut g5.tok_k,
+                &mut g5.tok_v, &mut g5.tok_o, &mut cs, &mut cb1, &mut cb2,
+                &mut g5.state2, &mut g5.buf2_1, &mut g5.ffn_buf,
+            );
+            model.forward_adaln_dec_inplace(
+                &model.dec_blocks[r], &ctx_silu, &mut g5.c_oop, &g5.blk_oop, &g5.dom_oop, 4,
+                &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2,
+            );
+            model.forward_adaln_dec_inplace(
+                &model.dec_blocks[r], &ctx_silu, &mut g5.c_ip, &g5.blk_ip, &g5.dom_ip, 4,
+                &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2,
+            );
+        }
+
+        let spr_v = ((g_in[47] * 4.0).clamp(-2.0, 6.0).exp_m1()).max(0.0);
+        let c_pos = model.spr_scale.exp().ln_1p() + 1e-4;
+        let spr_gate = spr_v / (spr_v + c_pos);
+        let mut po = [0.0f32; 4];
+        let mut pi = [0.0f32; 4];
+        model.forward_eqr_head_into(&g5.c_oop, &o_eq, Some(&g5.t_oop), spr_gate, &mut po, &mut cs, &mut cb1);
+        model.forward_eqr_head_into(&g5.c_ip, &i_eq, Some(&g5.t_ip), spr_gate, &mut pi, &mut cs, &mut cb1);
+        model.forward_diff_game_into(
+            model.diff_game.as_ref().unwrap(),
+            &g5.tokens, &g5.bin_mass_o, &g5.bin_mass_i,
+            &o_eq, &i_eq, &vol_o, &vol_i, spr_v, &mut po, &mut pi,
+        );
+
+        let ref_o = [-0.7584903f32, -0.6637924, -0.7161942, -0.3901346];
+        let ref_i = [1.7372249f32, 1.0964298, 0.2498069, -0.0612317];
+        for k in 0..4 {
+            assert!(
+                (po[k] - ref_o[k]).abs() < 1.5e-2,
+                "PDRVN008 OOP pred[{k}] mismatch: rust={} pytorch={}",
+                po[k],
+                ref_o[k]
+            );
+            assert!(
+                (pi[k] - ref_i[k]).abs() < 1.5e-2,
+                "PDRVN008 IP pred[{k}] mismatch: rust={} pytorch={}",
+                pi[k],
+                ref_i[k]
+            );
+        }
+    }
+
+    #[test]
+    fn pdrvn9_matches_pytorch_reference() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../work/pdrvn9_parity_test.pdrvn");
+        if !path.exists() {
+            return;
+        }
+        let mut f = BufReader::new(File::open(&path).unwrap());
+        let mut magic = [0u8; 8];
+        f.read_exact(&mut magic).unwrap();
+        assert_eq!(&magic, PDRVN9_MAGIC);
+        let model = EquityGridDominanceModel::read_after_magic_v9(&mut f).unwrap();
+
+        let mut rt_buf = Vec::new();
+        model.write_to(&mut rt_buf).unwrap();
+        assert_eq!(&rt_buf[..8], PDRVN9_MAGIC);
+        let model = EquityGridDominanceModel::read_after_magic_v9(&mut &rt_buf[8..]).unwrap();
+        assert!(
+            model.diff_game.as_ref().is_some_and(|g| g.is_legal_raise)
+                && model.is_polar
+                && model.num_rounds == 2
+        );
+
+        let all = crate::belief::all_1326_combos();
+        let o_idx = [0usize, 10, 50, 100];
+        let i_idx = [0usize, 20, 51, 200];
+        let o_rw = [0.15f32, 0.25, 0.35, 0.25];
+        let i_rw = [0.30f32, 0.20, 0.10, 0.40];
+        let o_ww = [0.1176471f32, 0.245098, 0.3431373, 0.2941177];
+        let i_ww = [0.0f32, 0.0980392, 0.1176471, 0.7843137];
+        let o_eq = [0.12f32, 0.43, 0.71, 0.94];
+        let i_eq = [0.88f32, 0.55, 0.31, 0.09];
+        let o_std = [0.05f32, 0.18, 0.35, 0.11];
+        let i_std = [0.38f32, 0.24, 0.08, 0.29];
+
+        let mut g_in = [0.0f32; EQV2_GLOBAL_DIM];
+        for i in 0..EQV2_GLOBAL_DIM {
+            g_in[i] = -0.5 + (i as f32) / ((EQV2_GLOBAL_DIM - 1) as f32);
+        }
+        g_in[47] = 0.5;
+        let mut oop_combos = Vec::new();
+        let mut ip_combos = Vec::new();
+        let mut oop_pos = Vec::new();
+        let mut ip_pos = Vec::new();
+        let mut oop_feats = [[0.0f32; EQV2_COMBO_DIM]; 4];
+        let mut ip_feats = [[0.0f32; EQV2_COMBO_DIM]; 4];
+        let mut oop_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+        let mut ip_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+        for (k, &idx) in o_idx.iter().enumerate() {
+            let (c1, c2) = all[idx];
+            oop_combos.push(ComboWeight { first: c1, second: c2, weight: o_rw[k] });
+            oop_pos.push((k, idx));
+            oop_norm[idx] = o_rw[k];
+            for j in 0..EQV2_COMBO_DIM {
+                oop_feats[k][j] = 0.1 * (k as f32 + 1.0) + 0.75 * (j as f32) / ((EQV2_COMBO_DIM - 1) as f32);
+            }
+            oop_feats[k][3] = o_std[k];
+        }
+        for (k, &idx) in i_idx.iter().enumerate() {
+            let (c1, c2) = all[idx];
+            ip_combos.push(ComboWeight { first: c1, second: c2, weight: i_rw[k] });
+            ip_pos.push((k, idx));
+            ip_norm[idx] = i_rw[k];
+            for j in 0..EQV2_COMBO_DIM {
+                ip_feats[k][j] = 0.15 * (k as f32 + 1.0) + 0.75 * (j as f32) / ((EQV2_COMBO_DIM - 1) as f32);
+            }
+            ip_feats[k][3] = i_std[k];
+        }
+
+        let (mut gs, mut gb1, mut gb2, mut gctx, mut gemb) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        model.forward_global_ctx_into(&g_in, &mut gs, &mut gb1, &mut gb2, &mut gctx, &mut gemb);
+        let mut ctx_silu = gctx.clone();
+        silu_inplace(&mut ctx_silu);
+
+        let mut g5 = V5Scratch::default();
+        g5.t_oop.resize(4, 0.0);
+        g5.t_ip.resize(4, 0.0);
+        EquityGridDominanceModel::compute_blocker_spectrum_into(
+            &oop_combos, &oop_pos, &ip_combos, &ip_pos, &ip_norm, &i_eq, &mut g5.ip_slot, &mut g5.spec_oop,
+        );
+        EquityGridDominanceModel::compute_blocker_spectrum_into(
+            &ip_combos, &ip_pos, &oop_combos, &oop_pos, &oop_norm, &o_eq, &mut g5.oop_slot, &mut g5.spec_ip,
+        );
+        let vol_o: Vec<f32> = o_std.iter().map(|&s| ((s - 0.10) / 0.22).clamp(0.0, 1.0)).collect();
+        let vol_i: Vec<f32> = i_std.iter().map(|&s| ((s - 0.10) / 0.22).clamp(0.0, 1.0)).collect();
+        model.compute_legal_bin_pair_mass_into(
+            &oop_combos, &oop_pos, &oop_norm, &o_eq, &vol_o,
+            &ip_combos, &ip_pos, &ip_norm, &i_eq, &vol_i,
+            &mut g5.ip_slot, &mut g5.jn, &mut g5.jn_row, &mut g5.jn_col,
+        );
+        let (mut cs, mut cb1, mut cb2) = (Vec::new(), Vec::new(), Vec::new());
+        model.forward_round1_adaln_into(&gemb, &ctx_silu, &oop_feats, Some(&g5.spec_oop), &mut g5.c_oop, &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2);
+        model.forward_round1_adaln_into(&gemb, &ctx_silu, &ip_feats, Some(&g5.spec_ip), &mut g5.c_ip, &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2);
+
+        for r in 0..model.num_rounds {
+            model.forward_split_blocker_into(
+                &model.blockers[r], &oop_combos, &oop_pos, &ip_combos, &ip_pos, &ip_norm, &g5.c_ip,
+                &mut g5.ip_slot, &mut g5.card_emb, &mut g5.card_mass, &mut g5.blk_oop,
+                &mut g5.state2, &mut g5.buf2_1, &mut cb2,
+            );
+            model.forward_split_blocker_into(
+                &model.blockers[r], &ip_combos, &ip_pos, &oop_combos, &oop_pos, &oop_norm, &g5.c_oop,
+                &mut g5.oop_slot, &mut g5.card_emb, &mut g5.card_mass, &mut g5.blk_ip,
+                &mut g5.state2, &mut g5.buf2_1, &mut cb2,
+            );
+            model.forward_dominance_block_with_legal_pair_into(
+                &model.dom_blocks[r], &g5.c_oop, &g5.c_ip, &o_eq, &i_eq, Some(&vol_o), Some(&vol_i), &o_ww, &i_ww,
+                Some((&g5.jn, &g5.jn_row, &g5.jn_col)),
+                &mut g5.dom_oop, &mut g5.dom_ip, &mut g5.bin_mass, &mut g5.bin_mass_o, &mut g5.bin_mass_i,
+                &mut g5.bin_emb, &mut g5.t_oop, &mut g5.t_ip,
+                &mut g5.tokens, &mut g5.tok_cn, &mut g5.tok_cv, &mut g5.tok_q, &mut g5.tok_k,
+                &mut g5.tok_v, &mut g5.tok_o, &mut cs, &mut cb1, &mut cb2,
+                &mut g5.state2, &mut g5.buf2_1, &mut g5.ffn_buf,
+            );
+            model.forward_adaln_dec_inplace(
+                &model.dec_blocks[r], &ctx_silu, &mut g5.c_oop, &g5.blk_oop, &g5.dom_oop, 4,
+                &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2,
+            );
+            model.forward_adaln_dec_inplace(
+                &model.dec_blocks[r], &ctx_silu, &mut g5.c_ip, &g5.blk_ip, &g5.dom_ip, 4,
+                &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2,
+            );
+        }
+
+        let spr_v = ((g_in[47] * 4.0).clamp(-2.0, 6.0).exp_m1()).max(0.0);
+        let c_pos = model.spr_scale.exp().ln_1p() + 1e-4;
+        let spr_gate = spr_v / (spr_v + c_pos);
+        let mut po = [0.0f32; 4];
+        let mut pi = [0.0f32; 4];
+        model.forward_eqr_head_into(&g5.c_oop, &o_eq, Some(&g5.t_oop), spr_gate, &mut po, &mut cs, &mut cb1);
+        model.forward_eqr_head_into(&g5.c_ip, &i_eq, Some(&g5.t_ip), spr_gate, &mut pi, &mut cs, &mut cb1);
+        model.forward_legal_raise_game_into(
+            model.diff_game.as_ref().unwrap(),
+            &g5.tokens, &g5.jn, &g5.jn_row, &g5.jn_col,
+            &o_eq, &i_eq, &vol_o, &vol_i, spr_v, &mut po, &mut pi,
+        );
+
+        let ref_o = [0.5448068f32, 0.3187461, -0.0480236, -0.2130487];
+        let ref_i = [1.0049793f32, 1.6532658, 1.1237158, 0.1181647];
+        for k in 0..4 {
+            assert!(
+                (po[k] - ref_o[k]).abs() < 1.5e-2,
+                "PDRVN009 OOP pred[{k}] mismatch: rust={} pytorch={}",
+                po[k],
+                ref_o[k]
+            );
+            assert!(
+                (pi[k] - ref_i[k]).abs() < 1.5e-2,
+                "PDRVN009 IP pred[{k}] mismatch: rust={} pytorch={}",
+                pi[k],
+                ref_i[k]
+            );
+        }
+    }
+
+    #[test]
+    fn pdrvn10_matches_pytorch_reference() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../work/pdrvn10_parity_test.pdrvn");
+        if !path.exists() {
+            return;
+        }
+        let mut f = BufReader::new(File::open(&path).unwrap());
+        let mut magic = [0u8; 8];
+        f.read_exact(&mut magic).unwrap();
+        assert_eq!(&magic, PDRVN10_MAGIC);
+        let model = EquityGridDominanceModel::read_after_magic_v10(&mut f).unwrap();
+
+        let mut rt_buf = Vec::new();
+        model.write_to(&mut rt_buf).unwrap();
+        assert_eq!(&rt_buf[..8], PDRVN10_MAGIC);
+        let model = EquityGridDominanceModel::read_after_magic_v10(&mut &rt_buf[8..]).unwrap();
+        assert!(
+            model
+                .diff_game
+                .as_ref()
+                .is_some_and(|g| g.is_legal_raise && g.exact_xr_posterior)
+                && model.is_polar
+                && model.num_rounds == 2
+        );
+
+        let all = crate::belief::all_1326_combos();
+        let o_idx = [0usize, 10, 50, 100];
+        let i_idx = [0usize, 20, 51, 200];
+        let o_rw = [0.15f32, 0.25, 0.35, 0.25];
+        let i_rw = [0.30f32, 0.20, 0.10, 0.40];
+        let o_ww = [0.1176471f32, 0.245098, 0.3431373, 0.2941177];
+        let i_ww = [0.0f32, 0.0980392, 0.1176471, 0.7843137];
+        let o_eq = [0.12f32, 0.43, 0.71, 0.94];
+        let i_eq = [0.88f32, 0.55, 0.31, 0.09];
+        let o_std = [0.05f32, 0.18, 0.35, 0.11];
+        let i_std = [0.38f32, 0.24, 0.08, 0.29];
+
+        let mut g_in = [0.0f32; EQV2_GLOBAL_DIM];
+        for i in 0..EQV2_GLOBAL_DIM {
+            g_in[i] = -0.5 + (i as f32) / ((EQV2_GLOBAL_DIM - 1) as f32);
+        }
+        g_in[47] = 0.5;
+        let mut oop_combos = Vec::new();
+        let mut ip_combos = Vec::new();
+        let mut oop_pos = Vec::new();
+        let mut ip_pos = Vec::new();
+        let mut oop_feats = [[0.0f32; EQV2_COMBO_DIM]; 4];
+        let mut ip_feats = [[0.0f32; EQV2_COMBO_DIM]; 4];
+        let mut oop_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+        let mut ip_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+        for (k, &idx) in o_idx.iter().enumerate() {
+            let (c1, c2) = all[idx];
+            oop_combos.push(ComboWeight { first: c1, second: c2, weight: o_rw[k] });
+            oop_pos.push((k, idx));
+            oop_norm[idx] = o_rw[k];
+            for j in 0..EQV2_COMBO_DIM {
+                oop_feats[k][j] = 0.1 * (k as f32 + 1.0) + 0.75 * (j as f32) / ((EQV2_COMBO_DIM - 1) as f32);
+            }
+            oop_feats[k][3] = o_std[k];
+        }
+        for (k, &idx) in i_idx.iter().enumerate() {
+            let (c1, c2) = all[idx];
+            ip_combos.push(ComboWeight { first: c1, second: c2, weight: i_rw[k] });
+            ip_pos.push((k, idx));
+            ip_norm[idx] = i_rw[k];
+            for j in 0..EQV2_COMBO_DIM {
+                ip_feats[k][j] = 0.15 * (k as f32 + 1.0) + 0.75 * (j as f32) / ((EQV2_COMBO_DIM - 1) as f32);
+            }
+            ip_feats[k][3] = i_std[k];
+        }
+
+        let (mut gs, mut gb1, mut gb2, mut gctx, mut gemb) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        model.forward_global_ctx_into(&g_in, &mut gs, &mut gb1, &mut gb2, &mut gctx, &mut gemb);
+        let mut ctx_silu = gctx.clone();
+        silu_inplace(&mut ctx_silu);
+
+        let mut g5 = V5Scratch::default();
+        g5.t_oop.resize(4, 0.0);
+        g5.t_ip.resize(4, 0.0);
+        EquityGridDominanceModel::compute_blocker_spectrum_into(
+            &oop_combos, &oop_pos, &ip_combos, &ip_pos, &ip_norm, &i_eq, &mut g5.ip_slot, &mut g5.spec_oop,
+        );
+        EquityGridDominanceModel::compute_blocker_spectrum_into(
+            &ip_combos, &ip_pos, &oop_combos, &oop_pos, &oop_norm, &o_eq, &mut g5.oop_slot, &mut g5.spec_ip,
+        );
+        let vol_o: Vec<f32> = o_std.iter().map(|&s| ((s - 0.10) / 0.22).clamp(0.0, 1.0)).collect();
+        let vol_i: Vec<f32> = i_std.iter().map(|&s| ((s - 0.10) / 0.22).clamp(0.0, 1.0)).collect();
+        model.compute_legal_bin_pair_mass_into(
+            &oop_combos, &oop_pos, &oop_norm, &o_eq, &vol_o,
+            &ip_combos, &ip_pos, &ip_norm, &i_eq, &vol_i,
+            &mut g5.ip_slot, &mut g5.jn, &mut g5.jn_row, &mut g5.jn_col,
+        );
+        let (mut cs, mut cb1, mut cb2) = (Vec::new(), Vec::new(), Vec::new());
+        model.forward_round1_adaln_into(&gemb, &ctx_silu, &oop_feats, Some(&g5.spec_oop), &mut g5.c_oop, &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2);
+        model.forward_round1_adaln_into(&gemb, &ctx_silu, &ip_feats, Some(&g5.spec_ip), &mut g5.c_ip, &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2);
+
+        for r in 0..model.num_rounds {
+            model.forward_split_blocker_into(
+                &model.blockers[r], &oop_combos, &oop_pos, &ip_combos, &ip_pos, &ip_norm, &g5.c_ip,
+                &mut g5.ip_slot, &mut g5.card_emb, &mut g5.card_mass, &mut g5.blk_oop,
+                &mut g5.state2, &mut g5.buf2_1, &mut cb2,
+            );
+            model.forward_split_blocker_into(
+                &model.blockers[r], &ip_combos, &ip_pos, &oop_combos, &oop_pos, &oop_norm, &g5.c_oop,
+                &mut g5.oop_slot, &mut g5.card_emb, &mut g5.card_mass, &mut g5.blk_ip,
+                &mut g5.state2, &mut g5.buf2_1, &mut cb2,
+            );
+            model.forward_dominance_block_with_legal_pair_into(
+                &model.dom_blocks[r], &g5.c_oop, &g5.c_ip, &o_eq, &i_eq, Some(&vol_o), Some(&vol_i), &o_ww, &i_ww,
+                Some((&g5.jn, &g5.jn_row, &g5.jn_col)),
+                &mut g5.dom_oop, &mut g5.dom_ip, &mut g5.bin_mass, &mut g5.bin_mass_o, &mut g5.bin_mass_i,
+                &mut g5.bin_emb, &mut g5.t_oop, &mut g5.t_ip,
+                &mut g5.tokens, &mut g5.tok_cn, &mut g5.tok_cv, &mut g5.tok_q, &mut g5.tok_k,
+                &mut g5.tok_v, &mut g5.tok_o, &mut cs, &mut cb1, &mut cb2,
+                &mut g5.state2, &mut g5.buf2_1, &mut g5.ffn_buf,
+            );
+            model.forward_adaln_dec_inplace(
+                &model.dec_blocks[r], &ctx_silu, &mut g5.c_oop, &g5.blk_oop, &g5.dom_oop, 4,
+                &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2,
+            );
+            model.forward_adaln_dec_inplace(
+                &model.dec_blocks[r], &ctx_silu, &mut g5.c_ip, &g5.blk_ip, &g5.dom_ip, 4,
+                &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2,
+            );
+        }
+
+        let spr_v = ((g_in[47] * 4.0).clamp(-2.0, 6.0).exp_m1()).max(0.0);
+        let c_pos = model.spr_scale.exp().ln_1p() + 1e-4;
+        let spr_gate = spr_v / (spr_v + c_pos);
+        let mut po = [0.0f32; 4];
+        let mut pi = [0.0f32; 4];
+        model.forward_eqr_head_into(&g5.c_oop, &o_eq, Some(&g5.t_oop), spr_gate, &mut po, &mut cs, &mut cb1);
+        model.forward_eqr_head_into(&g5.c_ip, &i_eq, Some(&g5.t_ip), spr_gate, &mut pi, &mut cs, &mut cb1);
+        model.forward_legal_raise_game_into(
+            model.diff_game.as_ref().unwrap(),
+            &g5.tokens, &g5.jn, &g5.jn_row, &g5.jn_col,
+            &o_eq, &i_eq, &vol_o, &vol_i, spr_v, &mut po, &mut pi,
+        );
+
+        let ref_o = [0.2267679f32, 0.5416433, 0.8284046, 1.0494858];
+        let ref_i = [0.88f32, 0.442379, 0.2024077, -0.0241714];
+        for k in 0..4 {
+            assert!(
+                (po[k] - ref_o[k]).abs() < 1.5e-2,
+                "PDRVN010 OOP pred[{k}] mismatch: rust={} pytorch={}",
+                po[k],
+                ref_o[k]
+            );
+            assert!(
+                (pi[k] - ref_i[k]).abs() < 1.5e-2,
+                "PDRVN010 IP pred[{k}] mismatch: rust={} pytorch={}",
+                pi[k],
+                ref_i[k]
+            );
+        }
+        // Exact SPR = 0 boundary invariance check
+        let mut po0 = [0.0f32; 4];
+        let mut pi0 = [0.0f32; 4];
+        model.forward_eqr_head_into(&g5.c_oop, &o_eq, Some(&g5.t_oop), 0.0, &mut po0, &mut cs, &mut cb1);
+        model.forward_eqr_head_into(&g5.c_ip, &i_eq, Some(&g5.t_ip), 0.0, &mut pi0, &mut cs, &mut cb1);
+        model.forward_legal_raise_game_into(
+            model.diff_game.as_ref().unwrap(),
+            &g5.tokens, &g5.jn, &g5.jn_row, &g5.jn_col,
+            &o_eq, &i_eq, &vol_o, &vol_i, 0.0, &mut po0, &mut pi0,
+        );
+        for k in 0..4 {
+            assert!((po0[k] - o_eq[k]).abs() < 1e-6);
+            assert!((pi0[k] - i_eq[k]).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_vnet_forward_sizes() {
+        use std::time::Instant;
+        let board = Board::from_str("As7h2c9d3s").unwrap();
+        let mut oop = [0.0f32; NUM_PRIVATE_COMBOS];
+        let mut ip = [0.0f32; NUM_PRIVATE_COMBOS];
+        for i in 0..350 {
+            oop[i * 3] = 1.0 / 350.0;
+            ip[i * 3 + 1] = 1.0 / 350.0;
+        }
+        let input = encode_pbs_input(&board, 1000, 5000, &oop, &ip);
+        for &(h, b) in &[(512usize, 4usize), (768, 4), (1024, 6)] {
+            let model = ValueNetModel::neutral_test_model(h, b, 5);
+            let mut hidden = vec![0.0f32; h];
+            let n = 200;
+            let t0 = Instant::now();
+            let mut acc = 0.0f32;
+            for _ in 0..n {
+                model.forward_trunk(&input, &mut hidden);
+                for k in 0..350 {
+                    acc += model.project_out_row(&hidden, k * 3);
+                    acc += model.project_out_row(&hidden, NUM_PRIVATE_COMBOS + k * 3 + 1);
+                }
+            }
+            let us = t0.elapsed().as_secs_f64() * 1e6 / n as f64;
+            println!("hidden={h} blocks={b}: {us:.1} us/eval (acc={acc:.1})");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_vnet_v3_breakdown() {
+        use std::time::Instant;
+        for (label, path_str, board_str) in [
+            (
+                "Flop c64",
+                "../../work/models/flop_end_v3_100k_c64_ema.pdrvn",
+                "Qd4s4d",
+            ),
+            (
+                "Turn c48",
+                "../../work/models/turn_end_v3_100k_c48_ema.pdrvn",
+                "Qd4s4d2s",
+            ),
+        ] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(path_str);
+            if !path.exists() {
+                continue;
+            }
+            let eval = ValueNetLeafEvaluator::load_file(&path).unwrap();
+            let ValueNetBackend::TwoRoundDeepSetV3(ref model) = eval.backend else {
+                continue;
+            };
+            let board = Board::from_str(board_str).unwrap();
+            let all = crate::belief::all_1326_combos();
+            let mut oop_combos = Vec::new();
+            let mut ip_combos = Vec::new();
+            let mut oop_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+            let mut ip_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+            for (idx, &(c1, c2)) in all.iter().enumerate() {
+                if board.contains(c1) || board.contains(c2) {
+                    continue;
+                }
+                if oop_combos.len() < 280 && idx % 3 == 0 {
+                    oop_combos.push(ComboWeight { first: c1, second: c2, weight: 1.0 });
+                    oop_norm[idx] = 1.0;
+                }
+                if ip_combos.len() < 280 && idx % 3 == 1 {
+                    ip_combos.push(ComboWeight { first: c1, second: c2, weight: 1.0 });
+                    ip_norm[idx] = 1.0;
+                }
+            }
+            let os: f32 = oop_norm.iter().sum();
+            let is: f32 = ip_norm.iter().sum();
+            for v in &mut oop_norm { *v /= os; }
+            for v in &mut ip_norm { *v /= is; }
+            let _ = crate::equity_features::prewarm_active_plan(&board, &oop_combos, &ip_combos);
+
+            let n = 200usize;
+            let t0 = Instant::now();
+            let mut eq_feat = crate::equity_features::ExactEquityFeatures::default();
+            for _ in 0..n {
+                eq_feat = compute_exact_equity_features_for_combos(
+                    &board, &oop_norm, &ip_norm, Some((&oop_combos, &ip_combos))
+                ).unwrap();
+            }
+            let us_eq = t0.elapsed().as_secs_f64() * 1e6 / n as f64;
+
+            let t1 = Instant::now();
+            let mut g_in = [0.0f32; EQV2_GLOBAL_DIM];
+            let mut oop_stats = OpponentRemovalStats::from_range(&oop_combos, &oop_norm, &eq_feat.eq_oop);
+            let mut ip_stats = OpponentRemovalStats::from_range(&ip_combos, &ip_norm, &eq_feat.eq_ip);
+            for _ in 0..n {
+                oop_stats = OpponentRemovalStats::from_range(&oop_combos, &oop_norm, &eq_feat.eq_oop);
+                ip_stats = OpponentRemovalStats::from_range(&ip_combos, &ip_norm, &eq_feat.eq_ip);
+                let (g, _) = encode_eqv2_global(
+                    board.cards().len(), 1000, 10000, &oop_combos, &ip_combos,
+                    &oop_norm, &ip_norm, &eq_feat, &oop_stats, &ip_stats
+                );
+                g_in = g;
+            }
+            let us_gfeat = t1.elapsed().as_secs_f64() * 1e6 / n as f64;
+
+            let (mut gs, mut gb1, mut gb2, mut gctx, mut gemb) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let t2 = Instant::now();
+            for _ in 0..n {
+                model.forward_global_emb_into(&g_in, &mut gs, &mut gb1, &mut gb2, &mut gctx, &mut gemb);
+            }
+            let us_gnn = t2.elapsed().as_secs_f64() * 1e6 / n as f64;
+
+            let mut oop_feats = Vec::with_capacity(280);
+            let mut ip_feats = Vec::with_capacity(280);
+            let t3 = Instant::now();
+            for _ in 0..n {
+                oop_feats.clear();
+                ip_feats.clear();
+                for cw in &oop_combos {
+                    let idx = combo_index_1326(cw.first, cw.second).unwrap();
+                    oop_feats.push(encode_eqv2_combo(
+                        cw.first, cw.second, idx, false, g_in[47],
+                        &oop_norm, &ip_norm, &eq_feat.eq_oop, &eq_feat.eq_ip,
+                        &eq_feat.std_oop, &eq_feat.nut_oop, &ip_stats,
+                    ));
+                }
+                for cw in &ip_combos {
+                    let idx = combo_index_1326(cw.first, cw.second).unwrap();
+                    ip_feats.push(encode_eqv2_combo(
+                        cw.first, cw.second, idx, true, g_in[47],
+                        &ip_norm, &oop_norm, &eq_feat.eq_ip, &eq_feat.eq_oop,
+                        &eq_feat.std_ip, &eq_feat.nut_ip, &oop_stats,
+                    ));
+                }
+            }
+            let us_cfeat = t3.elapsed().as_secs_f64() * 1e6 / n as f64;
+
+            let (mut cs, mut cb1, mut cb2, mut c1_o, mut c1_i) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let t4 = Instant::now();
+            for _ in 0..n {
+                model.forward_round1_into(&gemb, &oop_feats, &mut c1_o, &mut cs, &mut cb1, &mut cb2);
+                model.forward_round1_into(&gemb, &ip_feats, &mut c1_i, &mut cs, &mut cb1, &mut cb2);
+            }
+            let us_r1 = t4.elapsed().as_secs_f64() * 1e6 / n as f64;
+
+            let p_ctx = vec![0.0f32; model.combo_h];
+            let mut d_o = vec![0.0f32; oop_feats.len()];
+            let mut d_i = vec![0.0f32; ip_feats.len()];
+            let t5 = Instant::now();
+            for _ in 0..n {
+                model.forward_round2_into(&c1_o, oop_feats.len(), &p_ctx, &mut d_o, &mut cs, &mut cb1, &mut cb2);
+                model.forward_round2_into(&c1_i, ip_feats.len(), &p_ctx, &mut d_i, &mut cs, &mut cb1, &mut cb2);
+            }
+            let us_r2 = t5.elapsed().as_secs_f64() * 1e6 / n as f64;
+            let tot = us_eq + us_gfeat + us_gnn + us_cfeat + us_r1 + us_r2;
+            println!(
+                "{label:8}: TOTAL={tot:6.1}us | eq={us_eq:5.1}us gfeat={us_gfeat:4.1}us gnn={us_gnn:5.1}us cfeat={us_cfeat:4.1}us r1={us_r1:5.1}us r2={us_r2:5.1}us"
+            );
+        }
     }
 }

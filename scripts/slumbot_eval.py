@@ -12,6 +12,7 @@ import argparse
 import concurrent.futures
 import json
 import math
+import os
 import subprocess
 import sys
 import threading
@@ -82,10 +83,14 @@ class AgentClient:
         mode: str,
         seed: int,
         extra_args: list[str] | None = None,
+        rayon_threads: int | None = None,
     ) -> None:
         cmd = [str(binary), "agent-stdio", "--mode", mode, "--seed", str(seed)]
         if extra_args:
             cmd.extend(extra_args)
+        env = os.environ.copy()
+        if rayon_threads is not None and "RAYON_NUM_THREADS" not in env:
+            env["RAYON_NUM_THREADS"] = str(max(1, rayon_threads))
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -93,6 +98,7 @@ class AgentClient:
             stderr=sys.stderr,
             text=True,
             bufsize=1,
+            env=env,
         )
 
     def decide(
@@ -187,8 +193,10 @@ def main() -> int:
     parser.add_argument("--log-interval", type=int, default=25, help="Print progress every N hands")
     parser.add_argument("--hand-log", type=Path, default=None, help="Optional JSONL hand log output path")
     parser.add_argument("--preflop-bp", type=str, default=None, help="Optional PreflopBlueprint (.pdrpf) path or 'auto'")
-    parser.add_argument("--turn-vnet", type=Path, default=None, help="Optional Turn->River ValueNet (.pdrvn)")
-    parser.add_argument("--flop-vnet", type=Path, default=None, help="Optional Flop->Turn ValueNet (.pdrvn)")
+    parser.add_argument("--turn-vnet", type=Path, default=None, help="Optional Turn ValueNet (.pdrvn)")
+    parser.add_argument("--flop-vnet", type=Path, default=None, help="Optional Flop ValueNet (.pdrvn)")
+    parser.add_argument("--safe-turn-vnet", type=Path, default=None, help="Optional Turn-Root Safe Re-Solving ValueNet (.pdrvn, tag=4)")
+    parser.add_argument("--safe-river-vnet", type=Path, default=None, help="Optional River-Root Safe Re-Solving ValueNet (.pdrvn, tag=5)")
     args = parser.parse_args()
 
     if not args.binary.exists():
@@ -205,6 +213,10 @@ def main() -> int:
         extra_args.extend(["--turn-vnet", str(args.turn_vnet)])
     if args.flop_vnet is not None:
         extra_args.extend(["--flop-vnet", str(args.flop_vnet)])
+    if args.safe_turn_vnet is not None:
+        extra_args.extend(["--safe-turn-vnet", str(args.safe_turn_vnet)])
+    if args.safe_river_vnet is not None:
+        extra_args.extend(["--safe-river-vnet", str(args.safe_river_vnet)])
 
     log_file = None
     if args.hand_log is not None:
@@ -223,8 +235,16 @@ def main() -> int:
     total_decisions = [0]
     started = time.monotonic()
 
+    rayon_per_worker = max(1, (os.cpu_count() or 8) // workers) if workers > 1 else None
+
     def run_worker(worker_id: int, n_hands: int) -> None:
-        agent = AgentClient(args.binary, args.mode, args.seed + worker_id * 10_007, extra_args)
+        agent = AgentClient(
+            args.binary,
+            args.mode,
+            args.seed + worker_id * 10_007,
+            extra_args,
+            rayon_threads=rayon_per_worker,
+        )
         token: str | None = None
         try:
             for idx in range(1, n_hands + 1):

@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct LeafEvalContext<'a> {
     pub board: &'a Board,
     pub pot: u32,
@@ -31,6 +31,21 @@ pub struct LeafEvalContext<'a> {
 
 pub trait LeafValueEvaluator: Send + Sync + std::fmt::Debug {
     fn evaluate_leaf(&self, ctx: &LeafEvalContext<'_>, out: &mut [f32]) -> Result<(), String>;
+
+    /// Evaluate both OOP and IP counterfactual values simultaneously in a single forward pass.
+    fn evaluate_leaf_both(
+        &self,
+        ctx: &LeafEvalContext<'_>,
+        out_oop: &mut [f32],
+        out_ip: &mut [f32],
+    ) -> Result<(), String> {
+        let mut oop_ctx = *ctx;
+        oop_ctx.update_player = Player::Oop;
+        self.evaluate_leaf(&oop_ctx, out_oop)?;
+        let mut ip_ctx = *ctx;
+        ip_ctx.update_player = Player::Ip;
+        self.evaluate_leaf(&ip_ctx, out_ip)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -42,6 +57,7 @@ pub struct SafeSubgameConstraint {
 #[derive(Debug, Clone)]
 struct SafeGadgetState {
     constraint: SafeSubgameConstraint,
+    min_enter_prob: f32,
     enter_regret: Vec<f32>,
     take_alt_regret: Vec<f32>,
     enter_strategy_sum: Vec<f32>,
@@ -170,6 +186,23 @@ pub struct NodeLocalStrategySnapshot {
     pub action_major: Vec<f32>,
 }
 
+/// Exact converged Nash CFVs and reach distributions at an internal Flop->Turn chance node.
+#[derive(Debug, Clone)]
+pub struct FlopChanceNodeCfv {
+    pub node_index: usize,
+    pub board: Board,
+    pub pot: u32,
+    pub oop_stack: u32,
+    pub ip_stack: u32,
+    pub oop_total_commit: u32,
+    pub ip_total_commit: u32,
+    pub oop_reach: Vec<f32>,
+    pub ip_reach: Vec<f32>,
+    /// Raw root-scale CFVs at this node (`E[oop_cfv] + E[ip_cfv] == root_pot * pair_mass`).
+    pub oop_cfv: Vec<f32>,
+    pub ip_cfv: Vec<f32>,
+}
+
 #[derive(Debug)]
 pub struct NodeLocalCfrSolver {
     tree: PublicTree,
@@ -192,6 +225,7 @@ pub struct NodeLocalCfrSolver {
     scratch_pools: Vec<Mutex<Vec<NodeLocalScratch>>>,
     terminal_side_cache_enabled: bool,
     leaf_evaluator: Option<Arc<dyn LeafValueEvaluator>>,
+    simultaneous_leaf_updates: bool,
     safe_gadget: Option<SafeGadgetState>,
 }
 
@@ -279,6 +313,7 @@ struct NodeLocalNode {
     terminal_cache_indices: Vec<usize>,
     fold_cache_index: Option<usize>,
     regrets: Vec<f32>,
+    last_regret: Vec<f32>,
     strategy_sum: Vec<f32>,
 }
 
@@ -597,6 +632,7 @@ impl NodeLocalCfrSolver {
                 .collect(),
             terminal_side_cache_enabled,
             leaf_evaluator,
+            simultaneous_leaf_updates: true,
             safe_gadget: None,
         };
         let board = solver.tree.spot.board.clone();
@@ -604,9 +640,25 @@ impl NodeLocalCfrSolver {
         Ok(solver)
     }
 
+    pub fn set_simultaneous_leaf_updates(&mut self, enabled: bool) {
+        self.simultaneous_leaf_updates = enabled;
+    }
+
     pub fn set_safe_subgame_constraint(
         &mut self,
         constraint: SafeSubgameConstraint,
+    ) -> Result<(), String> {
+        self.set_bounded_safe_subgame_constraint(constraint, 0.0)
+    }
+
+    /// Attach a Brown & Sandholm safe subgame constraint with a lower bound `min_enter_prob ∈ [0, 1]`
+    /// on Villain's `Enter` probability (`p_enter ∈ [min_enter_prob, 1.0]`). Using `min_enter_prob > 0`
+    /// (e.g. `0.75`) prevents approximate ValueNet noise from ever deleting Villain's nuts/bluffs
+    /// while still boosting adversarial reach on combos where `v_enter > v_alt`.
+    pub fn set_bounded_safe_subgame_constraint(
+        &mut self,
+        constraint: SafeSubgameConstraint,
+        min_enter_prob: f32,
     ) -> Result<(), String> {
         let expected_len = match constraint.constrained_player {
             Player::Oop => self.oop_combos.len(),
@@ -622,6 +674,7 @@ impl NodeLocalCfrSolver {
         }
         self.safe_gadget = Some(SafeGadgetState {
             constraint,
+            min_enter_prob: min_enter_prob.clamp(0.0, 1.0),
             enter_regret: vec![0.0; expected_len],
             take_alt_regret: vec![0.0; expected_len],
             enter_strategy_sum: vec![0.0; expected_len],
@@ -639,7 +692,11 @@ impl NodeLocalCfrSolver {
     }
 
     pub fn root_player(&self) -> Option<Player> {
-        let public = self.tree.nodes.first()?;
+        self.player_at_node(0)
+    }
+
+    pub fn player_at_node(&self, node_index: usize) -> Option<Player> {
+        let public = self.tree.nodes.get(node_index)?;
         match &public.kind {
             PublicNodeKind::Decision { player, .. } => Some(*player),
             _ => None,
@@ -647,20 +704,33 @@ impl NodeLocalCfrSolver {
     }
 
     pub fn root_actions(&self) -> &[ActionKind] {
-        match self.tree.nodes.first().map(|node| &node.kind) {
+        self.actions_at_node(0)
+    }
+
+    pub fn actions_at_node(&self, node_index: usize) -> &[ActionKind] {
+        match self.tree.nodes.get(node_index).map(|node| &node.kind) {
             Some(PublicNodeKind::Decision { actions, .. }) => actions,
             _ => &[],
         }
     }
 
+    pub fn child_at_node(&self, node_index: usize, action_index: usize) -> Option<usize> {
+        let node = self.nodes.get(node_index)?.get();
+        node.children.get(action_index).copied()
+    }
+
     pub fn root_strategy(&self) -> Result<NodeLocalStrategySnapshot, String> {
-        let root_node = self
+        self.strategy_at_node(0)
+    }
+
+    pub fn strategy_at_node(&self, node_index: usize) -> Result<NodeLocalStrategySnapshot, String> {
+        let node = self
             .nodes
-            .first()
-            .ok_or_else(|| "solver has no root node".to_string())?
+            .get(node_index)
+            .ok_or_else(|| format!("solver has no node {node_index}"))?
             .get();
-        let NodeLocalKind::Decision { player, actions } = root_node.kind else {
-            return Err("root node is not a decision node".to_string());
+        let NodeLocalKind::Decision { player, actions } = node.kind else {
+            return Err(format!("node {node_index} is not a decision node"));
         };
         let combos = match player {
             Player::Oop => self.oop_combos.len(),
@@ -672,12 +742,43 @@ impl NodeLocalCfrSolver {
         } else {
             let mut denominators = Vec::new();
             average_strategies_action_major_into(
-                &root_node.strategy_sum,
+                &node.strategy_sum,
                 combos,
                 actions,
                 &mut action_major,
                 &mut denominators,
             );
+            // Subgame-perfect zero-reach guard (Zinkevich et al. 2007):
+            // At a child node (node_index > 0), any combo whose own equilibrium reach is ~0
+            // stops receiving reach-weighted `strategy_sum` updates after early iterations,
+            // leaving `strategy_sum` frozen at iteration-1 uniform noise — whereas `node.regrets`
+            // is still updated every iteration against opponent's converged reach! Use the
+            // converged regret-matched strategy for zero/near-zero own-reach combos.
+            if node_index > 0 && node.regrets.len() == combos * actions {
+                if let Ok((oop_r, ip_r)) = self.profile_reach_at_node(node_index) {
+                    let (own_r, root_combos) = match player {
+                        Player::Oop => (&oop_r, &self.oop_combos),
+                        Player::Ip => (&ip_r, &self.ip_combos),
+                    };
+                    let mut reg_strat = Vec::new();
+                    let mut reg_denoms = Vec::new();
+                    current_strategies_action_major_into(
+                        &node.regrets,
+                        combos,
+                        actions,
+                        &mut reg_strat,
+                        &mut reg_denoms,
+                    );
+                    for c in 0..combos {
+                        let root_w = root_combos[c].weight;
+                        if root_w > 0.0 && own_r[c] < 0.01 * root_w && reg_denoms[c] > 1e-12 {
+                            for a in 0..actions {
+                                action_major[a * combos + c] = reg_strat[a * combos + c];
+                            }
+                        }
+                    }
+                }
+            }
         }
         Ok(NodeLocalStrategySnapshot {
             player,
@@ -858,7 +959,7 @@ impl NodeLocalCfrSolver {
         config: RealCfrConfig,
         mut progress: impl FnMut(NodeLocalCfrIterationSummary),
     ) -> Result<NodeLocalCfrSummary, String> {
-        self.run_internal(config, None, config.iterations, None, 0, &mut progress)
+        self.run_internal(config, None, None, config.iterations, None, 0, &mut progress)
     }
 
     pub fn run_for_budget(
@@ -869,9 +970,29 @@ impl NodeLocalCfrSolver {
         target_exploitability_bb100: Option<f32>,
         check_interval: u32,
     ) -> Result<NodeLocalCfrSummary, String> {
+        self.run_for_budget_with_deadline(
+            config,
+            max_elapsed,
+            min_iterations,
+            target_exploitability_bb100,
+            check_interval,
+            None,
+        )
+    }
+
+    pub fn run_for_budget_with_deadline(
+        &mut self,
+        config: RealCfrConfig,
+        max_elapsed: Duration,
+        min_iterations: u32,
+        target_exploitability_bb100: Option<f32>,
+        check_interval: u32,
+        hard_deadline: Option<Instant>,
+    ) -> Result<NodeLocalCfrSummary, String> {
         self.run_internal(
             config,
             Some(max_elapsed),
+            hard_deadline,
             min_iterations.min(config.iterations),
             target_exploitability_bb100,
             check_interval,
@@ -879,10 +1000,12 @@ impl NodeLocalCfrSolver {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_internal(
         &mut self,
         config: RealCfrConfig,
         max_elapsed: Option<Duration>,
+        hard_deadline: Option<Instant>,
         min_iterations: u32,
         target_exploitability_bb100: Option<f32>,
         check_interval: u32,
@@ -916,6 +1039,69 @@ impl NodeLocalCfrSolver {
         let mut root_oop_scratch = NodeLocalScratch::new(self);
         let mut root_ip_scratch = NodeLocalScratch::new(self);
         let mut terminal_evals = 0usize;
+
+        // Flat-parallel simultaneous fast path for chance-free ValueNet depth-limited trees
+        // (`BeforeChance(Flop)` / `BeforeChance(Turn)`): computes BOTH OOP & IP CFVs in ONE
+        // neural forward pass per leaf inside a single flat Rayon par_iter (zero nested joins,
+        // zero mutex cache contention, 2x fewer forward passes per iteration!).
+        let has_chance = self
+            .nodes
+            .iter()
+            .any(|n| matches!(n.get().kind, NodeLocalKind::Chance));
+        let simul_disabled = std::env::var("POKEDR_SIMUL_CFR")
+            .map(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+            .unwrap_or(false);
+        let use_simul = self.leaf_evaluator.is_some()
+            && !has_chance
+            && self.simultaneous_leaf_updates
+            && !simul_disabled;
+
+        let n_nodes = self.nodes.len();
+        let n_oop = self.oop_combos.len();
+        let n_ip = self.ip_combos.len();
+        let mut topo: Vec<usize> = Vec::new();
+        let mut heavy_terms: Vec<usize> = Vec::new();
+        let mut fold_terms: Vec<usize> = Vec::new();
+        let mut oop_reaches: Vec<Vec<f32>> = Vec::new();
+        let mut ip_reaches: Vec<Vec<f32>> = Vec::new();
+        let mut oop_vals: Vec<Vec<f32>> = Vec::new();
+        let mut ip_vals: Vec<Vec<f32>> = Vec::new();
+        let mut node_strats: Vec<Vec<f32>> = Vec::new();
+        let mut term_oop_outs: Vec<Vec<f32>> = Vec::new();
+        let mut term_ip_outs: Vec<Vec<f32>> = Vec::new();
+        let mut sim_action_values: Vec<f32> = Vec::new();
+        let mut sim_denoms: Vec<f32> = Vec::new();
+
+        if use_simul {
+            let mut stack = vec![0usize];
+            while let Some(nid) = stack.pop() {
+                topo.push(nid);
+                let node = self.nodes[nid].get();
+                match node.kind {
+                    NodeLocalKind::Decision { .. } => {
+                        for &ch in node.children.iter().rev() {
+                            stack.push(ch);
+                        }
+                    }
+                    NodeLocalKind::Terminal { reason, .. } => {
+                        if matches!(reason, TerminalReason::Fold) {
+                            fold_terms.push(nid);
+                        } else {
+                            heavy_terms.push(nid);
+                        }
+                    }
+                    NodeLocalKind::Chance => {}
+                }
+            }
+            oop_reaches = vec![vec![0.0; n_oop]; n_nodes];
+            ip_reaches = vec![vec![0.0; n_ip]; n_nodes];
+            oop_vals = vec![vec![0.0; n_oop]; n_nodes];
+            ip_vals = vec![vec![0.0; n_ip]; n_nodes];
+            node_strats = vec![Vec::new(); n_nodes];
+            term_oop_outs = vec![vec![0.0; n_oop]; heavy_terms.len()];
+            term_ip_outs = vec![vec![0.0; n_ip]; heavy_terms.len()];
+        }
+
         for iteration in 1..=config.iterations {
             let started = Instant::now();
             self.completed_iterations += 1;
@@ -926,12 +1112,15 @@ impl NodeLocalCfrSolver {
             let average_weight = self.completed_iterations as f32;
             if let Some(gadget) = &self.safe_gadget {
                 let len = gadget.enter_regret.len();
-                gadget_enter_probs.resize(len, 0.5);
+                let floor = gadget.min_enter_prob;
+                let span = 1.0 - floor;
+                gadget_enter_probs.resize(len, floor + 0.5 * span);
                 for i in 0..len {
                     let e = gadget.enter_regret[i].max(0.0);
                     let a = gadget.take_alt_regret[i].max(0.0);
                     let denom = e + a;
-                    gadget_enter_probs[i] = if denom > 0.0 { e / denom } else { 0.5 };
+                    let raw_p = if denom > 0.0 { e / denom } else { 0.5 };
+                    gadget_enter_probs[i] = floor + span * raw_p;
                 }
                 match gadget.constraint.constrained_player {
                     Player::Oop => {
@@ -953,26 +1142,375 @@ impl NodeLocalCfrSolver {
             } else {
                 (oop_root_reach.as_slice(), ip_root_reach.as_slice())
             };
-            terminal_evals += self.traverse_update_side_into(
-                0,
-                Player::Oop,
-                oop_in,
-                ip_in,
-                average_weight,
-                config,
-                &mut root_oop,
-                &mut root_oop_scratch,
-            )?;
-            terminal_evals += self.traverse_update_side_into(
-                0,
-                Player::Ip,
-                oop_in,
-                ip_in,
-                average_weight,
-                config,
-                &mut root_ip,
-                &mut root_ip_scratch,
-            )?;
+            if use_simul {
+                // 1. Forward pass: compute current strategies & push reaches down topological order.
+                oop_reaches[0].copy_from_slice(oop_in);
+                ip_reaches[0].copy_from_slice(ip_in);
+                let is_pcfr = matches!(config.variant, RealCfrVariant::PcfrPlus { .. });
+                for &nid in &topo {
+                    let node = self.nodes[nid].get();
+                    let NodeLocalKind::Decision { player, actions } = node.kind else {
+                        continue;
+                    };
+                    let acting_combos = match player {
+                        Player::Oop => n_oop,
+                        Player::Ip => n_ip,
+                    };
+                    let strat = &mut node_strats[nid];
+                    if is_pcfr && node.last_regret.len() == node.regrets.len() {
+                        current_strategies_predictive_action_major_into(
+                            &node.regrets,
+                            &node.last_regret,
+                            acting_combos,
+                            actions,
+                            strat,
+                            &mut sim_denoms,
+                        );
+                    } else {
+                        current_strategies_action_major_into(
+                            &node.regrets,
+                            acting_combos,
+                            actions,
+                            strat,
+                            &mut sim_denoms,
+                        );
+                    }
+                    for action in 0..actions {
+                        let child = node.children[action];
+                        match player {
+                            Player::Oop => {
+                                // Safe disjoint borrow via index copy
+                                let parent_oop = oop_reaches[nid].as_ptr();
+                                let parent_ip = ip_reaches[nid].as_ptr();
+                                // Safety: tree is acyclic, so child != nid.
+                                let (p_oop, p_ip) = unsafe {
+                                    (
+                                        std::slice::from_raw_parts(parent_oop, n_oop),
+                                        std::slice::from_raw_parts(parent_ip, n_ip),
+                                    )
+                                };
+                                strategy_reach_action_major_into(
+                                    &mut oop_reaches[child],
+                                    p_oop,
+                                    strat,
+                                    acting_combos,
+                                    actions,
+                                    action,
+                                );
+                                ip_reaches[child].copy_from_slice(p_ip);
+                            }
+                            Player::Ip => {
+                                let parent_oop = oop_reaches[nid].as_ptr();
+                                let parent_ip = ip_reaches[nid].as_ptr();
+                                let (p_oop, p_ip) = unsafe {
+                                    (
+                                        std::slice::from_raw_parts(parent_oop, n_oop),
+                                        std::slice::from_raw_parts(parent_ip, n_ip),
+                                    )
+                                };
+                                oop_reaches[child].copy_from_slice(p_oop);
+                                strategy_reach_action_major_into(
+                                    &mut ip_reaches[child],
+                                    p_ip,
+                                    strat,
+                                    acting_combos,
+                                    actions,
+                                    action,
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // 2a. Cheap Fold terminals sequentially (~1us each).
+                for &nid in &fold_terms {
+                    let node = self.nodes[nid].get();
+                    let NodeLocalKind::Terminal { folding_player, .. } = node.kind else {
+                        continue;
+                    };
+                    self.fold_side_into(
+                        node,
+                        node.pot,
+                        Player::Oop,
+                        folding_player,
+                        &oop_reaches[nid],
+                        &ip_reaches[nid],
+                        &mut oop_vals[nid],
+                    );
+                    self.fold_side_into(
+                        node,
+                        node.pot,
+                        Player::Ip,
+                        folding_player,
+                        &oop_reaches[nid],
+                        &ip_reaches[nid],
+                        &mut ip_vals[nid],
+                    );
+                }
+
+                // 2b. Heavy Leaf / AllIn / Showdown terminals:
+                // - Main-thread call (live play / eval): ONE flat Rayon par_iter across all cores!
+                // - Already inside a Rayon worker (dataset gen / self-play): tight sequential loop
+                //   with zero nested work-stealing, zero scratch lock contention, hot L1/L2 cache!
+                let evaluator = self
+                    .leaf_evaluator
+                    .as_ref()
+                    .expect("use_simul requires leaf_evaluator");
+                let run_inner_par =
+                    rayon::current_thread_index().is_none() && heavy_terms.len() > 1;
+                if run_inner_par {
+                    let eval_counts: Result<Vec<usize>, String> = heavy_terms
+                        .par_iter()
+                        .zip(term_oop_outs.par_iter_mut())
+                        .zip(term_ip_outs.par_iter_mut())
+                        .map_init(
+                            || PooledNodeLocalScratch::new(self),
+                            |local_scratch, ((&nid, out_oop), out_ip)| {
+                                let node = self.nodes[nid].get();
+                                let NodeLocalKind::Terminal {
+                                    reason,
+                                    folding_player,
+                                } = node.kind
+                                else {
+                                    return Ok(0);
+                                };
+                                let started_t = self.profile_enabled.then(Instant::now);
+                                let cnt = if matches!(reason, TerminalReason::Leaf) {
+                                    let ctx = LeafEvalContext {
+                                        board: &node.board,
+                                        pot: node.pot,
+                                        oop_total_commit: node.oop_total_commit,
+                                        ip_total_commit: node.ip_total_commit,
+                                        oop_stack: node.oop_stack,
+                                        ip_stack: node.ip_stack,
+                                        update_player: Player::Oop,
+                                        oop_combos: &self.oop_combos,
+                                        ip_combos: &self.ip_combos,
+                                        oop_reach: &oop_reaches[nid],
+                                        ip_reach: &ip_reaches[nid],
+                                    };
+                                    evaluator.evaluate_leaf_both(&ctx, out_oop, out_ip)?;
+                                    1
+                                } else {
+                                    let c1 = self.terminal_side_into(
+                                        nid,
+                                        Player::Oop,
+                                        reason,
+                                        folding_player,
+                                        &oop_reaches[nid],
+                                        &ip_reaches[nid],
+                                        out_oop,
+                                        local_scratch,
+                                    )?;
+                                    let c2 = self.terminal_side_into(
+                                        nid,
+                                        Player::Ip,
+                                        reason,
+                                        folding_player,
+                                        &oop_reaches[nid],
+                                        &ip_reaches[nid],
+                                        out_ip,
+                                        local_scratch,
+                                    )?;
+                                    c1 + c2
+                                };
+                                if let Some(st) = started_t {
+                                    self.profile.terminal_calls.fetch_add(1, Ordering::Relaxed);
+                                    self.profile.terminal_ns.fetch_add(
+                                        st.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+                                        Ordering::Relaxed,
+                                    );
+                                }
+                                Ok(cnt)
+                            },
+                        )
+                        .collect();
+                    terminal_evals += eval_counts?.into_iter().sum::<usize>();
+                } else {
+                    for (k, &nid) in heavy_terms.iter().enumerate() {
+                        let node = self.nodes[nid].get();
+                        let NodeLocalKind::Terminal {
+                            reason,
+                            folding_player,
+                        } = node.kind
+                        else {
+                            continue;
+                        };
+                        let started_t = self.profile_enabled.then(Instant::now);
+                        let out_oop = &mut term_oop_outs[k];
+                        let out_ip = &mut term_ip_outs[k];
+                        let cnt = if matches!(reason, TerminalReason::Leaf) {
+                            let ctx = LeafEvalContext {
+                                board: &node.board,
+                                pot: node.pot,
+                                oop_total_commit: node.oop_total_commit,
+                                ip_total_commit: node.ip_total_commit,
+                                oop_stack: node.oop_stack,
+                                ip_stack: node.ip_stack,
+                                update_player: Player::Oop,
+                                oop_combos: &self.oop_combos,
+                                ip_combos: &self.ip_combos,
+                                oop_reach: &oop_reaches[nid],
+                                ip_reach: &ip_reaches[nid],
+                            };
+                            evaluator.evaluate_leaf_both(&ctx, out_oop, out_ip)?;
+                            1
+                        } else {
+                            let c1 = self.terminal_side_into(
+                                nid,
+                                Player::Oop,
+                                reason,
+                                folding_player,
+                                &oop_reaches[nid],
+                                &ip_reaches[nid],
+                                out_oop,
+                                &mut root_oop_scratch,
+                            )?;
+                            let c2 = self.terminal_side_into(
+                                nid,
+                                Player::Ip,
+                                reason,
+                                folding_player,
+                                &oop_reaches[nid],
+                                &ip_reaches[nid],
+                                out_ip,
+                                &mut root_ip_scratch,
+                            )?;
+                            c1 + c2
+                        };
+                        if let Some(st) = started_t {
+                            self.profile.terminal_calls.fetch_add(1, Ordering::Relaxed);
+                            self.profile.terminal_ns.fetch_add(
+                                st.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+                                Ordering::Relaxed,
+                            );
+                        }
+                        terminal_evals += cnt;
+                    }
+                }
+                for (k, &nid) in heavy_terms.iter().enumerate() {
+                    oop_vals[nid].copy_from_slice(&term_oop_outs[k]);
+                    ip_vals[nid].copy_from_slice(&term_ip_outs[k]);
+                }
+
+                // 3. Backward pass in reverse topological order: update BOTH OOP & IP simultaneously!
+                let factors = NodeLocalUpdateFactors::new(
+                    config.variant,
+                    average_weight,
+                    config.average_strategy,
+                );
+                for &nid in topo.iter().rev() {
+                    let (player, actions, children_slice_len) = {
+                        let node = self.nodes[nid].get();
+                        match node.kind {
+                            NodeLocalKind::Decision { player, actions } => {
+                                (player, actions, node.children.len())
+                            }
+                            _ => continue,
+                        }
+                    };
+                    debug_assert_eq!(actions, children_slice_len);
+                    let strat = &node_strats[nid];
+                    match player {
+                        Player::Oop => {
+                            // IP does not act here: sum children's IP values.
+                            ip_vals[nid].fill(0.0);
+                            sim_action_values.resize(actions * n_oop, 0.0);
+                            for action in 0..actions {
+                                let child = self.nodes[nid].get().children[action];
+                                // Safety: child != nid in acyclic tree.
+                                let ch_ip = unsafe {
+                                    std::slice::from_raw_parts(ip_vals[child].as_ptr(), n_ip)
+                                };
+                                add_slice(&mut ip_vals[nid], ch_ip);
+                                sim_action_values[action * n_oop..(action + 1) * n_oop]
+                                    .copy_from_slice(&oop_vals[child]);
+                            }
+                            combine_acting_action_major_values(
+                                &mut oop_vals[nid],
+                                &sim_action_values,
+                                strat,
+                                actions,
+                            );
+                            let node_mut = self.nodes[nid].get_mut();
+                            if is_pcfr && node_mut.last_regret.len() != node_mut.regrets.len() {
+                                node_mut.last_regret.resize(node_mut.regrets.len(), 0.0);
+                            }
+                            apply_node_local_updates_action_major(
+                                &mut node_mut.regrets,
+                                &mut node_mut.last_regret,
+                                &mut node_mut.strategy_sum,
+                                &sim_action_values,
+                                &oop_vals[nid],
+                                strat,
+                                &oop_reaches[nid],
+                                n_oop,
+                                actions,
+                                &factors,
+                            );
+                        }
+                        Player::Ip => {
+                            // OOP does not act here: sum children's OOP values.
+                            oop_vals[nid].fill(0.0);
+                            sim_action_values.resize(actions * n_ip, 0.0);
+                            for action in 0..actions {
+                                let child = self.nodes[nid].get().children[action];
+                                let ch_oop = unsafe {
+                                    std::slice::from_raw_parts(oop_vals[child].as_ptr(), n_oop)
+                                };
+                                add_slice(&mut oop_vals[nid], ch_oop);
+                                sim_action_values[action * n_ip..(action + 1) * n_ip]
+                                    .copy_from_slice(&ip_vals[child]);
+                            }
+                            combine_acting_action_major_values(
+                                &mut ip_vals[nid],
+                                &sim_action_values,
+                                strat,
+                                actions,
+                            );
+                            let node_mut = self.nodes[nid].get_mut();
+                            if is_pcfr && node_mut.last_regret.len() != node_mut.regrets.len() {
+                                node_mut.last_regret.resize(node_mut.regrets.len(), 0.0);
+                            }
+                            apply_node_local_updates_action_major(
+                                &mut node_mut.regrets,
+                                &mut node_mut.last_regret,
+                                &mut node_mut.strategy_sum,
+                                &sim_action_values,
+                                &ip_vals[nid],
+                                strat,
+                                &ip_reaches[nid],
+                                n_ip,
+                                actions,
+                                &factors,
+                            );
+                        }
+                    }
+                }
+                root_oop.copy_from_slice(&oop_vals[0]);
+                root_ip.copy_from_slice(&ip_vals[0]);
+            } else {
+                terminal_evals += self.traverse_update_side_into(
+                    0,
+                    Player::Oop,
+                    oop_in,
+                    ip_in,
+                    average_weight,
+                    config,
+                    &mut root_oop,
+                    &mut root_oop_scratch,
+                )?;
+                terminal_evals += self.traverse_update_side_into(
+                    0,
+                    Player::Ip,
+                    oop_in,
+                    ip_in,
+                    average_weight,
+                    config,
+                    &mut root_ip,
+                    &mut root_ip_scratch,
+                )?;
+            }
             if let Some(gadget) = &mut self.safe_gadget {
                 let factors = NodeLocalUpdateFactors::new(
                     config.variant,
@@ -983,14 +1521,18 @@ impl NodeLocalCfrSolver {
                     Player::Oop => (&root_oop, &oop_root_reach),
                     Player::Ip => (&root_ip, &ip_root_reach),
                 };
+                let min_enter = gadget.min_enter_prob.clamp(0.0, 1.0);
                 for i in 0..enter_vals.len() {
                     let p_enter = gadget_enter_probs[i];
                     let p_alt = 1.0 - p_enter;
                     let v_enter = enter_vals[i];
                     let v_alt = gadget.constraint.alt_values[i];
                     let ev = p_enter * v_enter + p_alt * v_alt;
+                    // Constrained simplex [min_enter, 1.0]: extreme points are p=1 (v_enter)
+                    // and p=min_enter (v_min = min_enter * v_enter + (1 - min_enter) * v_alt).
+                    let v_min = min_enter * v_enter + (1.0 - min_enter) * v_alt;
                     let r_enter = v_enter - ev;
-                    let r_alt = v_alt - ev;
+                    let r_alt = v_min - ev;
                     gadget.enter_regret[i] =
                         update_single_regret(gadget.enter_regret[i], r_enter, &factors);
                     gadget.take_alt_regret[i] =
@@ -1003,7 +1545,9 @@ impl NodeLocalCfrSolver {
                     };
                     let (strat_discount, strat_add_weight) = match factors.variant {
                         RealCfrVariant::CfrPlus => (1.0, w),
-                        RealCfrVariant::Dcfr { .. } | RealCfrVariant::DcfrPlus { .. } => {
+                        RealCfrVariant::Dcfr { .. }
+                        | RealCfrVariant::DcfrPlus { .. }
+                        | RealCfrVariant::PcfrPlus { .. } => {
                             let base = match config.average_strategy {
                                 RealCfrAverageStrategy::ReachWeighted => base_reach[i],
                                 RealCfrAverageStrategy::Local => 1.0,
@@ -1049,6 +1593,15 @@ impl NodeLocalCfrSolver {
                     if started_all.elapsed() >= limit {
                         break;
                     }
+                }
+            }
+            // Enforce external DecisionBudget hard deadline strictly outside `min_iterations`
+            // (once a tiny non-uniform convergence floor <=8 iters has completed) so live play
+            // never overshoots its wall-clock deadline (Astra Round-3 B3).
+            if let Some(dl) = hard_deadline {
+                let hard_floor = min_iterations.clamp(1, 8);
+                if iteration >= hard_floor && Instant::now() >= dl {
+                    break;
                 }
             }
         }
@@ -1298,6 +1851,73 @@ impl NodeLocalCfrSolver {
         Ok((oop_cfv, ip_cfv))
     }
 
+    /// Extract exact converged Nash CFVs and reach distributions at every reached Flop->Turn
+    /// chance node (`board.len() == 3`, `oop_stack > 0`, `ip_stack > 0`) in a solved full-tree
+    /// Flop-to-River game (`DepthLimit::None`), for zero-bootstrap-error `Flop-End` distillation.
+    pub fn flop_chance_nodes_cfv(
+        &self,
+        min_reach_frac: f32,
+    ) -> Result<Vec<FlopChanceNodeCfv>, String> {
+        let root_oop_sum: f32 = self.oop_combos.iter().map(|c| c.weight).sum();
+        let root_ip_sum: f32 = self.ip_combos.iter().map(|c| c.weight).sum();
+        let min_oop = root_oop_sum * min_reach_frac.max(1e-6);
+        let min_ip = root_ip_sum * min_reach_frac.max(1e-6);
+        let mut scratch = NodeLocalScratch::new(self);
+        let mut out = Vec::new();
+        for node_index in 0..self.nodes.len() {
+            let node = self.nodes[node_index].get();
+            if !matches!(node.kind, NodeLocalKind::Chance)
+                || node.board.cards().len() != 3
+                || node.oop_stack == 0
+                || node.ip_stack == 0
+            {
+                continue;
+            }
+            let (oop_reach, ip_reach) = self.profile_reach_at_node(node_index)?;
+            let oop_sum: f32 = oop_reach.iter().sum();
+            let ip_sum: f32 = ip_reach.iter().sum();
+            if oop_sum < min_oop || ip_sum < min_ip {
+                continue;
+            }
+            let mut oop_cfv = vec![0.0; self.oop_combos.len()];
+            let mut ip_cfv = vec![0.0; self.ip_combos.len()];
+            scratch.side_cache.entries.clear();
+            self.evaluate_side_into(
+                node_index,
+                Player::Oop,
+                &oop_reach,
+                &ip_reach,
+                NodeLocalEvaluationMode::Profile,
+                &mut oop_cfv,
+                &mut scratch,
+            )?;
+            scratch.side_cache.entries.clear();
+            self.evaluate_side_into(
+                node_index,
+                Player::Ip,
+                &ip_reach,
+                &oop_reach,
+                NodeLocalEvaluationMode::Profile,
+                &mut ip_cfv,
+                &mut scratch,
+            )?;
+            out.push(FlopChanceNodeCfv {
+                node_index,
+                board: node.board.clone(),
+                pot: node.pot,
+                oop_stack: node.oop_stack,
+                ip_stack: node.ip_stack,
+                oop_total_commit: node.oop_total_commit,
+                ip_total_commit: node.ip_total_commit,
+                oop_reach,
+                ip_reach,
+                oop_cfv,
+                ip_cfv,
+            });
+        }
+        Ok(out)
+    }
+
     pub fn private_values_at_node(
         &self,
         node_index: usize,
@@ -1397,6 +2017,39 @@ impl NodeLocalCfrSolver {
 
     pub fn reach_at_node(&self, node_index: usize) -> Result<(Vec<f32>, Vec<f32>), String> {
         self.profile_reach_at_node(node_index)
+    }
+
+    /// Compute exact Counterfactual Best-Response Value `B_j^0 = max_{sigma_V} v_V(s, j; sigma_H^0, sigma_V)`
+    /// for `br_player` at `node_index` against the opponent's fixed average strategy using explicit
+    /// `(oop_reach, ip_reach)` at `node_index` (needed for provably sound Brown-Sandholm / Burch et al.
+    /// Continual Safe Re-Solving Parent Safety Certificates!).
+    pub fn best_response_cfv_at_node(
+        &self,
+        node_index: usize,
+        br_player: Player,
+        oop_reach: &[f32],
+        ip_reach: &[f32],
+    ) -> Result<Vec<f32>, String> {
+        let out_len = match br_player {
+            Player::Oop => self.oop_combos.len(),
+            Player::Ip => self.ip_combos.len(),
+        };
+        let mut scratch = NodeLocalScratch::new(self);
+        let mut br_out = vec![0.0f32; out_len];
+        let (own_r, opp_r) = match br_player {
+            Player::Oop => (oop_reach, ip_reach),
+            Player::Ip => (ip_reach, oop_reach),
+        };
+        self.evaluate_side_into(
+            node_index,
+            br_player,
+            own_r,
+            opp_r,
+            NodeLocalEvaluationMode::BestResponse,
+            &mut br_out,
+            &mut scratch,
+        )?;
+        Ok(br_out)
     }
 
     pub fn display_reach_at_node(&self, node_index: usize) -> Result<(Vec<f32>, Vec<f32>), String> {
@@ -1757,13 +2410,26 @@ impl NodeLocalCfrSolver {
                 let mut strategies = std::mem::take(&mut scratch.strategies);
                 let mut denominators = std::mem::take(&mut scratch.denominators);
                 let node_ref = self.nodes[node_index].get();
-                current_strategies_action_major_into(
-                    &node_ref.regrets,
-                    acting_combos,
-                    actions,
-                    &mut strategies,
-                    &mut denominators,
-                );
+                if matches!(config.variant, RealCfrVariant::PcfrPlus { .. })
+                    && node_ref.last_regret.len() == node_ref.regrets.len()
+                {
+                    current_strategies_predictive_action_major_into(
+                        &node_ref.regrets,
+                        &node_ref.last_regret,
+                        acting_combos,
+                        actions,
+                        &mut strategies,
+                        &mut denominators,
+                    );
+                } else {
+                    current_strategies_action_major_into(
+                        &node_ref.regrets,
+                        acting_combos,
+                        actions,
+                        &mut strategies,
+                        &mut denominators,
+                    );
+                }
                 if player != update_player {
                     out.fill(0.0);
                     if should_parallel_node(node, target_len) {
@@ -2085,8 +2751,14 @@ impl NodeLocalCfrSolver {
                     config.average_strategy,
                 );
                 let node_mut = self.nodes[node_index].get_mut();
+                if matches!(config.variant, RealCfrVariant::PcfrPlus { .. })
+                    && node_mut.last_regret.len() != node_mut.regrets.len()
+                {
+                    node_mut.last_regret.resize(node_mut.regrets.len(), 0.0);
+                }
                 apply_node_local_updates_action_major(
                     &mut node_mut.regrets,
+                    &mut node_mut.last_regret,
                     &mut node_mut.strategy_sum,
                     &action_values,
                     out,
@@ -2484,6 +3156,7 @@ impl NodeLocalCfrSolver {
             terminal_cache_indices: Vec::new(),
             fold_cache_index: None,
             regrets: Vec::new(),
+            last_regret: Vec::new(),
             strategy_sum: Vec::new(),
         }));
 
@@ -3025,6 +3698,47 @@ impl NodeLocalScratch {
     }
 }
 
+fn current_strategies_predictive_action_major_into(
+    regrets: &[f32],
+    last_regret: &[f32],
+    combos: usize,
+    actions: usize,
+    strategies: &mut Vec<f32>,
+    denominators: &mut Vec<f32>,
+) {
+    strategies.resize(regrets.len(), 0.0);
+    denominators.resize(combos, 0.0);
+    denominators.fill(0.0);
+    for ((strategy, &regret), &pred) in strategies
+        .iter_mut()
+        .zip(regrets)
+        .zip(last_regret)
+    {
+        *strategy = (regret + pred).max(0.0);
+    }
+    for action in 0..actions {
+        for (denominator, strategy) in denominators
+            .iter_mut()
+            .zip(&strategies[action * combos..(action + 1) * combos])
+        {
+            *denominator += *strategy;
+        }
+    }
+    let uniform = 1.0 / actions as f32;
+    for action in 0..actions {
+        for (strategy, denominator) in strategies[action * combos..(action + 1) * combos]
+            .iter_mut()
+            .zip(denominators.iter().copied())
+        {
+            *strategy = if denominator > 0.0 {
+                *strategy / denominator
+            } else {
+                uniform
+            };
+        }
+    }
+}
+
 fn current_strategies_action_major_into(
     regrets: &[f32],
     combos: usize,
@@ -3230,6 +3944,9 @@ impl NodeLocalUpdateFactors {
                 dcfr_discount_for_exponent(iteration_weight, 0.0),
                 dcfr_strategy_discount(iteration_weight, gamma),
             ),
+            RealCfrVariant::PcfrPlus { gamma } => {
+                (1.0, 1.0, dcfr_strategy_discount(iteration_weight, gamma))
+            }
         };
         Self {
             variant,
@@ -3257,12 +3974,14 @@ fn update_single_regret(current: f32, delta: f32, factors: &NodeLocalUpdateFacto
             let discounted = current.max(0.0) * factors.positive_regret_discount;
             (discounted + delta).max(0.0)
         }
+        RealCfrVariant::PcfrPlus { .. } => (current + delta).max(0.0),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn apply_node_local_updates_action_major(
     regrets: &mut [f32],
+    last_regret: &mut [f32],
     strategy_sum: &mut [f32],
     action_values: &[f32],
     node_values: &[f32],
@@ -3400,6 +4119,53 @@ fn apply_node_local_updates_action_major(
                             *regret = (*regret * factors.positive_regret_discount + action_value
                                 - node_value)
                                 .max(0.0);
+                            *strategy_sum = *strategy_sum * factors.strategy_discount + strategy;
+                        }
+                    }
+                }
+            }
+        }
+        RealCfrVariant::PcfrPlus { .. } => {
+            for action in 0..actions {
+                let offset = action * combos;
+                let regret_row = &mut regrets[offset..offset + combos];
+                let last_row = &mut last_regret[offset..offset + combos];
+                let strategy_sum_row = &mut strategy_sum[offset..offset + combos];
+                let action_value_row = &action_values[offset..offset + combos];
+                let strategy_row = &strategies[offset..offset + combos];
+                match factors.average_strategy {
+                    RealCfrAverageStrategy::ReachWeighted => {
+                        for (
+                            ((((regret, last), strategy_sum), &action_value), &node_value),
+                            (&strategy, &reach),
+                        ) in regret_row
+                            .iter_mut()
+                            .zip(last_row.iter_mut())
+                            .zip(strategy_sum_row)
+                            .zip(action_value_row)
+                            .zip(node_values)
+                            .zip(strategy_row.iter().zip(own_reach))
+                        {
+                            let inst = action_value - node_value;
+                            *regret = (*regret + inst).max(0.0);
+                            *last = inst;
+                            *strategy_sum =
+                                *strategy_sum * factors.strategy_discount + reach * strategy;
+                        }
+                    }
+                    RealCfrAverageStrategy::Local => {
+                        for (((((regret, last), strategy_sum), &action_value), &node_value), &strategy)
+                            in regret_row
+                                .iter_mut()
+                                .zip(last_row.iter_mut())
+                                .zip(strategy_sum_row)
+                                .zip(action_value_row)
+                                .zip(node_values)
+                                .zip(strategy_row)
+                        {
+                            let inst = action_value - node_value;
+                            *regret = (*regret + inst).max(0.0);
+                            *last = inst;
                             *strategy_sum = *strategy_sum * factors.strategy_discount + strategy;
                         }
                     }
@@ -4893,7 +5659,7 @@ mod tests {
         )
         .unwrap();
         let config = RealCfrConfig {
-            iterations: 64,
+            iterations: 160,
             variant: RealCfrVariant::DcfrPlus {
                 alpha: 1.5,
                 gamma: 2.0,
@@ -4998,5 +5764,106 @@ mod tests {
                 .sum();
             assert!((sum - 1.0).abs() < 1e-4, "probabilities must sum to 1, got {sum}");
         }
+    }
+
+    #[test]
+    fn parent_cbv_safe_resolving_certificate_does_not_increase_villain_br_value() {
+        // Astra Round-2 Test F4: Exact Parent-Solve CBV Safe Re-Solving Certificate verification
+        // comparing Parent Fixed vs Parent CBV Gadget (floor=0.0) vs Bounded Gadget (floor=0.75)!
+        let board = Board::from_str("Kh8h5s2s3h").unwrap();
+        let oop = RangeSpec::from_str("AA,KK,QQ,JJ,TT,AKs,AQs,KQs").unwrap();
+        let ip = RangeSpec::from_str("AA,KK,QQ,JJ,99,AKs,AJs,KJs").unwrap();
+        let template = TreeTemplate {
+            action_abstraction: ActionAbstraction::conservative_default(),
+            chance_expansion: ChanceExpansion::Isomorphic,
+        };
+        let tree = TreeBuilder::new(template)
+            .unwrap()
+            .build(Spot {
+                board,
+                pot: 1000,
+                effective_stack: 2500,
+                oop_range: oop.clone(),
+                ip_range: ip.clone(),
+                first_player: Player::Oop,
+            })
+            .unwrap();
+        let config = RealCfrConfig {
+            iterations: 256,
+            variant: RealCfrVariant::DcfrPlus {
+                alpha: 1.5,
+                gamma: 2.0,
+            },
+            average_strategy: RealCfrAverageStrategy::ReachWeighted,
+        };
+        let mut parent = NodeLocalCfrSolver::new(tree.clone(), oop.clone(), ip.clone()).unwrap();
+        parent.run_with_progress(config, |_| {}).unwrap();
+        let oop_w: Vec<f32> = parent.oop_combos().iter().map(|c| c.weight).collect();
+        let ip_w: Vec<f32> = parent.ip_combos().iter().map(|c| c.weight).collect();
+        // Extract exact Villain (IP) Counterfactual Best-Response Values B_j^0 against Parent OOP strategy!
+        let parent_ip_cbv = parent
+            .best_response_cfv_at_node(0, Player::Ip, &oop_w, &ip_w)
+            .unwrap();
+        let parent_ip_br_tot: f64 = parent_ip_cbv
+            .iter()
+            .zip(&ip_w)
+            .map(|(&v, &w)| v as f64 * w as f64)
+            .sum();
+
+        // Re-solve with true unconstrained Parent CBV gadget (min_enter_prob = 0.0)
+        let mut child_safe = NodeLocalCfrSolver::new(tree.clone(), oop.clone(), ip.clone()).unwrap();
+        child_safe
+            .set_bounded_safe_subgame_constraint(
+                SafeSubgameConstraint {
+                    constrained_player: Player::Ip,
+                    alt_values: parent_ip_cbv.clone(),
+                },
+                0.0,
+            )
+            .unwrap();
+        child_safe.run_with_progress(config, |_| {}).unwrap();
+        let child_ip_cbv = child_safe
+            .best_response_cfv_at_node(0, Player::Ip, &oop_w, &ip_w)
+            .unwrap();
+        let child_ip_br_tot: f64 = child_ip_cbv
+            .iter()
+            .zip(&ip_w)
+            .map(|(&v, &w)| v as f64 * w as f64)
+            .sum();
+
+        // Also test bounded gadget (min_enter_prob = 0.75)
+        let mut child_bounded = NodeLocalCfrSolver::new(tree, oop, ip).unwrap();
+        child_bounded
+            .set_bounded_safe_subgame_constraint(
+                SafeSubgameConstraint {
+                    constrained_player: Player::Ip,
+                    alt_values: parent_ip_cbv,
+                },
+                0.75,
+            )
+            .unwrap();
+        child_bounded.run_with_progress(config, |_| {}).unwrap();
+        let bounded_ip_cbv = child_bounded
+            .best_response_cfv_at_node(0, Player::Ip, &oop_w, &ip_w)
+            .unwrap();
+        let bounded_ip_br_tot: f64 = bounded_ip_cbv
+            .iter()
+            .zip(&ip_w)
+            .map(|(&v, &w)| v as f64 * w as f64)
+            .sum();
+
+        let ip_mass: f64 = ip_w.iter().map(|&w| w as f64).sum::<f64>().max(1.0);
+        let oop_mass: f64 = oop_w.iter().map(|&w| w as f64).sum::<f64>().max(1.0);
+        let denom = ip_mass * oop_mass;
+        let diff_safe = (child_ip_br_tot - parent_ip_br_tot) / denom;
+        let diff_bounded = (bounded_ip_br_tot - parent_ip_br_tot) / denom;
+        assert!(
+            diff_safe <= 2.0,
+            "Parent CBV safe gadget (floor=0.0) increased Villain BR value by {diff_safe:.3} chips!"
+        );
+        assert!(
+            diff_bounded <= 2.0,
+            "Bounded safe gadget (floor=0.75) increased Villain BR value by {diff_bounded:.3} chips!"
+        );
     }
 }

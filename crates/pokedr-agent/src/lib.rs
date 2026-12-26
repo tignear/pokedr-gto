@@ -1,35 +1,51 @@
 pub mod agent;
 pub mod belief;
 pub mod dataset;
+pub mod equity_features;
+pub mod lbr;
 pub mod preflop;
 pub mod preflop_solver;
+pub mod selfplay;
 pub mod state;
 pub mod subgame;
 pub mod value_net;
 
 pub use agent::{AgentDecision, HunlAgent};
+pub use lbr::{LbrMode, LbrReport, evaluate_lbr};
 pub use belief::{BeliefState, NUM_PRIVATE_COMBOS, all_1326_combos, combo_index_1326};
 pub use dataset::{
-    DatasetGenConfig, DatasetSample, PDRDS_MAGIC, generate_cfv_dataset, load_leaf_evaluator,
+    DatasetGenConfig, DatasetSample, ExactFlopGenConfig, ExactFlopGenStats, PDRDS_MAGIC,
+    PDRPBS_MAGIC, PbsRecord, generate_cfv_dataset, generate_exact_flop_ground_truth,
+    load_leaf_evaluator, load_leaf_evaluator_with_tag, load_pdrpbs_records, save_pdrpbs_records,
+};
+pub use selfplay::{SelfPlayConfig, SelfPlayPbsBank, collect_selfplay_pbs};
+pub use equity_features::{
+    EQV2_COMBO_DIM, EQV2_GLOBAL_DIM, ExactEquityFeatures, OpponentRemovalStats, PDREQ_MAGIC,
+    compute_exact_equity_features, compute_river_showdown_equity, encode_eqv2_combo,
+    encode_eqv2_global, enrich_pdrds_with_equity,
 };
 pub use preflop::{
     HandClass169, PreflopDecision, preflop_strategy, preflop_strategy_with_blueprint,
 };
 pub use preflop_solver::{
     NUM_CLASSES_169, PDRPF_MAGIC, PreflopBlueprint, PreflopBlueprintSummary, PreflopEquityTable,
-    class169_combo_count, class169_from_cards, class169_from_index, class169_index, class169_label,
-    compute_preflop_equity_table, default_preflop_blueprint, solve_preflop_blueprint,
+    canonical_1755_flops, class169_combo_count, class169_from_cards, class169_from_index,
+    class169_index, class169_label, compute_preflop_equity_table, default_preflop_blueprint,
+    solve_preflop_blueprint, solve_preflop_blueprint_with_flop_vnet,
 };
 pub use state::{
     ActionEvent, HUNL_BIG_BLIND, HUNL_DEFAULT_STACK, HUNL_SMALL_BLIND, HandOutcome, HandStreet,
     HunlAction, HunlState, Seat, parse_slumbot_action_string,
 };
 pub use subgame::{
-    AgentMode, SolvedSubgameRoot, SubgameConfig, postflop_abstraction_for_spot,
-    solve_postflop_subgame, solve_postflop_subgame_with_constraint,
+    AgentMode, SolvedPathStep, SolvedStreetTree, SolvedSubgameRoot, SubgameConfig,
+    postflop_abstraction_for_spot, solve_postflop_subgame, solve_postflop_subgame_diagnostic,
+    solve_postflop_subgame_with_constraint, solve_street_anchored_subgame,
 };
 pub use value_net::{
-    PDRVN_MAGIC, VNET_IN_DIM, VNET_OUT_DIM, ValueNetLeafEvaluator, ValueNetModel, encode_pbs_input,
+    BlockerAttnValueNetModel, EquitySetValueNetModel, PDRVN_MAGIC, PDRVN2_MAGIC, PDRVN3_MAGIC,
+    PDRVN4_MAGIC, TwoRoundDeepSetValueNetModel, VNET_IN_DIM, VNET_OUT_DIM,
+    ValueNetLeafEvaluator, ValueNetModel, encode_pbs_input,
 };
 
 use pokedr_core::{

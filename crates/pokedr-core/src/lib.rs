@@ -25,9 +25,10 @@ pub use isomorphism::{
     private_combo_permutation_indices, private_combo_swap_list, terminal_board_isomorphism,
 };
 pub use node_cfr::{
-    LeafEvalContext, LeafValueEvaluator, NodeLocalCfrSolver, NodeLocalCfrSummary,
-    NodeLocalSolutionNode, NodeLocalSolutionNodeKind, NodeLocalSolutionSnapshot,
-    NodeLocalStrategyEv, NodeLocalStrategySnapshot, SafeSubgameConstraint,
+    FlopChanceNodeCfv, LeafEvalContext, LeafValueEvaluator, NodeLocalCfrSolver,
+    NodeLocalCfrSummary, NodeLocalSolutionNode, NodeLocalSolutionNodeKind,
+    NodeLocalSolutionSnapshot, NodeLocalStrategyEv, NodeLocalStrategySnapshot,
+    SafeSubgameConstraint,
 };
 pub use plan::{CfrStorageConfig, CfrWorkPlan, StreetWorkPlan, TerminalWorkPlan, plan_cfr_work};
 pub use range::{ComboWeight, RangeSpec};
