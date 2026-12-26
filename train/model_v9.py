@@ -275,6 +275,7 @@ class LegalRaiseDiffGameNet(PolarSpecNet):
         num_rounds: int = 1,
         street_tag: int = 3,
         exact_xr_posterior: bool = False,
+        global_in: int = 52,
     ) -> None:
         super().__init__(
             global_h=global_h,
@@ -285,6 +286,7 @@ class LegalRaiseDiffGameNet(PolarSpecNet):
             num_heads=num_heads,
             num_rounds=num_rounds,
             street_tag=street_tag,
+            global_in=global_in,
         )
         self.exact_xr_posterior = exact_xr_posterior
         self.game_head = LegalRaiseGameHead(

@@ -266,6 +266,7 @@ enum PfNodeKind {
         bb_commit: u32,
         eff_stack: u32,
         is_all_in: bool,
+        can_donk: bool,
     },
 }
 
@@ -735,6 +736,7 @@ fn build_preflop_tree(nodes: &mut Vec<PfNode>, state: &HunlState, key: String) -
                 bb_commit: state.bb_total_commit,
                 eff_stack: state.sb_stack.min(state.bb_stack),
                 is_all_in: state.is_all_in(),
+                can_donk: state.can_donk,
             };
             return id;
         }
@@ -748,6 +750,7 @@ fn build_preflop_tree(nodes: &mut Vec<PfNode>, state: &HunlState, key: String) -
             bb_commit: state.bb_total_commit,
             eff_stack: state.sb_stack.min(state.bb_stack),
             is_all_in: state.is_all_in(),
+            can_donk: state.can_donk,
         };
         return id;
     }
@@ -1004,6 +1007,7 @@ fn eval_terminal_cfv(
             bb_commit,
             eff_stack,
             is_all_in,
+            ..
         } => {
             let pot_f = pot as f32;
             let spr = eff_stack as f32 / pot_f.max(1.0);
@@ -1370,6 +1374,7 @@ impl FlopVnetTerminalCache {
         sb_commit: u32,
         bb_commit: u32,
         eff_stack: u32,
+        can_donk: bool,
         sb_reach_169: &[f32; NUM_CLASSES_169],
         bb_reach_169: &[f32; NUM_CLASSES_169],
         flop_indices: &[usize],
@@ -1400,6 +1405,7 @@ impl FlopVnetTerminalCache {
                         ip_total_commit: sb_commit,
                         oop_stack: eff_stack,
                         ip_stack: eff_stack,
+                        can_donk,
                         update_player: Player::Oop,
                         oop_combos: &self.combos_1326,
                         ip_combos: &self.combos_1326,
@@ -1568,6 +1574,7 @@ pub fn solve_preflop_blueprint_with_flop_vnet(
                     bb_commit,
                     eff_stack,
                     is_all_in,
+                    can_donk,
                 } => {
                     if is_all_in || eff_stack == 0 {
                         eval_terminal_cfv(&nodes[nid].kind, Seat::Sb, &bb_reaches[nid], &eq_table, &mut sb_vals[nid]);
@@ -1579,6 +1586,7 @@ pub fn solve_preflop_blueprint_with_flop_vnet(
                             sb_commit,
                             bb_commit,
                             eff_stack,
+                            can_donk,
                             &sb_reaches[nid],
                             &bb_reaches[nid],
                             &batch_idx,
@@ -1730,7 +1738,7 @@ pub fn solve_preflop_blueprint_with_flop_vnet(
                 br_sb[nid] = prof_sb[nid];
                 br_bb[nid] = prof_bb[nid];
             }
-            PfNodeKind::Showdown { pot, sb_commit, bb_commit, eff_stack, is_all_in } => {
+            PfNodeKind::Showdown { pot, sb_commit, bb_commit, eff_stack, is_all_in, can_donk } => {
                 if is_all_in || eff_stack == 0 {
                     eval_terminal_cfv(&nodes[nid].kind, Seat::Sb, &bb_reaches[nid], &eq_table, &mut prof_sb[nid]);
                     eval_terminal_cfv(&nodes[nid].kind, Seat::Bb, &sb_reaches[nid], &eq_table, &mut prof_bb[nid]);
@@ -1741,6 +1749,7 @@ pub fn solve_preflop_blueprint_with_flop_vnet(
                         sb_commit,
                         bb_commit,
                         eff_stack,
+                        can_donk,
                         &sb_reaches[nid],
                         &bb_reaches[nid],
                         &all_1755,
@@ -2214,6 +2223,7 @@ fn build_dynamic_preflop_subtree(
                 bb_commit: state.bb_total_commit,
                 eff_stack: 0,
                 is_all_in: true,
+                can_donk: false,
             };
             return id;
         }
@@ -2226,6 +2236,7 @@ fn build_dynamic_preflop_subtree(
                     bb_commit: state.bb_total_commit,
                     eff_stack: eff,
                     is_all_in: eff == 0,
+                    can_donk: state.can_donk,
                 };
                 return id;
             }
@@ -2339,6 +2350,7 @@ fn eval_preflop_tree_terminals_parallel(
                 bb_commit,
                 eff_stack,
                 is_all_in,
+                ..
             } => {
                 if is_all_in || eff_stack == 0 {
                     eval_terminal_cfv(&nodes[nid].kind, Seat::Sb, &bb_r[nid], eq_table, &mut sb_v[nid]);
@@ -2455,7 +2467,7 @@ fn solve_parent_baseline_cfv(
         );
         let t = iter as f32;
         let pos_disc = if iter <= 1 { 1.0 } else { let p = (t - 1.0).powf(1.5); p / (p + 1.0) };
-        let strat_disc = if iter <= 1 { 1.0 } else { ((t - 1.0) / t).powf(2.0) };
+        let strat_disc = if iter <= 1 { 1.0 } else { ((t - 1.0) / t).powf(3.5) };
         for &nid in topo.iter().rev() {
             let PfNodeKind::Decision { actor, ref children, .. } = nodes[nid].kind else {
                 continue;
@@ -2621,12 +2633,13 @@ pub fn solve_preflop_safe_offtree_subgame(
     let mut strats: Vec<Vec<f32>> = vec![Vec::new(); n_nodes];
 
     // Safe Gadget state at root: Villain chooses Enter(obs_action) vs TakeAlt(v_alt_fixed)
-    // with lower-bounded enter probability `min_enter_prob = 0.03` and EXACT bounded-regret endpoints!
+    // with tiny lower bound `min_enter_prob = 0.0005` (using 0.03 flooded narrow 5-bet ranges
+    // with 30-40% fake trash, causing SB to 6-bet jam 88 at 76.5% into a 67.5bb 5-bet!).
     let mut r_enter = [0.0f32; NUM_CLASSES_169];
     let mut r_alt = [0.0f32; NUM_CLASSES_169];
     let mut enter_prob_sum = [0.0f32; NUM_CLASSES_169];
     let mut enter_w_sum = 0.0f32;
-    let min_enter_prob = 0.03f32;
+    let min_enter_prob = 0.0005f32;
     let span = 1.0 - min_enter_prob;
 
     for iter in 1..=iterations {
@@ -2692,7 +2705,7 @@ pub fn solve_preflop_safe_offtree_subgame(
 
         let t = iter as f32;
         let pos_disc = if iter <= 1 { 1.0 } else { let p = (t - 1.0).powf(1.5); p / (p + 1.0) };
-        let strat_disc = if iter <= 1 { 1.0 } else { ((t - 1.0) / t).powf(2.0) };
+        let strat_disc = if iter <= 1 { 1.0 } else { ((t - 1.0) / t).powf(3.5) };
         for &nid in topo.iter().rev() {
             let PfNodeKind::Decision { actor, ref children, .. } = nodes[nid].kind else {
                 continue;
@@ -2892,6 +2905,7 @@ fn estimate_villain_offtree_preflop_likelihood_169(
     blueprint: Option<&PreflopBlueprint>,
 ) -> [f32; NUM_CLASSES_169] {
     if let (Some(bp), HunlAction::BetTo(target)) = (blueprint, action) {
+        let jam_to = state_before.max_street_commit(state_before.to_act);
         if let Some((acts, probs)) = bp.nodes.get(prefix) {
             let mut bets: Vec<(u32, usize)> = acts
                 .iter()
@@ -2903,6 +2917,22 @@ fn estimate_villain_offtree_preflop_likelihood_169(
                 .collect();
             bets.sort_by_key(|x| x.0);
             if !bets.is_empty() {
+                // Non-jam raises within [0.60 * target, 1.65 * target] represent the same strategic
+                // raise bucket (e.g. Slumbot's single 3-bet size b600 vs blueprint dual b675/b900!).
+                // In dual-size blueprints, AA/KK/AK often split 15%-32% small / 68%-85% big while
+                // suited connectors split 45%/55%; blending with total nearby raise probability
+                // prevents discounting Villain's AA/KK/AK by 3x-5x on single-size 3-bets!
+                let nonjam_nearby: Vec<(u32, usize)> = bets
+                    .iter()
+                    .copied()
+                    .filter(|&(v, _)| {
+                        v < jam_to
+                            && target < jam_to
+                            && (v as f32) >= (target as f32) * 0.60
+                            && (v as f32) <= (target as f32) * 1.65
+                    })
+                    .collect();
+
                 let mut lower: Option<(u32, usize)> = None;
                 let mut upper: Option<(u32, usize)> = None;
                 for &(v, idx) in &bets {
@@ -2913,22 +2943,56 @@ fn estimate_villain_offtree_preflop_likelihood_169(
                         upper = Some((v, idx));
                     }
                 }
-                if let (Some((lo_v, lo_i)), Some((hi_v, hi_i))) = (lower, upper) {
-                    if lo_v == hi_v {
+                let size_interp: Option<[f32; NUM_CLASSES_169]> =
+                    if let (Some((lo_v, lo_i)), Some((hi_v, hi_i))) = (lower, upper) {
+                        let mut out = [0.0f32; NUM_CLASSES_169];
+                        if lo_v == hi_v {
+                            out.copy_from_slice(
+                                &probs[lo_i * NUM_CLASSES_169..(lo_i + 1) * NUM_CLASSES_169],
+                            );
+                        } else {
+                            let ratio = (target.max(1) as f32 / lo_v.max(1) as f32).ln()
+                                / (hi_v.max(1) as f32 / lo_v.max(1) as f32).ln().max(1e-6);
+                            let w_hi = ratio.clamp(0.0, 1.0);
+                            let w_lo = 1.0 - w_hi;
+                            for c in 0..NUM_CLASSES_169 {
+                                out[c] = w_lo * probs[lo_i * NUM_CLASSES_169 + c]
+                                    + w_hi * probs[hi_i * NUM_CLASSES_169 + c];
+                            }
+                        }
+                        Some(out)
+                    } else if !nonjam_nearby.is_empty() {
+                        // Target is slightly below smallest in-tree 3-bet (e.g. b225b600 < b675)
+                        // or slightly above largest non-jam raise: start from closest nearby size.
+                        let (_, near_i) = nonjam_nearby
+                            .iter()
+                            .copied()
+                            .min_by_key(|&(v, _)| v.abs_diff(target))
+                            .unwrap();
                         let mut out = [0.0f32; NUM_CLASSES_169];
                         out.copy_from_slice(
-                            &probs[lo_i * NUM_CLASSES_169..(lo_i + 1) * NUM_CLASSES_169],
+                            &probs[near_i * NUM_CLASSES_169..(near_i + 1) * NUM_CLASSES_169],
                         );
-                        return out;
-                    }
-                    let ratio = (target.max(1) as f32 / lo_v.max(1) as f32).ln()
-                        / (hi_v.max(1) as f32 / lo_v.max(1) as f32).ln().max(1e-6);
-                    let w_hi = ratio.clamp(0.0, 1.0);
-                    let w_lo = 1.0 - w_hi;
-                    let mut out = [0.0f32; NUM_CLASSES_169];
-                    for c in 0..NUM_CLASSES_169 {
-                        out[c] = w_lo * probs[lo_i * NUM_CLASSES_169 + c]
-                            + w_hi * probs[hi_i * NUM_CLASSES_169 + c];
+                        Some(out)
+                    } else {
+                        None
+                    };
+
+                if let Some(mut out) = size_interp {
+                    let max_nearby_v = nonjam_nearby.iter().map(|&(v, _)| v).max().unwrap_or(0);
+                    if nonjam_nearby.len() >= 2 && target < max_nearby_v {
+                        // Only lift when Villain chose a smaller raise size than the blueprint's
+                        // largest nearby raise (where dual-size blueprints siphon 68-86% of
+                        // AA/KK/AK into the larger size); never dilute large 4x 3-bets (b900)!
+                        let n_sz = nonjam_nearby.len() as f32;
+                        for c in 0..NUM_CLASSES_169 {
+                            let mut sum_p = 0.0f32;
+                            for &(_, idx) in &nonjam_nearby {
+                                sum_p += probs[idx * NUM_CLASSES_169 + c];
+                            }
+                            let avg_p = (sum_p / n_sz).clamp(0.0, 1.0);
+                            out[c] = 0.35 * out[c] + 0.65 * avg_p;
+                        }
                     }
                     return out;
                 }
@@ -3004,7 +3068,44 @@ pub fn replay_preflop_with_realtime_solver(
             None
         };
 
-        if let Some(p_act) = bp_exact_probs {
+        if let Some(mut p_act) = bp_exact_probs {
+            // For Villain's in-tree non-jam raises (e.g. Slumbot's single 3-bet size b200b600
+            // when our blueprint splits AA 15% b600 / 85% b800!), blend with total nearby raise
+            // probability so we NEVER discount Villain's AA/KK/AK by 5x relative to 76s/K9s!
+            if !is_hero {
+                if let (Some(bp), HunlAction::BetTo(target)) = (blueprint, act) {
+                    let jam_to = state.max_street_commit(actor);
+                    if target < jam_to {
+                        if let Some((acts, probs)) = bp.nodes.get(&prefix) {
+                            let nearby: Vec<(u32, usize)> = acts
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, a)| match *a {
+                                    HunlAction::BetTo(v)
+                                        if v < jam_to
+                                            && (v as f32) >= (target as f32) * 0.60
+                                            && (v as f32) <= (target as f32) * 1.65 =>
+                                    {
+                                        Some((v, i))
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
+                            let max_nearby_v = nearby.iter().map(|&(v, _)| v).max().unwrap_or(0);
+                            if nearby.len() >= 2 && target < max_nearby_v {
+                                let n_sz = nearby.len() as f32;
+                                for c in 0..NUM_CLASSES_169 {
+                                    let mut sum_p = 0.0f32;
+                                    for &(_, idx) in &nearby {
+                                        sum_p += probs[idx * NUM_CLASSES_169 + c];
+                                    }
+                                    p_act[c] = 0.35 * p_act[c] + 0.65 * (sum_p / n_sz);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let target = match actor {
                 Seat::Sb => &mut sb_reach,
                 Seat::Bb => &mut bb_reach,
@@ -3070,23 +3171,14 @@ pub fn replay_preflop_with_realtime_solver(
         }
 
         // 3. OFF-TREE ACTION (e.g. 2.5x, 3.5x, 5.0x, b350, b1125, b19999):
-        //    Use parent's exact BR-CFV (`node_br_cfvs`, NOT profile CFV!) for the Safe Gadget!
-        let v_alt_opt: Option<[f32; NUM_CLASSES_169]> = if on_exact_bp_path {
-            blueprint
-                .and_then(|bp| bp.node_br_cfvs.get(&prefix).or_else(|| bp.node_cfvs.get(&prefix)))
-                .map(|(vs, vb)| match actor {
-                    Seat::Sb => *vs,
-                    Seat::Bb => *vb,
-                })
-        } else {
-            active_subtree
-                .as_ref()
-                .and_then(|(ot, rel)| ot.subtree_nodes.get(rel))
-                .map(|n| match actor {
-                    Seat::Sb => n.br_sb,
-                    Seat::Bb => n.br_bb,
-                })
-        };
+        //    CRITICAL MODEL-CONSISTENCY FIX: NEVER mix a `FlopVnet`-computed `bp.node_br_cfvs`
+        //    with a `PreflopFlopAvgNet`-evaluated off-tree child subgame! Even a 0.5% pot bias
+        //    between the two neural nets at SPR=14 breaks `v_enter - v_alt` in the Safe Gadget,
+        //    flooding BB's off-tree 3-bet (e.g. `b225b600`) with trash and making SB call K3o/T7o/J8o
+        //    (dropping SB fold from 39% to 10.6%!). Passing `None` computes `v_alt` via
+        //    `solve_parent_baseline_cfv` with the EXACT SAME `preflop_vnet` on exact reaches,
+        //    cached in `cache` for 0.001ms lookup on all subsequent hands!
+        let v_alt_opt: Option<[f32; NUM_CLASSES_169]> = None;
 
         let seat_tag = match hero_seat {
             Some(Seat::Sb) => 'S',
@@ -3104,7 +3196,7 @@ pub fn replay_preflop_with_realtime_solver(
                 &bb_reach,
                 v_alt_opt.as_ref(),
                 preflop_vnet,
-                200,
+                400,
             )?;
             cache.insert(cache_key, s.clone());
             s
@@ -3402,7 +3494,7 @@ mod tests {
         // 1. Constant 50% equity with equal commits => exact 0.0 for EVERY class!
         let leaf_50 = ConstEqLeaf { oop_win_prob: 0.5 };
         let (sv50, bv50) = cache
-            .eval_flop_terminal_both(&leaf_50, 500, 250, 250, 19_750, &sb_r, &bb_r, &all_1755)
+            .eval_flop_terminal_both(&leaf_50, 500, 250, 250, 19_750, true, &sb_r, &bb_r, &all_1755)
             .unwrap();
         for c in 0..NUM_CLASSES_169 {
             assert!(sv50[c].abs() < 1e-2 && bv50[c].abs() < 1e-2, "50% leaf non-zero at class {c}: sb={} bb={}", sv50[c], bv50[c]);
@@ -3413,7 +3505,7 @@ mod tests {
         //    AND exact 3x linearity when opponent reach scales 3x!
         let leaf_100 = ConstEqLeaf { oop_win_prob: 1.0 };
         let (sv1, bv1) = cache
-            .eval_flop_terminal_both(&leaf_100, 500, 250, 250, 19_750, &sb_r, &bb_r, &all_1755)
+            .eval_flop_terminal_both(&leaf_100, 500, 250, 250, 19_750, true, &sb_r, &bb_r, &all_1755)
             .unwrap();
         let eq_tbl = compute_preflop_equity_table(10, 1);
         let mut zs = 0.0f64;
@@ -3439,7 +3531,7 @@ mod tests {
 
         let sb_r3: [f32; NUM_CLASSES_169] = std::array::from_fn(|c| sb_r[c] * 3.0);
         let (_, bv3) = cache
-            .eval_flop_terminal_both(&leaf_100, 500, 250, 250, 19_750, &sb_r3, &bb_r, &all_1755)
+            .eval_flop_terminal_both(&leaf_100, 500, 250, 250, 19_750, true, &sb_r3, &bb_r, &all_1755)
             .unwrap();
         for c in 0..NUM_CLASSES_169 {
             let rel = (bv3[c] - 3.0 * bv1[c]).abs() / (3.0 * bv1[c].abs()).max(1.0);

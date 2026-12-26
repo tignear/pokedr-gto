@@ -973,7 +973,9 @@ impl TreeBuilder {
             return Transition::Terminal(state.clone(), TerminalReason::Showdown);
         };
         if depth_limit == DepthLimit::BeforeChance(state.street) {
-            return Transition::Terminal(state.clone(), TerminalReason::Leaf);
+            let mut leaf = state.clone();
+            leaf.can_donk = can_donk_next_street;
+            return Transition::Terminal(leaf, TerminalReason::Leaf);
         }
         let mut next = state.clone();
         next.street = next_street;

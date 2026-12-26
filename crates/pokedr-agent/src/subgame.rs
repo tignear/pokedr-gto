@@ -335,6 +335,38 @@ impl SolvedSubgameRoot {
         let t_suit_sig = board
             .filter(|b| b.cards().len() >= 3)
             .map(|b| crate::belief::board_suit_signature(b, c1, c2));
+        let board_hit_cat = |a: Card, b: Card| -> (bool, u8, bool, bool) {
+            let Some(brd) = board.filter(|brd| brd.cards().len() >= 3) else {
+                return (false, 0, false, false);
+            };
+            let mut max_br = 0u8;
+            let mut hit_a = false;
+            let mut hit_b = false;
+            for bc in brd.cards() {
+                let r = bc.rank.index() as u8;
+                if r > max_br {
+                    max_br = r;
+                }
+                if bc.rank == a.rank {
+                    hit_a = true;
+                }
+                if bc.rank == b.rank {
+                    hit_b = true;
+                }
+            }
+            let is_pair = a.rank == b.rank;
+            let is_set = is_pair && hit_a;
+            let hits = if is_pair {
+                if hit_a { 2 } else { 0 }
+            } else {
+                (hit_a as u8) + (hit_b as u8)
+            };
+            let hit_top = (hit_a && a.rank.index() as u8 == max_br)
+                || (hit_b && b.rank.index() as u8 == max_br);
+            let is_overpair = is_pair && !hit_a && (a.rank.index() as u8) > max_br;
+            (is_set, hits, hit_top, is_overpair)
+        };
+        let t_hit = board_hit_cat(c1, c2);
         let dist_of = |cw: &ComboWeight| -> i32 {
             let m = crate::preflop_solver::class169_from_index(
                 crate::preflop_solver::class169_from_cards(cw.first, cw.second),
@@ -346,7 +378,20 @@ impl SolvedSubgameRoot {
                 }
                 _ => 0,
             };
-            suit_pen
+            let c_hit = board_hit_cat(cw.first, cw.second);
+            let hit_pen = if t_hit.0 != c_hit.0 {
+                500
+            } else if t_hit.1 != c_hit.1 {
+                250
+            } else if t_hit.2 != c_hit.2 {
+                120
+            } else if t_hit.3 != c_hit.3 {
+                120
+            } else {
+                0
+            };
+            hit_pen
+                + suit_pen
                 + (t_meta.high as i32 - m.high as i32).abs() * 2
                 + (t_meta.low as i32 - m.low as i32).abs()
                 + if t_meta.is_pair() != m.is_pair() { 10 } else { 0 }
@@ -899,7 +944,17 @@ fn solve_postflop_subgame_inner(
     // Astra R4 P0 fix: Public subgame range MUST depend ONLY on public state & public belief,
     // NEVER on Hero's private hand (`must_include = None` always!).
     let _ = (hero_seat, hero_hand);
-    let min_rel = if street == Street::River { 0.0 } else { config.min_relative_weight };
+    let min_rel = if street == Street::River {
+        0.0
+    } else if max_combos.is_none() {
+        // On Flop & Turn, prune ONLY literal preflop/past-street-folded (~0.0) combos (<0.01% of
+        // max weight) so FlopVnet and exact 48-River Turn do not burn 2x-3x CPU on ~700 dead
+        // 0-weight combos (boosting 3BP Flop iters 35->90+ and Turn iters 36->85+!), while keeping
+        // 100% of low-weight sets/overpairs (weight ~0.001-0.004 >> 1e-4) intact!
+        1e-4
+    } else {
+        config.min_relative_weight
+    };
     let oop_range = belief.to_range_spec(
         Seat::Bb,
         &pub_state.board,
@@ -976,6 +1031,7 @@ fn solve_postflop_subgame_inner(
         );
     }
 
+    let mut safe_gadget_active = false;
     if let Some((constrained_player, alt_cond_1326)) = safe_alt_by_combo1326 {
         if alt_cond_1326.len() == crate::belief::NUM_PRIVATE_COMBOS {
             let (target_combos, opp_combos) = match constrained_player {
@@ -1009,17 +1065,45 @@ fn solve_postflop_subgame_inner(
                     (m_child * u_j).max(0.0)
                 })
                 .collect();
-            let _ = solver.set_bounded_safe_subgame_constraint(
-                SafeSubgameConstraint {
-                    constrained_player,
-                    alt_values,
-                },
-                0.0,
-            );
+            // Exact River (zero VNet noise in both parent & child): exact Moravcik (2016) Maxmargin
+            // guarantees zero fake-air injection and zero-mass safety on extreme 7x/jam raises.
+            // Flop/Turn (depth-limited / finite-iter parent): prior-weighted Bounded CFR-D with tiny
+            // `min_enter = 0.0005` caps every combo at its true Bayesian prior weight `w_j` (preventing
+            // a single noisy nut combo from hijacking 100% of Villain's range and folding AA/AQ!)
+            // while keeping fake-air injection negligible (<0.05% vs 2%+ check-raise range).
+            let ok = if street == Street::River {
+                solver
+                    .set_maxmargin_safe_subgame_constraint(SafeSubgameConstraint {
+                        constrained_player,
+                        alt_values,
+                    })
+                    .is_ok()
+            } else {
+                solver
+                    .set_bounded_safe_subgame_constraint(
+                        SafeSubgameConstraint {
+                            constrained_player,
+                            alt_values,
+                        },
+                        0.0005,
+                    )
+                    .is_ok()
+            };
+            if ok {
+                safe_gadget_active = true;
+            }
         }
     }
 
-    let iterations = override_iterations.unwrap_or(base_iters);
+    let pure_exact_safe_fb =
+        safe_gadget_active && street != Street::Turn && !solver.has_leaf_nodes();
+    let iterations = if pure_exact_safe_fb {
+        override_iterations.unwrap_or(base_iters).max(512)
+    } else {
+        override_iterations.unwrap_or(base_iters)
+    };
+    // DCFR+ gamma=3.5 across all streets + past-street replays (verified -15% Flop, -36% Turn,
+    // -56% River cExp vs gamma=2.0, while Maxmargin Safe Re-Solving remains rock-solid at 3.5).
     let dcfr_gamma: f32 = std::env::var("POKEDR_CFR_GAMMA")
         .ok()
         .and_then(|s| s.parse::<f32>().ok())
@@ -1039,7 +1123,9 @@ fn solve_postflop_subgame_inner(
         variant,
         average_strategy: RealCfrAverageStrategy::ReachWeighted,
     };
-    let target_exp = if street == Street::River {
+    let target_exp = if safe_alt_by_combo1326.is_some() {
+        None
+    } else if street == Street::River {
         Some(if config.mode == AgentMode::Match {
             0.20
         } else {
@@ -1061,11 +1147,19 @@ fn solve_postflop_subgame_inner(
         None
     };
     let check_interval = if target_exp.is_some() { 32 } else { 0 };
-    let min_iters = if override_iterations.is_some() {
+    let min_iters = if pure_exact_safe_fb {
+        iterations.min(256)
+    } else if override_iterations.is_some() {
         // Past-street replay only needs enough iterations for accurate belief filtering and must
         // never burn through the live decision street's remaining DecisionBudget!
         iterations.min(16)
     } else if street == Street::River {
+        iterations.min(64)
+    } else if (safe_gadget_active || state.raises_this_street >= 1)
+        && street == Street::Flop
+        && depth_limit == DepthLimit::BeforeChance(Street::Flop)
+    {
+        // Flop raise refinement (~6-9 states) needs >=64 iters to wipe out 8-iter spews!
         iterations.min(64)
     } else if street == Street::Turn
         || (street == Street::Flop && depth_limit == DepthLimit::BeforeChance(Street::Flop))
@@ -1332,7 +1426,17 @@ pub fn solve_street_anchored_subgame_with_safe_alt_and_deadline(
     } else {
         max_combos
     };
-    let min_rel = if street == Street::River { 0.0 } else { config.min_relative_weight };
+    let min_rel = if street == Street::River {
+        0.0
+    } else if max_combos.is_none() {
+        // On Flop & Turn, prune ONLY literal preflop/past-street-folded (~0.0) combos (<0.01% of
+        // max weight) so FlopVnet and exact 48-River Turn do not burn 2x-3x CPU on ~700 dead
+        // 0-weight combos (boosting 3BP Flop iters 35->90+ and Turn iters 36->85+!), while keeping
+        // 100% of low-weight sets/overpairs (weight ~0.001-0.004 >> 1e-4) intact!
+        1e-4
+    } else {
+        config.min_relative_weight
+    };
     let oop_range = street_start_belief.to_range_spec(
         Seat::Bb,
         &pub_state.board,
@@ -1472,6 +1576,7 @@ pub fn solve_street_anchored_subgame_with_safe_alt_and_deadline(
                     ip_total_commit: 0,
                     oop_stack: street_start_state.bb_stack,
                     ip_stack: street_start_state.sb_stack,
+                    can_donk: street_start_state.can_donk,
                     update_player: villain_player,
                     oop_combos: solver.oop_combos(),
                     ip_combos: solver.ip_combos(),
@@ -1545,7 +1650,15 @@ pub fn solve_street_anchored_subgame_with_safe_alt_and_deadline(
         );
     }
 
-    let iterations = override_iterations.unwrap_or(base_iters);
+    let pure_exact_safe_fb =
+        safe_gadget_active && street != Street::Turn && !solver.has_leaf_nodes();
+    let iterations = if pure_exact_safe_fb {
+        override_iterations.unwrap_or(base_iters).max(512)
+    } else {
+        override_iterations.unwrap_or(base_iters)
+    };
+    // DCFR+ gamma=3.5 across all streets + past-street replays (verified -15% Flop, -36% Turn,
+    // -56% River cExp vs gamma=2.0, while Maxmargin Safe Re-Solving remains rock-solid at 3.5).
     let dcfr_gamma: f32 = std::env::var("POKEDR_CFR_GAMMA")
         .ok()
         .and_then(|s| s.parse::<f32>().ok())
@@ -1594,7 +1707,9 @@ pub fn solve_street_anchored_subgame_with_safe_alt_and_deadline(
         None
     };
     let check_interval = if target_exp.is_some() { 32 } else { 0 };
-    let min_iters = if override_iterations.is_some() {
+    let min_iters = if pure_exact_safe_fb {
+        iterations.min(256)
+    } else if override_iterations.is_some() {
         // Past-street replay only needs enough iterations for accurate belief filtering and must
         // never burn through the live decision street's remaining DecisionBudget!
         iterations.min(16)
@@ -1758,13 +1873,15 @@ pub fn solve_street_anchored_subgame_with_safe_alt_and_deadline(
         }
     }
 
-    // Extract exact parent-solve Villain conditional BR-CFV (`u_parent_br[1326]`) when a River
-    // observed action arrives at a low-reach branch (`< 0.5%`), so the fallback solver enforces
-    // exact Brown & Sandholm Parent-to-Child Safe Nested Re-Solving instead of ghost-branch pooling!
-    let parent_safe_br_u1326 = if street == Street::River && !street_actions.is_empty() {
+    // Extract exact parent-solve Villain conditional BR-CFV (`u_parent_br[1326]`) whenever an
+    // observed action arrives at a low-reach branch (`< 0.5%` River, `< 1.5%` Flop/Turn), so the
+    // fallback solver enforces exact Moravcik (2016) Maxmargin Safe Nested Re-Solving instead of
+    // ghost-branch pooling (which collapses to a single random combo on off-tree Flop/Turn shoves!).
+    let parent_safe_br_u1326 = if !street_actions.is_empty() {
+        let min_reach = if street == Street::River { 0.005 } else { 0.015 };
         let low_target = path_steps
             .get(street_actions.len())
-            .is_none_or(|st| st.opp_reach_mass < 0.005);
+            .is_none_or(|st| st.opp_reach_mass < min_reach);
         if low_target {
             let parent_idx = street_actions.len() - 1;
             if let (Some(&parent_nid), Some(parent_step)) =
@@ -1825,7 +1942,10 @@ pub fn solve_street_anchored_subgame_with_safe_alt_and_deadline(
         None
     };
 
-    let turn_river_bridge = if street == Street::Turn && depth_limit == DepthLimit::None {
+    let turn_river_bridge = if street == Street::Turn
+        && depth_limit == DepthLimit::None
+        && max_combos.is_none()
+    {
         Some(TurnRiverBridge {
             solver: Arc::new(solver),
             turn_start_state: street_start_state.clone(),

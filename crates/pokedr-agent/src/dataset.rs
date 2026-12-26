@@ -23,6 +23,7 @@ pub const PDRPBS_MAGIC: &[u8; 8] = b"PDRPBS01";
 pub struct PbsRecord {
     pub board_len: u8,
     pub board_cards: [u8; 5],
+    pub can_donk: bool,
     pub pot: f32,
     pub eff_stack: f32,
     pub oop_range: Vec<f32>, // 1326, sum=1
@@ -58,7 +59,7 @@ pub fn save_pdrpbs_records(
             r.board_cards[2],
             r.board_cards[3],
             r.board_cards[4],
-            0u8,
+            if r.can_donk { 1u8 } else { 0u8 },
             0u8,
         ];
         w.write_all(&header)
@@ -119,6 +120,7 @@ pub fn load_pdrpbs_records(path: impl AsRef<Path>) -> Result<(u32, Vec<PbsRecord
         out.push(PbsRecord {
             board_len: h[0],
             board_cards: [h[1], h[2], h[3], h[4], h[5]],
+            can_donk: h[6] != 0,
             pot,
             eff_stack,
             oop_range,
@@ -132,6 +134,7 @@ pub fn load_pdrpbs_records(path: impl AsRef<Path>) -> Result<(u32, Vec<PbsRecord
 pub struct DatasetSample {
     pub board_len: u8,
     pub board_cards: [u8; 5],
+    pub can_donk: bool,
     pub pot: f32,
     pub eff_stack: f32,
     pub oop_range: Vec<f32>, // 1326, sum=1
@@ -323,7 +326,7 @@ fn solve_single_sample(cfg: &DatasetGenConfig, sample_idx: usize) -> Result<Data
         let ip = belief.to_range_spec(Seat::Sb, &b, 0.003, cfg.max_range_combos, None);
         let pot_u = (rec.pot.round() as u32).max(100);
         let eff_u = (rec.eff_stack.round() as u32).max(100);
-        (b, pot_u, eff_u, oop, ip, false)
+        (b, pot_u, eff_u, oop, ip, rec.can_donk)
     } else {
         let b = rng.sample_board(board_len);
         let (p, e, o, i, cd) = sample_pbs(&mut rng, &b, cfg.max_range_combos);
@@ -426,6 +429,7 @@ fn solve_single_sample(cfg: &DatasetGenConfig, sample_idx: usize) -> Result<Data
                     ip_total_commit: 0,
                     oop_stack: eff_stack,
                     ip_stack: eff_stack,
+                    can_donk,
                     update_player: Player::Oop,
                     oop_combos: &oop_combos,
                     ip_combos: &ip_combos,
@@ -495,6 +499,7 @@ fn solve_single_sample(cfg: &DatasetGenConfig, sample_idx: usize) -> Result<Data
             return Ok(DatasetSample {
                 board_len: board_len as u8,
                 board_cards,
+                can_donk,
                 pot: pot as f32,
                 eff_stack: eff_stack as f32,
                 oop_range: oop_range_1326,
@@ -652,6 +657,7 @@ fn solve_single_sample(cfg: &DatasetGenConfig, sample_idx: usize) -> Result<Data
     Ok(DatasetSample {
         board_len: board_len as u8,
         board_cards,
+        can_donk,
         pot: pot_f,
         eff_stack: eff_stack as f32,
         oop_range: oop_range_1326,
@@ -728,7 +734,7 @@ pub fn generate_cfv_dataset(
             s.board_cards[2],
             s.board_cards[3],
             s.board_cards[4],
-            0u8,
+            if s.can_donk { 1u8 } else { 0u8 },
             0u8,
         ];
         w.write_all(&header).map_err(|e| format!("write error: {e}"))?;
@@ -778,7 +784,7 @@ fn write_pdrds_file(
             s.board_cards[2],
             s.board_cards[3],
             s.board_cards[4],
-            0u8,
+            if s.can_donk { 1u8 } else { 0u8 },
             0u8,
         ];
         w.write_all(&header)
@@ -810,6 +816,7 @@ pub struct ExactFlopGenConfig {
     pub min_chance_reach_frac: f32,
     pub selfplay_pbs: Option<Arc<Vec<PbsRecord>>>,
     pub selfplay_frac: f32,
+    pub preflop_bp: Option<Arc<crate::preflop_solver::PreflopBlueprint>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -880,6 +887,7 @@ fn pack_node_cfv_sample(
     board: &Board,
     pot: u32,
     eff_stack: u32,
+    can_donk: bool,
     oop_commit: u32,
     ip_commit: u32,
     oop_combos: &[ComboWeight],
@@ -957,6 +965,7 @@ fn pack_node_cfv_sample(
     Some(DatasetSample {
         board_len: board.cards().len() as u8,
         board_cards,
+        can_donk,
         pot: pot_f,
         eff_stack: eff_stack as f32,
         oop_range: oop_range_1326,
@@ -998,7 +1007,7 @@ fn solve_single_exact_flop_tree(
         let ip = build_suit_symmetric_range(&belief, Seat::Sb, &b, cfg.max_combos)?;
         let pot_u = (rec.pot.round() as u32).max(200);
         let eff_u = (rec.eff_stack.round() as u32).max(200);
-        (b, pot_u, eff_u, oop, ip, false)
+        (b, pot_u, eff_u, oop, ip, rec.can_donk)
     } else {
         // True quotient-space (Boards / S_4) canonical 1,755-flop stratified sampling:
         // zero suit-isomorphic duplicates across up to 1,755 trees, automatically giving
@@ -1041,8 +1050,20 @@ fn solve_single_exact_flop_tree(
         let eff_u = ((pot_u as f32 * spr).round() as u32).clamp(300, 100_000);
 
         let mut belief = BeliefState::uniform();
+        let mut prefix = String::new();
         for &act in line {
-            belief.update_preflop_action(&st, act);
+            if let Some(ref bp) = cfg.preflop_bp {
+                belief.update_preflop_action_with_blueprint_for_role(
+                    &st,
+                    &prefix,
+                    act,
+                    Some(bp.as_ref()),
+                    false,
+                );
+            } else {
+                belief.update_preflop_action(&st, act);
+            }
+            prefix.push_str(&act.to_slumbot_incr());
             let _ = st.apply_action(act);
         }
         // Class-consistent perturbation keeps 100% suit symmetry for ChanceExpansion::Isomorphic
@@ -1086,8 +1107,11 @@ fn solve_single_exact_flop_tree(
     };
     let turn_frac = if spr >= 8.0 { 1.0 } else { 0.75 };
     abs.turn = pokedr_core::StreetTemplate {
-        first_bet_sizes: vec![pokedr_core::BetSizeSpec::PotFraction(turn_frac)],
-        donk_bet_sizes: Vec::new(),
+        first_bet_sizes: vec![
+            pokedr_core::BetSizeSpec::PotFraction(0.50),
+            pokedr_core::BetSizeSpec::PotFraction(turn_frac),
+        ],
+        donk_bet_sizes: vec![pokedr_core::BetSizeSpec::PotFraction(0.50)],
     };
     abs.river = pokedr_core::StreetTemplate {
         first_bet_sizes: vec![pokedr_core::BetSizeSpec::PotFraction(0.75)],
@@ -1122,7 +1146,7 @@ fn solve_single_exact_flop_tree(
         iterations: cfg.iterations,
         variant: RealCfrVariant::DcfrPlus {
             alpha: 1.5,
-            gamma: 2.0,
+            gamma: 3.5,
         },
         average_strategy: RealCfrAverageStrategy::ReachWeighted,
     };
@@ -1135,6 +1159,7 @@ fn solve_single_exact_flop_tree(
         &board,
         pot,
         eff_stack,
+        can_donk,
         0,
         0,
         solver.oop_combos(),
@@ -1154,6 +1179,7 @@ fn solve_single_exact_flop_tree(
             &cn.board,
             cn.pot,
             eff,
+            cn.can_donk,
             cn.oop_total_commit,
             cn.ip_total_commit,
             solver.oop_combos(),
@@ -1429,6 +1455,7 @@ mod tests {
             min_chance_reach_frac: 0.02,
             selfplay_pbs: None,
             selfplay_frac: 0.0,
+            preflop_bp: None,
         };
         let (root_s, end_s) = solve_single_exact_flop_tree(&cfg, 0).unwrap();
         assert_eq!(root_s.board_len, 3);

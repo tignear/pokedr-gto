@@ -34,6 +34,7 @@ def load_weighted_shards_to_gpu(
     val_frac: float,
     exact_val_frac: float,
     pot_weight_power: float = 0.0,
+    include_can_donk: bool = False,
 ):
     """Load shards with leak-free per-shard tail val split + per-sample training weights.
 
@@ -88,16 +89,24 @@ def load_weighted_shards_to_gpu(
         pot = np.maximum(mm_ds["pot"].astype(np.float32), 1.0)
         eff = mm_ds["eff_stack"].astype(np.float32)
         spr = eff / pot
-        meta = np.stack(
-            [
-                np.log1p(spr) / 4.0,
-                pot / np.maximum(pot + 2.0 * eff, 1.0),
-                (blens == 3).astype(np.float32),
-                (blens == 4).astype(np.float32),
-                (blens == 5).astype(np.float32),
-            ],
-            axis=1,
-        ).astype(np.float32)
+        meta_cols = [
+            np.log1p(spr) / 4.0,
+            pot / np.maximum(pot + 2.0 * eff, 1.0),
+            (blens == 3).astype(np.float32),
+            (blens == 4).astype(np.float32),
+            (blens == 5).astype(np.float32),
+        ]
+        if include_can_donk:
+            raw_donk = mm_ds["pad"][:, 0]
+            if np.any(raw_donk != 0):
+                can_donk_col = (raw_donk != 0).astype(np.float32)
+            else:
+                # Legacy shard without can_donk metadata: mark with -1.0 sentinel so the
+                # training loop applies on-the-fly Bernoulli({0.0, 1.0}) imputation instead of
+                # an out-of-distribution 0.5 constant (which leaks shard identity!).
+                can_donk_col = np.full((total,), -1.0, dtype=np.float32)
+            meta_cols.append(can_donk_col)
+        meta = np.stack(meta_cols, axis=1).astype(np.float32)
 
         vf = exact_val_frac if (shard_idx > 0 and exact_val_frac > 0.0) else val_frac
         vn = max(1, int(total * vf))

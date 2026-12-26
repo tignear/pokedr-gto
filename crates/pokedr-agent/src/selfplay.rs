@@ -113,6 +113,7 @@ fn snapshot_pbs(state: &HunlState, belief: &BeliefState, board_cards: &[Card]) -
     Some(PbsRecord {
         board_len: board_cards.len() as u8,
         board_cards: bc,
+        can_donk: state.can_donk,
         pot: state.pot as f32,
         eff_stack: eff as f32,
         oop_range,

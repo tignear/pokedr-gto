@@ -1893,9 +1893,10 @@ pub fn run_eval_lbr(
     let lbr_mode = match lbr_mode_str.trim().to_ascii_lowercase().as_str() {
         "fcpa" | "all" => LbrMode::Fcpa,
         "postflop" | "postflop-fcpa" => LbrMode::PostflopFcpa,
+        "multisize" | "multi-size" | "multi" => LbrMode::MultiSize,
         other => {
             return Err(format!(
-                "invalid --lbr-mode {other:?} (expected fcpa or postflop)"
+                "invalid --lbr-mode {other:?} (expected fcpa, postflop, or multisize)"
             ));
         }
     };
@@ -2658,6 +2659,7 @@ pub fn run_bench_vnet(
         board: pokedr_core::Board,
         pot: u32,
         eff: u32,
+        can_donk: bool,
         spr: f32,
         texture: usize, // 0=Mono, 1=TwoTone, 2=Paired, 3=Rainbow
         oop_combos: Vec<pokedr_core::ComboWeight>,
@@ -2680,6 +2682,7 @@ pub fn run_bench_vnet(
         let blen = raw_buf[0] as usize;
         let bcards: Vec<Card> = raw_buf[1..1 + blen].iter().map(|&c| deck[c as usize]).collect();
         let board = pokedr_core::Board::new(bcards)?;
+        let can_donk = raw_buf[6] != 0;
         let pot_f = f32::from_le_bytes(raw_buf[8..12].try_into().unwrap()).max(1.0);
         let eff_f = f32::from_le_bytes(raw_buf[12..16].try_into().unwrap()).max(1.0);
         let spr = eff_f / pot_f;
@@ -2759,6 +2762,7 @@ pub fn run_bench_vnet(
                 board,
                 pot: pot_f.round() as u32,
                 eff: eff_f.round() as u32,
+                can_donk,
                 spr,
                 texture,
                 oop_combos,
@@ -2808,6 +2812,7 @@ pub fn run_bench_vnet(
                 ip_total_commit: 0,
                 oop_stack: rec.eff,
                 ip_stack: rec.eff,
+                can_donk: rec.can_donk,
                 update_player: Player::Oop,
                 oop_combos: &rec.oop_combos,
                 ip_combos: &rec.ip_combos,
@@ -2974,6 +2979,7 @@ pub fn run_gen_preflop_avg_dataset(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_generate_exact_flop(
     trees: usize,
     iterations: u32,
@@ -2982,6 +2988,7 @@ pub fn run_generate_exact_flop(
     min_reach_frac: f32,
     selfplay_pbs: Option<PathBuf>,
     selfplay_frac: f32,
+    preflop_bp: Option<PathBuf>,
     out_root: PathBuf,
     out_end: PathBuf,
     log_interval: usize,
@@ -2998,6 +3005,14 @@ pub fn run_generate_exact_flop(
         }
         None => None,
     };
+    let bp = match preflop_bp {
+        Some(p) => {
+            let loaded = pokedr_agent::PreflopBlueprint::load_file(&p)?;
+            println!("exact-flop loaded preflop_bp={} (nodes={})", p.display(), loaded.nodes.len());
+            Some(Arc::new(loaded))
+        }
+        None => None,
+    };
     let cfg = pokedr_agent::ExactFlopGenConfig {
         num_trees: trees,
         iterations,
@@ -3006,6 +3021,7 @@ pub fn run_generate_exact_flop(
         min_chance_reach_frac: min_reach_frac,
         selfplay_pbs: sp_bank,
         selfplay_frac,
+        preflop_bp: bp,
     };
     let stats = pokedr_agent::generate_exact_flop_ground_truth(
         &cfg,

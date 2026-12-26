@@ -1767,7 +1767,10 @@ pub fn generate_preflop_flop_avg_dataset(
             continue;
         }
 
-        // Normalize pot to 1000 while preserving exact SPR for Flop-Root evaluation
+        // Normalize pot to 1000 while preserving exact SPR for Flop-Root evaluation.
+        // Set realistic preflop-derived `can_donk`: true in SRP (pot ~400-1000) and 4BP (pot >= 3600)
+        // where BB called SB's raise; false in Limp (pot <= 250) and 3BP (pot ~1200-3200) where SB called.
+        let can_donk_pf = (pot > 250 && pot <= 1100) || pot >= 3400;
         let pot_eval = 1000u32;
         let eff_eval = ((eff as f64 / pot.max(1) as f64) * pot_eval as f64)
             .round()
@@ -1778,6 +1781,7 @@ pub fn generate_preflop_flop_avg_dataset(
             0,
             0,
             eff_eval,
+            can_donk_pf,
             &sb_norm,
             &bb_norm,
             &all_1755,

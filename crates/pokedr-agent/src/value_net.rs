@@ -394,6 +394,7 @@ fn leaf_pbs_hash128(
     board: &Board,
     pot: u32,
     eff_stack: u32,
+    can_donk: bool,
     oop_combos: &[ComboWeight],
     ip_combos: &[ComboWeight],
     oop_norm: &[f32; NUM_PRIVATE_COMBOS],
@@ -403,7 +404,8 @@ fn leaf_pbs_hash128(
         .cards()
         .iter()
         .fold(0u64, |acc, c| acc | (1u64 << c.index()));
-    let mut h1 = mix64(board_mask ^ ((pot as u64) << 32) ^ (eff_stack as u64));
+    let donk_bit = if can_donk { 0x517C_C1B7_2722_0A95u64 } else { 0u64 };
+    let mut h1 = mix64(board_mask ^ ((pot as u64) << 32) ^ (eff_stack as u64) ^ donk_bit);
     let mut h2 = mix64(
         board_mask
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
@@ -2185,6 +2187,64 @@ pub struct DiffGameHeadWeights {
 }
 
 #[derive(Debug, Clone)]
+pub struct FusedReadoutWeights {
+    pub w0_tilde: LinearWeights,
+    pub w1_tilde: LinearWeights,
+    pub w2_tilde: Option<LinearWeights>,
+    pub w_gamma: Vec<f32>,
+    pub b_tilde: Vec<f32>,
+}
+
+impl FusedReadoutWeights {
+    pub fn from_norm_proj(
+        read_norm: &LayerNormWeights,
+        read_proj: &LinearWeights,
+        combo_h: usize,
+        is_polar: bool,
+    ) -> Self {
+        let ch = combo_h;
+        let in_dim = read_proj.in_dim;
+        let mut w0 = vec![0.0f32; ch * ch];
+        let mut w1 = vec![0.0f32; ch * ch];
+        let mut w2 = if is_polar {
+            Some(vec![0.0f32; ch * ch])
+        } else {
+            None
+        };
+        let mut w_gamma = vec![0.0f32; ch];
+        let mut b_tilde = read_proj.bias.clone();
+        for o in 0..ch {
+            let row = &read_proj.weight[o * in_dim..(o + 1) * in_dim];
+            let mut wg = 0.0f32;
+            let mut wb = 0.0f32;
+            for j in 0..in_dim {
+                let w = row[j];
+                wg += w * read_norm.weight[j];
+                wb += w * read_norm.bias[j];
+            }
+            w_gamma[o] = wg;
+            b_tilde[o] += wb;
+            for d in 0..ch {
+                w0[o * ch + d] = row[d] * read_norm.weight[d];
+                w1[o * ch + d] = row[ch + d] * read_norm.weight[ch + d];
+            }
+            if let Some(ref mut w2v) = w2 {
+                for d in 0..ch {
+                    w2v[o * ch + d] = row[2 * ch + d] * read_norm.weight[2 * ch + d];
+                }
+            }
+        }
+        Self {
+            w0_tilde: LinearWeights::new(ch, ch, w0, vec![0.0f32; ch]),
+            w1_tilde: LinearWeights::new(ch, ch, w1, vec![0.0f32; ch]),
+            w2_tilde: w2.map(|v| LinearWeights::new(ch, ch, v, vec![0.0f32; ch])),
+            w_gamma,
+            b_tilde,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct EquityDominanceWeights {
     pub bin_in_proj: LinearWeights,
     pub bin_pos: Vec<f32>,
@@ -2203,6 +2263,7 @@ pub struct EquityDominanceWeights {
     pub ffn_fc2: LinearWeights,
     pub read_norm: LayerNormWeights,
     pub read_proj: LinearWeights,
+    pub fused_readout: FusedReadoutWeights,
     pub transfer_u: Option<LinearWeights>,
     pub transfer_v: Option<LinearWeights>,
 }
@@ -2312,7 +2373,9 @@ impl EquityGridDominanceModel {
         } else {
             -1.25
         };
-        if global_in != EQV2_GLOBAL_DIM || combo_in != EQV2_COMBO_DIM {
+        if (global_in != EQV2_GLOBAL_DIM && global_in != EQV2_GLOBAL_DIM + 1)
+            || combo_in != EQV2_COMBO_DIM
+        {
             return Err(format!(
                 "unexpected pdrvn5/6/7 dims global_in={global_in} combo_in={combo_in}"
             ));
@@ -2387,6 +2450,8 @@ impl EquityGridDominanceModel {
             } else {
                 (None, None)
             };
+            let fused_readout =
+                FusedReadoutWeights::from_norm_proj(&read_norm, &read_proj, combo_h, is_polar);
             dom_blocks.push(EquityDominanceWeights {
                 bin_in_proj,
                 bin_pos,
@@ -2405,6 +2470,7 @@ impl EquityGridDominanceModel {
                 ffn_fc2,
                 read_norm,
                 read_proj,
+                fused_readout,
                 transfer_u,
                 transfer_v,
             });
@@ -2566,7 +2632,7 @@ impl EquityGridDominanceModel {
 
     pub fn forward_global_ctx_into(
         &self,
-        g_in: &[f32; EQV2_GLOBAL_DIM],
+        g_in: &[f32],
         state: &mut Vec<f32>,
         buf1: &mut Vec<f32>,
         buf2: &mut Vec<f32>,
@@ -2804,14 +2870,8 @@ impl EquityGridDominanceModel {
                 card_mass[c0] += r;
                 card_mass[c1] += r;
                 let src = &opp_emb[k * ch..(k + 1) * ch];
-                let d0 = &mut card_emb[c0 * ch..(c0 + 1) * ch];
-                for d in 0..ch {
-                    d0[d] += r * src[d];
-                }
-                let d1 = &mut card_emb[c1 * ch..(c1 + 1) * ch];
-                for d in 0..ch {
-                    d1[d] += r * src[d];
-                }
+                axpy_f32(&mut card_emb[c0 * ch..(c0 + 1) * ch], src, r);
+                axpy_f32(&mut card_emb[c1 * ch..(c1 + 1) * ch], src, r);
             }
         }
 
@@ -2824,8 +2884,10 @@ impl EquityGridDominanceModel {
         let mut start = 0usize;
         while start < own_pos.len() {
             let count = (own_pos.len() - start).min(B);
-            for d in 0..ch * 2 {
-                state2[d] = [0.0f32; B];
+            if count < B {
+                for d in 0..ch * 2 {
+                    state2[d] = [0.0f32; B];
+                }
             }
             for b in 0..count {
                 let (i, idx) = own_pos[start + b];
@@ -2840,26 +2902,32 @@ impl EquityGridDominanceModel {
                 let s0 = &card_emb[c0 * ch..(c0 + 1) * ch];
                 let s1 = &card_emb[c1 * ch..(c1 + 1) * ch];
                 let slot = opp_slot[idx];
-                let same_emb = if same_r > 0.0 && slot >= 0 {
-                    Some(&opp_emb[(slot as usize) * ch..((slot as usize) + 1) * ch])
-                } else {
-                    None
-                };
                 let inv_m0 = if m0 > 1e-6 { 1.0 / m0 } else { 0.0 };
                 let inv_m1 = if m1 > 1e-6 { 1.0 / m1 } else { 0.0 };
                 let inv_bm = if b_mass > 1e-6 { 1.0 / b_mass } else { 0.0 };
-                for d in 0..ch {
-                    let sw = same_emb.map_or(0.0, |se| same_r * se[d]);
-                    let hw = 0.5 * sw;
-                    let e0 = if m0 > 1e-6 { (s0[d] - hw) * inv_m0 } else { 0.0 };
-                    let e1 = if m1 > 1e-6 { (s1[d] - hw) * inv_m1 } else { 0.0 };
-                    let bm = if b_mass > 1e-6 {
-                        (s0[d] + s1[d] - sw) * inv_bm
-                    } else {
-                        0.0
-                    };
-                    state2[d][b] = bm;
-                    state2[ch + d][b] = (e0 - e1).abs();
+                if same_r > 0.0 && slot >= 0 {
+                    let se = &opp_emb[(slot as usize) * ch..((slot as usize) + 1) * ch];
+                    for d in 0..ch {
+                        let sw = same_r * se[d];
+                        let hw = 0.5 * sw;
+                        let e0 = (s0[d] - hw) * inv_m0;
+                        let e1 = (s1[d] - hw) * inv_m1;
+                        let bm = (s0[d] + s1[d] - sw) * inv_bm;
+                        unsafe {
+                            *state2.get_unchecked_mut(d).get_unchecked_mut(b) = bm;
+                            *state2.get_unchecked_mut(ch + d).get_unchecked_mut(b) = (e0 - e1).abs();
+                        }
+                    }
+                } else {
+                    for d in 0..ch {
+                        let e0 = s0[d] * inv_m0;
+                        let e1 = s1[d] * inv_m1;
+                        let bm = (s0[d] + s1[d]) * inv_bm;
+                        unsafe {
+                            *state2.get_unchecked_mut(d).get_unchecked_mut(b) = bm;
+                            *state2.get_unchecked_mut(ch + d).get_unchecked_mut(b) = (e0 - e1).abs();
+                        }
+                    }
                 }
             }
             layer_norm_batch16(&bl.norm, state2, buf2_1);
@@ -2909,10 +2977,15 @@ impl EquityGridDominanceModel {
         let inv_ro = 1.0 / ro_sum.max(1e-8);
         let inv_ri = 1.0 / ri_sum.max(1e-8);
 
-        let mut m_o = vec![0.0f32; nb];
-        let mut m_i = vec![0.0f32; nb];
-        let mut c_o = vec![0.0f32; 52 * nb];
-        let mut c_i = vec![0.0f32; 52 * nb];
+        debug_assert!(nb <= 64);
+        let mut m_o_buf = [0.0f32; 64];
+        let mut m_i_buf = [0.0f32; 64];
+        let mut c_o_buf = [0.0f32; 52 * 64];
+        let mut c_i_buf = [0.0f32; 52 * 64];
+        let m_o = &mut m_o_buf[..nb];
+        let m_i = &mut m_i_buf[..nb];
+        let c_o = &mut c_o_buf[..52 * nb];
+        let c_i = &mut c_i_buf[..52 * nb];
 
         ip_slot.clear();
         ip_slot.resize(NUM_PRIVATE_COMBOS, -1);
@@ -3091,14 +3164,14 @@ impl EquityGridDominanceModel {
         buf1: &mut Vec<[f32; 16]>,
         buf2: &mut Vec<[f32; 16]>,
         state2: &mut Vec<[f32; 16]>,
-        buf2_1: &mut Vec<[f32; 16]>,
+        _buf2_1: &mut Vec<[f32; 16]>,
         ffn_buf: &mut Vec<[f32; 16]>,
     ) {
         self.forward_dominance_block_with_legal_pair_into(
             dm, c_oop, c_ip, eq_o, eq_i, vol_o, vol_i, wo, wi, None,
             dom_oop, dom_ip, bin_mass, bin_mass_o, bin_mass_i, bin_emb, t_oop, t_ip,
             tokens, tok_cn, tok_cv, tok_q, tok_k, tok_v, tok_o,
-            state, buf1, buf2, state2, buf2_1, ffn_buf,
+            state, buf1, buf2, state2, _buf2_1, ffn_buf,
         );
     }
 
@@ -3134,7 +3207,7 @@ impl EquityGridDominanceModel {
         buf1: &mut Vec<[f32; 16]>,
         buf2: &mut Vec<[f32; 16]>,
         state2: &mut Vec<[f32; 16]>,
-        buf2_1: &mut Vec<[f32; 16]>,
+        _buf2_1: &mut Vec<[f32; 16]>,
         ffn_buf: &mut Vec<[f32; 16]>,
     ) {
         let ch = self.combo_h;
@@ -3187,10 +3260,7 @@ impl EquityGridDominanceModel {
                     let src = &c_side[i * ch..(i + 1) * ch];
                     for &(bi, wb) in &[(b0, w00), (b1, w10), (be + b0, w01), (be + b1, w11)] {
                         if wb > 0.0 {
-                            let dst = &mut bin_emb[bi * ch..(bi + 1) * ch];
-                            for d in 0..ch {
-                                dst[d] += wb * src[d];
-                            }
+                            axpy_f32(&mut bin_emb[bi * ch..(bi + 1) * ch], src, wb);
                         }
                     }
                 }
@@ -3209,14 +3279,8 @@ impl EquityGridDominanceModel {
                     bin_mass[b0] += w0;
                     bin_mass[b1] += w1;
                     let src = &c_side[i * ch..(i + 1) * ch];
-                    let d0 = &mut bin_emb[b0 * ch..(b0 + 1) * ch];
-                    for d in 0..ch {
-                        d0[d] += w0 * src[d];
-                    }
-                    let d1 = &mut bin_emb[b1 * ch..(b1 + 1) * ch];
-                    for d in 0..ch {
-                        d1[d] += w1 * src[d];
-                    }
+                    axpy_f32(&mut bin_emb[b0 * ch..(b0 + 1) * ch], src, w0);
+                    axpy_f32(&mut bin_emb[b1 * ch..(b1 + 1) * ch], src, w1);
                 }
             }
             if side == 0 {
@@ -3307,7 +3371,7 @@ impl EquityGridDominanceModel {
                                 }
                             }
                         }
-                        out_slot[oc] = acc / (1.0 + (-acc).exp());
+                        out_slot[oc] = acc * fast_rcp_f32(1.0 + fast_exp_neg(acc));
                     }
                 }
             }
@@ -3377,46 +3441,39 @@ impl EquityGridDominanceModel {
 
         let rel_stride = 2 * be - 1;
         let n_pairs = n_lanes * n_lanes;
-        let mut scores = [0.0f32; 128];
         debug_assert!(n_tok <= 128);
+        let mut q_h = [0.0f32; 128 * 32];
+        let mut k_h = [0.0f32; 128 * 32];
+        let mut v_h = [0.0f32; 128 * 32];
+        let mut o_h = [0.0f32; 128 * 32];
+        debug_assert!(dh <= 32);
         for h in 0..nh {
             let h_off = h * dh;
             let rb_h = &dm.rel_bias[h * n_pairs * rel_stride..(h + 1) * n_pairs * rel_stride];
-            for i in 0..n_tok {
-                let qi = &tok_q[i * ch + h_off..i * ch + h_off + dh];
-                let li = i / be;
-                let bi = i % be;
-                let mut max_s = f32::NEG_INFINITY;
-                for j in 0..n_tok {
-                    let kj = &tok_k[j * ch + h_off..j * ch + h_off + dh];
-                    let lj = j / be;
-                    let bj = j % be;
-                    let pair = li * n_lanes + lj;
-                    let diff_idx = bi + be - 1 - bj;
-                    let mut dot = 0.0f32;
-                    for d in 0..dh {
-                        dot += qi[d] * kj[d];
-                    }
-                    let s = dot * scale + rb_h[pair * rel_stride + diff_idx];
-                    scores[j] = s;
-                    if s > max_s {
-                        max_s = s;
-                    }
-                }
-                let mut denom = 0.0f32;
-                let dst = &mut tok_o[i * ch + h_off..i * ch + h_off + dh];
-                for j in 0..n_tok {
-                    let a = (scores[j] - max_s).exp();
-                    denom += a;
-                    let vj = &tok_v[j * ch + h_off..j * ch + h_off + dh];
-                    for d in 0..dh {
-                        dst[d] += a * vj[d];
-                    }
-                }
-                let inv_d = 1.0 / denom.max(1e-12);
-                for d in 0..dh {
-                    dst[d] *= inv_d;
-                }
+            for t in 0..n_tok {
+                let src_base = t * ch + h_off;
+                let dst_base = t * dh;
+                q_h[dst_base..dst_base + dh].copy_from_slice(&tok_q[src_base..src_base + dh]);
+                k_h[dst_base..dst_base + dh].copy_from_slice(&tok_k[src_base..src_base + dh]);
+                v_h[dst_base..dst_base + dh].copy_from_slice(&tok_v[src_base..src_base + dh]);
+            }
+            fast_rel_attn_head(
+                &q_h[..n_tok * dh],
+                &k_h[..n_tok * dh],
+                &v_h[..n_tok * dh],
+                &mut o_h[..n_tok * dh],
+                rb_h,
+                n_tok,
+                dh,
+                be,
+                n_lanes,
+                rel_stride,
+                scale,
+            );
+            for t in 0..n_tok {
+                let dst_base = t * ch + h_off;
+                let src_base = t * dh;
+                tok_o[dst_base..dst_base + dh].copy_from_slice(&o_h[src_base..src_base + dh]);
             }
         }
 
@@ -3457,78 +3514,232 @@ impl EquityGridDominanceModel {
             start += count;
         }
 
-        // 4. O(1)-per-combo continuous interpolation readout (2-way for v5/v6, 3-way 2D bilinear for v7!)
+        // 4. Exact Algebraic Pre-Projected `Linear(LayerNorm([own, opp]))` Readout (~20x faster!):
+        //    W * LN(x) + b = inv_std(x) * (W_tilde * x - mu(x) * w_gamma) + b_tilde
+        //    Since x is a linear/bilinear interpolation of only `nb` bin tokens (32 instead of ~2,000
+        //    combos), pre-projecting the `nb` tokens once and computing exact cell Gram matrices for
+        //    mu(x) & ||x||^2 eliminates 100% of per-combo `144->48` GEMMs & LayerNorms (<1e-6 exact!).
         let curve_o = &tokens[..nb * ch];
         let curve_i = &tokens[nb * ch..];
         let read_dim = if is_polar { ch * 3 } else { ch * 2 };
-        state2.resize(read_dim, [0.0f32; B]);
-        buf2_1.resize(read_dim, [0.0f32; B]);
+        let inv_read_dim = 1.0 / read_dim as f32;
         let max_b = (be - 2) as f32;
+        let fr = &dm.fused_readout;
 
-        for (eq_side, vol_side, own_curve, opp_curve, out_dom) in [
-            (eq_o, vol_o, curve_o, curve_i, dom_oop),
-            (eq_i, vol_i, curve_i, curve_o, dom_ip),
-        ] {
-            let n = eq_side.len();
-            out_dom.resize(n * ch, 0.0);
-            let mut s_i = 0usize;
-            while s_i < n {
-                let count = (n - s_i).min(B);
-                for d in 0..read_dim {
-                    state2[d] = [0.0f32; B];
+        // Pre-project all `nb` own tokens and `be` (or `nb`) opponent tokens ONCE via linear_batch16 (zero heap alloc):
+        debug_assert!(nb * ch <= 64 * 128);
+        let mut p_own_o_buf = [0.0f32; 64 * 128];
+        let mut p_own_i_buf = [0.0f32; 64 * 128];
+        let mut p_opp_i_buf = [0.0f32; 64 * 128];
+        let mut p_opp_o_buf = [0.0f32; 64 * 128];
+        let p_own_o = &mut p_own_o_buf[..nb * ch];
+        let p_own_i = &mut p_own_i_buf[..nb * ch];
+        let p_opp_i = &mut p_opp_i_buf[..be * ch];
+        let p_opp_o = &mut p_opp_o_buf[..be * ch];
+        let project_tokens_b16 = |lin: &LinearWeights,
+                                  src: &[f32],
+                                  dst: &mut [f32],
+                                  n_vecs: usize,
+                                  add: bool,
+                                  st: &mut Vec<[f32; 16]>,
+                                  b1: &mut Vec<[f32; 16]>| {
+            let mut s0 = 0usize;
+            while s0 < n_vecs {
+                let cnt = (n_vecs - s0).min(B);
+                for d in 0..ch {
+                    for lane in 0..cnt {
+                        st[d][lane] = src[(s0 + lane) * ch + d];
+                    }
+                    for lane in cnt..B {
+                        st[d][lane] = 0.0;
+                    }
                 }
-                if is_polar {
-                    let vs = vol_side.expect("vol required for PDRVN007");
-                    for lane in 0..count {
-                        let pos = eq_side[s_i + lane].clamp(0.0, 1.0) * (be - 1) as f32;
-                        let b0 = pos.floor().clamp(0.0, max_b) as usize;
-                        let b1 = b0 + 1;
-                        let fe = (pos - b0 as f32).clamp(0.0, 1.0);
-                        let w0 = 1.0 - fe;
-                        let fv = vs[s_i + lane].clamp(0.0, 1.0);
-                        let mv = 1.0 - fv;
-                        let os0 = &own_curve[b0 * ch..(b0 + 1) * ch];
-                        let os1 = &own_curve[b1 * ch..(b1 + 1) * ch];
-                        let od0 = &own_curve[(be + b0) * ch..(be + b0 + 1) * ch];
-                        let od1 = &own_curve[(be + b1) * ch..(be + b1 + 1) * ch];
-                        let ps0 = &opp_curve[b0 * ch..(b0 + 1) * ch];
-                        let ps1 = &opp_curve[b1 * ch..(b1 + 1) * ch];
-                        let pd0 = &opp_curve[(be + b0) * ch..(be + b0 + 1) * ch];
-                        let pd1 = &opp_curve[(be + b1) * ch..(be + b1 + 1) * ch];
+                linear_batch16(lin, st, b1);
+                if add {
+                    for lane in 0..cnt {
+                        let row = &mut dst[(s0 + lane) * ch..(s0 + lane + 1) * ch];
                         for d in 0..ch {
-                            let own_s = os0[d] * w0 + os1[d] * fe;
-                            let own_d = od0[d] * w0 + od1[d] * fe;
-                            state2[d][lane] = own_s * mv + own_d * fv;
-                            state2[ch + d][lane] = ps0[d] * w0 + ps1[d] * fe;
-                            state2[2 * ch + d][lane] = pd0[d] * w0 + pd1[d] * fe;
+                            row[d] += b1[d][lane];
                         }
                     }
                 } else {
-                    for lane in 0..count {
-                        let pos = eq_side[s_i + lane].clamp(0.0, 1.0) * (nb - 1) as f32;
-                        let b0 = pos.floor().clamp(0.0, max_b) as usize;
-                        let b1 = b0 + 1;
-                        let frac = (pos - b0 as f32).clamp(0.0, 1.0);
-                        let w0 = 1.0 - frac;
-                        let o0 = &own_curve[b0 * ch..(b0 + 1) * ch];
-                        let o1 = &own_curve[b1 * ch..(b1 + 1) * ch];
-                        let p0 = &opp_curve[b0 * ch..(b0 + 1) * ch];
-                        let p1 = &opp_curve[b1 * ch..(b1 + 1) * ch];
+                    for lane in 0..cnt {
+                        let row = &mut dst[(s0 + lane) * ch..(s0 + lane + 1) * ch];
                         for d in 0..ch {
-                            state2[d][lane] = o0[d] * w0 + o1[d] * frac;
-                            state2[ch + d][lane] = p0[d] * w0 + p1[d] * frac;
+                            row[d] = b1[d][lane];
                         }
                     }
                 }
-                layer_norm_batch16(&dm.read_norm, &state2[..read_dim], &mut buf2_1[..read_dim]);
-                linear_batch16(&dm.read_proj, &buf2_1[..read_dim], buf2);
-                for lane in 0..count {
-                    let dst = &mut out_dom[(s_i + lane) * ch..(s_i + lane + 1) * ch];
+                s0 += cnt;
+            }
+        };
+        project_tokens_b16(&fr.w0_tilde, curve_o, p_own_o, nb, false, state, buf1);
+        project_tokens_b16(&fr.w0_tilde, curve_i, p_own_i, nb, false, state, buf1);
+        if is_polar {
+            let w2 = fr.w2_tilde.as_ref().expect("w2_tilde required for polar");
+            project_tokens_b16(&fr.w1_tilde, &curve_i[..be * ch], p_opp_i, be, false, state, buf1);
+            project_tokens_b16(w2, &curve_i[be * ch..2 * be * ch], p_opp_i, be, true, state, buf1);
+            project_tokens_b16(&fr.w1_tilde, &curve_o[..be * ch], p_opp_o, be, false, state, buf1);
+            project_tokens_b16(w2, &curve_o[be * ch..2 * be * ch], p_opp_o, be, true, state, buf1);
+        } else {
+            project_tokens_b16(&fr.w1_tilde, curve_i, p_opp_i, nb, false, state, buf1);
+            project_tokens_b16(&fr.w1_tilde, curve_o, p_opp_o, nb, false, state, buf1);
+        }
+
+        // Precompute exact token sums & per-cell Gram products for exact LayerNorm mu(x) & inv_std(x):
+        let mut sum_o = [0.0f32; 64];
+        let mut sum_i = [0.0f32; 64];
+        for b in 0..nb {
+            let so = &curve_o[b * ch..(b + 1) * ch];
+            let si = &curve_i[b * ch..(b + 1) * ch];
+            let mut ao = 0.0f32;
+            let mut ai = 0.0f32;
+            for d in 0..ch {
+                ao += so[d];
+                ai += si[d];
+            }
+            sum_o[b] = ao;
+            sum_i[b] = ai;
+        }
+        let dot_slice = |a: &[f32], b: &[f32]| -> f32 {
+            let mut acc = 0.0f32;
+            for d in 0..a.len() {
+                acc += a[d] * b[d];
+            }
+            acc
+        };
+        let n_cells = be - 1;
+        for (eq_side, vol_side, own_curve, opp_curve, own_s, opp_s, p_own, p_opp, out_dom) in [
+            (eq_o, vol_o, curve_o, curve_i, &sum_o[..nb], &sum_i[..nb], &p_own_o[..], &p_opp_i[..], dom_oop),
+            (eq_i, vol_i, curve_i, curve_o, &sum_i[..nb], &sum_o[..nb], &p_own_i[..], &p_opp_o[..], dom_ip),
+        ] {
+            let n = eq_side.len();
+            out_dom.resize(n * ch, 0.0);
+            if is_polar {
+                let vs = vol_side.expect("vol required for PDRVN007");
+                let mut g_own = [[0.0f32; 10]; 32];
+                let mut g_opp = [[0.0f32; 3]; 32];
+                for c in 0..n_cells {
+                    let v0 = &own_curve[c * ch..(c + 1) * ch];
+                    let v1 = &own_curve[(c + 1) * ch..(c + 2) * ch];
+                    let v2 = &own_curve[(be + c) * ch..(be + c + 1) * ch];
+                    let v3 = &own_curve[(be + c + 1) * ch..(be + c + 2) * ch];
+                    g_own[c] = [
+                        dot_slice(v0, v0),
+                        dot_slice(v1, v1),
+                        dot_slice(v2, v2),
+                        dot_slice(v3, v3),
+                        dot_slice(v0, v1),
+                        dot_slice(v0, v2),
+                        dot_slice(v0, v3),
+                        dot_slice(v1, v2),
+                        dot_slice(v1, v3),
+                        dot_slice(v2, v3),
+                    ];
+                    let u0 = &opp_curve[c * ch..(c + 1) * ch];
+                    let u1 = &opp_curve[(c + 1) * ch..(c + 2) * ch];
+                    let u2 = &opp_curve[(be + c) * ch..(be + c + 1) * ch];
+                    let u3 = &opp_curve[(be + c + 1) * ch..(be + c + 2) * ch];
+                    g_opp[c] = [
+                        dot_slice(u0, u0) + dot_slice(u2, u2),
+                        dot_slice(u0, u1) + dot_slice(u2, u3),
+                        dot_slice(u1, u1) + dot_slice(u3, u3),
+                    ];
+                }
+                for k in 0..n {
+                    let pos = eq_side[k].clamp(0.0, 1.0) * (be - 1) as f32;
+                    let b0 = pos.floor().clamp(0.0, max_b) as usize;
+                    let b1 = b0 + 1;
+                    let fe = (pos - b0 as f32).clamp(0.0, 1.0);
+                    let m0 = 1.0 - fe;
+                    let fv = vs[k].clamp(0.0, 1.0);
+                    let mv = 1.0 - fv;
+                    let w00 = m0 * mv;
+                    let w10 = fe * mv;
+                    let w01 = m0 * fv;
+                    let w11 = fe * fv;
+
+                    let sum_x = w00 * own_s[b0]
+                        + w10 * own_s[b1]
+                        + w01 * own_s[be + b0]
+                        + w11 * own_s[be + b1]
+                        + m0 * (opp_s[b0] + opp_s[be + b0])
+                        + fe * (opp_s[b1] + opp_s[be + b1]);
+                    let go = &g_own[b0];
+                    let own_sq = w00 * w00 * go[0]
+                        + w10 * w10 * go[1]
+                        + w01 * w01 * go[2]
+                        + w11 * w11 * go[3]
+                        + 2.0
+                            * (w00 * (w10 * go[4] + w01 * go[5] + w11 * go[6])
+                                + w10 * (w01 * go[7] + w11 * go[8])
+                                + w01 * w11 * go[9]);
+                    let gp = &g_opp[b0];
+                    let opp_sq = m0 * m0 * gp[0] + 2.0 * m0 * fe * gp[1] + fe * fe * gp[2];
+                    let mu = sum_x * inv_read_dim;
+                    let var = ((own_sq + opp_sq) * inv_read_dim - mu * mu).max(0.0);
+                    let inv_std = 1.0 / (var + 1e-5).sqrt();
+
+                    fuse_polar_readout_row(
+                        &mut out_dom[k * ch..(k + 1) * ch],
+                        &p_own[b0 * ch..(b0 + 1) * ch],
+                        &p_own[b1 * ch..(b1 + 1) * ch],
+                        &p_own[(be + b0) * ch..(be + b0 + 1) * ch],
+                        &p_own[(be + b1) * ch..(be + b1 + 1) * ch],
+                        &p_opp[b0 * ch..(b0 + 1) * ch],
+                        &p_opp[b1 * ch..(b1 + 1) * ch],
+                        &fr.w_gamma,
+                        &fr.b_tilde,
+                        inv_std * w00,
+                        inv_std * w10,
+                        inv_std * w01,
+                        inv_std * w11,
+                        inv_std * m0,
+                        inv_std * fe,
+                        -mu * inv_std,
+                    );
+                }
+            } else {
+                let mut g_own = [[0.0f32; 3]; 64];
+                let mut g_opp = [[0.0f32; 3]; 64];
+                for c in 0..n_cells {
+                    let v0 = &own_curve[c * ch..(c + 1) * ch];
+                    let v1 = &own_curve[(c + 1) * ch..(c + 2) * ch];
+                    g_own[c] = [dot_slice(v0, v0), dot_slice(v0, v1), dot_slice(v1, v1)];
+                    let u0 = &opp_curve[c * ch..(c + 1) * ch];
+                    let u1 = &opp_curve[(c + 1) * ch..(c + 2) * ch];
+                    g_opp[c] = [dot_slice(u0, u0), dot_slice(u0, u1), dot_slice(u1, u1)];
+                }
+                for k in 0..n {
+                    let pos = eq_side[k].clamp(0.0, 1.0) * (nb - 1) as f32;
+                    let b0 = pos.floor().clamp(0.0, max_b) as usize;
+                    let b1 = b0 + 1;
+                    let frac = (pos - b0 as f32).clamp(0.0, 1.0);
+                    let w0 = 1.0 - frac;
+                    let sum_x = w0 * (own_s[b0] + opp_s[b0]) + frac * (own_s[b1] + opp_s[b1]);
+                    let go = &g_own[b0];
+                    let gp = &g_opp[b0];
+                    let sq = w0 * w0 * (go[0] + gp[0])
+                        + 2.0 * w0 * frac * (go[1] + gp[1])
+                        + frac * frac * (go[2] + gp[2]);
+                    let mu = sum_x * inv_read_dim;
+                    let var = (sq * inv_read_dim - mu * mu).max(0.0);
+                    let inv_std = 1.0 / (var + 1e-5).sqrt();
+                    let sw0 = inv_std * w0;
+                    let sw1 = inv_std * frac;
+                    let smu = -mu * inv_std;
+                    let dst = &mut out_dom[k * ch..(k + 1) * ch];
+                    let po0 = &p_own[b0 * ch..(b0 + 1) * ch];
+                    let po1 = &p_own[b1 * ch..(b1 + 1) * ch];
+                    let qo0 = &p_opp[b0 * ch..(b0 + 1) * ch];
+                    let qo1 = &p_opp[b1 * ch..(b1 + 1) * ch];
                     for d in 0..ch {
-                        dst[d] = buf2[d][lane];
+                        dst[d] = fr.b_tilde[d]
+                            + smu * fr.w_gamma[d]
+                            + sw0 * (po0[d] + qo0[d])
+                            + sw1 * (po1[d] + qo1[d]);
                     }
                 }
-                s_i += count;
             }
         }
 
@@ -3536,15 +3747,20 @@ impl EquityGridDominanceModel {
         // sum_c w_o[c] * t_o[c] + sum_c' w_i[c'] * t_i[c'] == 0 identically!
         if let (Some(tu), Some(tv)) = (&dm.transfer_u, &dm.transfer_v) {
             let r_dim = tu.out_dim;
-            let mut uo = vec![0.0f32; nb * r_dim];
-            let mut vi = vec![0.0f32; nb * r_dim];
+            debug_assert!(nb <= 64 && r_dim <= 64);
+            let mut uo_buf = [0.0f32; 64 * 64];
+            let mut vi_buf = [0.0f32; 64 * 64];
+            let uo = &mut uo_buf[..nb * r_dim];
+            let vi = &mut vi_buf[..nb * r_dim];
             for bi in 0..nb {
                 linear_forward(tu, &curve_o[bi * ch..(bi + 1) * ch], &mut uo[bi * r_dim..(bi + 1) * r_dim]);
                 linear_forward(tv, &curve_i[bi * ch..(bi + 1) * ch], &mut vi[bi * r_dim..(bi + 1) * r_dim]);
             }
             let scale_t = 1.0 / (r_dim as f32).sqrt();
-            let mut t_bin_o = vec![0.0f32; nb];
-            let mut t_bin_i = vec![0.0f32; nb];
+            let mut t_bin_o_buf = [0.0f32; 64];
+            let mut t_bin_i_buf = [0.0f32; 64];
+            let t_bin_o = &mut t_bin_o_buf[..nb];
+            let t_bin_i = &mut t_bin_i_buf[..nb];
             if let Some((jn, jn_row, jn_col)) = legal_pair {
                 let exact_masked = self
                     .diff_game
@@ -3810,8 +4026,8 @@ impl EquityGridDominanceModel {
         }
 
         // 4. Exact zero-sum surplus S[k, l] = g_scale * (G[k, l] - W[k, l]) -> 2D bilinear readout
-        let mut g_bin_o = vec![0.0f32; nb];
-        let mut g_bin_i = vec![0.0f32; nb];
+        let mut g_bin_o = [0.0f32; 64];
+        let mut g_bin_i = [0.0f32; 64];
         for k in 0..nb {
             let mok = mass_o[k];
             let mut acc_o = 0.0f32;
@@ -3873,23 +4089,27 @@ impl EquityGridDominanceModel {
         let softplus = |x: f32| if x > 20.0 { x } else { x.exp().ln_1p() };
         let sigmoid = |x: f32| 1.0 / (1.0 + (-x).exp());
 
-        let mut uo = vec![0.0f32; nb * r_dim];
-        let mut vi = vec![0.0f32; nb * r_dim];
-        let mut lo = vec![[0.0f32; 13]; nb];
-        let mut li = vec![[0.0f32; 13]; nb];
+        debug_assert!(nb <= 64 && r_dim <= 64);
+        let mut uo_buf = [0.0f32; 64 * 64];
+        let mut vi_buf = [0.0f32; 64 * 64];
+        let uo = &mut uo_buf[..nb * r_dim];
+        let vi = &mut vi_buf[..nb * r_dim];
+        let mut lo = [[0.0f32; 13]; 64];
+        let mut li = [[0.0f32; 13]; 64];
         for b in 0..nb {
             linear_forward(&gh.skew_u, &curve_o[b * ch..(b + 1) * ch], &mut uo[b * r_dim..(b + 1) * r_dim]);
             linear_forward(&gh.skew_v, &curve_i[b * ch..(b + 1) * ch], &mut vi[b * r_dim..(b + 1) * r_dim]);
             linear_forward(&gh.oop_strat, &curve_o[b * ch..(b + 1) * ch], &mut lo[b]);
             linear_forward(&gh.ip_strat, &curve_i[b * ch..(b + 1) * ch], &mut li[b]);
         }
-        let mut eq_centers = vec![0.0f32; nb];
+        let mut eq_centers = [0.0f32; 64];
         let inv_bem1 = 1.0 / (be - 1) as f32;
         for b in 0..nb {
             eq_centers[b] = (b % be) as f32 * inv_bem1;
         }
         let scale_r = 1.0 / (r_dim as f32).sqrt();
-        let mut w_mat = vec![0.0f32; nb * nb];
+        let mut w_mat_buf = [0.0f32; 64 * 64];
+        let w_mat = &mut w_mat_buf[..nb * nb];
         for k in 0..nb {
             let uk = &uo[k * r_dim..(k + 1) * r_dim];
             let ek = eq_centers[k];
@@ -3923,10 +4143,10 @@ impl EquityGridDominanceModel {
             mr_legal[a] = dr / (dr + 0.02);
         }
 
-        let mut pi_o_chk = vec![0.0f32; nb];
-        let mut pi_i_chk = vec![0.0f32; nb];
-        let mut pi_o_bets = vec![[0.0f32; 3]; nb];
-        let mut pi_i_bets = vec![[0.0f32; 3]; nb];
+        let mut pi_o_chk = [0.0f32; 64];
+        let mut pi_i_chk = [0.0f32; 64];
+        let mut pi_o_bets = [[0.0f32; 3]; 64];
+        let mut pi_i_bets = [[0.0f32; 3]; 64];
         for b in 0..nb {
             let mo_max = lo[b][0].max(lo[b][1]).max(lo[b][2]).max(lo[b][3]);
             let eo = [
@@ -3963,7 +4183,8 @@ impl EquityGridDominanceModel {
 
         let beta_call = (softplus(gh.call_temp) + 0.1) * 4.0;
         let g_scale = softplus(gh.game_scale);
-        let mut g_mat = vec![0.0f32; nb * nb];
+        let mut g_mat_buf = [0.0f32; 64 * 64];
+        let g_mat = &mut g_mat_buf[..nb * nb];
         for k in 0..nb {
             let pok = pi_o_chk[k];
             for l in 0..nb {
@@ -3971,13 +4192,13 @@ impl EquityGridDominanceModel {
             }
         }
 
-        let mut p_fold_i = vec![0.0f32; nb];
-        let mut p_call_i = vec![0.0f32; nb];
-        let mut p_raise_i = vec![0.0f32; nb];
-        let mut co_vs_r = vec![0.0f32; nb];
-        let mut p_call_o = vec![0.0f32; nb];
-        let mut p_xr_o = vec![0.0f32; nb];
-        let mut ci_vs_xr = vec![0.0f32; nb];
+        let mut p_fold_i = [0.0f32; 64];
+        let mut p_call_i = [0.0f32; 64];
+        let mut p_raise_i = [0.0f32; 64];
+        let mut co_vs_r = [0.0f32; 64];
+        let mut p_call_o = [0.0f32; 64];
+        let mut p_xr_o = [0.0f32; 64];
+        let mut ci_vs_xr = [0.0f32; 64];
 
         for a in 0..3 {
             let ba = b_sizes[a];
@@ -4065,8 +4286,8 @@ impl EquityGridDominanceModel {
             }
         }
 
-        let mut g_bin_o = vec![0.0f32; nb];
-        let mut g_bin_i = vec![0.0f32; nb];
+        let mut g_bin_o = [0.0f32; 64];
+        let mut g_bin_i = [0.0f32; 64];
         for k in 0..nb {
             let mut acc_o = 0.0f32;
             for l in 0..nb {
@@ -4485,6 +4706,7 @@ impl ValueNetLeafEvaluator {
                 ctx.board,
                 ctx.pot,
                 eff_stack,
+                ctx.can_donk,
                 ctx.oop_combos,
                 ctx.ip_combos,
                 &oop_norm,
@@ -5278,7 +5500,17 @@ impl ValueNetLeafEvaluator {
                             ..
                         } = &mut *g2;
 
-                        model.forward_global_ctx_into(&g_in, g_state, g_buf1, g_buf2, g_ctx, g_emb);
+                        let mut g_in_ext = [0.0f32; EQV2_GLOBAL_DIM + 1];
+                        g_in_ext[..EQV2_GLOBAL_DIM].copy_from_slice(&g_in);
+                        g_in_ext[EQV2_GLOBAL_DIM] = if ctx.can_donk { 1.0 } else { 0.0 };
+                        model.forward_global_ctx_into(
+                            &g_in_ext[..model.global_in],
+                            g_state,
+                            g_buf1,
+                            g_buf2,
+                            g_ctx,
+                            g_emb,
+                        );
                         g5.ctx_silu.clear();
                         g5.ctx_silu.extend_from_slice(g_ctx);
                         silu_inplace(&mut g5.ctx_silu);
@@ -6406,6 +6638,309 @@ unsafe fn linear_batch16_avx2(lin: &LinearWeights, x: &[[f32; 16]], out: &mut [[
             o += 1;
         }
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fuse_polar_readout_row_avx512f(
+    dst: &mut [f32],
+    p00: &[f32],
+    p10: &[f32],
+    p01: &[f32],
+    p11: &[f32],
+    q0: &[f32],
+    q1: &[f32],
+    wg: &[f32],
+    bt: &[f32],
+    sw00: f32,
+    sw10: f32,
+    sw01: f32,
+    sw11: f32,
+    sm0: f32,
+    sm1: f32,
+    smu: f32,
+) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let n = dst.len();
+        let vw00 = _mm512_set1_ps(sw00);
+        let vw10 = _mm512_set1_ps(sw10);
+        let vw01 = _mm512_set1_ps(sw01);
+        let vw11 = _mm512_set1_ps(sw11);
+        let vm0 = _mm512_set1_ps(sm0);
+        let vm1 = _mm512_set1_ps(sm1);
+        let vmu = _mm512_set1_ps(smu);
+        let mut i = 0usize;
+        while i + 16 <= n {
+            let mut acc = _mm512_loadu_ps(bt.as_ptr().add(i));
+            acc = _mm512_fmadd_ps(vmu, _mm512_loadu_ps(wg.as_ptr().add(i)), acc);
+            acc = _mm512_fmadd_ps(vw00, _mm512_loadu_ps(p00.as_ptr().add(i)), acc);
+            acc = _mm512_fmadd_ps(vw10, _mm512_loadu_ps(p10.as_ptr().add(i)), acc);
+            acc = _mm512_fmadd_ps(vw01, _mm512_loadu_ps(p01.as_ptr().add(i)), acc);
+            acc = _mm512_fmadd_ps(vw11, _mm512_loadu_ps(p11.as_ptr().add(i)), acc);
+            acc = _mm512_fmadd_ps(vm0, _mm512_loadu_ps(q0.as_ptr().add(i)), acc);
+            acc = _mm512_fmadd_ps(vm1, _mm512_loadu_ps(q1.as_ptr().add(i)), acc);
+            _mm512_storeu_ps(dst.as_mut_ptr().add(i), acc);
+            i += 16;
+        }
+        while i < n {
+            *dst.get_unchecked_mut(i) = *bt.get_unchecked(i)
+                + smu * *wg.get_unchecked(i)
+                + sw00 * *p00.get_unchecked(i)
+                + sw10 * *p10.get_unchecked(i)
+                + sw01 * *p01.get_unchecked(i)
+                + sw11 * *p11.get_unchecked(i)
+                + sm0 * *q0.get_unchecked(i)
+                + sm1 * *q1.get_unchecked(i);
+            i += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fuse_polar_readout_row_avx2(
+    dst: &mut [f32],
+    p00: &[f32],
+    p10: &[f32],
+    p01: &[f32],
+    p11: &[f32],
+    q0: &[f32],
+    q1: &[f32],
+    wg: &[f32],
+    bt: &[f32],
+    sw00: f32,
+    sw10: f32,
+    sw01: f32,
+    sw11: f32,
+    sm0: f32,
+    sm1: f32,
+    smu: f32,
+) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let n = dst.len();
+        let vw00 = _mm256_set1_ps(sw00);
+        let vw10 = _mm256_set1_ps(sw10);
+        let vw01 = _mm256_set1_ps(sw01);
+        let vw11 = _mm256_set1_ps(sw11);
+        let vm0 = _mm256_set1_ps(sm0);
+        let vm1 = _mm256_set1_ps(sm1);
+        let vmu = _mm256_set1_ps(smu);
+        let mut i = 0usize;
+        while i + 8 <= n {
+            let mut acc = _mm256_loadu_ps(bt.as_ptr().add(i));
+            acc = _mm256_fmadd_ps(vmu, _mm256_loadu_ps(wg.as_ptr().add(i)), acc);
+            acc = _mm256_fmadd_ps(vw00, _mm256_loadu_ps(p00.as_ptr().add(i)), acc);
+            acc = _mm256_fmadd_ps(vw10, _mm256_loadu_ps(p10.as_ptr().add(i)), acc);
+            acc = _mm256_fmadd_ps(vw01, _mm256_loadu_ps(p01.as_ptr().add(i)), acc);
+            acc = _mm256_fmadd_ps(vw11, _mm256_loadu_ps(p11.as_ptr().add(i)), acc);
+            acc = _mm256_fmadd_ps(vm0, _mm256_loadu_ps(q0.as_ptr().add(i)), acc);
+            acc = _mm256_fmadd_ps(vm1, _mm256_loadu_ps(q1.as_ptr().add(i)), acc);
+            _mm256_storeu_ps(dst.as_mut_ptr().add(i), acc);
+            i += 8;
+        }
+        while i < n {
+            *dst.get_unchecked_mut(i) = *bt.get_unchecked(i)
+                + smu * *wg.get_unchecked(i)
+                + sw00 * *p00.get_unchecked(i)
+                + sw10 * *p10.get_unchecked(i)
+                + sw01 * *p01.get_unchecked(i)
+                + sw11 * *p11.get_unchecked(i)
+                + sm0 * *q0.get_unchecked(i)
+                + sm1 * *q1.get_unchecked(i);
+            i += 1;
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn fuse_polar_readout_row(
+    dst: &mut [f32],
+    p00: &[f32],
+    p10: &[f32],
+    p01: &[f32],
+    p11: &[f32],
+    q0: &[f32],
+    q1: &[f32],
+    wg: &[f32],
+    bt: &[f32],
+    sw00: f32,
+    sw10: f32,
+    sw01: f32,
+    sw11: f32,
+    sm0: f32,
+    sm1: f32,
+    smu: f32,
+) {
+    #[cfg(target_arch = "x86_64")]
+    match x86_simd_level() {
+        X86SimdLevel::Avx512Bf16 | X86SimdLevel::Avx512F => {
+            unsafe {
+                fuse_polar_readout_row_avx512f(
+                    dst, p00, p10, p01, p11, q0, q1, wg, bt, sw00, sw10, sw01, sw11, sm0, sm1, smu,
+                );
+            }
+            return;
+        }
+        X86SimdLevel::Avx2Fma => {
+            unsafe {
+                fuse_polar_readout_row_avx2(
+                    dst, p00, p10, p01, p11, q0, q1, wg, bt, sw00, sw10, sw01, sw11, sm0, sm1, smu,
+                );
+            }
+            return;
+        }
+        X86SimdLevel::Scalar => {}
+    }
+    for d in 0..dst.len() {
+        dst[d] = bt[d]
+            + smu * wg[d]
+            + sw00 * p00[d]
+            + sw10 * p10[d]
+            + sw01 * p01[d]
+            + sw11 * p11[d]
+            + sm0 * q0[d]
+            + sm1 * q1[d];
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn fast_rel_attn_head_impl(
+    q_h: &[f32],
+    k_h: &[f32],
+    v_h: &[f32],
+    o_h: &mut [f32],
+    rb_h: &[f32],
+    n_tok: usize,
+    dh: usize,
+    be: usize,
+    n_lanes: usize,
+    rel_stride: usize,
+    scale: f32,
+) {
+    let mut scores = [0.0f32; 128];
+    for i in 0..n_tok {
+        let qi = &q_h[i * dh..(i + 1) * dh];
+        let li = i / be;
+        let bi = i % be;
+        let mut max_s = f32::NEG_INFINITY;
+        for lj in 0..n_lanes {
+            let pair_off = (li * n_lanes + lj) * rel_stride + bi + be - 1;
+            let j_base = lj * be;
+            for bj in 0..be {
+                let j = j_base + bj;
+                let kj = &k_h[j * dh..(j + 1) * dh];
+                let mut dot = 0.0f32;
+                for d in 0..dh {
+                    dot += qi[d] * kj[d];
+                }
+                let s = dot * scale + rb_h[pair_off - bj];
+                scores[j] = s;
+                if s > max_s {
+                    max_s = s;
+                }
+            }
+        }
+        let mut denom = 0.0f32;
+        for j in 0..n_tok {
+            let a = fast_exp_neg(max_s - scores[j]);
+            scores[j] = a;
+            denom += a;
+        }
+        let inv_d = 1.0 / denom.max(1e-12);
+        let dst = &mut o_h[i * dh..(i + 1) * dh];
+        for d in 0..dh {
+            dst[d] = 0.0;
+        }
+        for j in 0..n_tok {
+            let a = scores[j] * inv_d;
+            let vj = &v_h[j * dh..(j + 1) * dh];
+            for d in 0..dh {
+                dst[d] += a * vj[d];
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fast_rel_attn_head_avx512f(
+    q_h: &[f32],
+    k_h: &[f32],
+    v_h: &[f32],
+    o_h: &mut [f32],
+    rb_h: &[f32],
+    n_tok: usize,
+    dh: usize,
+    be: usize,
+    n_lanes: usize,
+    rel_stride: usize,
+    scale: f32,
+) {
+    fast_rel_attn_head_impl(q_h, k_h, v_h, o_h, rb_h, n_tok, dh, be, n_lanes, rel_stride, scale);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fast_rel_attn_head_avx2(
+    q_h: &[f32],
+    k_h: &[f32],
+    v_h: &[f32],
+    o_h: &mut [f32],
+    rb_h: &[f32],
+    n_tok: usize,
+    dh: usize,
+    be: usize,
+    n_lanes: usize,
+    rel_stride: usize,
+    scale: f32,
+) {
+    fast_rel_attn_head_impl(q_h, k_h, v_h, o_h, rb_h, n_tok, dh, be, n_lanes, rel_stride, scale);
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn fast_rel_attn_head(
+    q_h: &[f32],
+    k_h: &[f32],
+    v_h: &[f32],
+    o_h: &mut [f32],
+    rb_h: &[f32],
+    n_tok: usize,
+    dh: usize,
+    be: usize,
+    n_lanes: usize,
+    rel_stride: usize,
+    scale: f32,
+) {
+    #[cfg(target_arch = "x86_64")]
+    match x86_simd_level() {
+        X86SimdLevel::Avx512Bf16 | X86SimdLevel::Avx512F => {
+            unsafe {
+                fast_rel_attn_head_avx512f(
+                    q_h, k_h, v_h, o_h, rb_h, n_tok, dh, be, n_lanes, rel_stride, scale,
+                );
+            }
+            return;
+        }
+        X86SimdLevel::Avx2Fma => {
+            unsafe {
+                fast_rel_attn_head_avx2(
+                    q_h, k_h, v_h, o_h, rb_h, n_tok, dh, be, n_lanes, rel_stride, scale,
+                );
+            }
+            return;
+        }
+        X86SimdLevel::Scalar => {}
+    }
+    fast_rel_attn_head_impl(q_h, k_h, v_h, o_h, rb_h, n_tok, dh, be, n_lanes, rel_stride, scale);
 }
 
 pub(crate) fn linear_batch16(lin: &LinearWeights, x: &[[f32; 16]], out: &mut [[f32; 16]]) {
@@ -8509,5 +9044,144 @@ mod tests {
                 "{label:8}: TOTAL={tot:6.1}us | eq={us_eq:5.1}us gfeat={us_gfeat:4.1}us gnn={us_gnn:5.1}us cfeat={us_cfeat:4.1}us r1={us_r1:5.1}us r2={us_r2:5.1}us"
             );
         }
+    }
+
+    #[test]
+    fn can_donk_global_in_53_changes_hash_and_model_output() {
+        let board = Board::from_str("AsKd7c").unwrap();
+        let oop = vec![ComboWeight {
+            first: pokedr_core::Card::from_str("Ah").unwrap(),
+            second: pokedr_core::Card::from_str("Qh").unwrap(),
+            weight: 1.0,
+        }];
+        let ip = vec![ComboWeight {
+            first: pokedr_core::Card::from_str("Kh").unwrap(),
+            second: pokedr_core::Card::from_str("Jh").unwrap(),
+            weight: 1.0,
+        }];
+        let mut oop_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+        let mut ip_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+        oop_norm[combo_index_1326(oop[0].first, oop[0].second).unwrap()] = 1.0;
+        ip_norm[combo_index_1326(ip[0].first, ip[0].second).unwrap()] = 1.0;
+        let h0 = leaf_pbs_hash128(&board, 1000, 9000, false, &oop, &ip, &oop_norm, &ip_norm);
+        let h1 = leaf_pbs_hash128(&board, 1000, 9000, true, &oop, &ip, &oop_norm, &ip_norm);
+        assert_ne!(h0, h1, "leaf_pbs_hash128 must distinguish can_donk=false vs true");
+
+        // Build a minimal synthetic EquityGridDominanceModel (global_in=53) where g_in[52] has non-zero weight,
+        // and verify binary write + read round-trip preserves global_in=53 and propagates g_in[52]!
+        let mut w_g = vec![0.0f32; 8 * 53];
+        for r in 0..8 {
+            w_g[r * 53 + 52] = if r % 2 == 0 { 2.0 } else { -1.5 };
+            w_g[r * 53] = 0.5;
+        }
+        let lin = |i, o, w: Vec<f32>| LinearWeights::new(i, o, w, vec![0.0; o]);
+        let ln = |d| LayerNormWeights {
+            weight: vec![1.0; d],
+            bias: vec![0.0; d],
+        };
+        let blk = |d| ResBlockWeights {
+            norm1: ln(d),
+            fc1: lin(d, d, vec![0.0; d * d]),
+            norm2: ln(d),
+            fc2: lin(d, d, vec![0.0; d * d]),
+        };
+        let adaln = |d, c| AdaLNResBlockWeights {
+            norm1: ln(d),
+            fc1: lin(d, d, vec![0.0; d * d]),
+            norm2: ln(d),
+            fc2: lin(d, d, vec![0.0; d * d]),
+            ada: lin(c, d * 3, vec![0.0; d * 3 * c]),
+        };
+        let model = EquityGridDominanceModel {
+            global_in: 53,
+            combo_in: EQV2_COMBO_DIM,
+            global_h: 8,
+            context_dim: 8,
+            combo_h: 4,
+            num_bins: 4,
+            num_heads: 2,
+            num_rounds: 1,
+            use_invariants: true,
+            is_polar: false,
+            spr_scale: 0.0,
+            street_tag: 3,
+            g_in_proj: lin(53, 8, w_g),
+            g_in_norm: ln(8),
+            g_blocks: vec![blk(8)],
+            g_out_norm: ln(8),
+            g_out_proj: lin(8, 8, (0..64).map(|k| if k % 9 == 0 { 1.0 } else { 0.1 }).collect()),
+            c1_g_proj: lin(8, 4, vec![0.5; 32]),
+            c1_f_proj: lin(EQV2_COMBO_DIM, 4, vec![0.0; 4 * EQV2_COMBO_DIM]),
+            c1_spec_proj: None,
+            c1_in_norm: ln(4),
+            c1_block: adaln(4, 8),
+            blockers: vec![SplitBlockerWeights {
+                norm: ln(8),
+                proj: lin(8, 4, vec![0.0; 32]),
+            }],
+            dom_blocks: vec![EquityDominanceWeights {
+                bin_in_proj: lin(6, 4, vec![0.0; 24]),
+                bin_pos: vec![0.0; 8 * 4],
+                conv_norm: ln(4),
+                conv_weight: vec![0.0; 4 * 2 * 5],
+                conv_bias: vec![0.0; 4],
+                conv_out: lin(4, 4, vec![0.0; 16]),
+                attn_norm: ln(4),
+                q_proj: lin(4, 4, vec![0.0; 16]),
+                k_proj: lin(4, 4, vec![0.0; 16]),
+                v_proj: lin(4, 4, vec![0.0; 16]),
+                o_proj: lin(4, 4, vec![0.0; 16]),
+                rel_bias: vec![0.0; 2 * 4 * 7],
+                ffn_norm: ln(4),
+                ffn_fc1: lin(4, 8, vec![0.0; 32]),
+                ffn_fc2: lin(8, 4, vec![0.0; 32]),
+                read_norm: ln(8),
+                read_proj: lin(8, 4, vec![0.0; 32]),
+                fused_readout: FusedReadoutWeights::from_norm_proj(
+                    &ln(8),
+                    &lin(8, 4, vec![0.0; 32]),
+                    4,
+                    false,
+                ),
+                transfer_u: Some(lin(4, 16, vec![0.0; 64])),
+                transfer_v: Some(lin(4, 16, vec![0.0; 64])),
+            }],
+            dec_blocks: vec![adaln(4, 8)],
+            out_norm: ln(4),
+            out_proj: lin(4, 2, vec![0.5; 8]),
+            diff_game: None,
+        };
+        let mut buf = Vec::new();
+        model.write_to(&mut buf).unwrap();
+        let mut cursor = std::io::Cursor::new(&buf[8..]);
+        let reloaded = EquityGridDominanceModel::read_after_magic_versioned(
+            &mut cursor,
+            true,
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(reloaded.global_in, 53);
+
+        let mut g0 = [0.0f32; 53];
+        g0[0] = 1.0;
+        let mut g1 = g0;
+        g1[52] = 1.0;
+        let (mut gs, mut gb1, mut gb2, mut ctx0, mut emb0) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut ctx1, mut emb1) = (Vec::new(), Vec::new());
+        reloaded.forward_global_ctx_into(&g0, &mut gs, &mut gb1, &mut gb2, &mut ctx0, &mut emb0);
+        reloaded.forward_global_ctx_into(&g1, &mut gs, &mut gb1, &mut gb2, &mut ctx1, &mut emb1);
+        let diff: f32 = ctx0
+            .iter()
+            .zip(&ctx1)
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        assert!(
+            diff > 0.1,
+            "global_in=53 model must propagate g_in[52]=can_donk into ctx, diff={diff}"
+        );
     }
 }

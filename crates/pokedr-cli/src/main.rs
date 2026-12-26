@@ -298,7 +298,7 @@ enum Command {
     EvalLbr {
         #[arg(long, default_value = "fast")]
         mode: String,
-        #[arg(long, default_value = "postflop", help = "LBR mode: postflop or fcpa")]
+        #[arg(long, default_value = "postflop", help = "LBR mode: postflop, fcpa, or multisize")]
         lbr_mode: String,
         #[arg(long, default_value_t = 30)]
         pairs: usize,
@@ -365,6 +365,8 @@ enum Command {
         selfplay_pbs: Option<PathBuf>,
         #[arg(long, default_value_t = 0.50)]
         selfplay_frac: f32,
+        #[arg(long, help = "Optional PreflopBlueprint (.pdrpf) for realistic synthetic Flop ranges")]
+        preflop_bp: Option<PathBuf>,
         #[arg(long, help = "Output Flop-Root (tag=30) exact ground-truth .pdrds")]
         out_root: PathBuf,
         #[arg(long, help = "Output Flop-End (tag=3) exact ground-truth .pdrds")]
@@ -938,6 +940,7 @@ fn main() -> Result<(), String> {
             min_reach_frac,
             selfplay_pbs,
             selfplay_frac,
+            preflop_bp,
             out_root,
             out_end,
             log_interval,
@@ -950,6 +953,7 @@ fn main() -> Result<(), String> {
                 min_reach_frac,
                 selfplay_pbs,
                 selfplay_frac,
+                preflop_bp,
                 out_root,
                 out_end,
                 log_interval,

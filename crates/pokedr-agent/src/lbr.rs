@@ -28,6 +28,9 @@ pub enum LbrMode {
     Fcpa,
     /// Realistic preflop (plays Hero's preflop distribution) + `fcpa` LBR on Flop, Turn, and River.
     PostflopFcpa,
+    /// Hardened off-tree postflop LBR testing 0.25p, 0.5p, 1.0p, 2.0p, 4.0p, and All-In sizes
+    /// (exposes block-bet, overbet, and extreme raise leaks missed by standard FCPA LBR).
+    MultiSize,
 }
 
 #[derive(Debug, Clone)]
@@ -257,9 +260,9 @@ fn lbr_showdown_equity(
     }
 }
 
-/// Candidate aggressive bet/raise sizes for LBR (`0.5x pot`, `1.0x pot`, `AllIn`, plus standard
-/// preflop 2.5x / 3-bet / 4-bet sizes when in `Fcpa` mode).
-fn lbr_candidate_bets(state: &HunlState, lbr_seat: Seat) -> Vec<u32> {
+/// Candidate aggressive bet/raise sizes for LBR (`0.5x pot`, `1.0x pot`, `AllIn` in FCPA mode;
+/// adds `0.25x`, `2.0x`, `4.0x`, and unconditional `AllIn` in `MultiSize` mode).
+fn lbr_candidate_bets(state: &HunlState, lbr_seat: Seat, mode: LbrMode) -> Vec<u32> {
     let hero_seat = lbr_seat.other();
     if state.stack(hero_seat) == 0 || state.stack(lbr_seat) <= state.to_call() {
         return Vec::new();
@@ -293,12 +296,21 @@ fn lbr_candidate_bets(state: &HunlState, lbr_seat: Seat) -> Vec<u32> {
     } else {
         let base_to = state.street_commit(hero_seat);
         let pot_after_call = state.pot + state.to_call();
-        push_size(base_to + (pot_after_call / 2).max(state.big_blind));
-        push_size(base_to + pot_after_call.max(state.big_blind));
-        // Only add direct All-In when SPR <= 4 or after a raise (keeps flop probing realistic & fast)
-        let eff = state.stack(lbr_seat).min(state.stack(hero_seat));
-        if eff <= state.pot.saturating_mul(4) || state.raises_this_street >= 1 {
+        if mode == LbrMode::MultiSize {
+            push_size(base_to + (pot_after_call / 4).max(state.big_blind));
+            push_size(base_to + (pot_after_call / 2).max(state.big_blind));
+            push_size(base_to + pot_after_call.max(state.big_blind));
+            push_size(base_to + pot_after_call.saturating_mul(2).max(state.big_blind));
+            push_size(base_to + pot_after_call.saturating_mul(4).max(state.big_blind));
             push_size(max_to);
+        } else {
+            push_size(base_to + (pot_after_call / 2).max(state.big_blind));
+            push_size(base_to + pot_after_call.max(state.big_blind));
+            // Only add direct All-In when SPR <= 4 or after a raise (keeps flop probing realistic & fast)
+            let eff = state.stack(lbr_seat).min(state.stack(hero_seat));
+            if eff <= state.pot.saturating_mul(4) || state.raises_this_street >= 1 {
+                push_size(max_to);
+            }
         }
     }
     out
@@ -316,7 +328,9 @@ fn choose_lbr_action(
     mode: LbrMode,
     rng: &mut SplitMix,
 ) -> Result<HunlAction, String> {
-    if state.street == HandStreet::Preflop && mode == LbrMode::PostflopFcpa {
+    if state.street == HandStreet::Preflop
+        && matches!(mode, LbrMode::PostflopFcpa | LbrMode::MultiSize)
+    {
         // Play realistic preflop distribution so postflop LBR evaluates standard ranges.
         let pre_prefix = action_str.split('/').next().unwrap_or("");
         let dec = preflop_strategy_with_blueprint(
@@ -379,7 +393,7 @@ fn choose_lbr_action(
         }
     }
 
-    for target in lbr_candidate_bets(state, lbr_seat) {
+    for target in lbr_candidate_bets(state, lbr_seat, mode) {
         let bet_act = state.clamp_action(HunlAction::BetTo(target));
         let mut child_state = state.clone();
         if child_state.apply_action(bet_act).is_err() {

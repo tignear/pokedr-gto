@@ -59,6 +59,7 @@ def main() -> int:
     parser.add_argument("--exact-ramp-epoch", type=int, default=0, help="Epoch to begin ramping exact-shard (shard>=1) weight")
     parser.add_argument("--exact-ramp-mult", type=float, default=1.0, help="Target multiplier on exact-shard weights by final epoch")
     parser.add_argument("--proj-zs", action="store_true")
+    parser.add_argument("--with-can-donk", action="store_true", help="Include 53rd global feature can_donk (from .pdrds pad[0])")
     parser.add_argument("--huber-delta", type=float, default=0.05)
     parser.add_argument("--ema-decay", type=float, default=0.995)
     parser.add_argument("--compile", action="store_true")
@@ -76,6 +77,7 @@ def main() -> int:
     street_tag, has_draw_stats, train_t, val_t, shard_val_slices = load_weighted_shards_to_gpu(
         args.dataset, args.equity, args.sample_weights, device, args.val_frac, args.exact_val_frac,
         pot_weight_power=args.pot_weight_power,
+        include_can_donk=args.with_can_donk,
     )
     train_n = train_t[0].shape[0]
     val_n = val_t[0].shape[0]
@@ -122,6 +124,7 @@ def main() -> int:
             num_rounds=rounds,
             street_tag=street_tag,
             exact_xr_posterior=args.arch in ("v10", "v10_r2"),
+            global_in=53 if args.with_can_donk else 52,
         ).to(device)
     elif args.arch in ("v8", "v8_r2"):
         rounds = 2 if args.arch == "v8_r2" else 1
@@ -250,6 +253,12 @@ def main() -> int:
                 mult_now = 1.0 + (float(args.exact_ramp_mult) - 1.0) * frac_r
                 is_ex = exact_train_mask.index_select(0, idx)
                 sw = torch.where(is_ex, sw * mult_now, sw)
+            if args.with_can_donk and meta_b.shape[1] >= 6:
+                unobs = meta_b[:, 5] < 0.0
+                if unobs.any():
+                    meta_b = meta_b.clone()
+                    bern = (torch.rand((meta_b.shape[0],), device=device) < 0.44).to(meta_b.dtype)
+                    meta_b[:, 5] = torch.where(unobs, bern, meta_b[:, 5])
             g_in, f_oop, f_ip, m_ip, m_oop, pm = compute_eqv2_features_gpu(
                 meta_b, oop_r, ip_r, eq_oop, eq_ip, std_oop, std_ip, nut_oop, nut_ip, combo_cards
             )
@@ -300,6 +309,11 @@ def main() -> int:
                 meta_b, oop_r, ip_r, oop_y, ip_y, eq_oop, eq_ip, std_oop, std_ip, nut_oop, nut_ip, sw = (
                     unpack_batch(val_t, idx)
                 )
+                if args.with_can_donk and meta_b.shape[1] >= 6:
+                    unobs = meta_b[:, 5] < 0.0
+                    if unobs.any():
+                        meta_b = meta_b.clone()
+                        meta_b[:, 5] = torch.where(unobs, torch.zeros_like(meta_b[:, 5]), meta_b[:, 5])
                 g_in, f_oop, f_ip, m_ip, m_oop, pm = compute_eqv2_features_gpu(
                     meta_b, oop_r, ip_r, eq_oop, eq_ip, std_oop, std_ip, nut_oop, nut_ip, combo_cards
                 )

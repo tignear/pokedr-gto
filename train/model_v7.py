@@ -276,9 +276,10 @@ class PolarSpecNet(nn.Module):
         num_heads: int = 4,
         num_rounds: int = 1,
         street_tag: int = 3,
+        global_in: int = EQV2_GLOBAL_DIM,
     ) -> None:
         super().__init__()
-        self.global_in = EQV2_GLOBAL_DIM
+        self.global_in = global_in
         self.combo_in = EQV2_COMBO_DIM
         self.global_h = global_h
         self.context_dim = context_dim
@@ -290,7 +291,7 @@ class PolarSpecNet(nn.Module):
         self.spr_scale = nn.Parameter(torch.tensor([-1.25], dtype=torch.float32))
 
         # 1. Global encoder (slim 256x3 by default based on SVD rank analysis!)
-        self.g_in_proj = nn.Linear(EQV2_GLOBAL_DIM, global_h)
+        self.g_in_proj = nn.Linear(global_in, global_h)
         self.g_in_norm = nn.LayerNorm(global_h, eps=1e-5)
         self.g_blocks = nn.ModuleList([ResBlock(global_h) for _ in range(global_blocks)])
         self.g_out_norm = nn.LayerNorm(global_h, eps=1e-5)

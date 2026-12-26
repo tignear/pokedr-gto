@@ -220,7 +220,8 @@ impl HunlAgent {
                     self.config.preflop_blueprint.as_deref(),
                 )
             };
-            let (chosen, sampling_distribution) = self.sample_action(&decision.actions, &state);
+            let (chosen, sampling_distribution) =
+                self.sample_action_purified(&decision.actions, &state, 0.05);
             return Ok(AgentDecision {
                 action: chosen,
                 distribution: decision.actions,
@@ -472,7 +473,7 @@ impl HunlAgent {
                             {
                                 16
                             } else {
-                                64
+                                24
                             }
                         }
                         _ => 32,
@@ -600,6 +601,14 @@ impl HunlAgent {
                 if end_state.street == state.street {
                     let min_reach = if end_state.street == HandStreet::River {
                         MIN_ANCHORED_OPP_REACH_MASS
+                    } else if end_state.street == HandStreet::Flop
+                        && end_state.raises_this_street >= 1
+                        && end_state.to_call() > 0
+                    {
+                        // Depth-3+ Flop raise nodes (facing a check-raise / 3-bet / 4-bet) rarely
+                        // converge in 32-64 street-anchored iters; refine via Prior-Weighted Bounded
+                        // CFR-D Safe Nested Re-Solving (~6 states, 150-300 converged iters in ~220ms)!
+                        0.25
                     } else {
                         0.015
                     };
@@ -619,11 +628,11 @@ impl HunlAgent {
                         }
                     }
                     // Rare fallback: opponent took a low-reach (<0.5% River / <1.5% Flop-Turn) off-equilibrium line.
-                    // On River, enforce EXACT Brown & Sandholm Parent-to-Child Safe Nested Re-Solving using
-                    // Villain's exact pre-action BR-CFV (`parent_safe_br_u1326`) shifted by `street_commit(vil)`
-                    // and Villain's pre-action reach (`belief_before_last_act`) — eliminating ghost-branch
-                    // calling-station collapse with ZERO neural approximation!
-                    let (fb_belief, fb_safe_alt) = if end_state.street == HandStreet::River {
+                    // Enforce EXACT Moravcik (2016) Maxmargin Parent-to-Child Safe Nested Re-Solving across
+                    // ALL postflop streets (Flop, Turn, and River) using Villain's exact pre-action BR-CFV
+                    // (`parent_safe_br_u1326`) shifted by `street_commit(vil)` and Villain's pre-action reach
+                    // (`belief_before_last_act`) — eliminating ghost-branch collapse on off-tree shoves!
+                    let (fb_belief, fb_safe_alt) =
                         if let Some((vil_player, mut u1326)) = solved_tree.parent_safe_br_u1326.clone() {
                             let vil_seat = Seat::from_postflop_player(vil_player);
                             let commit_shift = end_state.street_commit(vil_seat) as f32;
@@ -633,12 +642,17 @@ impl HunlAgent {
                             (&belief_before_last_act, Some((vil_player, u1326)))
                         } else {
                             (&end_belief, None)
-                        }
-                    } else {
-                        (&end_belief, None)
-                    };
+                        };
                     let fb_safe_slice = fb_safe_alt.as_ref().map(|(p, v)| (*p, v.as_slice()));
-                    let fb_deadline = deadline;
+                    let fb_deadline = deadline.map(|dl| {
+                        let min_fb = std::time::Instant::now()
+                            + std::time::Duration::from_millis(match end_state.street {
+                                HandStreet::River => 120,
+                                HandStreet::Flop => 420,
+                                _ => 100,
+                            });
+                        dl.max(min_fb)
+                    });
                     let fb = if compute_exploitability {
                         crate::subgame::solve_postflop_subgame_diagnostic_with_constraint(
                             &end_state,
