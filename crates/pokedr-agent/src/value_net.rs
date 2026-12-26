@@ -5804,46 +5804,66 @@ fn write_projected_cfv_indexed(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum X86SimdLevel {
+    Scalar = 1,
+    Avx2Fma = 2,
+    Avx512F = 3,
+    Avx512Bf16 = 4,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn x86_simd_level() -> X86SimdLevel {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static LEVEL: AtomicU8 = AtomicU8::new(0);
+    let v = LEVEL.load(Ordering::Relaxed);
+    if v != 0 {
+        return match v {
+            4 => X86SimdLevel::Avx512Bf16,
+            3 => X86SimdLevel::Avx512F,
+            2 => X86SimdLevel::Avx2Fma,
+            _ => X86SimdLevel::Scalar,
+        };
+    }
+    let detected = if std::env::var_os("POKEDR_FORCE_SCALAR_SIMD").is_some() {
+        X86SimdLevel::Scalar
+    } else if std::env::var_os("POKEDR_USE_BF16_SIMD").is_some()
+        && std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("avx512bw")
+        && std::arch::is_x86_feature_detected!("avx512bf16")
+    {
+        X86SimdLevel::Avx512Bf16
+    } else if std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("fma")
+    {
+        X86SimdLevel::Avx512F
+    } else if std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma")
+    {
+        X86SimdLevel::Avx2Fma
+    } else {
+        X86SimdLevel::Scalar
+    };
+    LEVEL.store(detected as u8, Ordering::Relaxed);
+    detected
+}
+
 #[inline(always)]
 fn fast_rcp_f32(x: f32) -> f32 {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
-    unsafe {
-        use std::arch::x86_64::*;
-        let xv = _mm_set_ss(x);
-        let r0 = _mm_rcp14_ss(xv, xv);
-        // 1 Newton-Raphson step: r1 = r0 * (2 - x * r0) -> 23-bit exact
-        let two = _mm_set_ss(2.0);
-        let r1 = _mm_mul_ss(r0, _mm_fnmadd_ss(xv, r0, two));
-        _mm_cvtss_f32(r1)
-    }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
-    {
-        1.0 / x
-    }
+    1.0 / x
 }
 
 #[inline(always)]
 fn fast_rsqrt_f32(x: f32) -> f32 {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
-    unsafe {
-        use std::arch::x86_64::*;
-        let xv = _mm_set_ss(x);
-        let r0 = _mm_rsqrt14_ss(xv, xv);
-        let half = _mm_set_ss(0.5);
-        let three = _mm_set_ss(3.0);
-        let r2 = _mm_mul_ss(r0, r0);
-        let r1 = _mm_mul_ss(_mm_mul_ss(half, r0), _mm_fnmadd_ss(xv, r2, three));
-        _mm_cvtss_f32(r1)
-    }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
-    {
-        1.0 / x.sqrt()
-    }
+    1.0 / x.sqrt()
 }
 
 #[inline(always)]
 fn fast_exp_neg(v: f32) -> f32 {
-    // Fast branchless AVX-512 auto-vectorizable exp(-v) (max rel err < 2e-4 across [-40, 40]).
+    // Fast branchless auto-vectorizable exp(-v) (max rel err < 2e-4 across [-40, 40]).
     let x = (-v).clamp(-80.0, 80.0);
     let t = x * std::f32::consts::LOG2_E;
     let fi = t.floor();
@@ -5854,18 +5874,18 @@ fn fast_exp_neg(v: f32) -> f32 {
 }
 
 #[inline]
-fn silu_inplace(xs: &mut [f32]) {
+pub(crate) fn silu_inplace(xs: &mut [f32]) {
     for x in xs {
         let v = *x;
         *x = v * fast_rcp_f32(1.0 + fast_exp_neg(v));
     }
 }
 
-#[inline]
-fn silu_batch16(xs: &mut [[f32; 16]]) {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn silu_batch16_avx512f(xs: &mut [[f32; 16]]) {
+    use std::arch::x86_64::*;
     unsafe {
-        use std::arch::x86_64::*;
         let v_neg80 = _mm512_set1_ps(-80.0);
         let v_pos80 = _mm512_set1_ps(80.0);
         let v_log2e = _mm512_set1_ps(std::f32::consts::LOG2_E);
@@ -5886,16 +5906,74 @@ fn silu_batch16(xs: &mut [[f32; 16]]) {
             let p = _mm512_fmadd_ps(f, v_c3, v_c2);
             let p = _mm512_fmadd_ps(f, p, v_c1);
             let p = _mm512_fmadd_ps(f, p, v_one);
-            let exp_bits = _mm512_slli_epi32::<23>(_mm512_add_epi32(_mm512_cvttps_epi32(fi), v_127));
+            let exp_bits =
+                _mm512_slli_epi32::<23>(_mm512_add_epi32(_mm512_cvttps_epi32(fi), v_127));
             let exp_neg = _mm512_mul_ps(p, _mm512_castsi512_ps(exp_bits));
             let denom = _mm512_add_ps(v_one, exp_neg);
             let r0 = _mm512_rcp14_ps(denom);
             let r1 = _mm512_mul_ps(r0, _mm512_fnmadd_ps(denom, r0, v_two));
             _mm512_storeu_ps(row.as_mut_ptr(), _mm512_mul_ps(v, r1));
         }
-        return;
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn silu_batch16_avx2(xs: &mut [[f32; 16]]) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let v_neg80 = _mm256_set1_ps(-80.0);
+        let v_pos80 = _mm256_set1_ps(80.0);
+        let v_log2e = _mm256_set1_ps(std::f32::consts::LOG2_E);
+        let v_one = _mm256_set1_ps(1.0);
+        let v_two = _mm256_set1_ps(2.0);
+        let v_c1 = _mm256_set1_ps(0.693_147_2);
+        let v_c2 = _mm256_set1_ps(0.240_226_5);
+        let v_c3 = _mm256_set1_ps(0.055_504_1);
+        let v_127 = _mm256_set1_epi32(127);
+        let v_zero = _mm256_setzero_ps();
+        for row in xs.iter_mut() {
+            let ptr = row.as_mut_ptr();
+            for off in [0usize, 8usize] {
+                let v = _mm256_loadu_ps(ptr.add(off));
+                let neg_v = _mm256_sub_ps(v_zero, v);
+                let x = _mm256_min_ps(_mm256_max_ps(neg_v, v_neg80), v_pos80);
+                let t = _mm256_mul_ps(x, v_log2e);
+                let fi = _mm256_floor_ps(t);
+                let f = _mm256_sub_ps(t, fi);
+                let p = _mm256_fmadd_ps(f, v_c3, v_c2);
+                let p = _mm256_fmadd_ps(f, p, v_c1);
+                let p = _mm256_fmadd_ps(f, p, v_one);
+                let exp_bits =
+                    _mm256_slli_epi32::<23>(_mm256_add_epi32(_mm256_cvttps_epi32(fi), v_127));
+                let exp_neg = _mm256_mul_ps(p, _mm256_castsi256_ps(exp_bits));
+                let denom = _mm256_add_ps(v_one, exp_neg);
+                let r0 = _mm256_rcp_ps(denom);
+                let r1 = _mm256_mul_ps(r0, _mm256_fnmadd_ps(denom, r0, v_two));
+                _mm256_storeu_ps(ptr.add(off), _mm256_mul_ps(v, r1));
+            }
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn silu_batch16(xs: &mut [[f32; 16]]) {
+    #[cfg(target_arch = "x86_64")]
+    match x86_simd_level() {
+        X86SimdLevel::Avx512Bf16 | X86SimdLevel::Avx512F => {
+            unsafe {
+                silu_batch16_avx512f(xs);
+            }
+            return;
+        }
+        X86SimdLevel::Avx2Fma => {
+            unsafe {
+                silu_batch16_avx2(xs);
+            }
+            return;
+        }
+        X86SimdLevel::Scalar => {}
+    }
     for row in xs {
         for v in row.iter_mut() {
             let x = *v;
@@ -5904,7 +5982,123 @@ fn silu_batch16(xs: &mut [[f32; 16]]) {
     }
 }
 
-fn layer_norm_batch16(ln: &LayerNormWeights, x: &[[f32; 16]], out: &mut [[f32; 16]]) {
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn layer_norm_batch16_avx512f(
+    ln: &LayerNormWeights,
+    x: &[[f32; 16]],
+    out: &mut [[f32; 16]],
+) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let len = x.len();
+        let inv_n = _mm512_set1_ps(1.0 / len as f32);
+        let mut sum = _mm512_setzero_ps();
+        for row in x {
+            sum = _mm512_add_ps(sum, _mm512_loadu_ps(row.as_ptr()));
+        }
+        let mean = _mm512_mul_ps(sum, inv_n);
+        let mut var = _mm512_setzero_ps();
+        for row in x {
+            let d = _mm512_sub_ps(_mm512_loadu_ps(row.as_ptr()), mean);
+            var = _mm512_fmadd_ps(d, d, var);
+        }
+        let v_eps = _mm512_set1_ps(1e-5);
+        let v_half = _mm512_set1_ps(0.5);
+        let v_three = _mm512_set1_ps(3.0);
+        let denom = _mm512_fmadd_ps(var, inv_n, v_eps);
+        let r0 = _mm512_rsqrt14_ps(denom);
+        let r1 = _mm512_mul_ps(
+            _mm512_mul_ps(v_half, r0),
+            _mm512_fnmadd_ps(denom, _mm512_mul_ps(r0, r0), v_three),
+        );
+        let w = &ln.weight;
+        let b = &ln.bias;
+        for i in 0..len {
+            let xv = _mm512_loadu_ps(x.get_unchecked(i).as_ptr());
+            let sc = _mm512_mul_ps(r1, _mm512_set1_ps(*w.get_unchecked(i)));
+            let bv = _mm512_set1_ps(*b.get_unchecked(i));
+            let res = _mm512_fmadd_ps(_mm512_sub_ps(xv, mean), sc, bv);
+            _mm512_storeu_ps(out.get_unchecked_mut(i).as_mut_ptr(), res);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn layer_norm_batch16_avx2(ln: &LayerNormWeights, x: &[[f32; 16]], out: &mut [[f32; 16]]) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let len = x.len();
+        let inv_n = _mm256_set1_ps(1.0 / len as f32);
+        let mut s0 = _mm256_setzero_ps();
+        let mut s1 = _mm256_setzero_ps();
+        for row in x {
+            let p = row.as_ptr();
+            s0 = _mm256_add_ps(s0, _mm256_loadu_ps(p));
+            s1 = _mm256_add_ps(s1, _mm256_loadu_ps(p.add(8)));
+        }
+        let m0 = _mm256_mul_ps(s0, inv_n);
+        let m1 = _mm256_mul_ps(s1, inv_n);
+        let mut v0 = _mm256_setzero_ps();
+        let mut v1 = _mm256_setzero_ps();
+        for row in x {
+            let p = row.as_ptr();
+            let d0 = _mm256_sub_ps(_mm256_loadu_ps(p), m0);
+            let d1 = _mm256_sub_ps(_mm256_loadu_ps(p.add(8)), m1);
+            v0 = _mm256_fmadd_ps(d0, d0, v0);
+            v1 = _mm256_fmadd_ps(d1, d1, v1);
+        }
+        let v_eps = _mm256_set1_ps(1e-5);
+        let v_half = _mm256_set1_ps(0.5);
+        let v_three = _mm256_set1_ps(3.0);
+        let den0 = _mm256_fmadd_ps(v0, inv_n, v_eps);
+        let den1 = _mm256_fmadd_ps(v1, inv_n, v_eps);
+        let r0a = _mm256_rsqrt_ps(den0);
+        let r1a = _mm256_rsqrt_ps(den1);
+        let is0 = _mm256_mul_ps(
+            _mm256_mul_ps(v_half, r0a),
+            _mm256_fnmadd_ps(den0, _mm256_mul_ps(r0a, r0a), v_three),
+        );
+        let is1 = _mm256_mul_ps(
+            _mm256_mul_ps(v_half, r1a),
+            _mm256_fnmadd_ps(den1, _mm256_mul_ps(r1a, r1a), v_three),
+        );
+        let w = &ln.weight;
+        let b = &ln.bias;
+        for i in 0..len {
+            let xp = x.get_unchecked(i).as_ptr();
+            let op = out.get_unchecked_mut(i).as_mut_ptr();
+            let wv = _mm256_set1_ps(*w.get_unchecked(i));
+            let bv = _mm256_set1_ps(*b.get_unchecked(i));
+            let sc0 = _mm256_mul_ps(is0, wv);
+            let sc1 = _mm256_mul_ps(is1, wv);
+            _mm256_storeu_ps(op, _mm256_fmadd_ps(_mm256_sub_ps(_mm256_loadu_ps(xp), m0), sc0, bv));
+            _mm256_storeu_ps(
+                op.add(8),
+                _mm256_fmadd_ps(_mm256_sub_ps(_mm256_loadu_ps(xp.add(8)), m1), sc1, bv),
+            );
+        }
+    }
+}
+
+pub(crate) fn layer_norm_batch16(ln: &LayerNormWeights, x: &[[f32; 16]], out: &mut [[f32; 16]]) {
+    #[cfg(target_arch = "x86_64")]
+    match x86_simd_level() {
+        X86SimdLevel::Avx512Bf16 | X86SimdLevel::Avx512F => {
+            unsafe {
+                layer_norm_batch16_avx512f(ln, x, out);
+            }
+            return;
+        }
+        X86SimdLevel::Avx2Fma => {
+            unsafe {
+                layer_norm_batch16_avx2(ln, x, out);
+            }
+            return;
+        }
+        X86SimdLevel::Scalar => {}
+    }
     let n = x.len() as f32;
     let inv_n = 1.0 / n;
     let mut mean = [0.0f32; 16];
@@ -5938,7 +6132,7 @@ fn layer_norm_batch16(ln: &LayerNormWeights, x: &[[f32; 16]], out: &mut [[f32; 1
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "avx512bf16"))]
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512bf16")]
 unsafe fn linear_batch16_bf16(lin: &LinearWeights, x: &[[f32; 16]], out: &mut [[f32; 16]]) {
     use std::arch::asm;
@@ -5950,24 +6144,37 @@ unsafe fn linear_batch16_bf16(lin: &LinearWeights, x: &[[f32; 16]], out: &mut [[
 
         // Pack pairs of consecutive channels [2k, 2k+1] into BF16 u32 lanes for 16 combos:
         // Zero dynamic range loss — matches Blackwell BF16 training precision natively!
-        let mut x_packed = [[0u32; 16]; 128]; // supports up to in_dim = 256
-        debug_assert!(k2 <= 128);
+        let mut x_packed = [[0u32; 16]; 256]; // supports up to in_dim = 512
+        debug_assert!(k2 <= 256);
         let v_round = _mm512_set1_epi32(0x7FFF);
         let v_one = _mm512_set1_epi32(1);
         let v_zero = _mm512_setzero_si512();
+        let v_hi_mask = _mm512_set1_epi32(0xFFFF_0000u32 as i32);
         for k in 0..k2 {
             let j0 = k * 2;
-            let b0 = _mm512_castps_si512(_mm512_loadu_ps(x[j0].as_ptr()));
-            let r0 = _mm512_add_epi32(b0, _mm512_add_epi32(v_round, _mm512_and_si512(_mm512_srli_epi32::<16>(b0), v_one)));
+            let b0 = _mm512_castps_si512(_mm512_loadu_ps(x.get_unchecked(j0).as_ptr()));
+            let r0 = _mm512_add_epi32(
+                b0,
+                _mm512_add_epi32(v_round, _mm512_and_si512(_mm512_srli_epi32::<16>(b0), v_one)),
+            );
             let lo = _mm512_srli_epi32::<16>(r0);
             let hi = if j0 + 1 < in_dim {
-                let b1 = _mm512_castps_si512(_mm512_loadu_ps(x[j0 + 1].as_ptr()));
-                let r1 = _mm512_add_epi32(b1, _mm512_add_epi32(v_round, _mm512_and_si512(_mm512_srli_epi32::<16>(b1), v_one)));
-                _mm512_and_si512(r1, _mm512_set1_epi32(0xFFFF_0000u32 as i32))
+                let b1 = _mm512_castps_si512(_mm512_loadu_ps(x.get_unchecked(j0 + 1).as_ptr()));
+                let r1 = _mm512_add_epi32(
+                    b1,
+                    _mm512_add_epi32(
+                        v_round,
+                        _mm512_and_si512(_mm512_srli_epi32::<16>(b1), v_one),
+                    ),
+                );
+                _mm512_and_si512(r1, v_hi_mask)
             } else {
                 v_zero
             };
-            _mm512_storeu_si512(x_packed[k].as_mut_ptr() as *mut __m512i, _mm512_or_si512(lo, hi));
+            _mm512_storeu_si512(
+                x_packed.get_unchecked_mut(k).as_mut_ptr() as *mut __m512i,
+                _mm512_or_si512(lo, hi),
+            );
         }
 
         // 8-row output-blocked AVX-512 BF16 GEMM (`vdpbf16ps`): 32 BF16 MACs/instruction in FP32!
@@ -5975,18 +6182,18 @@ unsafe fn linear_batch16_bf16(lin: &LinearWeights, x: &[[f32; 16]], out: &mut [[
         let bias = &lin.bias;
         let mut o = 0usize;
         while o + 8 <= out_dim {
-            let mut a0 = _mm512_set1_ps(bias[o]);
-            let mut a1 = _mm512_set1_ps(bias[o + 1]);
-            let mut a2 = _mm512_set1_ps(bias[o + 2]);
-            let mut a3 = _mm512_set1_ps(bias[o + 3]);
-            let mut a4 = _mm512_set1_ps(bias[o + 4]);
-            let mut a5 = _mm512_set1_ps(bias[o + 5]);
-            let mut a6 = _mm512_set1_ps(bias[o + 6]);
-            let mut a7 = _mm512_set1_ps(bias[o + 7]);
+            let mut a0 = _mm512_set1_ps(*bias.get_unchecked(o));
+            let mut a1 = _mm512_set1_ps(*bias.get_unchecked(o + 1));
+            let mut a2 = _mm512_set1_ps(*bias.get_unchecked(o + 2));
+            let mut a3 = _mm512_set1_ps(*bias.get_unchecked(o + 3));
+            let mut a4 = _mm512_set1_ps(*bias.get_unchecked(o + 4));
+            let mut a5 = _mm512_set1_ps(*bias.get_unchecked(o + 5));
+            let mut a6 = _mm512_set1_ps(*bias.get_unchecked(o + 6));
+            let mut a7 = _mm512_set1_ps(*bias.get_unchecked(o + 7));
 
             let base = o * k2;
             for k in 0..k2 {
-                let xv = _mm512_loadu_si512(x_packed[k].as_ptr() as *const __m512i);
+                let xv = _mm512_loadu_si512(x_packed.get_unchecked(k).as_ptr() as *const __m512i);
                 let w0 = _mm512_set1_epi32(*w32.get_unchecked(base + k) as i32);
                 let w1 = _mm512_set1_epi32(*w32.get_unchecked(base + k2 + k) as i32);
                 let w2 = _mm512_set1_epi32(*w32.get_unchecked(base + 2 * k2 + k) as i32);
@@ -6024,21 +6231,21 @@ unsafe fn linear_batch16_bf16(lin: &LinearWeights, x: &[[f32; 16]], out: &mut [[
                     options(pure, nomem, nostack),
                 );
             }
-            _mm512_storeu_ps(out[o].as_mut_ptr(), a0);
-            _mm512_storeu_ps(out[o + 1].as_mut_ptr(), a1);
-            _mm512_storeu_ps(out[o + 2].as_mut_ptr(), a2);
-            _mm512_storeu_ps(out[o + 3].as_mut_ptr(), a3);
-            _mm512_storeu_ps(out[o + 4].as_mut_ptr(), a4);
-            _mm512_storeu_ps(out[o + 5].as_mut_ptr(), a5);
-            _mm512_storeu_ps(out[o + 6].as_mut_ptr(), a6);
-            _mm512_storeu_ps(out[o + 7].as_mut_ptr(), a7);
+            _mm512_storeu_ps(out.get_unchecked_mut(o).as_mut_ptr(), a0);
+            _mm512_storeu_ps(out.get_unchecked_mut(o + 1).as_mut_ptr(), a1);
+            _mm512_storeu_ps(out.get_unchecked_mut(o + 2).as_mut_ptr(), a2);
+            _mm512_storeu_ps(out.get_unchecked_mut(o + 3).as_mut_ptr(), a3);
+            _mm512_storeu_ps(out.get_unchecked_mut(o + 4).as_mut_ptr(), a4);
+            _mm512_storeu_ps(out.get_unchecked_mut(o + 5).as_mut_ptr(), a5);
+            _mm512_storeu_ps(out.get_unchecked_mut(o + 6).as_mut_ptr(), a6);
+            _mm512_storeu_ps(out.get_unchecked_mut(o + 7).as_mut_ptr(), a7);
             o += 8;
         }
         while o < out_dim {
-            let mut a0 = _mm512_set1_ps(bias[o]);
+            let mut a0 = _mm512_set1_ps(*bias.get_unchecked(o));
             let base = o * k2;
             for k in 0..k2 {
-                let xv = _mm512_loadu_si512(x_packed[k].as_ptr() as *const __m512i);
+                let xv = _mm512_loadu_si512(x_packed.get_unchecked(k).as_ptr() as *const __m512i);
                 let w0 = _mm512_set1_epi32(*w32.get_unchecked(base + k) as i32);
                 asm!(
                     "vdpbf16ps {a0}, {x}, {w0}",
@@ -6048,21 +6255,188 @@ unsafe fn linear_batch16_bf16(lin: &LinearWeights, x: &[[f32; 16]], out: &mut [[
                     options(pure, nomem, nostack),
                 );
             }
-            _mm512_storeu_ps(out[o].as_mut_ptr(), a0);
+            _mm512_storeu_ps(out.get_unchecked_mut(o).as_mut_ptr(), a0);
             o += 1;
         }
     }
 }
 
-fn linear_batch16(lin: &LinearWeights, x: &[[f32; 16]], out: &mut [[f32; 16]]) {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx512bf16"))]
-    if lin.in_dim >= 16 && lin.out_dim >= 8 && lin.in_dim <= 256 {
-        unsafe {
-            linear_batch16_bf16(lin, x, out);
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn linear_batch16_avx512f(lin: &LinearWeights, x: &[[f32; 16]], out: &mut [[f32; 16]]) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let in_dim = lin.in_dim;
+        let out_dim = lin.out_dim;
+        let w = &lin.weight;
+        let bias = &lin.bias;
+        let mut o = 0usize;
+        while o + 8 <= out_dim {
+            let mut a0 = _mm512_set1_ps(*bias.get_unchecked(o));
+            let mut a1 = _mm512_set1_ps(*bias.get_unchecked(o + 1));
+            let mut a2 = _mm512_set1_ps(*bias.get_unchecked(o + 2));
+            let mut a3 = _mm512_set1_ps(*bias.get_unchecked(o + 3));
+            let mut a4 = _mm512_set1_ps(*bias.get_unchecked(o + 4));
+            let mut a5 = _mm512_set1_ps(*bias.get_unchecked(o + 5));
+            let mut a6 = _mm512_set1_ps(*bias.get_unchecked(o + 6));
+            let mut a7 = _mm512_set1_ps(*bias.get_unchecked(o + 7));
+            let base = o * in_dim;
+            for j in 0..in_dim {
+                let xv = _mm512_loadu_ps(x.get_unchecked(j).as_ptr());
+                a0 = _mm512_fmadd_ps(_mm512_set1_ps(*w.get_unchecked(base + j)), xv, a0);
+                a1 = _mm512_fmadd_ps(_mm512_set1_ps(*w.get_unchecked(base + in_dim + j)), xv, a1);
+                a2 = _mm512_fmadd_ps(
+                    _mm512_set1_ps(*w.get_unchecked(base + 2 * in_dim + j)),
+                    xv,
+                    a2,
+                );
+                a3 = _mm512_fmadd_ps(
+                    _mm512_set1_ps(*w.get_unchecked(base + 3 * in_dim + j)),
+                    xv,
+                    a3,
+                );
+                a4 = _mm512_fmadd_ps(
+                    _mm512_set1_ps(*w.get_unchecked(base + 4 * in_dim + j)),
+                    xv,
+                    a4,
+                );
+                a5 = _mm512_fmadd_ps(
+                    _mm512_set1_ps(*w.get_unchecked(base + 5 * in_dim + j)),
+                    xv,
+                    a5,
+                );
+                a6 = _mm512_fmadd_ps(
+                    _mm512_set1_ps(*w.get_unchecked(base + 6 * in_dim + j)),
+                    xv,
+                    a6,
+                );
+                a7 = _mm512_fmadd_ps(
+                    _mm512_set1_ps(*w.get_unchecked(base + 7 * in_dim + j)),
+                    xv,
+                    a7,
+                );
+            }
+            _mm512_storeu_ps(out.get_unchecked_mut(o).as_mut_ptr(), a0);
+            _mm512_storeu_ps(out.get_unchecked_mut(o + 1).as_mut_ptr(), a1);
+            _mm512_storeu_ps(out.get_unchecked_mut(o + 2).as_mut_ptr(), a2);
+            _mm512_storeu_ps(out.get_unchecked_mut(o + 3).as_mut_ptr(), a3);
+            _mm512_storeu_ps(out.get_unchecked_mut(o + 4).as_mut_ptr(), a4);
+            _mm512_storeu_ps(out.get_unchecked_mut(o + 5).as_mut_ptr(), a5);
+            _mm512_storeu_ps(out.get_unchecked_mut(o + 6).as_mut_ptr(), a6);
+            _mm512_storeu_ps(out.get_unchecked_mut(o + 7).as_mut_ptr(), a7);
+            o += 8;
         }
-        return;
+        while o < out_dim {
+            let mut a0 = _mm512_set1_ps(*bias.get_unchecked(o));
+            let base = o * in_dim;
+            for j in 0..in_dim {
+                let xv = _mm512_loadu_ps(x.get_unchecked(j).as_ptr());
+                a0 = _mm512_fmadd_ps(_mm512_set1_ps(*w.get_unchecked(base + j)), xv, a0);
+            }
+            _mm512_storeu_ps(out.get_unchecked_mut(o).as_mut_ptr(), a0);
+            o += 1;
+        }
     }
-    // Fallback: 4-row output register blocking for FP32 AVX-512 FMA
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn linear_batch16_avx2(lin: &LinearWeights, x: &[[f32; 16]], out: &mut [[f32; 16]]) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let in_dim = lin.in_dim;
+        let out_dim = lin.out_dim;
+        let w = &lin.weight;
+        let bias = &lin.bias;
+        let mut o = 0usize;
+        while o + 4 <= out_dim {
+            let mut a0_lo = _mm256_set1_ps(*bias.get_unchecked(o));
+            let mut a0_hi = a0_lo;
+            let mut a1_lo = _mm256_set1_ps(*bias.get_unchecked(o + 1));
+            let mut a1_hi = a1_lo;
+            let mut a2_lo = _mm256_set1_ps(*bias.get_unchecked(o + 2));
+            let mut a2_hi = a2_lo;
+            let mut a3_lo = _mm256_set1_ps(*bias.get_unchecked(o + 3));
+            let mut a3_hi = a3_lo;
+            let base = o * in_dim;
+            for j in 0..in_dim {
+                let xp = x.get_unchecked(j).as_ptr();
+                let x_lo = _mm256_loadu_ps(xp);
+                let x_hi = _mm256_loadu_ps(xp.add(8));
+                let w0 = _mm256_set1_ps(*w.get_unchecked(base + j));
+                let w1 = _mm256_set1_ps(*w.get_unchecked(base + in_dim + j));
+                let w2 = _mm256_set1_ps(*w.get_unchecked(base + 2 * in_dim + j));
+                let w3 = _mm256_set1_ps(*w.get_unchecked(base + 3 * in_dim + j));
+                a0_lo = _mm256_fmadd_ps(w0, x_lo, a0_lo);
+                a0_hi = _mm256_fmadd_ps(w0, x_hi, a0_hi);
+                a1_lo = _mm256_fmadd_ps(w1, x_lo, a1_lo);
+                a1_hi = _mm256_fmadd_ps(w1, x_hi, a1_hi);
+                a2_lo = _mm256_fmadd_ps(w2, x_lo, a2_lo);
+                a2_hi = _mm256_fmadd_ps(w2, x_hi, a2_hi);
+                a3_lo = _mm256_fmadd_ps(w3, x_lo, a3_lo);
+                a3_hi = _mm256_fmadd_ps(w3, x_hi, a3_hi);
+            }
+            let p0 = out.get_unchecked_mut(o).as_mut_ptr();
+            _mm256_storeu_ps(p0, a0_lo);
+            _mm256_storeu_ps(p0.add(8), a0_hi);
+            let p1 = out.get_unchecked_mut(o + 1).as_mut_ptr();
+            _mm256_storeu_ps(p1, a1_lo);
+            _mm256_storeu_ps(p1.add(8), a1_hi);
+            let p2 = out.get_unchecked_mut(o + 2).as_mut_ptr();
+            _mm256_storeu_ps(p2, a2_lo);
+            _mm256_storeu_ps(p2.add(8), a2_hi);
+            let p3 = out.get_unchecked_mut(o + 3).as_mut_ptr();
+            _mm256_storeu_ps(p3, a3_lo);
+            _mm256_storeu_ps(p3.add(8), a3_hi);
+            o += 4;
+        }
+        while o < out_dim {
+            let mut a0_lo = _mm256_set1_ps(*bias.get_unchecked(o));
+            let mut a0_hi = a0_lo;
+            let base = o * in_dim;
+            for j in 0..in_dim {
+                let xp = x.get_unchecked(j).as_ptr();
+                let w0 = _mm256_set1_ps(*w.get_unchecked(base + j));
+                a0_lo = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xp), a0_lo);
+                a0_hi = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xp.add(8)), a0_hi);
+            }
+            let p0 = out.get_unchecked_mut(o).as_mut_ptr();
+            _mm256_storeu_ps(p0, a0_lo);
+            _mm256_storeu_ps(p0.add(8), a0_hi);
+            o += 1;
+        }
+    }
+}
+
+pub(crate) fn linear_batch16(lin: &LinearWeights, x: &[[f32; 16]], out: &mut [[f32; 16]]) {
+    #[cfg(target_arch = "x86_64")]
+    match x86_simd_level() {
+        X86SimdLevel::Avx512Bf16 => {
+            if lin.in_dim >= 16 && lin.out_dim >= 8 && lin.in_dim <= 512 {
+                unsafe {
+                    linear_batch16_bf16(lin, x, out);
+                }
+            } else {
+                unsafe {
+                    linear_batch16_avx512f(lin, x, out);
+                }
+            }
+            return;
+        }
+        X86SimdLevel::Avx512F => {
+            unsafe {
+                linear_batch16_avx512f(lin, x, out);
+            }
+            return;
+        }
+        X86SimdLevel::Avx2Fma => {
+            unsafe {
+                linear_batch16_avx2(lin, x, out);
+            }
+            return;
+        }
+        X86SimdLevel::Scalar => {}
+    }
     let in_dim = lin.in_dim;
     let out_dim = lin.out_dim;
     let mut o = 0usize;
@@ -6110,7 +6484,7 @@ fn linear_batch16(lin: &LinearWeights, x: &[[f32; 16]], out: &mut [[f32; 16]]) {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "avx512bf16"))]
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512bf16")]
 unsafe fn linear_forward_bf16(lin: &LinearWeights, x: &[f32], out: &mut [f32]) {
     use std::arch::asm;
@@ -6124,7 +6498,7 @@ unsafe fn linear_forward_bf16(lin: &LinearWeights, x: &[f32], out: &mut [f32]) {
         let mut x_bf16 = [0u16; 1024]; // supports up to in_dim = 1024
         debug_assert!(in_pad32 <= 1024);
         for j in 0..in_dim {
-            x_bf16[j] = f32_to_bf16(x[j]);
+            *x_bf16.get_unchecked_mut(j) = f32_to_bf16(*x.get_unchecked(j));
         }
 
         let w_bf16 = &lin.bf16.w_bf16;
@@ -6165,10 +6539,10 @@ unsafe fn linear_forward_bf16(lin: &LinearWeights, x: &[f32], out: &mut [f32]) {
                     options(pure, nomem, nostack),
                 );
             }
-            out[o] = bias[o] + _mm512_reduce_add_ps(a0);
-            out[o + 1] = bias[o + 1] + _mm512_reduce_add_ps(a1);
-            out[o + 2] = bias[o + 2] + _mm512_reduce_add_ps(a2);
-            out[o + 3] = bias[o + 3] + _mm512_reduce_add_ps(a3);
+            *out.get_unchecked_mut(o) = *bias.get_unchecked(o) + _mm512_reduce_add_ps(a0);
+            *out.get_unchecked_mut(o + 1) = *bias.get_unchecked(o + 1) + _mm512_reduce_add_ps(a1);
+            *out.get_unchecked_mut(o + 2) = *bias.get_unchecked(o + 2) + _mm512_reduce_add_ps(a2);
+            *out.get_unchecked_mut(o + 3) = *bias.get_unchecked(o + 3) + _mm512_reduce_add_ps(a3);
             o += 4;
         }
         while o < out_dim {
@@ -6186,13 +6560,270 @@ unsafe fn linear_forward_bf16(lin: &LinearWeights, x: &[f32], out: &mut [f32]) {
                     options(pure, nomem, nostack),
                 );
             }
-            out[o] = bias[o] + _mm512_reduce_add_ps(a0);
+            *out.get_unchecked_mut(o) = *bias.get_unchecked(o) + _mm512_reduce_add_ps(a0);
             o += 1;
         }
     }
 }
 
-fn layer_norm_into(ln: &LayerNormWeights, x: &[f32], out: &mut [f32]) {
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn dot_f32_avx512f(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    unsafe {
+        let len = a.len().min(b.len());
+        let ap = a.as_ptr();
+        let bp = b.as_ptr();
+        let mut s0 = _mm512_setzero_ps();
+        let mut s1 = _mm512_setzero_ps();
+        let mut i = 0usize;
+        while i + 32 <= len {
+            s0 = _mm512_fmadd_ps(_mm512_loadu_ps(ap.add(i)), _mm512_loadu_ps(bp.add(i)), s0);
+            s1 = _mm512_fmadd_ps(
+                _mm512_loadu_ps(ap.add(i + 16)),
+                _mm512_loadu_ps(bp.add(i + 16)),
+                s1,
+            );
+            i += 32;
+        }
+        while i + 16 <= len {
+            s0 = _mm512_fmadd_ps(_mm512_loadu_ps(ap.add(i)), _mm512_loadu_ps(bp.add(i)), s0);
+            i += 16;
+        }
+        let mut acc = _mm512_reduce_add_ps(_mm512_add_ps(s0, s1));
+        while i < len {
+            acc += *ap.add(i) * *bp.add(i);
+            i += 1;
+        }
+        acc
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn hsum256_ps(v: std::arch::x86_64::__m256) -> f32 {
+    use std::arch::x86_64::*;
+    let hi = _mm256_extractf128_ps::<1>(v);
+    let lo = _mm256_castps256_ps128(v);
+    let sum128 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(sum128);
+    let sums = _mm_add_ps(sum128, shuf);
+    let shuf2 = _mm_movehl_ps(shuf, sums);
+    _mm_cvtss_f32(_mm_add_ss(sums, shuf2))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    unsafe {
+        let len = a.len().min(b.len());
+        let ap = a.as_ptr();
+        let bp = b.as_ptr();
+        let mut s0 = _mm256_setzero_ps();
+        let mut s1 = _mm256_setzero_ps();
+        let mut i = 0usize;
+        while i + 16 <= len {
+            s0 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i)), _mm256_loadu_ps(bp.add(i)), s0);
+            s1 = _mm256_fmadd_ps(
+                _mm256_loadu_ps(ap.add(i + 8)),
+                _mm256_loadu_ps(bp.add(i + 8)),
+                s1,
+            );
+            i += 16;
+        }
+        while i + 8 <= len {
+            s0 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i)), _mm256_loadu_ps(bp.add(i)), s0);
+            i += 8;
+        }
+        let mut acc = hsum256_ps(_mm256_add_ps(s0, s1));
+        while i < len {
+            acc += *ap.add(i) * *bp.add(i);
+            i += 1;
+        }
+        acc
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn axpy_f32_avx512f(dst: &mut [f32], src: &[f32], scale: f32) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let len = dst.len().min(src.len());
+        let dp = dst.as_mut_ptr();
+        let sp = src.as_ptr();
+        let sv = _mm512_set1_ps(scale);
+        let mut i = 0usize;
+        while i + 16 <= len {
+            let dv = _mm512_loadu_ps(dp.add(i));
+            let xv = _mm512_loadu_ps(sp.add(i));
+            _mm512_storeu_ps(dp.add(i), _mm512_fmadd_ps(xv, sv, dv));
+            i += 16;
+        }
+        while i < len {
+            *dp.add(i) += *sp.add(i) * scale;
+            i += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn axpy_f32_avx2(dst: &mut [f32], src: &[f32], scale: f32) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let len = dst.len().min(src.len());
+        let dp = dst.as_mut_ptr();
+        let sp = src.as_ptr();
+        let sv = _mm256_set1_ps(scale);
+        let mut i = 0usize;
+        while i + 8 <= len {
+            let dv = _mm256_loadu_ps(dp.add(i));
+            let xv = _mm256_loadu_ps(sp.add(i));
+            _mm256_storeu_ps(dp.add(i), _mm256_fmadd_ps(xv, sv, dv));
+            i += 8;
+        }
+        while i < len {
+            *dp.add(i) += *sp.add(i) * scale;
+            i += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn linear_forward_avx512f(lin: &LinearWeights, x: &[f32], out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let in_dim = lin.in_dim;
+        let out_dim = lin.out_dim;
+        let wp = lin.weight.as_ptr();
+        let xp = x.as_ptr();
+        let bp = lin.bias.as_ptr();
+        let mut o = 0usize;
+        while o + 4 <= out_dim {
+            let p0 = wp.add(o * in_dim);
+            let p1 = wp.add((o + 1) * in_dim);
+            let p2 = wp.add((o + 2) * in_dim);
+            let p3 = wp.add((o + 3) * in_dim);
+            let mut a0 = _mm512_setzero_ps();
+            let mut a1 = _mm512_setzero_ps();
+            let mut a2 = _mm512_setzero_ps();
+            let mut a3 = _mm512_setzero_ps();
+            let mut j = 0usize;
+            while j + 16 <= in_dim {
+                let xv = _mm512_loadu_ps(xp.add(j));
+                a0 = _mm512_fmadd_ps(_mm512_loadu_ps(p0.add(j)), xv, a0);
+                a1 = _mm512_fmadd_ps(_mm512_loadu_ps(p1.add(j)), xv, a1);
+                a2 = _mm512_fmadd_ps(_mm512_loadu_ps(p2.add(j)), xv, a2);
+                a3 = _mm512_fmadd_ps(_mm512_loadu_ps(p3.add(j)), xv, a3);
+                j += 16;
+            }
+            let mut s0 = _mm512_reduce_add_ps(a0);
+            let mut s1 = _mm512_reduce_add_ps(a1);
+            let mut s2 = _mm512_reduce_add_ps(a2);
+            let mut s3 = _mm512_reduce_add_ps(a3);
+            while j < in_dim {
+                let xv = *xp.add(j);
+                s0 += *p0.add(j) * xv;
+                s1 += *p1.add(j) * xv;
+                s2 += *p2.add(j) * xv;
+                s3 += *p3.add(j) * xv;
+                j += 1;
+            }
+            *out.get_unchecked_mut(o) = *bp.add(o) + s0;
+            *out.get_unchecked_mut(o + 1) = *bp.add(o + 1) + s1;
+            *out.get_unchecked_mut(o + 2) = *bp.add(o + 2) + s2;
+            *out.get_unchecked_mut(o + 3) = *bp.add(o + 3) + s3;
+            o += 4;
+        }
+        while o < out_dim {
+            let p0 = wp.add(o * in_dim);
+            let mut a0 = _mm512_setzero_ps();
+            let mut j = 0usize;
+            while j + 16 <= in_dim {
+                a0 = _mm512_fmadd_ps(_mm512_loadu_ps(p0.add(j)), _mm512_loadu_ps(xp.add(j)), a0);
+                j += 16;
+            }
+            let mut s0 = _mm512_reduce_add_ps(a0);
+            while j < in_dim {
+                s0 += *p0.add(j) * *xp.add(j);
+                j += 1;
+            }
+            *out.get_unchecked_mut(o) = *bp.add(o) + s0;
+            o += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn linear_forward_avx2(lin: &LinearWeights, x: &[f32], out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let in_dim = lin.in_dim;
+        let out_dim = lin.out_dim;
+        let wp = lin.weight.as_ptr();
+        let xp = x.as_ptr();
+        let bp = lin.bias.as_ptr();
+        let mut o = 0usize;
+        while o + 4 <= out_dim {
+            let p0 = wp.add(o * in_dim);
+            let p1 = wp.add((o + 1) * in_dim);
+            let p2 = wp.add((o + 2) * in_dim);
+            let p3 = wp.add((o + 3) * in_dim);
+            let mut a0 = _mm256_setzero_ps();
+            let mut a1 = _mm256_setzero_ps();
+            let mut a2 = _mm256_setzero_ps();
+            let mut a3 = _mm256_setzero_ps();
+            let mut j = 0usize;
+            while j + 8 <= in_dim {
+                let xv = _mm256_loadu_ps(xp.add(j));
+                a0 = _mm256_fmadd_ps(_mm256_loadu_ps(p0.add(j)), xv, a0);
+                a1 = _mm256_fmadd_ps(_mm256_loadu_ps(p1.add(j)), xv, a1);
+                a2 = _mm256_fmadd_ps(_mm256_loadu_ps(p2.add(j)), xv, a2);
+                a3 = _mm256_fmadd_ps(_mm256_loadu_ps(p3.add(j)), xv, a3);
+                j += 8;
+            }
+            let mut s0 = hsum256_ps(a0);
+            let mut s1 = hsum256_ps(a1);
+            let mut s2 = hsum256_ps(a2);
+            let mut s3 = hsum256_ps(a3);
+            while j < in_dim {
+                let xv = *xp.add(j);
+                s0 += *p0.add(j) * xv;
+                s1 += *p1.add(j) * xv;
+                s2 += *p2.add(j) * xv;
+                s3 += *p3.add(j) * xv;
+                j += 1;
+            }
+            *out.get_unchecked_mut(o) = *bp.add(o) + s0;
+            *out.get_unchecked_mut(o + 1) = *bp.add(o + 1) + s1;
+            *out.get_unchecked_mut(o + 2) = *bp.add(o + 2) + s2;
+            *out.get_unchecked_mut(o + 3) = *bp.add(o + 3) + s3;
+            o += 4;
+        }
+        while o < out_dim {
+            let p0 = wp.add(o * in_dim);
+            let mut a0 = _mm256_setzero_ps();
+            let mut j = 0usize;
+            while j + 8 <= in_dim {
+                a0 = _mm256_fmadd_ps(_mm256_loadu_ps(p0.add(j)), _mm256_loadu_ps(xp.add(j)), a0);
+                j += 8;
+            }
+            let mut s0 = hsum256_ps(a0);
+            while j < in_dim {
+                s0 += *p0.add(j) * *xp.add(j);
+                j += 1;
+            }
+            *out.get_unchecked_mut(o) = *bp.add(o) + s0;
+            o += 1;
+        }
+    }
+}
+
+pub(crate) fn layer_norm_into(ln: &LayerNormWeights, x: &[f32], out: &mut [f32]) {
     let n = x.len() as f32;
     let mean = x.iter().copied().sum::<f32>() / n;
     let var = x.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / n;
@@ -6209,7 +6840,16 @@ fn layer_norm_into(ln: &LayerNormWeights, x: &[f32], out: &mut [f32]) {
 
 #[inline]
 fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
-    // 8-way accumulator unroll encourages LLVM AVX-512 / AVX2 FMA vectorization.
+    #[cfg(target_arch = "x86_64")]
+    match x86_simd_level() {
+        X86SimdLevel::Avx512Bf16 | X86SimdLevel::Avx512F => {
+            return unsafe { dot_f32_avx512f(a, b) };
+        }
+        X86SimdLevel::Avx2Fma => {
+            return unsafe { dot_f32_avx2(a, b) };
+        }
+        X86SimdLevel::Scalar => {}
+    }
     let mut s0 = 0.0f32;
     let mut s1 = 0.0f32;
     let mut s2 = 0.0f32;
@@ -6240,18 +6880,55 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
 
 #[inline]
 fn axpy_f32(dst: &mut [f32], src: &[f32], scale: f32) {
+    #[cfg(target_arch = "x86_64")]
+    match x86_simd_level() {
+        X86SimdLevel::Avx512Bf16 | X86SimdLevel::Avx512F => {
+            unsafe {
+                axpy_f32_avx512f(dst, src, scale);
+            }
+            return;
+        }
+        X86SimdLevel::Avx2Fma => {
+            unsafe {
+                axpy_f32_avx2(dst, src, scale);
+            }
+            return;
+        }
+        X86SimdLevel::Scalar => {}
+    }
     for (d, &s) in dst.iter_mut().zip(src) {
         *d += s * scale;
     }
 }
 
-fn linear_forward(lin: &LinearWeights, x: &[f32], out: &mut [f32]) {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx512bf16"))]
-    if lin.in_dim >= 32 && lin.out_dim >= 16 && lin.bf16.in_pad32 <= 1024 {
-        unsafe {
-            linear_forward_bf16(lin, x, out);
+pub(crate) fn linear_forward(lin: &LinearWeights, x: &[f32], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    match x86_simd_level() {
+        X86SimdLevel::Avx512Bf16 => {
+            if lin.in_dim >= 32 && lin.out_dim >= 16 && lin.bf16.in_pad32 <= 1024 {
+                unsafe {
+                    linear_forward_bf16(lin, x, out);
+                }
+            } else {
+                unsafe {
+                    linear_forward_avx512f(lin, x, out);
+                }
+            }
+            return;
         }
-        return;
+        X86SimdLevel::Avx512F => {
+            unsafe {
+                linear_forward_avx512f(lin, x, out);
+            }
+            return;
+        }
+        X86SimdLevel::Avx2Fma => {
+            unsafe {
+                linear_forward_avx2(lin, x, out);
+            }
+            return;
+        }
+        X86SimdLevel::Scalar => {}
     }
     let in_dim = lin.in_dim;
     let out_dim = lin.out_dim;
@@ -6274,19 +6951,19 @@ fn linear_forward(lin: &LinearWeights, x: &[f32], out: &mut [f32]) {
     }
 }
 
-fn read_u32<R: Read>(r: &mut R) -> Result<u32, String> {
+pub(crate) fn read_u32<R: Read>(r: &mut R) -> Result<u32, String> {
     let mut buf = [0u8; 4];
     r.read_exact(&mut buf)
         .map_err(|e| format!("failed to read u32: {e}"))?;
     Ok(u32::from_le_bytes(buf))
 }
 
-fn write_u32<W: Write>(w: &mut W, v: u32) -> Result<(), String> {
+pub(crate) fn write_u32<W: Write>(w: &mut W, v: u32) -> Result<(), String> {
     w.write_all(&v.to_le_bytes())
         .map_err(|e| format!("failed to write u32: {e}"))
 }
 
-fn read_f32_vec<R: Read>(r: &mut R, len: usize) -> Result<Vec<f32>, String> {
+pub(crate) fn read_f32_vec<R: Read>(r: &mut R, len: usize) -> Result<Vec<f32>, String> {
     let mut bytes = vec![0u8; len * 4];
     r.read_exact(&mut bytes)
         .map_err(|e| format!("failed to read f32 vec of len {len}: {e}"))?;
@@ -6297,7 +6974,7 @@ fn read_f32_vec<R: Read>(r: &mut R, len: usize) -> Result<Vec<f32>, String> {
     Ok(out)
 }
 
-fn write_f32_slice<W: Write>(w: &mut W, data: &[f32]) -> Result<(), String> {
+pub(crate) fn write_f32_slice<W: Write>(w: &mut W, data: &[f32]) -> Result<(), String> {
     let mut bytes = Vec::with_capacity(data.len() * 4);
     for &v in data {
         bytes.extend_from_slice(&v.to_le_bytes());
@@ -6306,25 +6983,25 @@ fn write_f32_slice<W: Write>(w: &mut W, data: &[f32]) -> Result<(), String> {
         .map_err(|e| format!("failed to write f32 slice: {e}"))
 }
 
-fn read_ln<R: Read>(r: &mut R, dim: usize) -> Result<LayerNormWeights, String> {
+pub(crate) fn read_ln<R: Read>(r: &mut R, dim: usize) -> Result<LayerNormWeights, String> {
     Ok(LayerNormWeights {
         weight: read_f32_vec(r, dim)?,
         bias: read_f32_vec(r, dim)?,
     })
 }
 
-fn write_ln<W: Write>(w: &mut W, ln: &LayerNormWeights) -> Result<(), String> {
+pub(crate) fn write_ln<W: Write>(w: &mut W, ln: &LayerNormWeights) -> Result<(), String> {
     write_f32_slice(w, &ln.weight)?;
     write_f32_slice(w, &ln.bias)
 }
 
-fn read_linear<R: Read>(r: &mut R, in_dim: usize, out_dim: usize) -> Result<LinearWeights, String> {
+pub(crate) fn read_linear<R: Read>(r: &mut R, in_dim: usize, out_dim: usize) -> Result<LinearWeights, String> {
     let weight = read_f32_vec(r, in_dim * out_dim)?;
     let bias = read_f32_vec(r, out_dim)?;
     Ok(LinearWeights::new(in_dim, out_dim, weight, bias))
 }
 
-fn write_linear<W: Write>(w: &mut W, lin: &LinearWeights) -> Result<(), String> {
+pub(crate) fn write_linear<W: Write>(w: &mut W, lin: &LinearWeights) -> Result<(), String> {
     write_f32_slice(w, &lin.weight)?;
     write_f32_slice(w, &lin.bias)
 }

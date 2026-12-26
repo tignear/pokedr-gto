@@ -1,5 +1,6 @@
 use crate::belief::{BeliefState, combo_index_1326};
 use crate::preflop_solver::PreflopBlueprint;
+use crate::preflop_vnet::PreflopFlopAvgNet;
 use crate::state::{HunlAction, HunlState, Seat};
 use pokedr_core::{
     ActionAbstraction, ActionKind, BetSizeSpec, Card, ChanceExpansion, ComboWeight, DepthLimit,
@@ -63,6 +64,9 @@ pub struct SubgameConfig {
     pub min_relative_weight: f32,
     pub enable_safe_resolving: bool,
     pub preflop_blueprint: Option<Arc<PreflopBlueprint>>,
+    /// Distilled 1,755-Flop-Integrated Preflop ValueNet (`PDRPFVN1`, ~30 us/leaf) enabling
+    /// Real-Time Maxmargin Safe Nested Preflop Subgame Solving for ANY off-tree bet size!
+    pub preflop_vnet: Option<Arc<PreflopFlopAvgNet>>,
     pub flop_leaf_evaluator: Option<Arc<dyn LeafValueEvaluator>>,
     pub turn_leaf_evaluator: Option<Arc<dyn LeafValueEvaluator>>,
     /// Per-Turn-card root ValueNet (`street_tag == 4`) used for Brown & Sandholm (2017)
@@ -97,6 +101,7 @@ impl SubgameConfig {
                 min_relative_weight: 0.005,
                 enable_safe_resolving: false,
                 preflop_blueprint: None,
+                preflop_vnet: None,
                 flop_leaf_evaluator: None,
                 turn_leaf_evaluator: None,
                 turn_root_safe_evaluator: None,
@@ -120,6 +125,7 @@ impl SubgameConfig {
                 min_relative_weight: 0.015,
                 enable_safe_resolving: true,
                 preflop_blueprint: None,
+                preflop_vnet: None,
                 flop_leaf_evaluator: None,
                 turn_leaf_evaluator: None,
                 turn_root_safe_evaluator: None,
@@ -185,6 +191,10 @@ impl SolvedPathStep {
 pub struct SolvedStreetTree {
     pub street: Street,
     pub path_steps: Vec<SolvedPathStep>,
+    /// 1-step-ahead child decision nodes for every legal action at the final decision node
+    /// (`path_steps.last()`). Enables 0ms past-street cache reuse even when Villain closes the
+    /// street (e.g. Hero bets -> Villain calls, or Hero checks -> Villain checks back)!
+    pub closing_child_steps: Vec<(HunlAction, SolvedPathStep)>,
     pub iterations: u32,
     pub elapsed_ms: f64,
     pub exploitability_bb100: Option<f32>,
@@ -1383,13 +1393,12 @@ pub fn solve_street_anchored_subgame_with_deadline(
     let root_oop_w: f32 = solver.oop_combos().iter().map(|c| c.weight).sum();
     let root_ip_w: f32 = solver.ip_combos().iter().map(|c| c.weight).sum();
 
-    let mut path_steps = Vec::with_capacity(path_nodes.len());
-    for (step_idx, &node_id) in path_nodes.iter().enumerate() {
+    let extract_step = |solver: &NodeLocalCfrSolver,
+                        node_id: usize,
+                        st_snap: &HunlState|
+     -> Result<Option<SolvedPathStep>, String> {
         let Some(player) = solver.player_at_node(node_id) else {
-            break;
-        };
-        let Some(st_snap) = step_states.get(step_idx) else {
-            break;
+            return Ok(None);
         };
         let actor = Seat::from_postflop_player(player);
         let actions: Vec<HunlAction> = solver
@@ -1418,13 +1427,51 @@ pub fn solve_street_anchored_subgame_with_deadline(
         } else {
             0.0
         };
-        path_steps.push(SolvedPathStep {
+        Ok(Some(SolvedPathStep {
             actor,
             actions,
             combos,
             strategy,
             opp_reach_mass,
-        });
+        }))
+    };
+
+    let mut path_steps = Vec::with_capacity(path_nodes.len());
+    for (step_idx, &node_id) in path_nodes.iter().enumerate() {
+        let Some(st_snap) = step_states.get(step_idx) else {
+            break;
+        };
+        let Some(step) = extract_step(&solver, node_id, st_snap)? else {
+            break;
+        };
+        path_steps.push(step);
+    }
+
+    // Save 1-step-ahead Villain child decision nodes from the final decision node so when Villain
+    // closes the street (Call / Check after Hero's action), the next street reuses this tree in 0ms!
+    let mut closing_child_steps = Vec::new();
+    if let (Some(&last_node_id), Some(last_step), Some(last_state)) = (
+        path_nodes.get(path_steps.len().saturating_sub(1)),
+        path_steps.last(),
+        step_states.get(path_steps.len().saturating_sub(1)),
+    ) {
+        for (a_idx, &act) in last_step.actions.iter().enumerate() {
+            let Some(child_id) = solver.child_at_node(last_node_id, a_idx) else {
+                continue;
+            };
+            if solver.player_at_node(child_id).is_none() {
+                continue;
+            }
+            let mut child_state = last_state.clone();
+            if child_state.apply_action(act).is_ok()
+                && child_state.outcome == crate::state::HandOutcome::Ongoing
+                && child_state.street == street_start_state.street
+            {
+                if let Ok(Some(child_step)) = extract_step(&solver, child_id, &child_state) {
+                    closing_child_steps.push((act, child_step));
+                }
+            }
+        }
     }
 
     let exploitability_bb100 = if compute_exploitability {
@@ -1436,6 +1483,7 @@ pub fn solve_street_anchored_subgame_with_deadline(
     Ok(SolvedStreetTree {
         street,
         path_steps,
+        closing_child_steps,
         iterations: summary.iterations,
         elapsed_ms: summary.elapsed_ms,
         exploitability_bb100,

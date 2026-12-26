@@ -598,18 +598,465 @@ impl Default for ExactEquityFeatures {
     }
 }
 
-#[inline(always)]
-fn fast_rcp_approx(x: f32) -> f32 {
-    // 14-bit hardware reciprocal (~0.006% error, 3 cycles vs 14-cycle vdivss — far tighter than std precision)
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+macro_rules! sweep_packed_boards_aos_impl {
+    ($slot_to_idx:expr, $entries:expr, $offsets:expr, $oop_norm:expr, $ip_norm:expr, $scratch:expr, $rcp:expr) => {{
+        let n_slots = $slot_to_idx.len();
+        assert!(
+            n_slots <= NUM_PRIVATE_COMBOS,
+            "slot_to_idx len {n_slots} exceeds NUM_PRIVATE_COMBOS"
+        );
+        let slot_oop_w = &mut $scratch.slot_oop_w;
+        let slot_ip_w = &mut $scratch.slot_ip_w;
+        let oop_acc = &mut $scratch.oop_acc;
+        let ip_acc = &mut $scratch.ip_acc;
+        for s in 0..n_slots {
+            let idx = unsafe { *$slot_to_idx.get_unchecked(s) } as usize;
+            unsafe {
+                *slot_oop_w.get_unchecked_mut(s) = *$oop_norm.get_unchecked(idx);
+                *slot_ip_w.get_unchecked_mut(s) = *$ip_norm.get_unchecked(idx);
+                *oop_acc.get_unchecked_mut(s) = ComboAcc::default();
+                *ip_acc.get_unchecked_mut(s) = ComboAcc::default();
+            }
+        }
+
+        for r in 0..$offsets.len().saturating_sub(1) {
+            let start = $offsets[r] as usize;
+            let end_all = $offsets[r + 1] as usize;
+            let slice = &$entries[start..end_all];
+            let m = slice.len();
+            if m == 0 {
+                continue;
+            }
+            let mut o_tot = 0.0f32;
+            let mut i_tot = 0.0f32;
+            let mut o_tc = [0.0f32; 52];
+            let mut i_tc = [0.0f32; 52];
+            for e in slice {
+                let s = e.slot as usize;
+                let c1 = e.c1 as usize;
+                let c2 = e.c2 as usize;
+                unsafe {
+                    let wo = *slot_oop_w.get_unchecked(s);
+                    let wi = *slot_ip_w.get_unchecked(s);
+                    o_tot += wo;
+                    *o_tc.get_unchecked_mut(c1) += wo;
+                    *o_tc.get_unchecked_mut(c2) += wo;
+                    i_tot += wi;
+                    *i_tc.get_unchecked_mut(c1) += wi;
+                    *i_tc.get_unchecked_mut(c2) += wi;
+                }
+            }
+            if o_tot <= 1e-12 || i_tot <= 1e-12 {
+                continue;
+            }
+
+            let mut o_lt = 0.0f32;
+            let mut i_lt = 0.0f32;
+            let mut o_lt_c = [0.0f32; 52];
+            let mut i_lt_c = [0.0f32; 52];
+            let mut o_eq_c = [0.0f32; 52];
+            let mut i_eq_c = [0.0f32; 52];
+
+            let mut pos = 0usize;
+            while pos < m {
+                let mut end = pos + 1;
+                while end < m && (unsafe { slice.get_unchecked(end).flags } & 4) != 0 {
+                    end += 1;
+                }
+                if end == pos + 1 {
+                    unsafe {
+                        let e = *slice.get_unchecked(pos);
+                        let c1 = e.c1 as usize;
+                        let c2 = e.c2 as usize;
+                        let s = e.slot as usize;
+                        let wo = *slot_oop_w.get_unchecked(s);
+                        let wi = *slot_ip_w.get_unchecked(s);
+
+                        let m_ip =
+                            (i_tot - *i_tc.get_unchecked(c1) - *i_tc.get_unchecked(c2) + wi)
+                                .max(0.0);
+                        let inv_ip = if m_ip > 1e-12 { $rcp(m_ip) } else { 0.0 };
+                        let num_o = (i_lt
+                            - *i_lt_c.get_unchecked(c1)
+                            - *i_lt_c.get_unchecked(c2))
+                        .clamp(0.0, m_ip);
+                        let ao = oop_acc.get_unchecked_mut(s);
+                        ao.m += m_ip;
+                        ao.e += num_o;
+                        ao.e2 += num_o * num_o * inv_ip;
+                        ao.n += if num_o >= 0.85 * m_ip { m_ip } else { 0.0 };
+
+                        let m_oop =
+                            (o_tot - *o_tc.get_unchecked(c1) - *o_tc.get_unchecked(c2) + wo)
+                                .max(0.0);
+                        let inv_oop = if m_oop > 1e-12 { $rcp(m_oop) } else { 0.0 };
+                        let num_i = (o_lt
+                            - *o_lt_c.get_unchecked(c1)
+                            - *o_lt_c.get_unchecked(c2))
+                        .clamp(0.0, m_oop);
+                        let ai = ip_acc.get_unchecked_mut(s);
+                        ai.m += m_oop;
+                        ai.e += num_i;
+                        ai.e2 += num_i * num_i * inv_oop;
+                        ai.n += if num_i >= 0.85 * m_oop { m_oop } else { 0.0 };
+
+                        o_lt += wo;
+                        *o_lt_c.get_unchecked_mut(c1) += wo;
+                        *o_lt_c.get_unchecked_mut(c2) += wo;
+                        i_lt += wi;
+                        *i_lt_c.get_unchecked_mut(c1) += wi;
+                        *i_lt_c.get_unchecked_mut(c2) += wi;
+                    }
+                    pos = end;
+                    continue;
+                }
+
+                let mut o_eq = 0.0f32;
+                let mut i_eq = 0.0f32;
+                for k in pos..end {
+                    unsafe {
+                        let e = *slice.get_unchecked(k);
+                        let s = e.slot as usize;
+                        let c1 = e.c1 as usize;
+                        let c2 = e.c2 as usize;
+                        let wo = *slot_oop_w.get_unchecked(s);
+                        let wi = *slot_ip_w.get_unchecked(s);
+                        o_eq += wo;
+                        *o_eq_c.get_unchecked_mut(c1) += wo;
+                        *o_eq_c.get_unchecked_mut(c2) += wo;
+                        i_eq += wi;
+                        *i_eq_c.get_unchecked_mut(c1) += wi;
+                        *i_eq_c.get_unchecked_mut(c2) += wi;
+                    }
+                }
+                for k in pos..end {
+                    unsafe {
+                        let e = *slice.get_unchecked(k);
+                        let c1 = e.c1 as usize;
+                        let c2 = e.c2 as usize;
+                        let s = e.slot as usize;
+                        let wo = *slot_oop_w.get_unchecked(s);
+                        let wi = *slot_ip_w.get_unchecked(s);
+
+                        let m_ip =
+                            (i_tot - *i_tc.get_unchecked(c1) - *i_tc.get_unchecked(c2) + wi)
+                                .max(0.0);
+                        let inv_ip = if m_ip > 1e-12 { $rcp(m_ip) } else { 0.0 };
+                        let win_o = (i_lt
+                            - *i_lt_c.get_unchecked(c1)
+                            - *i_lt_c.get_unchecked(c2))
+                        .max(0.0);
+                        let tie_o = (i_eq
+                            - *i_eq_c.get_unchecked(c1)
+                            - *i_eq_c.get_unchecked(c2)
+                            + wi)
+                            .max(0.0);
+                        let num_o = (win_o + 0.5 * tie_o).min(m_ip);
+                        let ao = oop_acc.get_unchecked_mut(s);
+                        ao.m += m_ip;
+                        ao.e += num_o;
+                        ao.e2 += num_o * num_o * inv_ip;
+                        ao.n += if num_o >= 0.85 * m_ip { m_ip } else { 0.0 };
+
+                        let m_oop =
+                            (o_tot - *o_tc.get_unchecked(c1) - *o_tc.get_unchecked(c2) + wo)
+                                .max(0.0);
+                        let inv_oop = if m_oop > 1e-12 { $rcp(m_oop) } else { 0.0 };
+                        let win_i = (o_lt
+                            - *o_lt_c.get_unchecked(c1)
+                            - *o_lt_c.get_unchecked(c2))
+                        .max(0.0);
+                        let tie_i = (o_eq
+                            - *o_eq_c.get_unchecked(c1)
+                            - *o_eq_c.get_unchecked(c2)
+                            + wo)
+                            .max(0.0);
+                        let num_i = (win_i + 0.5 * tie_i).min(m_oop);
+                        let ai = ip_acc.get_unchecked_mut(s);
+                        ai.m += m_oop;
+                        ai.e += num_i;
+                        ai.e2 += num_i * num_i * inv_oop;
+                        ai.n += if num_i >= 0.85 * m_oop { m_oop } else { 0.0 };
+                    }
+                }
+                o_lt += o_eq;
+                i_lt += i_eq;
+                for k in pos..end {
+                    unsafe {
+                        let e = *slice.get_unchecked(k);
+                        let s = e.slot as usize;
+                        let c1 = e.c1 as usize;
+                        let c2 = e.c2 as usize;
+                        let wo = *slot_oop_w.get_unchecked(s);
+                        let wi = *slot_ip_w.get_unchecked(s);
+                        *o_lt_c.get_unchecked_mut(c1) += wo;
+                        *o_lt_c.get_unchecked_mut(c2) += wo;
+                        *o_eq_c.get_unchecked_mut(c1) = 0.0;
+                        *o_eq_c.get_unchecked_mut(c2) = 0.0;
+                        *i_lt_c.get_unchecked_mut(c1) += wi;
+                        *i_lt_c.get_unchecked_mut(c2) += wi;
+                        *i_eq_c.get_unchecked_mut(c1) = 0.0;
+                        *i_eq_c.get_unchecked_mut(c2) = 0.0;
+                    }
+                }
+                pos = end;
+            }
+        }
+    }};
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn sweep_packed_boards_aos_avx512f(
+    slot_to_idx: &[u16],
+    entries: &[PackedRiverEntry],
+    offsets: &[u32],
+    oop_norm: &[f32; NUM_PRIVATE_COMBOS],
+    ip_norm: &[f32; NUM_PRIVATE_COMBOS],
+    scratch: &mut EqAoSScratch,
+) {
+    use std::arch::x86_64::*;
+    sweep_packed_boards_aos_impl!(
+        slot_to_idx,
+        entries,
+        offsets,
+        oop_norm,
+        ip_norm,
+        scratch,
+        |x: f32| {
+            let xv = _mm_set_ss(x);
+            _mm_cvtss_f32(_mm_rcp14_ss(xv, xv))
+        }
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn sweep_packed_boards_aos_avx2(
+    slot_to_idx: &[u16],
+    entries: &[PackedRiverEntry],
+    offsets: &[u32],
+    oop_norm: &[f32; NUM_PRIVATE_COMBOS],
+    ip_norm: &[f32; NUM_PRIVATE_COMBOS],
+    scratch: &mut EqAoSScratch,
+) {
+    sweep_packed_boards_aos_impl!(
+        slot_to_idx,
+        entries,
+        offsets,
+        oop_norm,
+        ip_norm,
+        scratch,
+        |x: f32| 1.0 / x
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn flop_eq_gemv_row_avx512f(
+    row: &[f32],
+    ip_w: &[f32],
+    ip_loss_num: &mut [f32],
+    wo: f32,
+    need_dot: bool,
+) -> f32 {
+    use std::arch::x86_64::*;
+    let n = row.len();
+    let rp = row.as_ptr();
+    let ip = ip_w.as_ptr();
+    let lp = ip_loss_num.as_mut_ptr();
+    let do_axpy = wo > 0.0;
+    let wv = _mm512_set1_ps(wo);
+    let mut s0 = _mm512_setzero_ps();
+    let mut s1 = _mm512_setzero_ps();
+    let mut j = 0usize;
     unsafe {
-        use std::arch::x86_64::*;
-        let xv = _mm_set_ss(x);
-        _mm_cvtss_f32(_mm_rcp14_ss(xv, xv))
+        if need_dot && do_axpy {
+            while j + 32 <= n {
+                let r0 = _mm512_loadu_ps(rp.add(j));
+                let r1 = _mm512_loadu_ps(rp.add(j + 16));
+                s0 = _mm512_fmadd_ps(r0, _mm512_loadu_ps(ip.add(j)), s0);
+                s1 = _mm512_fmadd_ps(r1, _mm512_loadu_ps(ip.add(j + 16)), s1);
+                _mm512_storeu_ps(lp.add(j), _mm512_fmadd_ps(r0, wv, _mm512_loadu_ps(lp.add(j))));
+                _mm512_storeu_ps(
+                    lp.add(j + 16),
+                    _mm512_fmadd_ps(r1, wv, _mm512_loadu_ps(lp.add(j + 16))),
+                );
+                j += 32;
+            }
+            while j + 16 <= n {
+                let r0 = _mm512_loadu_ps(rp.add(j));
+                s0 = _mm512_fmadd_ps(r0, _mm512_loadu_ps(ip.add(j)), s0);
+                _mm512_storeu_ps(lp.add(j), _mm512_fmadd_ps(r0, wv, _mm512_loadu_ps(lp.add(j))));
+                j += 16;
+            }
+            let mut acc = _mm512_reduce_add_ps(_mm512_add_ps(s0, s1));
+            while j < n {
+                let r = *rp.add(j);
+                acc += r * *ip.add(j);
+                *lp.add(j) += r * wo;
+                j += 1;
+            }
+            acc
+        } else if need_dot {
+            while j + 32 <= n {
+                s0 = _mm512_fmadd_ps(_mm512_loadu_ps(rp.add(j)), _mm512_loadu_ps(ip.add(j)), s0);
+                s1 = _mm512_fmadd_ps(
+                    _mm512_loadu_ps(rp.add(j + 16)),
+                    _mm512_loadu_ps(ip.add(j + 16)),
+                    s1,
+                );
+                j += 32;
+            }
+            while j + 16 <= n {
+                s0 = _mm512_fmadd_ps(_mm512_loadu_ps(rp.add(j)), _mm512_loadu_ps(ip.add(j)), s0);
+                j += 16;
+            }
+            let mut acc = _mm512_reduce_add_ps(_mm512_add_ps(s0, s1));
+            while j < n {
+                acc += *rp.add(j) * *ip.add(j);
+                j += 1;
+            }
+            acc
+        } else if do_axpy {
+            while j + 16 <= n {
+                let r0 = _mm512_loadu_ps(rp.add(j));
+                _mm512_storeu_ps(lp.add(j), _mm512_fmadd_ps(r0, wv, _mm512_loadu_ps(lp.add(j))));
+                j += 16;
+            }
+            while j < n {
+                *lp.add(j) += *rp.add(j) * wo;
+                j += 1;
+            }
+            0.0
+        } else {
+            0.0
+        }
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn flop_eq_gemv_row_avx2(
+    row: &[f32],
+    ip_w: &[f32],
+    ip_loss_num: &mut [f32],
+    wo: f32,
+    need_dot: bool,
+) -> f32 {
+    use std::arch::x86_64::*;
+    let n = row.len();
+    let rp = row.as_ptr();
+    let ip = ip_w.as_ptr();
+    let lp = ip_loss_num.as_mut_ptr();
+    let do_axpy = wo > 0.0;
+    let wv = _mm256_set1_ps(wo);
+    let mut s0 = _mm256_setzero_ps();
+    let mut s1 = _mm256_setzero_ps();
+    let mut j = 0usize;
+    unsafe {
+        if need_dot && do_axpy {
+            while j + 16 <= n {
+                let r0 = _mm256_loadu_ps(rp.add(j));
+                let r1 = _mm256_loadu_ps(rp.add(j + 8));
+                s0 = _mm256_fmadd_ps(r0, _mm256_loadu_ps(ip.add(j)), s0);
+                s1 = _mm256_fmadd_ps(r1, _mm256_loadu_ps(ip.add(j + 8)), s1);
+                _mm256_storeu_ps(lp.add(j), _mm256_fmadd_ps(r0, wv, _mm256_loadu_ps(lp.add(j))));
+                _mm256_storeu_ps(
+                    lp.add(j + 8),
+                    _mm256_fmadd_ps(r1, wv, _mm256_loadu_ps(lp.add(j + 8))),
+                );
+                j += 16;
+            }
+            while j + 8 <= n {
+                let r0 = _mm256_loadu_ps(rp.add(j));
+                s0 = _mm256_fmadd_ps(r0, _mm256_loadu_ps(ip.add(j)), s0);
+                _mm256_storeu_ps(lp.add(j), _mm256_fmadd_ps(r0, wv, _mm256_loadu_ps(lp.add(j))));
+                j += 8;
+            }
+            let sum = _mm256_add_ps(s0, s1);
+            let hi = _mm256_extractf128_ps::<1>(sum);
+            let lo = _mm256_castps256_ps128(sum);
+            let s128 = _mm_add_ps(lo, hi);
+            let sh = _mm_movehdup_ps(s128);
+            let ss = _mm_add_ps(s128, sh);
+            let mut acc = _mm_cvtss_f32(_mm_add_ss(ss, _mm_movehl_ps(sh, ss)));
+            while j < n {
+                let r = *rp.add(j);
+                acc += r * *ip.add(j);
+                *lp.add(j) += r * wo;
+                j += 1;
+            }
+            acc
+        } else if need_dot {
+            while j + 16 <= n {
+                s0 = _mm256_fmadd_ps(_mm256_loadu_ps(rp.add(j)), _mm256_loadu_ps(ip.add(j)), s0);
+                s1 = _mm256_fmadd_ps(
+                    _mm256_loadu_ps(rp.add(j + 8)),
+                    _mm256_loadu_ps(ip.add(j + 8)),
+                    s1,
+                );
+                j += 16;
+            }
+            while j + 8 <= n {
+                s0 = _mm256_fmadd_ps(_mm256_loadu_ps(rp.add(j)), _mm256_loadu_ps(ip.add(j)), s0);
+                j += 8;
+            }
+            let sum = _mm256_add_ps(s0, s1);
+            let hi = _mm256_extractf128_ps::<1>(sum);
+            let lo = _mm256_castps256_ps128(sum);
+            let s128 = _mm_add_ps(lo, hi);
+            let sh = _mm_movehdup_ps(s128);
+            let ss = _mm_add_ps(s128, sh);
+            let mut acc = _mm_cvtss_f32(_mm_add_ss(ss, _mm_movehl_ps(sh, ss)));
+            while j < n {
+                acc += *rp.add(j) * *ip.add(j);
+                j += 1;
+            }
+            acc
+        } else if do_axpy {
+            while j + 8 <= n {
+                let r0 = _mm256_loadu_ps(rp.add(j));
+                _mm256_storeu_ps(lp.add(j), _mm256_fmadd_ps(r0, wv, _mm256_loadu_ps(lp.add(j))));
+                j += 8;
+            }
+            while j < n {
+                *lp.add(j) += *rp.add(j) * wo;
+                j += 1;
+            }
+            0.0
+        } else {
+            0.0
+        }
+    }
+}
+
+#[inline(always)]
+fn eq_x86_simd_mode() -> u8 {
+    #[cfg(target_arch = "x86_64")]
     {
-        1.0 / x
+        use std::sync::atomic::{AtomicU8, Ordering};
+        static MODE: AtomicU8 = AtomicU8::new(0);
+        let mut m = MODE.load(Ordering::Relaxed);
+        if m == 0 {
+            m = if std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                3
+            } else if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                2
+            } else {
+                1
+            };
+            MODE.store(m, Ordering::Relaxed);
+        }
+        m
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        1
     }
 }
 
@@ -622,182 +1069,44 @@ fn sweep_packed_boards_aos(
     ip_norm: &[f32; NUM_PRIVATE_COMBOS],
     scratch: &mut EqAoSScratch,
 ) {
-    let n_slots = slot_to_idx.len();
-    assert!(
-        n_slots <= NUM_PRIVATE_COMBOS,
-        "slot_to_idx len {n_slots} exceeds NUM_PRIVATE_COMBOS"
-    );
-    let slot_oop_w = &mut scratch.slot_oop_w;
-    let slot_ip_w = &mut scratch.slot_ip_w;
-    let oop_acc = &mut scratch.oop_acc;
-    let ip_acc = &mut scratch.ip_acc;
-    for s in 0..n_slots {
-        let idx = unsafe { *slot_to_idx.get_unchecked(s) } as usize;
-        unsafe {
-            *slot_oop_w.get_unchecked_mut(s) = *oop_norm.get_unchecked(idx);
-            *slot_ip_w.get_unchecked_mut(s) = *ip_norm.get_unchecked(idx);
-            *oop_acc.get_unchecked_mut(s) = ComboAcc::default();
-            *ip_acc.get_unchecked_mut(s) = ComboAcc::default();
-        }
-    }
-
-    for r in 0..offsets.len().saturating_sub(1) {
-        let start = offsets[r] as usize;
-        let end_all = offsets[r + 1] as usize;
-        let slice = &entries[start..end_all];
-        let m = slice.len();
-        if m == 0 {
-            continue;
-        }
-        let mut o_tot = 0.0f32;
-        let mut i_tot = 0.0f32;
-        let mut o_tc = [0.0f32; 52];
-        let mut i_tc = [0.0f32; 52];
-        for e in slice {
-            let s = e.slot as usize;
-            let c1 = e.c1 as usize;
-            let c2 = e.c2 as usize;
-            // Branchless accumulation eliminates ~44k unpredictable sparsity branches/leaf!
+    #[cfg(target_arch = "x86_64")]
+    {
+        let m = eq_x86_simd_mode();
+        if m == 3 {
             unsafe {
-                let wo = *slot_oop_w.get_unchecked(s);
-                let wi = *slot_ip_w.get_unchecked(s);
-                o_tot += wo;
-                *o_tc.get_unchecked_mut(c1) += wo;
-                *o_tc.get_unchecked_mut(c2) += wo;
-                i_tot += wi;
-                *i_tc.get_unchecked_mut(c1) += wi;
-                *i_tc.get_unchecked_mut(c2) += wi;
+                sweep_packed_boards_aos_avx512f(
+                    slot_to_idx,
+                    entries,
+                    offsets,
+                    oop_norm,
+                    ip_norm,
+                    scratch,
+                );
             }
-        }
-        if o_tot <= 1e-12 || i_tot <= 1e-12 {
-            continue;
-        }
-
-        let mut o_lt = 0.0f32;
-        let mut i_lt = 0.0f32;
-        let mut o_lt_c = [0.0f32; 52];
-        let mut i_lt_c = [0.0f32; 52];
-        let mut o_eq_c = [0.0f32; 52];
-        let mut i_eq_c = [0.0f32; 52];
-
-        let mut pos = 0usize;
-        while pos < m {
-            let mut end = pos + 1;
-            while end < m && (unsafe { slice.get_unchecked(end).flags } & 4) != 0 {
-                end += 1;
+            return;
+        } else if m == 2 {
+            unsafe {
+                sweep_packed_boards_aos_avx2(
+                    slot_to_idx,
+                    entries,
+                    offsets,
+                    oop_norm,
+                    ip_norm,
+                    scratch,
+                );
             }
-            if end == pos + 1 {
-                unsafe {
-                    let e = *slice.get_unchecked(pos);
-                    let c1 = e.c1 as usize;
-                    let c2 = e.c2 as usize;
-                    let s = e.slot as usize;
-                    let wo = *slot_oop_w.get_unchecked(s);
-                    let wi = *slot_ip_w.get_unchecked(s);
-
-                    // Branchless update for OOP and IP simultaneously (0 mispredictions!)
-                    let m_ip = (i_tot - *i_tc.get_unchecked(c1) - *i_tc.get_unchecked(c2) + wi).max(0.0);
-                    let inv_ip = if m_ip > 1e-12 { fast_rcp_approx(m_ip) } else { 0.0 };
-                    let num_o = (i_lt - *i_lt_c.get_unchecked(c1) - *i_lt_c.get_unchecked(c2)).clamp(0.0, m_ip);
-                    let ao = oop_acc.get_unchecked_mut(s);
-                    ao.m += m_ip;
-                    ao.e += num_o;
-                    ao.e2 += num_o * num_o * inv_ip;
-                    ao.n += if num_o >= 0.85 * m_ip { m_ip } else { 0.0 };
-
-                    let m_oop = (o_tot - *o_tc.get_unchecked(c1) - *o_tc.get_unchecked(c2) + wo).max(0.0);
-                    let inv_oop = if m_oop > 1e-12 { fast_rcp_approx(m_oop) } else { 0.0 };
-                    let num_i = (o_lt - *o_lt_c.get_unchecked(c1) - *o_lt_c.get_unchecked(c2)).clamp(0.0, m_oop);
-                    let ai = ip_acc.get_unchecked_mut(s);
-                    ai.m += m_oop;
-                    ai.e += num_i;
-                    ai.e2 += num_i * num_i * inv_oop;
-                    ai.n += if num_i >= 0.85 * m_oop { m_oop } else { 0.0 };
-
-                    o_lt += wo;
-                    *o_lt_c.get_unchecked_mut(c1) += wo;
-                    *o_lt_c.get_unchecked_mut(c2) += wo;
-                    i_lt += wi;
-                    *i_lt_c.get_unchecked_mut(c1) += wi;
-                    *i_lt_c.get_unchecked_mut(c2) += wi;
-                }
-                pos = end;
-                continue;
-            }
-
-            let mut o_eq = 0.0f32;
-            let mut i_eq = 0.0f32;
-            for k in pos..end {
-                unsafe {
-                    let e = *slice.get_unchecked(k);
-                    let s = e.slot as usize;
-                    let c1 = e.c1 as usize;
-                    let c2 = e.c2 as usize;
-                    let wo = *slot_oop_w.get_unchecked(s);
-                    let wi = *slot_ip_w.get_unchecked(s);
-                    o_eq += wo;
-                    *o_eq_c.get_unchecked_mut(c1) += wo;
-                    *o_eq_c.get_unchecked_mut(c2) += wo;
-                    i_eq += wi;
-                    *i_eq_c.get_unchecked_mut(c1) += wi;
-                    *i_eq_c.get_unchecked_mut(c2) += wi;
-                }
-            }
-            for k in pos..end {
-                unsafe {
-                    let e = *slice.get_unchecked(k);
-                    let c1 = e.c1 as usize;
-                    let c2 = e.c2 as usize;
-                    let s = e.slot as usize;
-                    let wo = *slot_oop_w.get_unchecked(s);
-                    let wi = *slot_ip_w.get_unchecked(s);
-
-                    let m_ip = (i_tot - *i_tc.get_unchecked(c1) - *i_tc.get_unchecked(c2) + wi).max(0.0);
-                    let inv_ip = if m_ip > 1e-12 { fast_rcp_approx(m_ip) } else { 0.0 };
-                    let win_o = (i_lt - *i_lt_c.get_unchecked(c1) - *i_lt_c.get_unchecked(c2)).max(0.0);
-                    let tie_o = (i_eq - *i_eq_c.get_unchecked(c1) - *i_eq_c.get_unchecked(c2) + wi).max(0.0);
-                    let num_o = (win_o + 0.5 * tie_o).min(m_ip);
-                    let ao = oop_acc.get_unchecked_mut(s);
-                    ao.m += m_ip;
-                    ao.e += num_o;
-                    ao.e2 += num_o * num_o * inv_ip;
-                    ao.n += if num_o >= 0.85 * m_ip { m_ip } else { 0.0 };
-
-                    let m_oop = (o_tot - *o_tc.get_unchecked(c1) - *o_tc.get_unchecked(c2) + wo).max(0.0);
-                    let inv_oop = if m_oop > 1e-12 { fast_rcp_approx(m_oop) } else { 0.0 };
-                    let win_i = (o_lt - *o_lt_c.get_unchecked(c1) - *o_lt_c.get_unchecked(c2)).max(0.0);
-                    let tie_i = (o_eq - *o_eq_c.get_unchecked(c1) - *o_eq_c.get_unchecked(c2) + wo).max(0.0);
-                    let num_i = (win_i + 0.5 * tie_i).min(m_oop);
-                    let ai = ip_acc.get_unchecked_mut(s);
-                    ai.m += m_oop;
-                    ai.e += num_i;
-                    ai.e2 += num_i * num_i * inv_oop;
-                    ai.n += if num_i >= 0.85 * m_oop { m_oop } else { 0.0 };
-                }
-            }
-            o_lt += o_eq;
-            i_lt += i_eq;
-            for k in pos..end {
-                unsafe {
-                    let e = *slice.get_unchecked(k);
-                    let s = e.slot as usize;
-                    let c1 = e.c1 as usize;
-                    let c2 = e.c2 as usize;
-                    let wo = *slot_oop_w.get_unchecked(s);
-                    let wi = *slot_ip_w.get_unchecked(s);
-                    *o_lt_c.get_unchecked_mut(c1) += wo;
-                    *o_lt_c.get_unchecked_mut(c2) += wo;
-                    *o_eq_c.get_unchecked_mut(c1) = 0.0;
-                    *o_eq_c.get_unchecked_mut(c2) = 0.0;
-                    *i_lt_c.get_unchecked_mut(c1) += wi;
-                    *i_lt_c.get_unchecked_mut(c2) += wi;
-                    *i_eq_c.get_unchecked_mut(c1) = 0.0;
-                    *i_eq_c.get_unchecked_mut(c2) = 0.0;
-                }
-            }
-            pos = end;
+            return;
         }
     }
+    sweep_packed_boards_aos_impl!(
+        slot_to_idx,
+        entries,
+        offsets,
+        oop_norm,
+        ip_norm,
+        scratch,
+        |x: f32| 1.0 / x
+    );
 }
 
 #[inline(always)]
@@ -1485,36 +1794,60 @@ pub fn compute_exact_equity_features_for_combos(
             }
 
             let mut ip_loss_num = vec![0.0f32; n_i];
+            let simd_mode = eq_x86_simd_mode();
             for i in 0..n_o {
                 let (idx, c1, c2) = plan.oop_combos[i];
                 let row = &plan.eq_mat[i * n_i..(i + 1) * n_i];
                 let m_ip = (ip_tot - ip_card[c1 as usize] - ip_card[c2 as usize]
                     + ip_norm[idx as usize])
                     .max(0.0);
-                if m_ip > 1e-12 {
-                    let mut s0 = 0.0f32;
-                    let mut s1 = 0.0f32;
-                    let mut s2 = 0.0f32;
-                    let mut s3 = 0.0f32;
-                    let ch = n_i / 4;
-                    for k in 0..ch {
-                        let o = k * 4;
-                        s0 += row[o] * ip_w[o];
-                        s1 += row[o + 1] * ip_w[o + 1];
-                        s2 += row[o + 2] * ip_w[o + 2];
-                        s3 += row[o + 3] * ip_w[o + 3];
-                    }
-                    let mut oop_num = (s0 + s1) + (s2 + s3);
-                    for j in ch * 4..n_i {
-                        oop_num += row[j] * ip_w[j];
-                    }
-                    out.eq_oop[idx as usize] = (oop_num / m_ip).clamp(0.0, 1.0);
-                }
+                let need_dot = m_ip > 1e-12;
                 let wo = oop_w[i];
-                if wo > 0.0 {
-                    for j in 0..n_i {
-                        ip_loss_num[j] += row[j] * wo;
+                let oop_num = {
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        if simd_mode == 3 {
+                            unsafe {
+                                flop_eq_gemv_row_avx512f(row, &ip_w, &mut ip_loss_num, wo, need_dot)
+                            }
+                        } else if simd_mode == 2 {
+                            unsafe {
+                                flop_eq_gemv_row_avx2(row, &ip_w, &mut ip_loss_num, wo, need_dot)
+                            }
+                        } else {
+                            let mut acc = 0.0f32;
+                            if need_dot {
+                                for j in 0..n_i {
+                                    acc += row[j] * ip_w[j];
+                                }
+                            }
+                            if wo > 0.0 {
+                                for j in 0..n_i {
+                                    ip_loss_num[j] += row[j] * wo;
+                                }
+                            }
+                            acc
+                        }
                     }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                        let _ = simd_mode;
+                        let mut acc = 0.0f32;
+                        if need_dot {
+                            for j in 0..n_i {
+                                acc += row[j] * ip_w[j];
+                            }
+                        }
+                        if wo > 0.0 {
+                            for j in 0..n_i {
+                                ip_loss_num[j] += row[j] * wo;
+                            }
+                        }
+                        acc
+                    }
+                };
+                if need_dot {
+                    out.eq_oop[idx as usize] = (oop_num / m_ip).clamp(0.0, 1.0);
                 }
             }
             for j in 0..n_i {

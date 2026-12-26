@@ -55,6 +55,7 @@ pub fn parse_agent_mode(mode: &str) -> Result<AgentMode, String> {
 pub fn build_agent_config(
     mode: &str,
     preflop_bp: Option<&PathBuf>,
+    preflop_vnet: Option<&PathBuf>,
     turn_vnet: Option<&PathBuf>,
     flop_vnet: Option<&PathBuf>,
     safe_turn_vnet: Option<&PathBuf>,
@@ -69,6 +70,10 @@ pub fn build_agent_config(
             Arc::new(PreflopBlueprint::load_file(path)?)
         };
         cfg.preflop_blueprint = Some(bp);
+    }
+    if let Some(path) = preflop_vnet {
+        let pvn = Arc::new(pokedr_agent::PreflopFlopAvgNet::load_file(path)?);
+        cfg.preflop_vnet = Some(pvn);
     }
     if let Some(path) = turn_vnet {
         let (eval, street_tag) = load_leaf_evaluator_with_tag(path)?;
@@ -225,10 +230,12 @@ pub fn run_solve_preflop(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_agent_stdio(
     mode: &str,
     seed: u64,
     preflop_bp: Option<PathBuf>,
+    preflop_vnet: Option<PathBuf>,
     turn_vnet: Option<PathBuf>,
     flop_vnet: Option<PathBuf>,
     safe_turn_vnet: Option<PathBuf>,
@@ -237,6 +244,7 @@ pub fn run_agent_stdio(
     let cfg = build_agent_config(
         mode,
         preflop_bp.as_ref(),
+        preflop_vnet.as_ref(),
         turn_vnet.as_ref(),
         flop_vnet.as_ref(),
         safe_turn_vnet.as_ref(),
@@ -955,6 +963,7 @@ pub fn run_collect_selfplay_pbs(
     let agent_config = build_agent_config(
         mode,
         preflop_bp.as_ref(),
+        None,
         turn_vnet.as_ref(),
         flop_vnet.as_ref(),
         None,
@@ -1064,11 +1073,13 @@ pub fn run_duplicate_arena(
     seed: u64,
     log_interval: usize,
     preflop_bp: Option<PathBuf>,
+    preflop_vnet: Option<PathBuf>,
     turn_vnet: Option<PathBuf>,
     flop_vnet: Option<PathBuf>,
     safe_turn_vnet: Option<PathBuf>,
     safe_river_vnet: Option<PathBuf>,
     villain_preflop_bp: Option<PathBuf>,
+    villain_preflop_vnet: Option<PathBuf>,
     villain_turn_vnet: Option<PathBuf>,
     villain_flop_vnet: Option<PathBuf>,
     villain_safe_turn_vnet: Option<PathBuf>,
@@ -1078,6 +1089,7 @@ pub fn run_duplicate_arena(
     let hero_cfg = build_agent_config(
         hero_mode,
         preflop_bp.as_ref(),
+        preflop_vnet.as_ref(),
         turn_vnet.as_ref(),
         flop_vnet.as_ref(),
         safe_turn_vnet.as_ref(),
@@ -1085,6 +1097,7 @@ pub fn run_duplicate_arena(
     )?;
     let mut hero = ArenaBot::Pokedr(HunlAgent::with_config(hero_cfg, seed));
     let mut villain = if villain_preflop_bp.is_some()
+        || villain_preflop_vnet.is_some()
         || villain_turn_vnet.is_some()
         || villain_flop_vnet.is_some()
         || villain_safe_turn_vnet.is_some()
@@ -1093,6 +1106,7 @@ pub fn run_duplicate_arena(
         let v_cfg = build_agent_config(
             villain_name,
             villain_preflop_bp.as_ref(),
+            villain_preflop_vnet.as_ref(),
             villain_turn_vnet.as_ref(),
             villain_flop_vnet.as_ref(),
             villain_safe_turn_vnet.as_ref(),
@@ -1340,9 +1354,11 @@ fn bb100_and_ci95(per_pair_bb_per_hand: &[f64]) -> (f64, f64) {
 
 /// Evaluate exact subgame exploitability (`BB/100`) and key leak-audit frequencies across a
 /// curated 14-spot Flop / Turn / River suite plus full 1326-combo preflop range audit.
+#[allow(clippy::too_many_arguments)]
 pub fn run_eval_exploitability(
     mode: &str,
     preflop_bp: Option<PathBuf>,
+    preflop_vnet: Option<PathBuf>,
     turn_vnet: Option<PathBuf>,
     flop_vnet: Option<PathBuf>,
     safe_turn_vnet: Option<PathBuf>,
@@ -1351,14 +1367,16 @@ pub fn run_eval_exploitability(
     let cfg = build_agent_config(
         mode,
         preflop_bp.as_ref(),
+        preflop_vnet.as_ref(),
         turn_vnet.as_ref(),
         flop_vnet.as_ref(),
         safe_turn_vnet.as_ref(),
         safe_river_vnet.as_ref(),
     )?;
     println!(
-        "=== Eval Exploitability & Leak Audit (mode={mode}, safe={}, flop_depth={:?}, turn_depth={:?}, flop_iters={}/{}ms, turn_iters={}/{}ms, river_iters={}/{}ms) ===",
+        "=== Eval Exploitability & Leak Audit (mode={mode}, safe={}, preflop_rt={}, flop_depth={:?}, turn_depth={:?}, flop_iters={}/{}ms, turn_iters={}/{}ms, river_iters={}/{}ms) ===",
         cfg.enable_safe_resolving,
+        cfg.preflop_vnet.is_some(),
         cfg.flop_depth_limit,
         cfg.turn_depth_limit,
         cfg.flop_iterations,
@@ -1369,8 +1387,8 @@ pub fn run_eval_exploitability(
         cfg.river_budget_ms,
     );
 
-    // 1. Exact 1326-combo Preflop Audit
-    print_preflop_audit(cfg.preflop_blueprint.as_deref())?;
+    // 1. Exact 1326-combo Preflop Audit (+ Real-Time Off-Tree 2.5x/3.5x/5.0x Safe Nested Audit!)
+    print_preflop_audit(cfg.preflop_blueprint.as_deref(), cfg.preflop_vnet.as_deref())?;
 
     // 2. Curated 14-spot Postflop Benchmark Suite (exact subgame exploitability + leak metrics)
     struct BenchSpot {
@@ -1590,7 +1608,10 @@ pub fn run_eval_exploitability(
     Ok(())
 }
 
-fn print_preflop_audit(bp: Option<&PreflopBlueprint>) -> Result<(), String> {
+fn print_preflop_audit(
+    bp: Option<&PreflopBlueprint>,
+    pvn: Option<&pokedr_agent::PreflopFlopAvgNet>,
+) -> Result<(), String> {
     let all = all_1326_combos();
     let eval_node = |actions: &[HunlAction], weights: &[f32]| -> Result<(f32, f32, f32, Vec<f32>), String> {
         let mut st = HunlState::new_slumbot_hand();
@@ -1667,6 +1688,57 @@ fn print_preflop_audit(bp: Option<&PreflopBlueprint>) -> Result<(), String> {
     println!("  BB vs 20bb 4-bet   : 5bet={bb4b_b:5.1}% Call={bb4b_c:5.1}% Fold={bb4b_f:5.1}%  (GTO ~15% / 40% / 45%)");
     println!("  BB vs 25bb 4-bet   : 5bet={bb4b25_b:5.1}% Call={bb4b25_c:5.1}% Fold={bb4b25_f:5.1}%  (need Fold <=48% to stop pot 4-bet)");
     println!("  SB vs 50bb 5-bet   : 6bet={sb5b_b:5.1}% Call={sb5b_c:5.1}% Fold={sb5b_f:5.1}%  (need Fold <=50% to stop pot 5-bet)");
+
+    if let Some(pvn_ref) = pvn {
+        println!("\n--- Real-Time Safe Nested Preflop Subgame Audit (Discontinuous Off-Tree Sizings!) ---");
+        let mut cache = std::collections::HashMap::new();
+        for &(label, seq) in &[
+            ("SB vs 2.5x 3B (b225b563)", "b225b563"),
+            ("SB vs 3.0x 3B (b225b675)", "b225b675"),
+            ("SB vs 3.5x 3B (b225b788)", "b225b788"),
+            ("SB vs 4.0x 3B (b225b900)", "b225b900"),
+            ("SB vs 5.0x 3B (b225b1125)", "b225b1125"),
+            ("BB vs 3.5bb   (b350)", "b350"),
+            ("BB vs 5.0bb   (b500)", "b500"),
+            ("SB vs 199.99bb(b250b19999)", "b250b19999"),
+        ] {
+            let t0 = Instant::now();
+            let trace = pokedr_agent::replay_preflop_with_realtime_solver(
+                seq,
+                bp,
+                pvn_ref,
+                &mut cache,
+                None,
+            )?;
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if let Some((actor, actions, strat)) = trace.live_node {
+                let reach = match actor {
+                    Seat::Sb => &trace.sb_reach,
+                    Seat::Bb => &trace.bb_reach,
+                };
+                let (mut f, mut c, mut b, mut tot) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                for ci in 0..pokedr_agent::NUM_CLASSES_169 {
+                    let w = pokedr_agent::class169_combo_count(ci) * reach[ci];
+                    tot += w;
+                    for (ai, &act) in actions.iter().enumerate() {
+                        let p = strat[ai * pokedr_agent::NUM_CLASSES_169 + ci];
+                        match act {
+                            HunlAction::Fold => f += w * p,
+                            HunlAction::Call | HunlAction::Check => c += w * p,
+                            HunlAction::BetTo(_) => b += w * p,
+                        }
+                    }
+                }
+                let inv = if tot > 0.0 { 100.0 / tot } else { 0.0 };
+                println!(
+                    "  {label:27}: Raise={:5.1}% Call={:5.1}% Fold={:5.1}%  ({ms:5.2}ms)",
+                    b * inv,
+                    c * inv,
+                    f * inv
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1678,6 +1750,7 @@ pub fn run_eval_lbr(
     seed: u64,
     log_interval: usize,
     preflop_bp: Option<PathBuf>,
+    preflop_vnet: Option<PathBuf>,
     turn_vnet: Option<PathBuf>,
     flop_vnet: Option<PathBuf>,
     safe_turn_vnet: Option<PathBuf>,
@@ -1686,6 +1759,7 @@ pub fn run_eval_lbr(
     let cfg = build_agent_config(
         mode,
         preflop_bp.as_ref(),
+        preflop_vnet.as_ref(),
         turn_vnet.as_ref(),
         flop_vnet.as_ref(),
         safe_turn_vnet.as_ref(),
@@ -2678,7 +2752,8 @@ pub fn run_bench_vnet(
 }
 
 pub fn run_solve_preflop_gto(
-    flop_root_vnet: PathBuf,
+    flop_root_vnet: Option<PathBuf>,
+    preflop_vnet: Option<PathBuf>,
     out_path: PathBuf,
     iterations: u32,
     flop_batch: usize,
@@ -2687,24 +2762,42 @@ pub fn run_solve_preflop_gto(
     if iterations == 0 {
         return Err("solve-preflop-gto requires --iterations > 0".to_string());
     }
-    let (eval, tag) = load_leaf_evaluator_with_tag(&flop_root_vnet)?;
-    if tag != 30 {
-        return Err(format!(
-            "solve-preflop-gto requires a Flop-Root ValueNet (street_tag == 30), got street_tag == {tag} from {}",
-            flop_root_vnet.display()
-        ));
-    }
-    println!(
-        "=== Solving TRUE 1,755-Isomorphic-Flop 200BB Preflop GTO Blueprint ===\n  flop_root_vnet={} (tag={tag}) iters={iterations} flop_batch={flop_batch} out={}",
-        flop_root_vnet.display(),
-        out_path.display()
-    );
-    let bp = pokedr_agent::solve_preflop_blueprint_with_flop_vnet(
-        iterations,
-        eval,
-        flop_batch,
-        log_interval,
-    )?;
+    let (bp, pvn_opt) = if let Some(pvn_path) = preflop_vnet {
+        let pvn = pokedr_agent::PreflopFlopAvgNet::load_file(&pvn_path)?;
+        println!(
+            "=== Solving 200BB Preflop GTO Blueprint (PDRPF002 w/ exact node CFVs) via PreflopFlopAvgNet ===\n  preflop_vnet={} iters={iterations} out={}",
+            pvn_path.display(),
+            out_path.display()
+        );
+        let bp = pokedr_agent::solve_preflop_blueprint_with_flop_avg_net(
+            iterations,
+            &pvn,
+            log_interval,
+        )?;
+        (bp, Some(pvn))
+    } else if let Some(fr_path) = flop_root_vnet {
+        let (eval, tag) = load_leaf_evaluator_with_tag(&fr_path)?;
+        if tag != 30 {
+            return Err(format!(
+                "solve-preflop-gto requires a Flop-Root ValueNet (street_tag == 30), got street_tag == {tag} from {}",
+                fr_path.display()
+            ));
+        }
+        println!(
+            "=== Solving TRUE 1,755-Isomorphic-Flop 200BB Preflop GTO Blueprint ===\n  flop_root_vnet={} (tag={tag}) iters={iterations} flop_batch={flop_batch} out={}",
+            fr_path.display(),
+            out_path.display()
+        );
+        let bp = pokedr_agent::solve_preflop_blueprint_with_flop_vnet(
+            iterations,
+            eval,
+            flop_batch,
+            log_interval,
+        )?;
+        (bp, None)
+    } else {
+        return Err("solve-preflop-gto requires either --preflop-vnet or --flop-root-vnet".to_string());
+    };
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
@@ -2712,8 +2805,47 @@ pub fn run_solve_preflop_gto(
         }
     }
     bp.save_file(&out_path)?;
-    println!("Saved 1,755-Flop Preflop GTO blueprint -> {}", out_path.display());
-    print_preflop_audit(Some(&bp))?;
+    println!("Saved Preflop GTO blueprint -> {}", out_path.display());
+    print_preflop_audit(Some(&bp), pvn_opt.as_ref())?;
+    Ok(())
+}
+
+pub fn run_gen_preflop_avg_dataset(
+    flop_root_vnet: PathBuf,
+    preflop_bp: Option<PathBuf>,
+    samples: usize,
+    seed: u64,
+    out_path: PathBuf,
+    log_interval: usize,
+) -> Result<(), String> {
+    if samples == 0 {
+        return Err("gen-preflop-avg-dataset requires --samples > 0".to_string());
+    }
+    let (eval, tag) = load_leaf_evaluator_with_tag(&flop_root_vnet)?;
+    if tag != 30 {
+        return Err(format!(
+            "gen-preflop-avg-dataset requires a Flop-Root ValueNet (street_tag == 30), got street_tag == {tag}"
+        ));
+    }
+    let bp = match preflop_bp {
+        Some(p) => Some(pokedr_agent::PreflopBlueprint::load_file(&p)?),
+        None => None,
+    };
+    println!(
+        "=== Generating Exact 1,755-Flop-Integrated Preflop Dataset (PDRPFDS1) ===\n  flop_root_vnet={} samples={samples} seed={seed} bp={} out={}",
+        flop_root_vnet.display(),
+        bp.is_some(),
+        out_path.display()
+    );
+    pokedr_agent::generate_preflop_flop_avg_dataset(
+        eval,
+        bp.as_ref(),
+        samples,
+        seed,
+        &out_path,
+        log_interval,
+    )?;
+    println!("Saved exact 1,755-Flop preflop dataset -> {}", out_path.display());
     Ok(())
 }
 

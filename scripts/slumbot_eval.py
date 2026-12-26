@@ -193,6 +193,7 @@ def main() -> int:
     parser.add_argument("--log-interval", type=int, default=25, help="Print progress every N hands")
     parser.add_argument("--hand-log", type=Path, default=None, help="Optional JSONL hand log output path")
     parser.add_argument("--preflop-bp", type=str, default=None, help="Optional PreflopBlueprint (.pdrpf) path or 'auto'")
+    parser.add_argument("--preflop-vnet", type=Path, default=None, help="Optional PreflopFlopAvgNet (.pdrpfvn) for Real-Time Safe Nested Preflop Solving")
     parser.add_argument("--turn-vnet", type=Path, default=None, help="Optional Turn ValueNet (.pdrvn)")
     parser.add_argument("--flop-vnet", type=Path, default=None, help="Optional Flop ValueNet (.pdrvn)")
     parser.add_argument("--safe-turn-vnet", type=Path, default=None, help="Optional Turn-Root Safe Re-Solving ValueNet (.pdrvn, tag=4)")
@@ -209,6 +210,8 @@ def main() -> int:
     extra_args: list[str] = []
     if args.preflop_bp is not None:
         extra_args.extend(["--preflop-bp", str(args.preflop_bp)])
+    if args.preflop_vnet is not None:
+        extra_args.extend(["--preflop-vnet", str(args.preflop_vnet)])
     if args.turn_vnet is not None:
         extra_args.extend(["--turn-vnet", str(args.turn_vnet)])
     if args.flop_vnet is not None:

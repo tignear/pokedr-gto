@@ -1,8 +1,11 @@
 use crate::belief::{
     BeliefState, NUM_PRIVATE_COMBOS, all_1326_combos, board_suit_signature, combo_index_1326,
 };
-use crate::preflop::preflop_strategy_with_blueprint;
-use crate::preflop_solver::{NUM_CLASSES_169, class169_from_cards};
+use crate::preflop::{PreflopDecision, preflop_strategy_with_blueprint};
+use crate::preflop_solver::{
+    NUM_CLASSES_169, SolvedPreflopOfftreeNode, class169_from_cards,
+    replay_preflop_with_realtime_solver,
+};
 use crate::state::{HandOutcome, HandStreet, HunlAction, HunlState, Seat, parse_slumbot_action_string};
 use crate::subgame::{
     AgentMode, SolvedStreetTree, SolvedSubgameRoot, SubgameConfig,
@@ -86,6 +89,10 @@ pub struct HunlAgent {
     /// action probabilities `(combos, probs)` keyed by `(board_cards, prefix_before_action, action)`
     /// so later streets NEVER reconstruct Hero's past actions from a mutated replay tree!
     executed_hero_policy: HashMap<(Vec<u8>, String, HunlAction), (Vec<ComboWeight>, Vec<f32>)>,
+    /// Persistent cross-hand cache of Real-Time Safe Nested Preflop Subgame solves keyed by
+    /// exact off-tree preflop action prefix (e.g. `"b225b788"`, `"b225b1125"`).
+    /// Cold off-tree solve takes ~6 ms; all subsequent hands hit in 0.001 ms!
+    preflop_offtree_cache: HashMap<String, SolvedPreflopOfftreeNode>,
     /// Cached belief state at the latest seen prefix within a hand.
     last_hand_key: Option<String>,
 }
@@ -102,6 +109,7 @@ impl HunlAgent {
             street_tree_cache: HashMap::new(),
             solved_cache: HashMap::new(),
             executed_hero_policy: HashMap::new(),
+            preflop_offtree_cache: HashMap::new(),
             last_hand_key: None,
         }
     }
@@ -163,13 +171,55 @@ impl HunlAgent {
         }
         if state.street == HandStreet::Preflop {
             let preflop_prefix = action_str.split('/').next().unwrap_or("");
-            let decision = preflop_strategy_with_blueprint(
-                &state,
-                preflop_prefix,
-                hole_cards.0,
-                hole_cards.1,
-                self.config.preflop_blueprint.as_deref(),
-            );
+            let decision = if let Some(ref pvn) = self.config.preflop_vnet {
+                if self.preflop_offtree_cache.len() > 512 {
+                    self.preflop_offtree_cache.clear();
+                }
+                let trace = replay_preflop_with_realtime_solver(
+                    preflop_prefix,
+                    self.config.preflop_blueprint.as_deref(),
+                    pvn.as_ref(),
+                    &mut self.preflop_offtree_cache,
+                    Some(hero_seat),
+                )?;
+                if let Some((actor, actions, strat)) = trace.live_node {
+                    if actor == hero_seat && !actions.is_empty() {
+                        let c_idx = class169_from_cards(hole_cards.0, hole_cards.1);
+                        let mut dist = Vec::with_capacity(actions.len());
+                        for (a_idx, &act) in actions.iter().enumerate() {
+                            dist.push((
+                                state.clamp_action(act),
+                                strat[a_idx * NUM_CLASSES_169 + c_idx],
+                            ));
+                        }
+                        PreflopDecision::normalize(dist)
+                    } else {
+                        preflop_strategy_with_blueprint(
+                            &state,
+                            preflop_prefix,
+                            hole_cards.0,
+                            hole_cards.1,
+                            self.config.preflop_blueprint.as_deref(),
+                        )
+                    }
+                } else {
+                    preflop_strategy_with_blueprint(
+                        &state,
+                        preflop_prefix,
+                        hole_cards.0,
+                        hole_cards.1,
+                        self.config.preflop_blueprint.as_deref(),
+                    )
+                }
+            } else {
+                preflop_strategy_with_blueprint(
+                    &state,
+                    preflop_prefix,
+                    hole_cards.0,
+                    hole_cards.1,
+                    self.config.preflop_blueprint.as_deref(),
+                )
+            };
             let (chosen, sampling_distribution) = self.sample_action(&decision.actions, &state);
             return Ok(AgentDecision {
                 action: chosen,
@@ -177,7 +227,7 @@ impl HunlAgent {
                 sampling_distribution,
                 street: HandStreet::Preflop,
                 solver_iterations: 0,
-                elapsed_ms: 0.0,
+                elapsed_ms: wall_started.elapsed().as_secs_f64() * 1000.0,
             });
         }
         let solved = solved_opt
@@ -255,17 +305,39 @@ impl HunlAgent {
             }
 
             if street_idx == 0 {
-                for &act in street_actions {
-                    let is_hero = hero_seat == Some(state.to_act);
-                    belief.update_preflop_action_with_blueprint_for_role(
-                        &state,
-                        &prefix,
-                        act,
+                if let Some(ref pvn) = self.config.preflop_vnet {
+                    let pf_str: String = street_actions
+                        .iter()
+                        .map(|a| a.to_slumbot_incr())
+                        .collect();
+                    if self.preflop_offtree_cache.len() > 512 {
+                        self.preflop_offtree_cache.clear();
+                    }
+                    let trace = replay_preflop_with_realtime_solver(
+                        &pf_str,
                         self.config.preflop_blueprint.as_deref(),
-                        is_hero,
-                    );
-                    prefix.push_str(&act.to_slumbot_incr());
-                    state.apply_action(act)?;
+                        pvn.as_ref(),
+                        &mut self.preflop_offtree_cache,
+                        hero_seat,
+                    )?;
+                    belief = BeliefState::from_preflop_reaches_169(&trace.sb_reach, &trace.bb_reach);
+                    for &act in street_actions {
+                        prefix.push_str(&act.to_slumbot_incr());
+                        state.apply_action(act)?;
+                    }
+                } else {
+                    for &act in street_actions {
+                        let is_hero = hero_seat == Some(state.to_act);
+                        belief.update_preflop_action_with_blueprint_for_role(
+                            &state,
+                            &prefix,
+                            act,
+                            self.config.preflop_blueprint.as_deref(),
+                            is_hero,
+                        );
+                        prefix.push_str(&act.to_slumbot_incr());
+                        state.apply_action(act)?;
+                    }
                 }
                 continue;
             }
@@ -287,10 +359,15 @@ impl HunlAgent {
                 street_actions_str: street_actions_str.clone(),
                 solve_purpose,
             };
-            // Zero-cost Hero-suffix cache reuse: when a past street ended with Hero's own action
-            // already recorded in `executed_hero_policy` (e.g. Hero called `kb225c` after solving
-            // `kb225`, or checked back `kk` after solving `k`), the cached tree for `street_actions[..len-1]`
-            // ALREADY contains all `len` path_steps! Reuse it in 0ms instead of burning 400ms re-solving!
+            // Zero-cost past-street cache reuse (both Hero-closing AND Villain-closing streets!):
+            // Case A: Street ended with Hero's own action already recorded in `executed_hero_policy`
+            //   (e.g. Hero called `kb225c` after solving `kb225`, or checked back `kk` after `k`).
+            //   The cached tree for `street_actions[..len-1]` ALREADY contains all `len` path_steps!
+            // Case B: Street ended with Hero acting second-to-last (`hero_act` in `executed_hero_policy`)
+            //   and Villain closing the street with Call or Check (e.g. Hero bet `b2000` -> Villain called `c`,
+            //   or Hero checked `k` -> Villain checked back `k`). The cached tree for `street_actions[..len-2]`
+            //   saved Villain's exact 1-step-ahead response node in `closing_child_steps`!
+            // Together Case A + Case B eliminate ~100% of past-street Turn/Flop re-solves (0.0ms)!
             let hero_suffix_cached = if !is_last_street
                 && !compute_exploitability
                 && !street_actions.is_empty()
@@ -304,7 +381,7 @@ impl HunlAgent {
                 let mut prefix_before_last = prefix.clone();
                 prefix_before_last.push_str(&prev_str);
                 let last_act = street_actions[prev_len];
-                if self.executed_hero_policy.contains_key(&(
+                let case_a = if self.executed_hero_policy.contains_key(&(
                     board_key.clone(),
                     prefix_before_last,
                     last_act,
@@ -321,7 +398,49 @@ impl HunlAgent {
                         .cloned()
                 } else {
                     None
-                }
+                };
+                case_a.or_else(|| {
+                    if street_actions.len() >= 2
+                        && matches!(last_act, HunlAction::Call | HunlAction::Check)
+                    {
+                        let prev2_len = street_actions.len() - 2;
+                        let prev2_str: String = street_actions[..prev2_len]
+                            .iter()
+                            .map(|a| a.to_slumbot_incr())
+                            .collect();
+                        let mut prefix_before_hero = prefix.clone();
+                        prefix_before_hero.push_str(&prev2_str);
+                        let hero_act = street_actions[prev2_len];
+                        if self.executed_hero_policy.contains_key(&(
+                            board_key.clone(),
+                            prefix_before_hero,
+                            hero_act,
+                        )) {
+                            let prev2_key = StreetTreeCacheKey {
+                                board_cards: board_key.clone(),
+                                street_start_prefix: prefix.clone(),
+                                street_actions_str: prev2_str,
+                                solve_purpose,
+                            };
+                            if let Some(prev_tree) = self.street_tree_cache.get(&prev2_key) {
+                                if prev_tree.path_steps.len() >= street_actions.len() - 1 {
+                                    if let Some((_, child_step)) = prev_tree
+                                        .closing_child_steps
+                                        .iter()
+                                        .find(|(a, cs)| *a == hero_act && cs.actions.contains(&last_act))
+                                    {
+                                        let mut extended = prev_tree.clone();
+                                        extended.path_steps.truncate(street_actions.len() - 1);
+                                        extended.path_steps.push(child_step.clone());
+                                        extended.closing_child_steps.clear();
+                                        return Some(extended);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    None
+                })
             } else {
                 None
             };
@@ -450,7 +569,8 @@ impl HunlAgent {
                         let p = step.combo_probs_for_observed_action(act);
                         let lam = match act {
                             HunlAction::BetTo(_) => 0.015,
-                            HunlAction::Check | HunlAction::Call => 0.10,
+                            HunlAction::Call => 0.03,
+                            HunlAction::Check => 0.06,
                             HunlAction::Fold => 0.03,
                         };
                         end_belief.update_with_combo_probs_on_board(
@@ -1420,5 +1540,59 @@ mod tests {
             assert_eq!(orig.iterations, reused.iterations);
             assert_eq!(orig.elapsed_ms, reused.elapsed_ms);
         }
+    }
+
+    #[test]
+    fn villain_closing_action_reuses_cached_street_tree() {
+        // When BB Hero acts on Flop `"b250c/"` (checks or bets) and Villain closes the street
+        // (`kk` or `bXXXc`), arriving on Turn `"b250c/<hero_act><villain_close>/"` must reuse the
+        // cached Flop tree + 1-step-ahead `closing_child_steps` in 0ms (zero Turn-entry Flop re-solve!).
+        let mut agent = HunlAgent::new(AgentMode::FastEval, 777);
+        let hand = (Card::from_str("As").unwrap(), Card::from_str("Kd").unwrap());
+        let flop = vec![
+            Card::from_str("Ah").unwrap(),
+            Card::from_str("8c").unwrap(),
+            Card::from_str("3d").unwrap(),
+        ];
+        let d_flop = agent
+            .act_slumbot(0, hand, &flop, "b250c/", Some("vclose_h1"))
+            .unwrap();
+        let bkey_flop: Vec<u8> = flop.iter().map(|c| c.index() as u8).collect();
+        let prev_key = StreetTreeCacheKey {
+            board_cards: bkey_flop.clone(),
+            street_start_prefix: "b250c/".to_string(),
+            street_actions_str: String::new(),
+            solve_purpose: 2,
+        };
+        let orig = agent.street_tree_cache[&prev_key].clone();
+        assert!(
+            !orig.closing_child_steps.is_empty(),
+            "SolvedStreetTree must capture 1-step-ahead closing_child_steps"
+        );
+        let (villain_close, street_str) = match d_flop.action {
+            HunlAction::Check => (HunlAction::Check, "kk".to_string()),
+            HunlAction::BetTo(b) => (HunlAction::Call, format!("b{b}c")),
+            other => panic!("unexpected flop root action {other:?}"),
+        };
+        let _ = villain_close;
+        let turn = vec![flop[0], flop[1], flop[2], Card::from_str("2s").unwrap()];
+        let turn_str = format!("b250c/{street_str}/");
+        let _d_turn = agent
+            .act_slumbot(0, hand, &turn, &turn_str, Some("vclose_h1"))
+            .unwrap();
+        let reused_key = StreetTreeCacheKey {
+            board_cards: bkey_flop,
+            street_start_prefix: "b250c/".to_string(),
+            street_actions_str: street_str,
+            solve_purpose: 2,
+        };
+        assert!(
+            agent.street_tree_cache.contains_key(&reused_key),
+            "Turn transition must reuse Flop tree when Villain closes street"
+        );
+        let reused = &agent.street_tree_cache[&reused_key];
+        assert_eq!(orig.iterations, reused.iterations);
+        assert_eq!(orig.elapsed_ms, reused.elapsed_ms);
+        assert_eq!(reused.path_steps.len(), 2);
     }
 }

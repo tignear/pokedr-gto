@@ -229,6 +229,8 @@ enum Command {
         seed: u64,
         #[arg(long, help = "Optional 200BB equilibrium PreflopBlueprint (.pdrpf) path or 'auto'")]
         preflop_bp: Option<PathBuf>,
+        #[arg(long, help = "Optional 1,755-Flop-Integrated PreflopFlopAvgNet (.pdrpfvn) for Real-Time Safe Nested Preflop Solving")]
+        preflop_vnet: Option<PathBuf>,
         #[arg(long, help = "Optional Turn ValueNet (.pdrvn) path")]
         turn_vnet: Option<PathBuf>,
         #[arg(long, help = "Optional Flop ValueNet (.pdrvn) path")]
@@ -252,6 +254,8 @@ enum Command {
         log_interval: usize,
         #[arg(long, help = "Optional 200BB equilibrium PreflopBlueprint (.pdrpf) for hero (or 'auto')")]
         preflop_bp: Option<PathBuf>,
+        #[arg(long, help = "Optional PreflopFlopAvgNet (.pdrpfvn) for hero Real-Time Safe Nested Preflop Solving")]
+        preflop_vnet: Option<PathBuf>,
         #[arg(long, help = "Optional Turn ValueNet (.pdrvn) for hero")]
         turn_vnet: Option<PathBuf>,
         #[arg(long, help = "Optional Flop ValueNet (.pdrvn) for hero")]
@@ -262,6 +266,8 @@ enum Command {
         safe_river_vnet: Option<PathBuf>,
         #[arg(long, help = "Optional PreflopBlueprint (.pdrpf) for villain (for agent vs agent)")]
         villain_preflop_bp: Option<PathBuf>,
+        #[arg(long, help = "Optional PreflopFlopAvgNet (.pdrpfvn) for villain")]
+        villain_preflop_vnet: Option<PathBuf>,
         #[arg(long, help = "Optional Turn ValueNet (.pdrvn) for villain")]
         villain_turn_vnet: Option<PathBuf>,
         #[arg(long, help = "Optional Flop ValueNet (.pdrvn) for villain")]
@@ -277,6 +283,8 @@ enum Command {
         mode: String,
         #[arg(long, help = "Optional PreflopBlueprint (.pdrpf) or 'auto'")]
         preflop_bp: Option<PathBuf>,
+        #[arg(long, help = "Optional PreflopFlopAvgNet (.pdrpfvn) for Real-Time Safe Nested Preflop Solving")]
+        preflop_vnet: Option<PathBuf>,
         #[arg(long, help = "Optional Turn ValueNet (.pdrvn)")]
         turn_vnet: Option<PathBuf>,
         #[arg(long, help = "Optional Flop ValueNet (.pdrvn)")]
@@ -300,6 +308,8 @@ enum Command {
         log_interval: usize,
         #[arg(long, help = "Optional PreflopBlueprint (.pdrpf) or 'auto'")]
         preflop_bp: Option<PathBuf>,
+        #[arg(long, help = "Optional PreflopFlopAvgNet (.pdrpfvn) for Real-Time Safe Nested Preflop Solving")]
+        preflop_vnet: Option<PathBuf>,
         #[arg(long, help = "Optional Turn ValueNet (.pdrvn)")]
         turn_vnet: Option<PathBuf>,
         #[arg(long, help = "Optional Flop ValueNet (.pdrvn)")]
@@ -362,10 +372,12 @@ enum Command {
         #[arg(long, default_value_t = 10)]
         log_interval: usize,
     },
-    #[command(about = "Solve true 1,755-isomorphic-flop 200BB HUNL Preflop GTO blueprint (.pdrpf) using a Flop-Root ValueNet")]
+    #[command(about = "Solve true 1,755-isomorphic-flop 200BB HUNL Preflop GTO blueprint (.pdrpf) using Flop-Root or PreflopFlopAvgNet")]
     SolvePreflopGto {
-        #[arg(long, help = "Flop-Root ValueNet (.pdrvn, tag=30)")]
-        flop_root_vnet: PathBuf,
+        #[arg(long, help = "Flop-Root ValueNet (.pdrvn, tag=30) for direct 1,755-flop integration")]
+        flop_root_vnet: Option<PathBuf>,
+        #[arg(long, help = "Distilled 1,755-Flop-Integrated PreflopFlopAvgNet (.pdrpfvn) for ~3s PDRPF002 solve")]
+        preflop_vnet: Option<PathBuf>,
         #[arg(long, help = "Output .pdrpf blueprint path")]
         out: PathBuf,
         #[arg(long, default_value_t = 180)]
@@ -374,6 +386,21 @@ enum Command {
         flop_batch: usize,
         #[arg(long, default_value_t = 20)]
         log_interval: u32,
+    },
+    #[command(about = "Generate exact 1,755-Flop-integrated preflop training samples (.pdrpfds) for PreflopFlopAvgNet")]
+    GenPreflopAvgDataset {
+        #[arg(long, help = "Flop-Root ValueNet (.pdrvn, tag=30)")]
+        flop_root_vnet: PathBuf,
+        #[arg(long, help = "Optional PreflopBlueprint (.pdrpf) to sample live preflop tree ranges")]
+        preflop_bp: Option<PathBuf>,
+        #[arg(long, default_value_t = 1000)]
+        samples: usize,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long, help = "Output .pdrpfds dataset path")]
+        out: PathBuf,
+        #[arg(long, default_value_t = 25)]
+        log_interval: usize,
     },
     #[command(about = "Collect ReBeL self-play Public Belief States (.pdrpbs) in parallel for Iteration-2+ training")]
     CollectSelfplayPbs {
@@ -772,6 +799,7 @@ fn main() -> Result<(), String> {
             mode,
             seed,
             preflop_bp,
+            preflop_vnet,
             turn_vnet,
             flop_vnet,
             safe_turn_vnet,
@@ -781,6 +809,7 @@ fn main() -> Result<(), String> {
                 &mode,
                 seed,
                 preflop_bp,
+                preflop_vnet,
                 turn_vnet,
                 flop_vnet,
                 safe_turn_vnet,
@@ -794,11 +823,13 @@ fn main() -> Result<(), String> {
             seed,
             log_interval,
             preflop_bp,
+            preflop_vnet,
             turn_vnet,
             flop_vnet,
             safe_turn_vnet,
             safe_river_vnet,
             villain_preflop_bp,
+            villain_preflop_vnet,
             villain_turn_vnet,
             villain_flop_vnet,
             villain_safe_turn_vnet,
@@ -811,11 +842,13 @@ fn main() -> Result<(), String> {
                 seed,
                 log_interval,
                 preflop_bp,
+                preflop_vnet,
                 turn_vnet,
                 flop_vnet,
                 safe_turn_vnet,
                 safe_river_vnet,
                 villain_preflop_bp,
+                villain_preflop_vnet,
                 villain_turn_vnet,
                 villain_flop_vnet,
                 villain_safe_turn_vnet,
@@ -825,6 +858,7 @@ fn main() -> Result<(), String> {
         Command::EvalExploitability {
             mode,
             preflop_bp,
+            preflop_vnet,
             turn_vnet,
             flop_vnet,
             safe_turn_vnet,
@@ -833,6 +867,7 @@ fn main() -> Result<(), String> {
             agent_cli::run_eval_exploitability(
                 &mode,
                 preflop_bp,
+                preflop_vnet,
                 turn_vnet,
                 flop_vnet,
                 safe_turn_vnet,
@@ -846,6 +881,7 @@ fn main() -> Result<(), String> {
             seed,
             log_interval,
             preflop_bp,
+            preflop_vnet,
             turn_vnet,
             flop_vnet,
             safe_turn_vnet,
@@ -858,6 +894,7 @@ fn main() -> Result<(), String> {
                 seed,
                 log_interval,
                 preflop_bp,
+                preflop_vnet,
                 turn_vnet,
                 flop_vnet,
                 safe_turn_vnet,
@@ -920,6 +957,7 @@ fn main() -> Result<(), String> {
         }
         Command::SolvePreflopGto {
             flop_root_vnet,
+            preflop_vnet,
             out,
             iterations,
             flop_batch,
@@ -927,9 +965,27 @@ fn main() -> Result<(), String> {
         } => {
             agent_cli::run_solve_preflop_gto(
                 flop_root_vnet,
+                preflop_vnet,
                 out,
                 iterations,
                 flop_batch,
+                log_interval,
+            )?;
+        }
+        Command::GenPreflopAvgDataset {
+            flop_root_vnet,
+            preflop_bp,
+            samples,
+            seed,
+            out,
+            log_interval,
+        } => {
+            agent_cli::run_gen_preflop_avg_dataset(
+                flop_root_vnet,
+                preflop_bp,
+                samples,
+                seed,
+                out,
                 log_interval,
             )?;
         }

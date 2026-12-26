@@ -5,6 +5,7 @@ pub mod equity_features;
 pub mod lbr;
 pub mod preflop;
 pub mod preflop_solver;
+pub mod preflop_vnet;
 pub mod selfplay;
 pub mod state;
 pub mod subgame;
@@ -28,10 +29,17 @@ pub use preflop::{
     HandClass169, PreflopDecision, preflop_strategy, preflop_strategy_with_blueprint,
 };
 pub use preflop_solver::{
-    NUM_CLASSES_169, PDRPF_MAGIC, PreflopBlueprint, PreflopBlueprintSummary, PreflopEquityTable,
-    canonical_1755_flops, class169_combo_count, class169_from_cards, class169_from_index,
-    class169_index, class169_label, compute_preflop_equity_table, default_preflop_blueprint,
-    solve_preflop_blueprint, solve_preflop_blueprint_with_flop_vnet,
+    NUM_CLASSES_169, PDRPF_MAGIC, PDRPF2_MAGIC, PreflopBlueprint, PreflopBlueprintSummary,
+    PreflopEquityTable, PreflopRealtimeTrace, SolvedPreflopOfftreeNode, canonical_1755_flops,
+    class169_combo_count, class169_from_cards, class169_from_index, class169_index, class169_label,
+    compute_preflop_equity_table, default_preflop_blueprint, replay_preflop_with_realtime_solver,
+    solve_preflop_blueprint, solve_preflop_blueprint_with_flop_avg_net,
+    solve_preflop_blueprint_with_flop_vnet, solve_preflop_safe_offtree_subgame,
+};
+pub use preflop_vnet::{
+    PDRPFDS_MAGIC, PDRPFVN_MAGIC, PF_CLASS_DIM, PF_GLOBAL_DIM, PreflopFlopAvgNet,
+    compute_preflop_exact_eq_and_mass, generate_preflop_flop_avg_dataset, normalize_reach_169,
+    preflop_pair_weights_169,
 };
 pub use state::{
     ActionEvent, HUNL_BIG_BLIND, HUNL_DEFAULT_STACK, HUNL_SMALL_BLIND, HandOutcome, HandStreet,

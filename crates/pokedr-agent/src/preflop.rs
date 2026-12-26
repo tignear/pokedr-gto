@@ -269,7 +269,8 @@ fn smooth_step(x: f32, threshold: f32, width: f32) -> f32 {
 
 /// Query the solved 200BB equilibrium `PreflopBlueprint` when available and applicable,
 /// smoothly blending into the size-adaptive `preflop_strategy` across off-tree log-distance
-/// `[0.35, 0.55]` so there is ZERO 1-chip cliff at the blueprint boundary (e.g. 5.19BB vs 5.20BB).
+/// `[0.18, 0.36]` so there is ZERO 1-chip cliff at the blueprint boundary AND off-tree 33%+ size
+/// mismatches never copy a mismatched defense frequency verbatim.
 pub fn preflop_strategy_with_blueprint(
     state: &HunlState,
     preflop_action_str: &str,
@@ -281,11 +282,11 @@ pub fn preflop_strategy_with_blueprint(
         if let Some((bp_dec, dist)) =
             bp.strategy_for_state_with_distance(state, preflop_action_str, c1, c2)
         {
-            if dist <= 0.35 {
+            if dist <= 0.18 {
                 return bp_dec;
             }
-            // Smoothly blend Blueprint -> Heuristic across [0.35, 0.55]
-            let alpha = 1.0 - smooth_step(dist, 0.45, 0.10);
+            // Smoothly blend Blueprint -> Heuristic across [0.18, 0.36]
+            let alpha = 1.0 - smooth_step(dist, 0.27, 0.09);
             let h_dec = preflop_strategy(state, c1, c2);
             let mut combined = Vec::with_capacity(bp_dec.actions.len() + h_dec.actions.len());
             for (act, p) in bp_dec.actions {

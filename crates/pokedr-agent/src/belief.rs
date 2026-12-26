@@ -69,6 +69,31 @@ impl BeliefState {
         }
     }
 
+    /// Initialize both players' exact 1,326-combo postflop beliefs directly from 169-class
+    /// reaches produced by the Real-Time Safe Nested Preflop Subgame Solver.
+    pub fn from_preflop_reaches_169(
+        sb_reach: &[f32; NUM_CLASSES_169],
+        bb_reach: &[f32; NUM_CLASSES_169],
+    ) -> Self {
+        let mut st = Self::uniform();
+        for (idx, &(c1, c2)) in st.combos.iter().enumerate() {
+            let c_idx = class169_from_cards(c1, c2);
+            st.sb_weights[idx] = sb_reach[c_idx].max(0.0);
+            st.bb_weights[idx] = bb_reach[c_idx].max(0.0);
+        }
+        if st.sb_weights.iter().copied().sum::<f32>() <= 1e-9 {
+            st.sb_weights.fill(1.0);
+        } else {
+            normalize_max_one(&mut st.sb_weights);
+        }
+        if st.bb_weights.iter().copied().sum::<f32>() <= 1e-9 {
+            st.bb_weights.fill(1.0);
+        } else {
+            normalize_max_one(&mut st.bb_weights);
+        }
+        st
+    }
+
     /// Update the acting seat's belief after observing a preflop action using the heuristic strategy.
     pub fn update_preflop_action(&mut self, state_before: &HunlState, action: HunlAction) {
         self.update_preflop_action_with_blueprint(state_before, "", action, None);
