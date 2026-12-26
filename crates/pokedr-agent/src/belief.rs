@@ -434,6 +434,7 @@ impl BeliefState {
     ) -> RangeSpec {
         let weights = self.weights(seat);
         let must_idx = must_include.and_then(|(a, b)| combo_index_1326(a, b));
+        let keep_all_legal = min_relative_weight <= 0.0 && max_combos.is_none();
         let mut live: Vec<(usize, Card, Card, f32, usize)> = self
             .combos
             .iter()
@@ -443,7 +444,12 @@ impl BeliefState {
                     return None;
                 }
                 let w = weights[idx];
-                if w > 0.0 || Some(idx) == must_idx {
+                if keep_all_legal {
+                    // Exact weight (0.0 for folded/pruned combos!) — ZERO phantom mass in
+                    // opponent's range, while NodeLocalCfrSolver's subgame-perfect zero-reach
+                    // guard still computes exact Nash strategies for every 0-weight combo!
+                    Some((idx, c1, c2, w.max(0.0), class169_from_cards(c1, c2)))
+                } else if w > 0.0 || Some(idx) == must_idx {
                     Some((idx, c1, c2, w, class169_from_cards(c1, c2)))
                 } else {
                     None
@@ -456,8 +462,10 @@ impl BeliefState {
             // Fallback to uniform live range if completely empty.
             return RangeSpec::full_deck_uniform().without_board_conflicts(board);
         }
-        let cutoff = max_w * min_relative_weight;
-        live.retain(|x| x.3 >= cutoff || Some(x.0) == must_idx);
+        if !keep_all_legal {
+            let cutoff = max_w * min_relative_weight;
+            live.retain(|x| x.3 >= cutoff || Some(x.0) == must_idx);
+        }
 
         if let Some(cap) = max_combos {
             if live.len() > cap {

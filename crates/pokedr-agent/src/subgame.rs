@@ -98,7 +98,7 @@ impl SubgameConfig {
                 max_range_combos_flop: Some(360),
                 max_range_combos_turn: Some(260),
                 max_range_combos_river: None,
-                min_relative_weight: 0.005,
+                min_relative_weight: 0.002,
                 enable_safe_resolving: false,
                 preflop_blueprint: None,
                 preflop_vnet: None,
@@ -112,17 +112,19 @@ impl SubgameConfig {
                 mode,
                 flop_iterations: 64,
                 turn_iterations: 64,
-                river_iterations: 256,
+                river_iterations: 1024,
                 flop_budget_ms: 450,
                 turn_budget_ms: 400,
                 river_budget_ms: 300,
                 decision_budget_ms: 900,
                 flop_depth_limit: DepthLimit::AfterChance(Street::Turn),
                 turn_depth_limit: DepthLimit::None,
+                // Defaults for no-VNet multi-street chance trees; `build_agent_config` sets
+                // `None` (uncompressed full active range!) whenever BeforeChance VNet is loaded.
                 max_range_combos_flop: Some(320),
                 max_range_combos_turn: Some(260),
                 max_range_combos_river: None,
-                min_relative_weight: 0.015,
+                min_relative_weight: 0.005,
                 enable_safe_resolving: true,
                 preflop_blueprint: None,
                 preflop_vnet: None,
@@ -144,6 +146,15 @@ pub struct SolvedPathStep {
     pub strategy: NodeLocalStrategySnapshot,
     /// Fraction of opponent's street-start reach mass arriving at this node (`1.0` at street root).
     pub opp_reach_mass: f32,
+    /// Diagnostic-only exact conditional exploitability at this node (`Z_legal` normalized).
+    pub cond_exploitability_bb100: Option<f32>,
+    /// Diagnostic-only action-major conditional EVs (chips) per combo at this node.
+    pub node_action_evs: Option<Vec<f32>>,
+    /// Diagnostic-only OOP/IP combos and reaches arriving at this node.
+    pub diag_oop_combos: Vec<ComboWeight>,
+    pub diag_ip_combos: Vec<ComboWeight>,
+    pub diag_oop_reach: Vec<f32>,
+    pub diag_ip_reach: Vec<f32>,
 }
 
 impl SolvedPathStep {
@@ -161,14 +172,20 @@ impl SolvedPathStep {
             actions: self.actions.clone(),
             combos: self.combos.clone(),
             strategy: self.strategy.clone(),
-            oop_combos: Vec::new(),
-            ip_combos: Vec::new(),
+            oop_combos: self.diag_oop_combos.clone(),
+            ip_combos: self.diag_ip_combos.clone(),
             root_oop_cfv: Vec::new(),
             root_ip_cfv: Vec::new(),
             pot_at_root,
             iterations,
             elapsed_ms,
             exploitability_bb100,
+            cond_exploitability_bb100: self.cond_exploitability_bb100,
+            opp_reach_mass: self.opp_reach_mass,
+            is_fallback: false,
+            node_action_evs: self.node_action_evs.clone(),
+            diag_oop_reach: self.diag_oop_reach.clone(),
+            diag_ip_reach: self.diag_ip_reach.clone(),
         }
     }
 
@@ -188,6 +205,54 @@ impl SolvedPathStep {
 }
 
 #[derive(Debug, Clone)]
+pub struct TurnRiverBridge {
+    pub solver: Arc<NodeLocalCfrSolver>,
+    pub turn_start_state: HunlState,
+}
+
+impl TurnRiverBridge {
+    /// Walk the solved explicit Turn->River tree along the observed Turn actions to the
+    /// Turn-closing `Chance` node and extract Villain's exact River-root-scale conditional
+    /// BR-CFV (`[f32; 1326]`) for the concrete dealt `river_card` (~0.1ms, zero neural error!).
+    pub fn extract_river_br_u1326(
+        &self,
+        turn_actions: &[HunlAction],
+        river_card: Card,
+        vil_player: Player,
+    ) -> Option<Vec<f32>> {
+        let mut cur_nid = 0usize;
+        let mut st = self.turn_start_state.clone();
+        for &obs_act in turn_actions {
+            let clamped = st.clamp_action(obs_act);
+            let node_actions = self.solver.actions_at_node(cur_nid);
+            let a_idx = node_actions.iter().position(|&ak| {
+                st.clamp_action(HunlAction::from_postflop_action(&st, ak)) == clamped
+            })?;
+            cur_nid = self.solver.child_at_node(cur_nid, a_idx)?;
+            st.apply_action(clamped).ok()?;
+        }
+        if !self.solver.is_chance_node(cur_nid) {
+            return None;
+        }
+        let cond_vec = self
+            .solver
+            .chance_child_conditional_br_cfv(cur_nid, river_card, vil_player)
+            .ok()?;
+        let vil_combos = match vil_player {
+            Player::Oop => self.solver.oop_combos(),
+            Player::Ip => self.solver.ip_combos(),
+        };
+        let mut u1326 = vec![0.0f32; crate::belief::NUM_PRIVATE_COMBOS];
+        for (cw, &u) in vil_combos.iter().zip(cond_vec.iter()) {
+            if let Some(k) = combo_index_1326(cw.first, cw.second) {
+                u1326[k] = u;
+            }
+        }
+        Some(u1326)
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct SolvedStreetTree {
     pub street: Street,
     pub path_steps: Vec<SolvedPathStep>,
@@ -195,6 +260,13 @@ pub struct SolvedStreetTree {
     /// (`path_steps.last()`). Enables 0ms past-street cache reuse even when Villain closes the
     /// street (e.g. Hero bets -> Villain calls, or Hero checks -> Villain checks back)!
     pub closing_child_steps: Vec<(HunlAction, SolvedPathStep)>,
+    /// Optional exact parent-solve Villain conditional BR-CFV (`u_parent_br[1326]`, relative to
+    /// street-start commits) at the node immediately preceding the final observed action, used to
+    /// drive mathematically sound Brown & Sandholm Safe Nested Re-Solving on low-reach River fallbacks!
+    pub parent_safe_br_u1326: Option<(Player, Vec<f32>)>,
+    /// Handle to the solved Explicit Turn->River tree (when `street == Turn && DepthLimit::None`)
+    /// for zero-neural-error Cross-Street Turn->River Parent BR-CFV Continual Safe Re-Solving!
+    pub turn_river_bridge: Option<TurnRiverBridge>,
     pub iterations: u32,
     pub elapsed_ms: f64,
     pub exploitability_bb100: Option<f32>,
@@ -217,30 +289,98 @@ pub struct SolvedSubgameRoot {
     pub iterations: u32,
     pub elapsed_ms: f64,
     pub exploitability_bb100: Option<f32>,
+    pub cond_exploitability_bb100: Option<f32>,
+    pub opp_reach_mass: f32,
+    pub is_fallback: bool,
+    pub node_action_evs: Option<Vec<f32>>,
+    pub diag_oop_reach: Vec<f32>,
+    pub diag_ip_reach: Vec<f32>,
 }
 
 impl SolvedSubgameRoot {
     /// Extract action probability distribution for a specific private hand.
     pub fn action_probs_for_hand(&self, c1: Card, c2: Card) -> Vec<(HunlAction, f32)> {
+        self.action_probs_for_hand_on_board(None, c1, c2)
+    }
+
+    /// Suit-signature-aware extraction: when `board` is provided and exact combo isn't in a
+    /// compressed public range, NEVER mix flush vs non-flush combos (e.g. `Js3s` vs `Jd3d`!).
+    pub fn action_probs_for_hand_on_board(
+        &self,
+        board: Option<&pokedr_core::Board>,
+        c1: Card,
+        c2: Card,
+    ) -> Vec<(HunlAction, f32)> {
         let target_idx = combo_index_1326(c1, c2);
-        let Some(combo_pos) = self
+        let n_combos = self.combos.len();
+        if let Some(combo_pos) = self
             .combos
             .iter()
             .position(|cw| combo_index_1326(cw.first, cw.second) == target_idx)
-        else {
-            // Fallback uniform over legal actions if hand somehow missing
-            let p = 1.0 / self.actions.len().max(1) as f32;
-            return self.actions.iter().map(|&a| (a, p)).collect();
+        {
+            return self
+                .actions
+                .iter()
+                .enumerate()
+                .map(|(a_idx, &act)| {
+                    let p = self.strategy.action_major[a_idx * n_combos + combo_pos];
+                    (act, p)
+                })
+                .collect();
+        }
+        // Public-range fallback: enforce exact board suit signature compatibility first
+        // (so Js3s on a 3-diamond board NEVER copies Jd3d's flush raise strategy!).
+        let target_cls = crate::preflop_solver::class169_from_cards(c1, c2);
+        let t_meta = crate::preflop_solver::class169_from_index(target_cls);
+        let t_suit_sig = board
+            .filter(|b| b.cards().len() >= 3)
+            .map(|b| crate::belief::board_suit_signature(b, c1, c2));
+        let dist_of = |cw: &ComboWeight| -> i32 {
+            let m = crate::preflop_solver::class169_from_index(
+                crate::preflop_solver::class169_from_cards(cw.first, cw.second),
+            );
+            let suit_pen = match (t_suit_sig, board) {
+                (Some((true, ts)), Some(b)) => {
+                    let (_, cs) = crate::belief::board_suit_signature(b, cw.first, cw.second);
+                    if ts == cs { 0 } else { 100 }
+                }
+                _ => 0,
+            };
+            suit_pen
+                + (t_meta.high as i32 - m.high as i32).abs() * 2
+                + (t_meta.low as i32 - m.low as i32).abs()
+                + if t_meta.is_pair() != m.is_pair() { 10 } else { 0 }
+                + if t_meta.suited != m.suited { 2 } else { 0 }
         };
-        let n_combos = self.combos.len();
-        self.actions
-            .iter()
-            .enumerate()
-            .map(|(a_idx, &act)| {
-                let p = self.strategy.action_major[a_idx * n_combos + combo_pos];
-                (act, p)
-            })
-            .collect()
+        let mut best_dist = i32::MAX;
+        for cw in &self.combos {
+            let d = dist_of(cw);
+            if d < best_dist {
+                best_dist = d;
+            }
+        }
+        let mut acc = vec![0.0f32; self.actions.len()];
+        let mut w_sum = 0.0f32;
+        for (pos, cw) in self.combos.iter().enumerate() {
+            if dist_of(cw) == best_dist {
+                let w = cw.weight.max(1e-6);
+                w_sum += w;
+                for a_idx in 0..self.actions.len() {
+                    acc[a_idx] += w * self.strategy.action_major[a_idx * n_combos + pos];
+                }
+            }
+        }
+        if w_sum > 0.0 {
+            let inv = 1.0 / w_sum;
+            return self
+                .actions
+                .iter()
+                .enumerate()
+                .map(|(a_idx, &act)| (act, acc[a_idx] * inv))
+                .collect();
+        }
+        let p = 1.0 / self.actions.len().max(1) as f32;
+        self.actions.iter().map(|&a| (a, p)).collect()
     }
 
     /// Extract the EXACT executed (purified) per-combo action probability for `observed`,
@@ -693,6 +833,29 @@ pub fn solve_postflop_subgame_diagnostic(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn solve_postflop_subgame_diagnostic_with_constraint(
+    state: &HunlState,
+    belief: &BeliefState,
+    hero_seat: Option<Seat>,
+    hero_hand: Option<(Card, Card)>,
+    config: &SubgameConfig,
+    override_iterations: Option<u32>,
+    safe_alt_by_combo1326: Option<(Player, &[f32])>,
+) -> Result<SolvedSubgameRoot, String> {
+    solve_postflop_subgame_inner(
+        state,
+        belief,
+        hero_seat,
+        hero_hand,
+        config,
+        override_iterations,
+        safe_alt_by_combo1326,
+        true,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn solve_postflop_subgame_inner(
     state: &HunlState,
     belief: &BeliefState,
@@ -733,30 +896,23 @@ fn solve_postflop_subgame_inner(
         ),
     };
 
-    let oop_must = if hero_seat == Some(Seat::Bb) {
-        hero_hand
-    } else {
-        None
-    };
-    let ip_must = if hero_seat == Some(Seat::Sb) {
-        hero_hand
-    } else {
-        None
-    };
-
+    // Astra R4 P0 fix: Public subgame range MUST depend ONLY on public state & public belief,
+    // NEVER on Hero's private hand (`must_include = None` always!).
+    let _ = (hero_seat, hero_hand);
+    let min_rel = if street == Street::River { 0.0 } else { config.min_relative_weight };
     let oop_range = belief.to_range_spec(
         Seat::Bb,
         &pub_state.board,
-        config.min_relative_weight,
+        min_rel,
         max_combos,
-        oop_must,
+        None,
     );
     let ip_range = belief.to_range_spec(
         Seat::Sb,
         &pub_state.board,
-        config.min_relative_weight,
+        min_rel,
         max_combos,
-        ip_must,
+        None,
     );
 
     let mut abstraction = postflop_abstraction_for_spot(street, config.mode, spr);
@@ -781,7 +937,7 @@ fn solve_postflop_subgame_inner(
         abstraction.raise.raise_sizes.push(RaiseSizeSpec::AllIn);
     }
     let future_max_raises = if street == Street::Turn && depth_limit == DepthLimit::None {
-        if override_iterations.is_some() {
+        if override_iterations.is_some() || spr > 3.5 {
             Some(0)
         } else {
             Some(1)
@@ -864,14 +1020,18 @@ fn solve_postflop_subgame_inner(
     }
 
     let iterations = override_iterations.unwrap_or(base_iters);
+    let dcfr_gamma: f32 = std::env::var("POKEDR_CFR_GAMMA")
+        .ok()
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(3.5);
     let variant = if leaf_eval.is_some()
         && std::env::var("POKEDR_CFR_VARIANT").ok().as_deref() == Some("pcfr+")
     {
-        RealCfrVariant::PcfrPlus { gamma: 2.0 }
+        RealCfrVariant::PcfrPlus { gamma: dcfr_gamma }
     } else {
         RealCfrVariant::DcfrPlus {
             alpha: 1.5,
-            gamma: 2.0,
+            gamma: dcfr_gamma,
         }
     };
     let cfr_config = RealCfrConfig {
@@ -970,11 +1130,15 @@ fn solve_postflop_subgame_inner(
         (Vec::new(), Vec::new())
     };
     let strategy = solver.root_strategy()?;
-    let exploitability_bb100 = if compute_exploitability {
-        Some(solver.exploitability(1)?.exploitability_bb_per_100)
-    } else {
-        None
-    };
+    let (exploitability_bb100, cond_exploitability_bb100, node_action_evs, diag_oop_reach, diag_ip_reach) =
+        if compute_exploitability {
+            let exp = solver.exploitability(1)?.exploitability_bb_per_100;
+            let aev = solver.action_ev_at_node(0).ok().map(|a| a.action_major);
+            let (oop_r, ip_r) = solver.effective_root_reaches();
+            (Some(exp), Some(exp), aev, oop_r, ip_r)
+        } else {
+            (None, None, None, Vec::new(), Vec::new())
+        };
 
     // Verify action list is non-empty and aligns with strategy.
     debug_assert_eq!(actions.len(), strategy.actions);
@@ -993,6 +1157,12 @@ fn solve_postflop_subgame_inner(
         iterations: summary.iterations,
         elapsed_ms: summary.elapsed_ms,
         exploitability_bb100,
+        cond_exploitability_bb100,
+        opp_reach_mass: 1.0,
+        is_fallback: true,
+        node_action_evs,
+        diag_oop_reach,
+        diag_ip_reach,
     })
 }
 
@@ -1066,6 +1236,35 @@ pub fn solve_street_anchored_subgame_with_deadline(
     use_safe_resolving: bool,
     deadline: Option<std::time::Instant>,
 ) -> Result<SolvedStreetTree, String> {
+    solve_street_anchored_subgame_with_safe_alt_and_deadline(
+        street_start_state,
+        street_start_belief,
+        street_actions,
+        hero_seat,
+        hero_hand,
+        config,
+        override_iterations,
+        compute_exploitability,
+        use_safe_resolving,
+        None,
+        deadline,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn solve_street_anchored_subgame_with_safe_alt_and_deadline(
+    street_start_state: &HunlState,
+    street_start_belief: &BeliefState,
+    street_actions: &[HunlAction],
+    hero_seat: Option<Seat>,
+    hero_hand: Option<(Card, Card)>,
+    config: &SubgameConfig,
+    override_iterations: Option<u32>,
+    compute_exploitability: bool,
+    use_safe_resolving: bool,
+    parent_safe_alt_1326: Option<(Player, &[f32], f32)>,
+    deadline: Option<std::time::Instant>,
+) -> Result<SolvedStreetTree, String> {
     let pub_state = street_start_state.to_postflop_public_state()?;
     let street = pub_state.street;
     let eff_stack = pub_state.oop_stack.min(pub_state.ip_stack);
@@ -1119,17 +1318,9 @@ pub fn solve_street_anchored_subgame_with_deadline(
         ),
     };
 
-    let oop_must = if hero_seat == Some(Seat::Bb) {
-        hero_hand
-    } else {
-        None
-    };
-    let ip_must = if hero_seat == Some(Seat::Sb) {
-        hero_hand
-    } else {
-        None
-    };
-
+    // Astra R4 P0 fix: Public subgame range MUST depend ONLY on public state & public belief,
+    // NEVER on Hero's private hand (`must_include = None` always!).
+    let _ = hero_hand;
     // For cold-cache past-street replay of an exact 48-card Turn->River tree (no Turn ValueNet),
     // cap replay combos to <=140 so Turn belief replay stays fast (~100ms) and never starves
     // the live River decision's DecisionBudget.
@@ -1141,19 +1332,20 @@ pub fn solve_street_anchored_subgame_with_deadline(
     } else {
         max_combos
     };
+    let min_rel = if street == Street::River { 0.0 } else { config.min_relative_weight };
     let oop_range = street_start_belief.to_range_spec(
         Seat::Bb,
         &pub_state.board,
-        config.min_relative_weight,
+        min_rel,
         max_combos,
-        oop_must,
+        None,
     );
     let ip_range = street_start_belief.to_range_spec(
         Seat::Sb,
         &pub_state.board,
-        config.min_relative_weight,
+        min_rel,
         max_combos,
-        ip_must,
+        None,
     );
 
     let mut abstraction = postflop_abstraction_for_spot(street, config.mode, spr);
@@ -1173,7 +1365,7 @@ pub fn solve_street_anchored_subgame_with_deadline(
         abstraction.raise.max_raises_per_street.max(needed_raises);
 
     let future_max_raises = if street == Street::Turn && depth_limit == DepthLimit::None {
-        if override_iterations.is_some() {
+        if override_iterations.is_some() || spr > 3.5 {
             Some(0)
         } else {
             Some(1)
@@ -1207,7 +1399,55 @@ pub fn solve_street_anchored_subgame_with_deadline(
     // `enter_vals` native scale, minus `safe_resolving_margin` pot-fraction slack for neural noise!).
     let mut safe_gadget_active = false;
     if use_safe_resolving && config.enable_safe_resolving {
-        if let Some(hs) = hero_seat {
+        if let Some((constrained_player, alt_cond_1326, min_enter)) = parent_safe_alt_1326 {
+            if alt_cond_1326.len() == crate::belief::NUM_PRIVATE_COMBOS {
+                SAFE_GADGET_ELIGIBLE.fetch_add(1, Ordering::Relaxed);
+                let (v_combos, opp_combos) = match constrained_player {
+                    Player::Oop => (solver.oop_combos(), solver.ip_combos()),
+                    Player::Ip => (solver.ip_combos(), solver.oop_combos()),
+                };
+                let mut opp_total = 0.0f32;
+                let mut opp_card = [0.0f32; 52];
+                let mut opp_by_1326 = [0.0f32; crate::belief::NUM_PRIVATE_COMBOS];
+                for cw in opp_combos {
+                    opp_total += cw.weight;
+                    opp_card[cw.first.index()] += cw.weight;
+                    opp_card[cw.second.index()] += cw.weight;
+                    if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                        opp_by_1326[idx] = cw.weight;
+                    }
+                }
+                let alt_values: Vec<f32> = v_combos
+                    .iter()
+                    .map(|cw| {
+                        let idx = combo_index_1326(cw.first, cw.second);
+                        let u_j = idx.map(|i| alt_cond_1326[i]).unwrap_or(0.0);
+                        let same = idx.map(|i| opp_by_1326[i]).unwrap_or(0.0);
+                        let m_child = (opp_total
+                            - opp_card[cw.first.index()]
+                            - opp_card[cw.second.index()]
+                            + same)
+                            .max(0.0);
+                        (m_child * u_j).max(0.0)
+                    })
+                    .collect();
+                if solver
+                    .set_bounded_safe_subgame_constraint(
+                        SafeSubgameConstraint {
+                            constrained_player,
+                            alt_values,
+                        },
+                        min_enter,
+                    )
+                    .is_ok()
+                {
+                    safe_gadget_active = true;
+                    SAFE_GADGET_ACTIVE.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    SAFE_GADGET_FAILED.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        } else if let Some(hs) = hero_seat {
             let safe_eval = match street {
                 Street::Turn => config.turn_root_safe_evaluator.as_ref(),
                 Street::River => config.river_root_safe_evaluator.as_ref(),
@@ -1306,14 +1546,18 @@ pub fn solve_street_anchored_subgame_with_deadline(
     }
 
     let iterations = override_iterations.unwrap_or(base_iters);
+    let dcfr_gamma: f32 = std::env::var("POKEDR_CFR_GAMMA")
+        .ok()
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(3.5);
     let variant = if leaf_eval.is_some()
         && std::env::var("POKEDR_CFR_VARIANT").ok().as_deref() == Some("pcfr+")
     {
-        RealCfrVariant::PcfrPlus { gamma: 2.0 }
+        RealCfrVariant::PcfrPlus { gamma: dcfr_gamma }
     } else {
         RealCfrVariant::DcfrPlus {
             alpha: 1.5,
-            gamma: 2.0,
+            gamma: dcfr_gamma,
         }
     };
     let cfr_config = RealCfrConfig {
@@ -1321,14 +1565,19 @@ pub fn solve_street_anchored_subgame_with_deadline(
         variant,
         average_strategy: RealCfrAverageStrategy::ReachWeighted,
     };
+    // Astra R4 Q1.1 fix: when solving a River street with observed actions (`!street_actions.is_empty()`),
+    // do NOT early-stop on diluted street-root `rExp <= 0.20` while a 0.5%-3% facing-bet branch still
+    // has `cExp = 8-48 bb/100`! Run up to `river_iterations` (`1024`) within `river_budget_ms`.
     let target_exp = if safe_gadget_active {
         None
-    } else if street == Street::River {
+    } else if street == Street::River && street_actions.is_empty() {
         Some(if config.mode == AgentMode::Match {
             0.20
         } else {
             0.25
         })
+    } else if street == Street::River {
+        None
     } else if street == Street::Turn && depth_limit == DepthLimit::BeforeChance(Street::Turn) {
         Some(if config.mode == AgentMode::Match {
             0.25
@@ -1395,7 +1644,8 @@ pub fn solve_street_anchored_subgame_with_deadline(
 
     let extract_step = |solver: &NodeLocalCfrSolver,
                         node_id: usize,
-                        st_snap: &HunlState|
+                        st_snap: &HunlState,
+                        with_diag: bool|
      -> Result<Option<SolvedPathStep>, String> {
         let Some(player) = solver.player_at_node(node_id) else {
             return Ok(None);
@@ -1411,10 +1661,18 @@ pub fn solve_street_anchored_subgame_with_deadline(
             Player::Ip => solver.ip_combos().to_vec(),
         };
         let strategy = solver.strategy_at_node(node_id)?;
-        let opp_reach_mass = if node_id == 0 {
-            1.0
+        let (opp_reach_mass, diag_oop_reach, diag_ip_reach) = if node_id == 0 {
+            if with_diag {
+                (
+                    1.0,
+                    solver.oop_combos().iter().map(|c| c.weight).collect(),
+                    solver.ip_combos().iter().map(|c| c.weight).collect(),
+                )
+            } else {
+                (1.0, Vec::new(), Vec::new())
+            }
         } else if let Ok((oop_r, ip_r)) = solver.reach_at_node(node_id) {
-            match player {
+            let orm = match player {
                 Player::Oop => {
                     let s: f32 = ip_r.iter().sum();
                     if root_ip_w > 1e-9 { s / root_ip_w } else { 0.0 }
@@ -1423,25 +1681,51 @@ pub fn solve_street_anchored_subgame_with_deadline(
                     let s: f32 = oop_r.iter().sum();
                     if root_oop_w > 1e-9 { s / root_oop_w } else { 0.0 }
                 }
+            };
+            if with_diag {
+                (orm, oop_r, ip_r)
+            } else {
+                (orm, Vec::new(), Vec::new())
             }
         } else {
-            0.0
+            (0.0, Vec::new(), Vec::new())
         };
+        let (cond_exploitability_bb100, node_action_evs, diag_oop_combos, diag_ip_combos) =
+            if with_diag {
+                let cexp = solver.conditional_node_exploitability(node_id).ok();
+                let aev = solver.action_ev_at_node(node_id).ok().map(|a| a.action_major);
+                (
+                    cexp,
+                    aev,
+                    solver.oop_combos().to_vec(),
+                    solver.ip_combos().to_vec(),
+                )
+            } else {
+                (None, None, Vec::new(), Vec::new())
+            };
         Ok(Some(SolvedPathStep {
             actor,
             actions,
             combos,
             strategy,
             opp_reach_mass,
+            cond_exploitability_bb100,
+            node_action_evs,
+            diag_oop_combos,
+            diag_ip_combos,
+            diag_oop_reach,
+            diag_ip_reach,
         }))
     };
 
     let mut path_steps = Vec::with_capacity(path_nodes.len());
+    let target_step_idx = street_actions.len();
     for (step_idx, &node_id) in path_nodes.iter().enumerate() {
         let Some(st_snap) = step_states.get(step_idx) else {
             break;
         };
-        let Some(step) = extract_step(&solver, node_id, st_snap)? else {
+        let with_diag = compute_exploitability && step_idx == target_step_idx;
+        let Some(step) = extract_step(&solver, node_id, st_snap, with_diag)? else {
             break;
         };
         path_steps.push(step);
@@ -1467,15 +1751,85 @@ pub fn solve_street_anchored_subgame_with_deadline(
                 && child_state.outcome == crate::state::HandOutcome::Ongoing
                 && child_state.street == street_start_state.street
             {
-                if let Ok(Some(child_step)) = extract_step(&solver, child_id, &child_state) {
+                if let Ok(Some(child_step)) = extract_step(&solver, child_id, &child_state, false) {
                     closing_child_steps.push((act, child_step));
                 }
             }
         }
     }
 
+    // Extract exact parent-solve Villain conditional BR-CFV (`u_parent_br[1326]`) when a River
+    // observed action arrives at a low-reach branch (`< 0.5%`), so the fallback solver enforces
+    // exact Brown & Sandholm Parent-to-Child Safe Nested Re-Solving instead of ghost-branch pooling!
+    let parent_safe_br_u1326 = if street == Street::River && !street_actions.is_empty() {
+        let low_target = path_steps
+            .get(street_actions.len())
+            .is_none_or(|st| st.opp_reach_mass < 0.005);
+        if low_target {
+            let parent_idx = street_actions.len() - 1;
+            if let (Some(&parent_nid), Some(parent_step)) =
+                (path_nodes.get(parent_idx), path_steps.get(parent_idx))
+            {
+                let vil_player = parent_step.actor.postflop_player();
+                if let Ok((oop_r, ip_r)) = solver.reach_at_node(parent_nid) {
+                    if let Ok(br_cfv) =
+                        solver.best_response_cfv_at_node(parent_nid, vil_player, &oop_r, &ip_r)
+                    {
+                        let (vil_combos, opp_combos, opp_r) = match vil_player {
+                            Player::Oop => (solver.oop_combos(), solver.ip_combos(), &ip_r),
+                            Player::Ip => (solver.ip_combos(), solver.oop_combos(), &oop_r),
+                        };
+                        let mut opp_total = 0.0f32;
+                        let mut opp_card = [0.0f32; 52];
+                        let mut opp_by_1326 = [0.0f32; crate::belief::NUM_PRIVATE_COMBOS];
+                        for (cw, &rw) in opp_combos.iter().zip(opp_r.iter()) {
+                            opp_total += rw;
+                            opp_card[cw.first.index()] += rw;
+                            opp_card[cw.second.index()] += rw;
+                            if let Some(k) = combo_index_1326(cw.first, cw.second) {
+                                opp_by_1326[k] = rw;
+                            }
+                        }
+                        let mut u1326 = vec![0.0f32; crate::belief::NUM_PRIVATE_COMBOS];
+                        for (cw, &bv) in vil_combos.iter().zip(br_cfv.iter()) {
+                            if let Some(k) = combo_index_1326(cw.first, cw.second) {
+                                let same = opp_by_1326[k];
+                                let m_parent = (opp_total
+                                    - opp_card[cw.first.index()]
+                                    - opp_card[cw.second.index()]
+                                    + same)
+                                    .max(0.0);
+                                u1326[k] = if m_parent > 1e-9 { bv / m_parent } else { 0.0 };
+                            }
+                        }
+                        Some((vil_player, u1326))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let exploitability_bb100 = if compute_exploitability {
         Some(solver.exploitability(1)?.exploitability_bb_per_100)
+    } else {
+        None
+    };
+
+    let turn_river_bridge = if street == Street::Turn && depth_limit == DepthLimit::None {
+        Some(TurnRiverBridge {
+            solver: Arc::new(solver),
+            turn_start_state: street_start_state.clone(),
+        })
     } else {
         None
     };
@@ -1484,6 +1838,8 @@ pub fn solve_street_anchored_subgame_with_deadline(
         street,
         path_steps,
         closing_child_steps,
+        parent_safe_br_u1326,
+        turn_river_bridge,
         iterations: summary.iterations,
         elapsed_ms: summary.elapsed_ms,
         exploitability_bb100,

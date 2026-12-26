@@ -8,9 +8,9 @@ use crate::preflop_solver::{
 };
 use crate::state::{HandOutcome, HandStreet, HunlAction, HunlState, Seat, parse_slumbot_action_string};
 use crate::subgame::{
-    AgentMode, SolvedStreetTree, SolvedSubgameRoot, SubgameConfig,
+    AgentMode, SolvedStreetTree, SolvedSubgameRoot, SubgameConfig, TurnRiverBridge,
     solve_postflop_subgame_with_constraint, solve_postflop_subgame_with_constraint_and_deadline,
-    solve_street_anchored_subgame_with_deadline,
+    solve_street_anchored_subgame_with_safe_alt_and_deadline,
 };
 use pokedr_core::{Card, ComboWeight};
 use std::collections::HashMap;
@@ -71,7 +71,7 @@ struct StreetTreeCacheKey {
 /// Minimum fraction of opponent's street-start reach mass required to trust the in-tree
 /// equilibrium child node directly (below this threshold, opponent took an off-equilibrium
 /// zero-reach line so we fall back safely to solving from the mid-street node).
-const MIN_ANCHORED_OPP_REACH_MASS: f32 = 0.002;
+const MIN_ANCHORED_OPP_REACH_MASS: f32 = 0.005;
 
 /// Real-time HUNL 200BB agent combining:
 /// 1. 169-hand calibrated preflop blueprint + MDF size-adaptive defense;
@@ -145,10 +145,10 @@ impl HunlAgent {
             self.last_hand_key = hand_id.map(str::to_string);
         }
 
-        let total_budget_ms = if self.config.flop_leaf_evaluator.is_none()
-            || self.config.turn_leaf_evaluator.is_none()
-        {
+        let total_budget_ms = if self.config.flop_leaf_evaluator.is_none() {
             self.config.decision_budget_ms.max(2000)
+        } else if self.config.turn_depth_limit == pokedr_core::DepthLimit::None {
+            self.config.decision_budget_ms.max(1200)
         } else {
             self.config.decision_budget_ms
         };
@@ -232,7 +232,7 @@ impl HunlAgent {
         }
         let solved = solved_opt
             .ok_or_else(|| "postflop street-anchored solve produced no root".to_string())?;
-        let dist = solved.action_probs_for_hand(hole_cards.0, hole_cards.1);
+        let dist = solved.action_probs_for_hand_on_board(Some(&state.board), hole_cards.0, hole_cards.1);
         let (chosen, sampling_distribution) = self.sample_action_purified(&dist, &state, 0.05);
         // Record Hero's EXACT executed purified policy in the per-hand ledger so later streets
         // condition Hero's belief on this exact distribution (zero replay drift!).
@@ -287,6 +287,7 @@ impl HunlAgent {
         let parsed = parse_slumbot_action_string(action_str)?;
         let mut prefix = String::new();
         let n_streets = parsed.len();
+        let mut prev_turn_bridge: Option<(Vec<HunlAction>, TurnRiverBridge)> = None;
 
         for (street_idx, street_actions) in parsed.iter().enumerate() {
             if street_idx > 0 {
@@ -447,24 +448,8 @@ impl HunlAgent {
             if let Some(reused) = hero_suffix_cached {
                 self.street_tree_cache.insert(cache_key.clone(), reused);
             }
-            let need_fresh = compute_exploitability
-                || !self.street_tree_cache.get(&cache_key).is_some_and(|st| {
-                    let has_hero = match (hero_seat, hero_hand) {
-                        (Some(hs), Some(hh)) => {
-                            let target_idx = combo_index_1326(hh.0, hh.1);
-                            st.path_steps
-                                .iter()
-                                .filter(|step| step.actor == hs)
-                                .all(|step| {
-                                    step.combos
-                                        .iter()
-                                        .any(|cw| combo_index_1326(cw.first, cw.second) == target_idx)
-                                })
-                        }
-                        _ => true,
-                    };
-                    has_hero
-                });
+            let need_fresh =
+                compute_exploitability || !self.street_tree_cache.contains_key(&cache_key);
             let solved_tree = if !need_fresh {
                 self.street_tree_cache.get(&cache_key).unwrap().clone()
             } else {
@@ -518,7 +503,26 @@ impl HunlAgent {
                         dl
                     }
                 });
-                let st = solve_street_anchored_subgame_with_deadline(
+                let river_parent_safe = if is_last_street && state.street == HandStreet::River {
+                    if let (Some(hs), Some((turn_acts, bridge)), Some(&r_card)) = (
+                        hero_seat,
+                        prev_turn_bridge.as_ref(),
+                        board_cards.get(4),
+                    ) {
+                        let vil_player = hs.other().postflop_player();
+                        bridge
+                            .extract_river_br_u1326(turn_acts, r_card, vil_player)
+                            .map(|u| (vil_player, u))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let river_parent_safe_slice = river_parent_safe
+                    .as_ref()
+                    .map(|(p, v)| (*p, v.as_slice(), 0.75f32));
+                let st = solve_street_anchored_subgame_with_safe_alt_and_deadline(
                     &state,
                     &belief,
                     street_actions,
@@ -528,6 +532,7 @@ impl HunlAgent {
                     replay_iters,
                     is_last_street && compute_exploitability,
                     is_last_street && hero_seat.is_some(),
+                    river_parent_safe_slice,
                     step_deadline,
                 )?;
                 if !compute_exploitability {
@@ -539,7 +544,11 @@ impl HunlAgent {
             // Advance `state` and `belief` across observed actions on this street.
             let mut end_state = state.clone();
             let mut end_belief = belief.clone();
+            let mut belief_before_last_act = belief.clone();
             for (step_idx, &act) in street_actions.iter().enumerate() {
+                if step_idx + 1 == street_actions.len() {
+                    belief_before_last_act = end_belief.clone();
+                }
                 if let Some(step) = solved_tree.path_steps.get(step_idx) {
                     let is_hero_step = hero_seat == Some(step.actor);
                     if is_hero_step {
@@ -609,27 +618,46 @@ impl HunlAgent {
                             return Ok((end_state, Some(root)));
                         }
                     }
-                    // Rare fallback: opponent took a <0.2%-reach off-equilibrium line (e.g. 20x pot dry donk).
-                    // Solve cleanly from the mid-street node strictly inside the remaining DecisionBudget.
+                    // Rare fallback: opponent took a low-reach (<0.5% River / <1.5% Flop-Turn) off-equilibrium line.
+                    // On River, enforce EXACT Brown & Sandholm Parent-to-Child Safe Nested Re-Solving using
+                    // Villain's exact pre-action BR-CFV (`parent_safe_br_u1326`) shifted by `street_commit(vil)`
+                    // and Villain's pre-action reach (`belief_before_last_act`) — eliminating ghost-branch
+                    // calling-station collapse with ZERO neural approximation!
+                    let (fb_belief, fb_safe_alt) = if end_state.street == HandStreet::River {
+                        if let Some((vil_player, mut u1326)) = solved_tree.parent_safe_br_u1326.clone() {
+                            let vil_seat = Seat::from_postflop_player(vil_player);
+                            let commit_shift = end_state.street_commit(vil_seat) as f32;
+                            for u in &mut u1326 {
+                                *u += commit_shift;
+                            }
+                            (&belief_before_last_act, Some((vil_player, u1326)))
+                        } else {
+                            (&end_belief, None)
+                        }
+                    } else {
+                        (&end_belief, None)
+                    };
+                    let fb_safe_slice = fb_safe_alt.as_ref().map(|(p, v)| (*p, v.as_slice()));
                     let fb_deadline = deadline;
                     let fb = if compute_exploitability {
-                        crate::subgame::solve_postflop_subgame_diagnostic(
+                        crate::subgame::solve_postflop_subgame_diagnostic_with_constraint(
                             &end_state,
-                            &end_belief,
+                            fb_belief,
                             hero_seat,
                             hero_hand,
                             &self.config,
                             None,
+                            fb_safe_slice,
                         )?
                     } else {
                         solve_postflop_subgame_with_constraint_and_deadline(
                             &end_state,
-                            &end_belief,
+                            fb_belief,
                             hero_seat,
                             hero_hand,
                             &self.config,
                             None,
-                            None,
+                            fb_safe_slice,
                             fb_deadline,
                         )?
                     };
@@ -637,6 +665,11 @@ impl HunlAgent {
                 }
             }
 
+            if state.street == HandStreet::Turn {
+                if let Some(bridge) = solved_tree.turn_river_bridge.clone() {
+                    prev_turn_bridge = Some((street_actions.clone(), bridge));
+                }
+            }
             state = end_state;
             belief = end_belief;
         }
@@ -667,41 +700,30 @@ impl HunlAgent {
             street_actions_str: String::new(),
             solve_purpose,
         };
+        let river_parent_safe = if state.street == HandStreet::River {
+            if let (Some(hs), Some((turn_acts, bridge)), Some(&r_card)) = (
+                hero_seat,
+                prev_turn_bridge.as_ref(),
+                board_cards.get(4),
+            ) {
+                let vil_player = hs.other().postflop_player();
+                bridge
+                    .extract_river_br_u1326(turn_acts, r_card, vil_player)
+                    .map(|u| (vil_player, u))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let river_parent_safe_slice = river_parent_safe
+            .as_ref()
+            .map(|(p, v)| (*p, v.as_slice(), 0.75f32));
         let solved_tree = if !compute_exploitability {
             if let Some(cached) = self.street_tree_cache.get(&cache_key) {
-                let has_hero = match (hero_seat, hero_hand) {
-                    (Some(hs), Some(hh)) => {
-                        let target_idx = combo_index_1326(hh.0, hh.1);
-                        cached.path_steps.first().is_some_and(|step| {
-                            step.actor != hs
-                                || step
-                                    .combos
-                                    .iter()
-                                    .any(|cw| combo_index_1326(cw.first, cw.second) == target_idx)
-                        })
-                    }
-                    _ => true,
-                };
-                if has_hero {
-                    cached.clone()
-                } else {
-                    let st = solve_street_anchored_subgame_with_deadline(
-                        &state,
-                        &belief,
-                        &[],
-                        hero_seat,
-                        hero_hand,
-                        &self.config,
-                        None,
-                        false,
-                        hero_seat.is_some(),
-                        deadline,
-                    )?;
-                    self.street_tree_cache.insert(cache_key, st.clone());
-                    st
-                }
+                cached.clone()
             } else {
-                let st = solve_street_anchored_subgame_with_deadline(
+                let st = solve_street_anchored_subgame_with_safe_alt_and_deadline(
                     &state,
                     &belief,
                     &[],
@@ -711,13 +733,14 @@ impl HunlAgent {
                     None,
                     false,
                     hero_seat.is_some(),
+                    river_parent_safe_slice,
                     deadline,
                 )?;
                 self.street_tree_cache.insert(cache_key, st.clone());
                 st
             }
         } else {
-            solve_street_anchored_subgame_with_deadline(
+            solve_street_anchored_subgame_with_safe_alt_and_deadline(
                 &state,
                 &belief,
                 &[],
@@ -727,6 +750,7 @@ impl HunlAgent {
                 None,
                 true,
                 hero_seat.is_some(),
+                river_parent_safe_slice,
                 deadline,
             )?
         };
@@ -777,17 +801,8 @@ impl HunlAgent {
             board_cards: state.board.cards().iter().map(|c| c.index() as u8).collect(),
             action_prefix: action_key.to_string(),
         };
-        let target_combo = combo_index_1326(hole_cards.0, hole_cards.1);
-        let cached_has_hero = self
-            .solved_cache
-            .get(&cache_key)
-            .is_some_and(|c| {
-                c.combos
-                    .iter()
-                    .any(|cw| combo_index_1326(cw.first, cw.second) == target_combo)
-            });
-        let solved = if cached_has_hero {
-            self.solved_cache.get(&cache_key).unwrap().clone()
+        let solved = if let Some(cached) = self.solved_cache.get(&cache_key) {
+            cached.clone()
         } else {
             let s = solve_postflop_subgame_with_constraint(
                 state,
@@ -802,7 +817,7 @@ impl HunlAgent {
             s
         };
 
-        let dist = solved.action_probs_for_hand(hole_cards.0, hole_cards.1);
+        let dist = solved.action_probs_for_hand_on_board(Some(&state.board), hole_cards.0, hole_cards.1);
         let (chosen, sampling_distribution) = self.sample_action_purified(&dist, state, 0.05);
         Ok(AgentDecision {
             action: chosen,

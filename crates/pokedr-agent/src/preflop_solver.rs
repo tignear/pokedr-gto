@@ -14,6 +14,7 @@ use std::time::Instant;
 pub const NUM_CLASSES_169: usize = 169;
 pub const PDRPF_MAGIC: &[u8; 8] = b"PDRPF001";
 pub const PDRPF2_MAGIC: &[u8; 8] = b"PDRPF002";
+pub const PDRPF3_MAGIC: &[u8; 8] = b"PDRPF003";
 
 /// Map canonical `HandClass169` to a dense index `0..169`.
 /// - Pocket pairs: `0..13` (22..AA)
@@ -287,9 +288,12 @@ pub struct PreflopBlueprint {
     /// Map from Slumbot preflop action history string (e.g. `""`, `"b250"`, `"b250b1000"`)
     /// to `(actions, action_major_probs[actions.len() * 169])`.
     pub nodes: HashMap<String, (Vec<HunlAction>, Vec<f32>)>,
-    /// Optional exact per-node equilibrium counterfactual values `(v_sb[169], v_bb[169])`
-    /// stored in `PDRPF002` for O(1) Safe Gadget (`v_alt`) nested subgame solving of off-tree bets!
+    /// Optional exact per-node equilibrium profile counterfactual values `(prof_sb[169], prof_bb[169])`
+    /// stored in `PDRPF002`/`PDRPF003`.
     pub node_cfvs: HashMap<String, ([f32; NUM_CLASSES_169], [f32; NUM_CLASSES_169])>,
+    /// Optional exact per-node **counterfactual best-response values** `(br_sb[169], br_bb[169])`
+    /// stored in `PDRPF003` — required by Brown & Sandholm Safe Nested Subgame Solving (`v_alt`)!
+    pub node_br_cfvs: HashMap<String, ([f32; NUM_CLASSES_169], [f32; NUM_CLASSES_169])>,
 }
 
 /// Diagnostic frequency summary for a solved 200BB preflop blueprint.
@@ -521,7 +525,15 @@ impl PreflopBlueprint {
             .map_err(|e| format!("failed to create {}: {e}", path.as_ref().display()))?;
         let mut w = BufWriter::new(file);
         let has_cfvs = !self.node_cfvs.is_empty();
-        w.write_all(if has_cfvs { PDRPF2_MAGIC } else { PDRPF_MAGIC })
+        let has_br_cfvs = !self.node_br_cfvs.is_empty();
+        let magic = if has_cfvs && has_br_cfvs {
+            PDRPF3_MAGIC
+        } else if has_cfvs {
+            PDRPF2_MAGIC
+        } else {
+            PDRPF_MAGIC
+        };
+        w.write_all(magic)
             .map_err(|e| format!("write error: {e}"))?;
         w.write_all(&self.stack.to_le_bytes()).map_err(|e| format!("write error: {e}"))?;
         w.write_all(&self.small_blind.to_le_bytes()).map_err(|e| format!("write error: {e}"))?;
@@ -562,6 +574,19 @@ impl PreflopBlueprint {
                 for &v in &vb {
                     w.write_all(&v.to_le_bytes()).map_err(|e| format!("write error: {e}"))?;
                 }
+                if has_br_cfvs {
+                    let (bs, bb) = self
+                        .node_br_cfvs
+                        .get(key)
+                        .copied()
+                        .unwrap_or((vs, vb));
+                    for &v in &bs {
+                        w.write_all(&v.to_le_bytes()).map_err(|e| format!("write error: {e}"))?;
+                    }
+                    for &v in &bb {
+                        w.write_all(&v.to_le_bytes()).map_err(|e| format!("write error: {e}"))?;
+                    }
+                }
             }
         }
         w.flush().map_err(|e| format!("flush error: {e}"))
@@ -573,10 +598,12 @@ impl PreflopBlueprint {
         let mut r = BufReader::new(file);
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic).map_err(|e| format!("read error: {e}"))?;
-        let has_cfvs = if &magic == PDRPF_MAGIC {
-            false
+        let (has_cfvs, has_br_cfvs) = if &magic == PDRPF_MAGIC {
+            (false, false)
         } else if &magic == PDRPF2_MAGIC {
-            true
+            (true, false)
+        } else if &magic == PDRPF3_MAGIC {
+            (true, true)
         } else {
             return Err(format!("invalid .pdrpf magic: {magic:?}"));
         };
@@ -598,6 +625,7 @@ impl PreflopBlueprint {
         let num_nodes = read_u32(&mut r)? as usize;
         let mut nodes = HashMap::with_capacity(num_nodes);
         let mut node_cfvs = HashMap::with_capacity(if has_cfvs { num_nodes } else { 0 });
+        let mut node_br_cfvs = HashMap::with_capacity(if has_br_cfvs { num_nodes } else { 0 });
         for _ in 0..num_nodes {
             let klen = read_u32(&mut r)? as usize;
             let mut kb = vec![0u8; klen];
@@ -632,6 +660,17 @@ impl PreflopBlueprint {
                     *v = read_f32(&mut r)?;
                 }
                 node_cfvs.insert(key.clone(), (vs, vb));
+                if has_br_cfvs {
+                    let mut bs = [0.0f32; NUM_CLASSES_169];
+                    let mut bb = [0.0f32; NUM_CLASSES_169];
+                    for v in &mut bs {
+                        *v = read_f32(&mut r)?;
+                    }
+                    for v in &mut bb {
+                        *v = read_f32(&mut r)?;
+                    }
+                    node_br_cfvs.insert(key.clone(), (bs, bb));
+                }
             }
             nodes.insert(key, (actions, probs));
         }
@@ -643,6 +682,7 @@ impl PreflopBlueprint {
             iterations,
             nodes,
             node_cfvs,
+            node_br_cfvs,
         })
     }
 }
@@ -1242,6 +1282,7 @@ pub fn solve_preflop_blueprint(
         iterations,
         nodes: map,
         node_cfvs: HashMap::new(),
+        node_br_cfvs: HashMap::new(),
     }
 }
 
@@ -1630,6 +1671,7 @@ pub fn solve_preflop_blueprint_with_flop_vnet(
                 iterations: iter,
                 nodes: tmp_map,
                 node_cfvs: HashMap::new(),
+                node_br_cfvs: HashMap::new(),
             };
             let s = tmp_bp.summary_stats();
             println!(
@@ -1762,10 +1804,12 @@ pub fn solve_preflop_blueprint_with_flop_vnet(
 
     let mut map = HashMap::new();
     let mut node_cfvs = HashMap::new();
+    let mut node_br_cfvs = HashMap::new();
     for (nid, node) in nodes.iter().enumerate() {
         if let PfNodeKind::Decision { actions, .. } = &node.kind {
             map.insert(node.key.clone(), (actions.clone(), average_strat(&node.strategy_sum, actions.len())));
             node_cfvs.insert(node.key.clone(), (prof_sb[nid], prof_bb[nid]));
+            node_br_cfvs.insert(node.key.clone(), (br_sb[nid], br_bb[nid]));
         }
     }
     Ok(PreflopBlueprint {
@@ -1776,6 +1820,7 @@ pub fn solve_preflop_blueprint_with_flop_vnet(
         iterations,
         nodes: map,
         node_cfvs,
+        node_br_cfvs,
     })
 }
 
@@ -1953,6 +1998,7 @@ pub fn solve_preflop_blueprint_with_flop_avg_net(
                 iterations: iter,
                 nodes: tmp_map,
                 node_cfvs: HashMap::new(),
+                node_br_cfvs: HashMap::new(),
             };
             let s = tmp_bp.summary_stats();
             println!(
@@ -2052,10 +2098,12 @@ pub fn solve_preflop_blueprint_with_flop_avg_net(
 
     let mut map = HashMap::new();
     let mut node_cfvs = HashMap::new();
+    let mut node_br_cfvs = HashMap::new();
     for (nid, node) in nodes.iter().enumerate() {
         if let PfNodeKind::Decision { actions, .. } = &node.kind {
             map.insert(node.key.clone(), (actions.clone(), strats[nid].clone()));
             node_cfvs.insert(node.key.clone(), (prof_sb[nid], prof_bb[nid]));
+            node_br_cfvs.insert(node.key.clone(), (br_sb[nid], br_bb[nid]));
         }
     }
     Ok(PreflopBlueprint {
@@ -2066,10 +2114,33 @@ pub fn solve_preflop_blueprint_with_flop_avg_net(
         iterations,
         nodes: map,
         node_cfvs,
+        node_br_cfvs,
     })
 }
 
-/// Result of Real-Time Safe Nested Preflop Subgame Solving (Maxmargin Bounded Safe Gadget)
+/// One solved decision node inside an off-tree nested preflop subtree (all evaluated under
+/// the converged average strategy, storing BOTH profile CFVs and BR-CFVs for nested safety!).
+#[derive(Debug, Clone)]
+pub struct SolvedPreflopSubtreeNode {
+    pub actor: Seat,
+    pub actions: Vec<HunlAction>,
+    pub strat: Vec<f32>,
+    pub prof_sb: [f32; NUM_CLASSES_169],
+    pub prof_bb: [f32; NUM_CLASSES_169],
+    pub br_sb: [f32; NUM_CLASSES_169],
+    pub br_bb: [f32; NUM_CLASSES_169],
+}
+
+impl SolvedPreflopSubtreeNode {
+    pub fn exact_action_probs(&self, action: HunlAction) -> Option<[f32; NUM_CLASSES_169]> {
+        let a_idx = self.actions.iter().position(|&a| a == action)?;
+        let mut out = [0.0f32; NUM_CLASSES_169];
+        out.copy_from_slice(&self.strat[a_idx * NUM_CLASSES_169..(a_idx + 1) * NUM_CLASSES_169]);
+        Some(out)
+    }
+}
+
+/// Result of Real-Time Safe Nested Preflop Subgame Solving (Bounded Safe Gadget with fixed BR-CFV)
 /// for an arbitrary off-tree preflop bet size (`2.5x`, `3.5x`, `5.0x`, `b350`, `b1125`, `b19999`, ...).
 #[derive(Debug, Clone)]
 pub struct SolvedPreflopOfftreeNode {
@@ -2077,11 +2148,17 @@ pub struct SolvedPreflopOfftreeNode {
     pub actions: Vec<HunlAction>,
     /// Action-major average strategy `[actions.len() * 169]` for `actor` facing the off-tree bet.
     pub strat: Vec<f32>,
-    /// Exact Gadget Game entry probabilities `[169]` for Villain's off-tree action!
+    /// Virtual Gadget Game entry probabilities `[169]` (for diagnostics only — NEVER used as
+    /// Villain's Bayesian observation likelihood for postflop belief!).
     pub villain_enter_probs: [f32; NUM_CLASSES_169],
-    /// Exact post-action equilibrium CFVs `(v_sb, v_bb)` at this node (enables chained nested solves!).
+    /// Exact post-action average-strategy profile CFVs `(prof_sb, prof_bb)` at root.
     pub v_sb: [f32; NUM_CLASSES_169],
     pub v_bb: [f32; NUM_CLASSES_169],
+    /// Exact post-action average-strategy BR-CFVs `(br_sb, br_bb)` at root.
+    pub br_sb: [f32; NUM_CLASSES_169],
+    pub br_bb: [f32; NUM_CLASSES_169],
+    /// Full solved child continuation subtree keyed by relative action suffix from this root (`""` = root).
+    pub subtree_nodes: HashMap<String, SolvedPreflopSubtreeNode>,
     pub elapsed_ms: f64,
 }
 
@@ -2424,7 +2501,52 @@ fn solve_parent_baseline_cfv(
             }
         }
     }
-    (sb_vals[0], bb_vals[0])
+    // Astra R4 P0 fix: evaluate exact average-strategy BR-CFV (NOT last iterate!) at root.
+    sb_reaches[0] = *sb_reach_in;
+    bb_reaches[0] = *bb_reach_in;
+    for &nid in &topo {
+        let PfNodeKind::Decision { actor, ref children, .. } = nodes[nid].kind else { continue; };
+        strats[nid] = average_strat(&nodes[nid].strategy_sum, children.len());
+        let st = &strats[nid];
+        let p_sb = sb_reaches[nid];
+        let p_bb = bb_reaches[nid];
+        for (a, &ch) in children.iter().enumerate() {
+            let off = a * NUM_CLASSES_169;
+            match actor {
+                Seat::Sb => {
+                    let mut nsb = p_sb;
+                    for c in 0..NUM_CLASSES_169 { nsb[c] *= st[off + c]; }
+                    sb_reaches[ch] = nsb; bb_reaches[ch] = p_bb;
+                }
+                Seat::Bb => {
+                    let mut nbb = p_bb;
+                    for c in 0..NUM_CLASSES_169 { nbb[c] *= st[off + c]; }
+                    sb_reaches[ch] = p_sb; bb_reaches[ch] = nbb;
+                }
+            }
+        }
+    }
+    eval_preflop_tree_terminals_parallel(
+        &nodes, &topo, &sb_reaches, &bb_reaches, eq_table, preflop_vnet, &mut sb_vals, &mut bb_vals,
+    );
+    let mut br_sb = sb_vals.clone();
+    let mut br_bb = bb_vals.clone();
+    for &nid in topo.iter().rev() {
+        let PfNodeKind::Decision { actor, ref children, .. } = nodes[nid].kind else { continue; };
+        let mut bs = if actor == Seat::Sb { [f32::NEG_INFINITY; NUM_CLASSES_169] } else { [0.0f32; NUM_CLASSES_169] };
+        let mut bb = if actor == Seat::Bb { [f32::NEG_INFINITY; NUM_CLASSES_169] } else { [0.0f32; NUM_CLASSES_169] };
+        for &ch in children {
+            for c in 0..NUM_CLASSES_169 {
+                match actor {
+                    Seat::Sb => { bs[c] = bs[c].max(br_sb[ch][c]); bb[c] += br_bb[ch][c]; }
+                    Seat::Bb => { bb[c] = bb[c].max(br_bb[ch][c]); bs[c] += br_sb[ch][c]; }
+                }
+            }
+        }
+        br_sb[nid] = bs;
+        br_bb[nid] = bb;
+    }
+    (br_sb[0], br_bb[0])
 }
 
 /// Real-Time Safe Nested Preflop Subgame Solver (Brown & Sandholm NIPS-2017 Maxmargin Safe Gadget).
@@ -2466,9 +2588,9 @@ pub fn solve_preflop_safe_offtree_subgame(
             }
         }
     };
-    let mut v_alt_eff = v_alt_owned;
+    let v_alt_fixed = v_alt_owned;
 
-    // Precompute defender's non-blocked opponent mass per villain class for scale-consistent Maxmargin shift
+    // Precompute defender's and villain's reaches for the fixed-constraint Bounded Safe Gadget.
     let def_reach = match defender {
         Seat::Sb => sb_reach_before,
         Seat::Bb => bb_reach_before,
@@ -2477,16 +2599,6 @@ pub fn solve_preflop_safe_offtree_subgame(
         Seat::Sb => sb_reach_before,
         Seat::Bb => bb_reach_before,
     };
-    let pw = crate::preflop_vnet::preflop_pair_weights_169();
-    let mut m_def_for_vil = [0.0f32; NUM_CLASSES_169];
-    for vc in 0..NUM_CLASSES_169 {
-        let row = vc * NUM_CLASSES_169;
-        let mut s = 0.0f32;
-        for dc in 0..NUM_CLASSES_169 {
-            s += pw[row + dc] * def_reach[dc];
-        }
-        m_def_for_vil[vc] = s;
-    }
 
     let mut nodes = Vec::new();
     build_dynamic_preflop_subtree(&mut nodes, &state_after, String::new(), 0);
@@ -2508,14 +2620,14 @@ pub fn solve_preflop_safe_offtree_subgame(
     let mut bb_vals = vec![[0.0f32; NUM_CLASSES_169]; n_nodes];
     let mut strats: Vec<Vec<f32>> = vec![Vec::new(); n_nodes];
 
-    // Safe Gadget state at root: Villain chooses Enter(obs_action) vs TakeAlt(v_alt_eff)
+    // Safe Gadget state at root: Villain chooses Enter(obs_action) vs TakeAlt(v_alt_fixed)
+    // with lower-bounded enter probability `min_enter_prob = 0.03` and EXACT bounded-regret endpoints!
     let mut r_enter = [0.0f32; NUM_CLASSES_169];
     let mut r_alt = [0.0f32; NUM_CLASSES_169];
     let mut enter_prob_sum = [0.0f32; NUM_CLASSES_169];
     let mut enter_w_sum = 0.0f32;
     let min_enter_prob = 0.03f32;
     let span = 1.0 - min_enter_prob;
-    let pot_after_f = state_after.pot.max(100) as f32;
 
     for iter in 1..=iterations {
         let mut enter_p = [0.5f32; NUM_CLASSES_169];
@@ -2626,36 +2738,21 @@ pub fn solve_preflop_safe_offtree_subgame(
             }
         }
 
-        // Update Villain's Safe Gadget regrets at root
+        // Update Villain's Bounded Safe Gadget regrets at root (Astra R4 Q3.1 + Q3.2 fix):
+        // - Keep `v_alt_fixed` strictly constant during CFR (NO mid-CFR payoff mutation!).
+        // - Compare against the EXACT reachable lower endpoint `v_min = min_enter * V_E + (1 - min_enter) * V_A`,
+        //   matching `pokedr-core/src/node_cfr.rs:1524-1539` bit-for-bit!
         let enter_cfv = match villain {
             Seat::Sb => &sb_vals[0],
             Seat::Bb => &bb_vals[0],
         };
-        // Maxmargin Auto-Shift: if `obs_action` is strictly dominated across ALL 169 classes
-        // (e.g. a crazy 15x 3-bet or 60bb open), shift `v_alt_eff` down by the minimum per-pot
-        // deficit so Villain's least-dominated hands enter at high weight instead of collapsing!
-        if iter == 25 || iter == 50 || iter == 80 {
-            let mut best_margin_pot = f32::NEG_INFINITY;
-            for c in 0..NUM_CLASSES_169 {
-                if vil_reach[c] > 1e-4 && m_def_for_vil[c] > 1e-4 {
-                    let margin_pot = (enter_cfv[c] - v_alt_eff[c]) / (m_def_for_vil[c] * pot_after_f);
-                    if margin_pot > best_margin_pot {
-                        best_margin_pot = margin_pot;
-                    }
-                }
-            }
-            if best_margin_pot < 0.0 && best_margin_pot.is_finite() {
-                let shift_pot = (-best_margin_pot) + 0.02;
-                for c in 0..NUM_CLASSES_169 {
-                    v_alt_eff[c] -= shift_pot * m_def_for_vil[c] * pot_after_f;
-                }
-            }
-        }
-
         for c in 0..NUM_CLASSES_169 {
-            let ev_root = enter_p[c] * enter_cfv[c] + (1.0 - enter_p[c]) * v_alt_eff[c];
-            r_enter[c] = (r_enter[c].max(0.0) * pos_disc + (enter_cfv[c] - ev_root)).max(0.0);
-            r_alt[c] = (r_alt[c].max(0.0) * pos_disc + (v_alt_eff[c] - ev_root)).max(0.0);
+            let v_e = enter_cfv[c];
+            let v_a = v_alt_fixed[c];
+            let v_min = min_enter_prob * v_e + (1.0 - min_enter_prob) * v_a;
+            let ev_root = enter_p[c] * v_e + (1.0 - enter_p[c]) * v_a;
+            r_enter[c] = (r_enter[c].max(0.0) * pos_disc + (v_e - ev_root)).max(0.0);
+            r_alt[c] = (r_alt[c].max(0.0) * pos_disc + (v_min - ev_root)).max(0.0);
             enter_prob_sum[c] = enter_prob_sum[c] * strat_disc + enter_p[c];
         }
         enter_w_sum = enter_w_sum * strat_disc + 1.0;
@@ -2667,12 +2764,104 @@ pub fn solve_preflop_safe_offtree_subgame(
         villain_enter_probs[c] = (enter_prob_sum[c] * inv_w).clamp(0.0, 1.0);
     }
 
+    // Astra R4 Q3.5 fix: run ONE exact final pass under the converged AVERAGE strategy across
+    // the entire subtree to compute true average-strategy `(prof_sb, prof_bb)` AND `(br_sb, br_bb)`
+    // at EVERY node, preserving the full child continuation tree for nested re-use!
+    match villain {
+        Seat::Sb => {
+            for c in 0..NUM_CLASSES_169 {
+                sb_reaches[0][c] = vil_reach[c] * villain_enter_probs[c];
+            }
+            bb_reaches[0] = *def_reach;
+        }
+        Seat::Bb => {
+            sb_reaches[0] = *def_reach;
+            for c in 0..NUM_CLASSES_169 {
+                bb_reaches[0][c] = vil_reach[c] * villain_enter_probs[c];
+            }
+        }
+    }
+    for &nid in &topo {
+        let PfNodeKind::Decision { actor, ref children, .. } = nodes[nid].kind else { continue; };
+        strats[nid] = average_strat(&nodes[nid].strategy_sum, children.len());
+        let st = &strats[nid];
+        let p_sb = sb_reaches[nid];
+        let p_bb = bb_reaches[nid];
+        for (a, &ch) in children.iter().enumerate() {
+            let off = a * NUM_CLASSES_169;
+            match actor {
+                Seat::Sb => {
+                    let mut nsb = p_sb;
+                    for c in 0..NUM_CLASSES_169 { nsb[c] *= st[off + c]; }
+                    sb_reaches[ch] = nsb; bb_reaches[ch] = p_bb;
+                }
+                Seat::Bb => {
+                    let mut nbb = p_bb;
+                    for c in 0..NUM_CLASSES_169 { nbb[c] *= st[off + c]; }
+                    sb_reaches[ch] = p_sb; bb_reaches[ch] = nbb;
+                }
+            }
+        }
+    }
+    let mut prof_sb = vec![[0.0f32; NUM_CLASSES_169]; n_nodes];
+    let mut prof_bb = vec![[0.0f32; NUM_CLASSES_169]; n_nodes];
+    eval_preflop_tree_terminals_parallel(
+        &nodes, &topo, &sb_reaches, &bb_reaches, &eq_table, preflop_vnet, &mut prof_sb, &mut prof_bb,
+    );
+    let mut br_sb = prof_sb.clone();
+    let mut br_bb = prof_bb.clone();
+    for &nid in topo.iter().rev() {
+        let PfNodeKind::Decision { actor, ref children, .. } = nodes[nid].kind else { continue; };
+        let st = &strats[nid];
+        let mut ps = [0.0f32; NUM_CLASSES_169];
+        let mut pb = [0.0f32; NUM_CLASSES_169];
+        let mut bs = if actor == Seat::Sb { [f32::NEG_INFINITY; NUM_CLASSES_169] } else { [0.0f32; NUM_CLASSES_169] };
+        let mut bb = if actor == Seat::Bb { [f32::NEG_INFINITY; NUM_CLASSES_169] } else { [0.0f32; NUM_CLASSES_169] };
+        for (a, &ch) in children.iter().enumerate() {
+            let off = a * NUM_CLASSES_169;
+            for c in 0..NUM_CLASSES_169 {
+                match actor {
+                    Seat::Sb => {
+                        ps[c] += st[off + c] * prof_sb[ch][c];
+                        pb[c] += prof_bb[ch][c];
+                        bs[c] = bs[c].max(br_sb[ch][c]);
+                        bb[c] += br_bb[ch][c];
+                    }
+                    Seat::Bb => {
+                        pb[c] += st[off + c] * prof_bb[ch][c];
+                        ps[c] += prof_sb[ch][c];
+                        bb[c] = bb[c].max(br_bb[ch][c]);
+                        bs[c] += br_sb[ch][c];
+                    }
+                }
+            }
+        }
+        prof_sb[nid] = ps;
+        prof_bb[nid] = pb;
+        br_sb[nid] = bs;
+        br_bb[nid] = bb;
+    }
+
+    let mut subtree_nodes = HashMap::new();
+    for (nid, node) in nodes.iter().enumerate() {
+        if let PfNodeKind::Decision { actor, actions, .. } = &node.kind {
+            subtree_nodes.insert(
+                node.key.clone(),
+                SolvedPreflopSubtreeNode {
+                    actor: *actor,
+                    actions: actions.clone(),
+                    strat: strats[nid].clone(),
+                    prof_sb: prof_sb[nid],
+                    prof_bb: prof_bb[nid],
+                    br_sb: br_sb[nid],
+                    br_bb: br_bb[nid],
+                },
+            );
+        }
+    }
+
     let (actor, actions, strat) = match &nodes[0].kind {
-        PfNodeKind::Decision { actor, actions, .. } => (
-            *actor,
-            actions.clone(),
-            average_strat(&nodes[0].strategy_sum, actions.len()),
-        ),
+        PfNodeKind::Decision { actor, actions, .. } => (*actor, actions.clone(), strats[0].clone()),
         _ => (defender, Vec::new(), Vec::new()),
     };
 
@@ -2681,10 +2870,72 @@ pub fn solve_preflop_safe_offtree_subgame(
         actions,
         strat,
         villain_enter_probs,
-        v_sb: sb_vals[0],
-        v_bb: bb_vals[0],
+        v_sb: prof_sb[0],
+        v_bb: prof_bb[0],
+        br_sb: br_sb[0],
+        br_bb: br_bb[0],
+        subtree_nodes,
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
     })
+}
+
+/// Calibrated Bayesian observation likelihood `[169]` for an off-tree Villain preflop action,
+/// strictly SEPARATED from the Safe Gadget's virtual `villain_enter_probs` (Astra R4 Q3.4 fix!).
+///
+/// - When `prefix` is in the blueprint and `action = BetTo(to)` lies between two in-tree bet sizes,
+///   log-size interpolates the exact blueprint probabilities across those two sizes (NO 7.85% trash floor!).
+/// - Otherwise delegates to our size-calibrated `preflop_observation_likelihood_169` model.
+fn estimate_villain_offtree_preflop_likelihood_169(
+    state_before: &HunlState,
+    prefix: &str,
+    action: HunlAction,
+    blueprint: Option<&PreflopBlueprint>,
+) -> [f32; NUM_CLASSES_169] {
+    if let (Some(bp), HunlAction::BetTo(target)) = (blueprint, action) {
+        if let Some((acts, probs)) = bp.nodes.get(prefix) {
+            let mut bets: Vec<(u32, usize)> = acts
+                .iter()
+                .enumerate()
+                .filter_map(|(i, a)| match *a {
+                    HunlAction::BetTo(v) => Some((v, i)),
+                    _ => None,
+                })
+                .collect();
+            bets.sort_by_key(|x| x.0);
+            if !bets.is_empty() {
+                let mut lower: Option<(u32, usize)> = None;
+                let mut upper: Option<(u32, usize)> = None;
+                for &(v, idx) in &bets {
+                    if v <= target {
+                        lower = Some((v, idx));
+                    }
+                    if v >= target && upper.is_none() {
+                        upper = Some((v, idx));
+                    }
+                }
+                if let (Some((lo_v, lo_i)), Some((hi_v, hi_i))) = (lower, upper) {
+                    if lo_v == hi_v {
+                        let mut out = [0.0f32; NUM_CLASSES_169];
+                        out.copy_from_slice(
+                            &probs[lo_i * NUM_CLASSES_169..(lo_i + 1) * NUM_CLASSES_169],
+                        );
+                        return out;
+                    }
+                    let ratio = (target.max(1) as f32 / lo_v.max(1) as f32).ln()
+                        / (hi_v.max(1) as f32 / lo_v.max(1) as f32).ln().max(1e-6);
+                    let w_hi = ratio.clamp(0.0, 1.0);
+                    let w_lo = 1.0 - w_hi;
+                    let mut out = [0.0f32; NUM_CLASSES_169];
+                    for c in 0..NUM_CLASSES_169 {
+                        out[c] = w_lo * probs[lo_i * NUM_CLASSES_169 + c]
+                            + w_hi * probs[hi_i * NUM_CLASSES_169 + c];
+                    }
+                    return out;
+                }
+            }
+        }
+    }
+    crate::preflop::preflop_observation_likelihood_169(state_before, prefix, action, blueprint)
 }
 
 /// Complete replay + live decision result from Real-Time Safe Nested Preflop Subgame Solving.
@@ -2713,7 +2964,9 @@ pub fn replay_preflop_with_realtime_solver(
     let mut bb_reach = [1.0f32; NUM_CLASSES_169];
     let mut prefix = String::new();
     let mut on_exact_bp_path = blueprint.is_some();
-    let mut active_offtree: Option<SolvedPreflopOfftreeNode> = None;
+    // Active solved off-tree subtree + current relative key inside that subtree (`""` = root).
+    // Preserves parent-consistent child strategies and BR-CFVs across chained preflop actions!
+    let mut active_subtree: Option<(SolvedPreflopOfftreeNode, String)> = None;
 
     let actions = if preflop_action_str.is_empty() {
         Vec::new()
@@ -2757,53 +3010,82 @@ pub fn replay_preflop_with_realtime_solver(
                 Seat::Bb => &mut bb_reach,
             };
             let temper = if is_hero { 0.0 } else { 0.01 };
+            let mean_p = if temper > 0.0 {
+                let (mut num, mut den) = (0.0f32, 0.0f32);
+                for c in 0..NUM_CLASSES_169 {
+                    let w = class169_combo_count(c) * target[c];
+                    num += w * p_act[c];
+                    den += w;
+                }
+                if den > 1e-9 { (num / den).max(1e-3) } else { 0.1 }
+            } else {
+                0.0
+            };
+            let prior_floor = if temper <= 0.0 { 0.0 } else { (temper * mean_p).max(1e-4) };
             for c in 0..NUM_CLASSES_169 {
-                target[c] *= (1.0 - temper) * p_act[c] + temper;
+                target[c] *= (1.0 - temper) * p_act[c] + prior_floor;
             }
-            active_offtree = None;
+            active_subtree = None;
             state.apply_action(act)?;
             prefix = next_prefix;
             continue;
         }
 
-        // 2. Action matches an exact legal branch of an already-solved real-time off-tree node
-        if let Some(prev_ot) = active_offtree.as_ref().filter(|ot| ot.actor == actor) {
-            if let Some(p_act) = prev_ot.exact_action_probs(act) {
-                let target = match actor {
-                    Seat::Sb => &mut sb_reach,
-                    Seat::Bb => &mut bb_reach,
-                };
-                let temper = if is_hero { 0.0 } else { 0.02 };
+        // 2. Action matches an exact legal branch of the currently active solved off-tree subtree
+        //    -> KEEP the exact solved child continuation & BR-CFV alive (Astra R4 Q3.5 fix!).
+        let matched_subtree_probs = active_subtree.as_ref().and_then(|(ot, rel)| {
+            ot.subtree_nodes
+                .get(rel)
+                .filter(|n| n.actor == actor)
+                .and_then(|n| n.exact_action_probs(act))
+        });
+        if let Some(p_act) = matched_subtree_probs {
+            let target = match actor {
+                Seat::Sb => &mut sb_reach,
+                Seat::Bb => &mut bb_reach,
+            };
+            let temper = if is_hero { 0.0 } else { 0.01 };
+            let mean_p = if temper > 0.0 {
+                let (mut num, mut den) = (0.0f32, 0.0f32);
                 for c in 0..NUM_CLASSES_169 {
-                    target[c] *= (1.0 - temper) * p_act[c] + temper;
+                    let w = class169_combo_count(c) * target[c];
+                    num += w * p_act[c];
+                    den += w;
                 }
-                let prev_vs = prev_ot.v_sb;
-                let prev_vb = prev_ot.v_bb;
-                on_exact_bp_path = false;
-                state.apply_action(act)?;
-                prefix = next_prefix;
-                // If hand continues preflop after defender's counter-raise, clear active_offtree
-                // (we'll re-solve dynamically if needed for the next action).
-                let _ = (prev_vs, prev_vb);
-                active_offtree = None;
-                continue;
+                if den > 1e-9 { (num / den).max(1e-3) } else { 0.1 }
+            } else {
+                0.0
+            };
+            let prior_floor = if temper <= 0.0 { 0.0 } else { (temper * mean_p).max(1e-4) };
+            for c in 0..NUM_CLASSES_169 {
+                target[c] *= (1.0 - temper) * p_act[c] + prior_floor;
             }
+            on_exact_bp_path = false;
+            state.apply_action(act)?;
+            prefix = next_prefix;
+            if let Some((_, rel)) = active_subtree.as_mut() {
+                rel.push_str(&act.to_slumbot_incr());
+            }
+            continue;
         }
 
         // 3. OFF-TREE ACTION (e.g. 2.5x, 3.5x, 5.0x, b350, b1125, b19999):
-        //    Run Real-Time Maxmargin Safe Nested Preflop Subgame Solver (cached by `next_prefix`!)
+        //    Use parent's exact BR-CFV (`node_br_cfvs`, NOT profile CFV!) for the Safe Gadget!
         let v_alt_opt: Option<[f32; NUM_CLASSES_169]> = if on_exact_bp_path {
             blueprint
-                .and_then(|bp| bp.node_cfvs.get(&prefix))
+                .and_then(|bp| bp.node_br_cfvs.get(&prefix).or_else(|| bp.node_cfvs.get(&prefix)))
                 .map(|(vs, vb)| match actor {
                     Seat::Sb => *vs,
                     Seat::Bb => *vb,
                 })
         } else {
-            active_offtree.as_ref().map(|ot| match actor {
-                Seat::Sb => ot.v_sb,
-                Seat::Bb => ot.v_bb,
-            })
+            active_subtree
+                .as_ref()
+                .and_then(|(ot, rel)| ot.subtree_nodes.get(rel))
+                .map(|n| match actor {
+                    Seat::Sb => n.br_sb,
+                    Seat::Bb => n.br_bb,
+                })
         };
 
         let seat_tag = match hero_seat {
@@ -2828,16 +3110,32 @@ pub fn replay_preflop_with_realtime_solver(
             s
         };
 
+        // Astra R4 Q3.4 fix: DECOUPLE Villain's postflop belief observation likelihood from
+        // the Safe Gadget's virtual `villain_enter_probs`! Use calibrated blueprint/size likelihood
+        // with proportional tempering (`temper * mean_p`) so preflop-folded trash does NOT flood 3BPs!
+        let obs_like = estimate_villain_offtree_preflop_likelihood_169(&state, &prefix, act, blueprint);
         let target = match actor {
             Seat::Sb => &mut sb_reach,
             Seat::Bb => &mut bb_reach,
         };
-        let temper = if is_hero { 0.0 } else { 0.05 };
+        let temper = if is_hero { 0.0 } else { 0.01 };
+        let mean_p = if temper > 0.0 {
+            let (mut num, mut den) = (0.0f32, 0.0f32);
+            for c in 0..NUM_CLASSES_169 {
+                let w = class169_combo_count(c) * target[c];
+                num += w * obs_like[c];
+                den += w;
+            }
+            if den > 1e-9 { (num / den).max(1e-3) } else { 0.1 }
+        } else {
+            0.0
+        };
+        let prior_floor = if temper <= 0.0 { 0.0 } else { (temper * mean_p).max(1e-4) };
         for c in 0..NUM_CLASSES_169 {
-            target[c] *= (1.0 - temper) * solved.villain_enter_probs[c] + temper;
+            target[c] *= (1.0 - temper) * obs_like[c] + prior_floor;
         }
         on_exact_bp_path = false;
-        active_offtree = Some(solved);
+        active_subtree = Some((solved, String::new()));
         state.apply_action(act)?;
         prefix = next_prefix;
     }
@@ -2852,8 +3150,12 @@ pub fn replay_preflop_with_realtime_solver(
             } else {
                 None
             }
-        } else if let Some(ot) = active_offtree.filter(|ot| ot.actor == state.to_act && !ot.actions.is_empty()) {
-            Some((ot.actor, ot.actions, ot.strat))
+        } else if let Some(node) = active_subtree
+            .as_ref()
+            .and_then(|(ot, rel)| ot.subtree_nodes.get(rel))
+            .filter(|n| n.actor == state.to_act && !n.actions.is_empty())
+        {
+            Some((node.actor, node.actions.clone(), node.strat.clone()))
         } else {
             // Reached a continuation decision node after an earlier off-tree action -> solve cleanly
             let eq_table = preflop_vnet.equity_table();
