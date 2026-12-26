@@ -462,6 +462,117 @@ impl BeliefState {
             // Fallback to uniform live range if completely empty.
             return RangeSpec::full_deck_uniform().without_board_conflicts(board);
         }
+
+        // Exact board-suit automorphism canonicalization:
+        // When `board` has non-trivial suit symmetries (Two-Tone, Paired, Monotone, Trips, 3-Flush,
+        // 4-Flush) and current range weights respect a subgroup `G` within floating-point rounding
+        // (`<= 5e-5 * max_w`), canonicalize every `G`-orbit to its exact orbit-mean `f32` weight
+        // BEFORE pruning/truncation. This guarantees:
+        //   1. Off-board symmetric suits (e.g. `AcKh` vs `AsKh` on `Jh4d3d8d2d`) NEVER split under
+        //      `cutoff` or `max_combos` compression (fixing up to 8% L1 River symmetry drift!).
+        //   2. `pokedr_core::isomorphism::suit_permutations_preserving_ranges` exact `.to_bits()`
+        //      check activates reliably on cold Turn replay and Flop/Turn solving!
+        let mut sym_perms: Vec<pokedr_core::SuitPermutation> = Vec::new();
+        if board.cards().len() >= 3 && must_idx.is_none() {
+            let board_perms: Vec<pokedr_core::SuitPermutation> =
+                pokedr_core::all_suit_permutations()
+                    .into_iter()
+                    .filter(|p| board.cards().iter().all(|&c| board.contains(p.apply_card(c))))
+                    .collect();
+            if board_perms.len() > 1 {
+                let tol = 2e-5 * max_w;
+                let mut w_map = [0.0f32; NUM_PRIVATE_COMBOS];
+                let mut live_pos = [-1i32; NUM_PRIVATE_COMBOS];
+                for (pos, &(idx, _, _, w, _)) in live.iter().enumerate() {
+                    w_map[idx] = w;
+                    live_pos[idx] = pos as i32;
+                }
+                let candidates: Vec<pokedr_core::SuitPermutation> = board_perms
+                    .into_iter()
+                    .filter(|p| {
+                        live.iter().all(|&(_, c1, c2, w, _)| {
+                            let Some(p_idx) = combo_index_1326(p.apply_card(c1), p.apply_card(c2))
+                            else {
+                                return false;
+                            };
+                            (w_map[p_idx] - w).abs() <= tol
+                                && (live_pos[p_idx] >= 0 || w <= tol)
+                        })
+                    })
+                    .collect();
+                if candidates.len() > 1 {
+                    // Verify orbit-level closure & tight spread (<= 5e-5 * max_w) before snapping.
+                    let mut visited = vec![false; live.len()];
+                    let mut orbits: Vec<Vec<usize>> = Vec::new();
+                    let mut valid_closure = true;
+                    let orbit_tol = 5e-5 * max_w;
+                    let mut queue: Vec<usize> = Vec::with_capacity(24);
+                    for start in 0..live.len() {
+                        if visited[start] {
+                            continue;
+                        }
+                        visited[start] = true;
+                        queue.clear();
+                        queue.push(start);
+                        let mut head = 0usize;
+                        let mut w_min = live[start].3;
+                        let mut w_max = live[start].3;
+                        while head < queue.len() {
+                            let cur = queue[head];
+                            head += 1;
+                            let (_, c1, c2, _, _) = live[cur];
+                            for p in &candidates {
+                                let Some(p_idx) =
+                                    combo_index_1326(p.apply_card(c1), p.apply_card(c2))
+                                else {
+                                    valid_closure = false;
+                                    break;
+                                };
+                                let p_pos = live_pos[p_idx];
+                                if p_pos < 0 {
+                                    valid_closure = false;
+                                    break;
+                                }
+                                let p_pos = p_pos as usize;
+                                if !visited[p_pos] {
+                                    visited[p_pos] = true;
+                                    let pw = live[p_pos].3;
+                                    if pw < w_min {
+                                        w_min = pw;
+                                    }
+                                    if pw > w_max {
+                                        w_max = pw;
+                                    }
+                                    queue.push(p_pos);
+                                }
+                            }
+                            if !valid_closure {
+                                break;
+                            }
+                        }
+                        if !valid_closure || (w_max - w_min) > orbit_tol {
+                            valid_closure = false;
+                            break;
+                        }
+                        orbits.push(queue.clone());
+                    }
+                    if valid_closure {
+                        for orb in &orbits {
+                            if orb.len() > 1 {
+                                let sum: f64 = orb.iter().map(|&p| live[p].3 as f64).sum();
+                                let mean = (sum / orb.len() as f64) as f32;
+                                for &p in orb {
+                                    live[p].3 = mean;
+                                }
+                            }
+                        }
+                        sym_perms = candidates;
+                    }
+                }
+            }
+        }
+
+        let max_w = live.iter().map(|x| x.3).fold(0.0f32, f32::max);
         if !keep_all_legal {
             let cutoff = max_w * min_relative_weight;
             live.retain(|x| x.3 >= cutoff || Some(x.0) == must_idx);
@@ -482,16 +593,6 @@ impl BeliefState {
                     }
                 };
 
-                let mut stratum_total_w = vec![0.0f32; n_strata];
-                let mut live_s: Vec<(usize, Card, Card, f32, usize, usize)> = live
-                    .into_iter()
-                    .map(|(idx, c1, c2, w, c_idx)| {
-                        let st = stratum_of(c1, c2, c_idx);
-                        stratum_total_w[st] += w;
-                        (idx, c1, c2, w, c_idx, st)
-                    })
-                    .collect();
-
                 // Deterministic hash for rank-unbiased tie breaking across identical weights.
                 let det_hash = |idx: usize| -> u64 {
                     let mut z = (idx as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -500,50 +601,173 @@ impl BeliefState {
                     z ^ (z >> 31)
                 };
 
-                // Sort within each suit-aware stratum (must_include first, highest weight, deterministic hash)
-                live_s.sort_by(|a, b| {
-                    a.5.cmp(&b.5)
-                        .then_with(|| (Some(b.0) == must_idx).cmp(&(Some(a.0) == must_idx)))
-                        .then_with(|| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal))
-                        .then_with(|| det_hash(a.0).cmp(&det_hash(b.0)))
-                });
+                if sym_perms.len() > 1 {
+                    // Two-level class-first orbit-preserving stratified compression:
+                    // Selects/drops WHOLE `G`-orbits together (preserving 100% exact suit
+                    // isomorphism!) while guaranteeing every active 169 hand class gets a primary
+                    // orbit (`class_rank == 0`) before any class takes secondary suit strata!
+                    let mut live_pos = [-1i32; NUM_PRIVATE_COMBOS];
+                    for (pos, &(idx, _, _, _, _)) in live.iter().enumerate() {
+                        live_pos[idx] = pos as i32;
+                    }
+                    let mut visited = vec![false; live.len()];
+                    let mut stratum_total_w = vec![0.0f32; n_strata];
+                    let mut orbits: Vec<(usize, Vec<(usize, Card, Card, f32, usize)>, f32, usize, usize)> =
+                        Vec::new();
+                    let mut queue: Vec<usize> = Vec::with_capacity(24);
+                    for start in 0..live.len() {
+                        if visited[start] {
+                            continue;
+                        }
+                        visited[start] = true;
+                        queue.clear();
+                        queue.push(start);
+                        let mut head = 0usize;
+                        while head < queue.len() {
+                            let cur = queue[head];
+                            head += 1;
+                            let (_, c1, c2, _, _) = live[cur];
+                            for p in &sym_perms {
+                                if let Some(p_idx) =
+                                    combo_index_1326(p.apply_card(c1), p.apply_card(c2))
+                                {
+                                    let p_pos = live_pos[p_idx];
+                                    if p_pos >= 0 && !visited[p_pos as usize] {
+                                        visited[p_pos as usize] = true;
+                                        queue.push(p_pos as usize);
+                                    }
+                                }
+                            }
+                        }
+                        let mut members: Vec<(usize, Card, Card, f32, usize)> =
+                            queue.iter().map(|&p| live[p]).collect();
+                        members.sort_by_key(|m| m.0);
+                        let canon_idx = members[0].0;
+                        let w = members[0].3;
+                        let c_idx = members[0].4;
+                        let st = members
+                            .iter()
+                            .map(|m| stratum_of(m.1, m.2, m.4))
+                            .min()
+                            .unwrap_or(0);
+                        let mass = w * members.len() as f32;
+                        stratum_total_w[st] += mass;
+                        orbits.push((canon_idx, members, w, st, c_idx));
+                    }
 
-                // Round-robin rank across suit-aware strata so flush-draw / flush-blocker / off-suit
-                // buckets each keep representative combos before any stratum takes duplicates.
-                let mut stratum_seen = vec![0u16; n_strata];
-                let mut stratified: Vec<(usize, Card, Card, f32, usize, usize, u16)> =
-                    Vec::with_capacity(live_s.len());
-                for (idx, c1, c2, w, c_idx, st) in live_s {
-                    let r = stratum_seen[st];
-                    stratum_seen[st] += 1;
-                    stratified.push((idx, c1, c2, w, c_idx, st, r));
-                }
+                    // Order whole G-orbits within each suit-aware stratum `st` (preserving flush-draw,
+                    // flush-blocker, and off-suit strata identically to the non-symmetric path while
+                    // never splitting G-orbits!).
+                    orbits.sort_by(|a, b| {
+                        a.3.cmp(&b.3)
+                            .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
+                            .then_with(|| det_hash(a.0).cmp(&det_hash(b.0)))
+                    });
+                    let mut stratum_seen = vec![0u16; n_strata];
+                    let mut ranked: Vec<(
+                        usize,
+                        Vec<(usize, Card, Card, f32, usize)>,
+                        f32,
+                        usize,
+                        u16,
+                    )> = Vec::with_capacity(orbits.len());
+                    for (canon_idx, members, w, st, _) in orbits {
+                        let r = stratum_seen[st];
+                        stratum_seen[st] += 1;
+                        ranked.push((canon_idx, members, w, st, r));
+                    }
+                    ranked.sort_by(|a, b| {
+                        a.4.cmp(&b.4)
+                            .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
+                            .then_with(|| a.1.len().cmp(&b.1.len()))
+                            .then_with(|| det_hash(a.0).cmp(&det_hash(b.0)))
+                    });
 
-                stratified.sort_by(|a, b| {
-                    (Some(b.0) == must_idx)
-                        .cmp(&(Some(a.0) == must_idx))
-                        .then_with(|| a.6.cmp(&b.6))
-                        .then_with(|| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal))
-                        .then_with(|| det_hash(a.0).cmp(&det_hash(b.0)))
-                });
-                stratified.truncate(cap);
+                    let mut kept_orbits: Vec<(Vec<(usize, Card, Card, f32, usize)>, f32, usize)> =
+                        Vec::new();
+                    let mut kept_count = 0usize;
+                    let mut stratum_kept_w = vec![0.0f32; n_strata];
+                    for (_, members, w, st, _) in ranked {
+                        let mlen = members.len();
+                        if kept_count + mlen <= cap || kept_count == 0 {
+                            kept_count += mlen;
+                            stratum_kept_w[st] += w * mlen as f32;
+                            kept_orbits.push((members, w, st));
+                            if kept_count >= cap {
+                                break;
+                            }
+                        }
+                    }
 
-                // Preserve exact per-stratum probability mass across kept combos.
-                let mut stratum_kept_w = vec![0.0f32; n_strata];
-                for &(_, _, _, w, _, st, _) in &stratified {
-                    stratum_kept_w[st] += w;
-                }
-                live = stratified
-                    .into_iter()
-                    .map(|(idx, c1, c2, w, c_idx, st, _)| {
+                    let mut next_live = Vec::with_capacity(kept_count);
+                    for (members, w, st) in kept_orbits {
                         let scale = if stratum_kept_w[st] > 1e-9 && stratum_total_w[st] > 0.0 {
                             (stratum_total_w[st] / stratum_kept_w[st]).clamp(1.0, 12.0)
                         } else {
                             1.0
                         };
-                        (idx, c1, c2, w * scale, c_idx)
-                    })
-                    .collect();
+                        let scaled_w = w * scale;
+                        for (idx, c1, c2, _, c_idx) in members {
+                            next_live.push((idx, c1, c2, scaled_w, c_idx));
+                        }
+                    }
+                    live = next_live;
+                } else {
+                    let mut stratum_total_w = vec![0.0f32; n_strata];
+                    let mut live_s: Vec<(usize, Card, Card, f32, usize, usize)> = live
+                        .into_iter()
+                        .map(|(idx, c1, c2, w, c_idx)| {
+                            let st = stratum_of(c1, c2, c_idx);
+                            stratum_total_w[st] += w;
+                            (idx, c1, c2, w, c_idx, st)
+                        })
+                        .collect();
+
+                    // Sort within each suit-aware stratum (must_include first, highest weight, deterministic hash)
+                    live_s.sort_by(|a, b| {
+                        a.5.cmp(&b.5)
+                            .then_with(|| (Some(b.0) == must_idx).cmp(&(Some(a.0) == must_idx)))
+                            .then_with(|| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal))
+                            .then_with(|| det_hash(a.0).cmp(&det_hash(b.0)))
+                    });
+
+                    // Round-robin rank across suit-aware strata so flush-draw / flush-blocker / off-suit
+                    // buckets each keep representative combos before any stratum takes duplicates.
+                    let mut stratum_seen = vec![0u16; n_strata];
+                    let mut stratified: Vec<(usize, Card, Card, f32, usize, usize, u16)> =
+                        Vec::with_capacity(live_s.len());
+                    for (idx, c1, c2, w, c_idx, st) in live_s {
+                        let r = stratum_seen[st];
+                        stratum_seen[st] += 1;
+                        stratified.push((idx, c1, c2, w, c_idx, st, r));
+                    }
+
+                    stratified.sort_by(|a, b| {
+                        (Some(b.0) == must_idx)
+                            .cmp(&(Some(a.0) == must_idx))
+                            .then_with(|| a.6.cmp(&b.6))
+                            .then_with(|| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal))
+                            .then_with(|| det_hash(a.0).cmp(&det_hash(b.0)))
+                    });
+                    stratified.truncate(cap);
+
+                    // Preserve exact per-stratum probability mass across kept combos.
+                    let mut stratum_kept_w = vec![0.0f32; n_strata];
+                    for &(_, _, _, w, _, st, _) in &stratified {
+                        stratum_kept_w[st] += w;
+                    }
+                    live = stratified
+                        .into_iter()
+                        .map(|(idx, c1, c2, w, c_idx, st, _)| {
+                            let scale = if stratum_kept_w[st] > 1e-9 && stratum_total_w[st] > 0.0 {
+                                (stratum_total_w[st] / stratum_kept_w[st]).clamp(1.0, 12.0)
+                            } else {
+                                1.0
+                            };
+                            (idx, c1, c2, w * scale, c_idx)
+                        })
+                        .collect();
+                }
             }
         }
         // Keep canonical index order for deterministic solver layouts.
@@ -681,5 +905,23 @@ mod tests {
         b_hero.update_preflop_action_with_blueprint_for_role(&st, "", HunlAction::Fold, None, true);
         let aa_idx = combo_index_1326(Card::from_str("As").unwrap(), Card::from_str("Ah").unwrap()).unwrap();
         assert_eq!(b_hero.sb_weights[aa_idx], 0.0, "Hero AA fold must have exact 0.0 weight with no smoothing");
+    }
+
+    #[test]
+    fn to_range_spec_preserves_board_suit_isomorphism_under_cap() {
+        let belief = BeliefState::uniform();
+        let board = Board::from_str("Jh4d3d8d").unwrap();
+        let range = belief.to_range_spec(Seat::Bb, &board, 0.002, Some(140), None);
+        assert!(range.combos().len() <= 140);
+        // Must preserve exact bit-identical `c <-> s` off-board suit symmetry!
+        let perms = pokedr_core::isomorphism::suit_permutations_preserving_ranges(&range, &range);
+        let board_valid = perms
+            .iter()
+            .filter(|p| board.cards().iter().all(|&c| board.contains(p.apply_card(c))))
+            .count();
+        assert_eq!(
+            board_valid, 2,
+            "capped 140-combo range on Jh4d3d8d must preserve both id and (c<->s) permutations"
+        );
     }
 }

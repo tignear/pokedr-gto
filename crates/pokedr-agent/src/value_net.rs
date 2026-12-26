@@ -1,15 +1,19 @@
 use crate::belief::{NUM_PRIVATE_COMBOS, combo_index_1326};
 use crate::equity_features::{
-    EQV2_COMBO_DIM, EQV2_GLOBAL_DIM, OpponentRemovalStats, compute_exact_equity_features_for_combos,
-    encode_eqv2_combo, encode_eqv2_global,
+    EQV2_COMBO_DIM, EQV2_GLOBAL_DIM, OpponentRemovalStats,
+    compute_exact_equity_features_for_combos, compute_exact_equity_features_for_combos_ex,
+    encode_eqv2_combo, encode_eqv2_global, minimal_suit_generators,
 };
-use pokedr_core::{Board, ComboWeight, LeafEvalContext, LeafValueEvaluator, Player};
+use pokedr_core::{
+    Board, ComboWeight, LeafEvalContext, LeafValueEvaluator, Player, SuitPermutation,
+    all_suit_permutations,
+};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const PDRVN_MAGIC: &[u8; 8] = b"PDRVN001";
 pub const PDRVN2_MAGIC: &[u8; 8] = b"PDRVN002";
@@ -21,6 +25,39 @@ pub const PDRVN7_MAGIC: &[u8; 8] = b"PDRVN007";
 pub const PDRVN8_MAGIC: &[u8; 8] = b"PDRVN008";
 pub const PDRVN9_MAGIC: &[u8; 8] = b"PDRVN009";
 pub const PDRVN10_MAGIC: &[u8; 8] = b"PDRVN010";
+pub const PDRVNQ_MAGIC: &[u8; 8] = b"PDRVNQ01";
+
+/// Compact storage codec for `.pdrvn` and `.pdrpfvn` ValueNet artifacts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WeightCodec {
+    /// Exact IEEE-754 FP32 (4 bytes/param).
+    F32 = 0,
+    /// IEEE-754 BF16 (2 bytes/param) for Linear weights & conv/embedding tables; FP32 for biases/LN/scalars.
+    Bf16 = 1,
+    /// Per-row symmetric INT8 (`scale: f32` + `i8` weights) for 2D Linear matrices, BF16 for tables, FP32 for biases/LN/scalars.
+    Int8PerRow = 2,
+}
+
+impl WeightCodec {
+    pub fn from_u8(v: u8) -> Result<Self, String> {
+        match v {
+            0 => Ok(Self::F32),
+            1 => Ok(Self::Bf16),
+            2 => Ok(Self::Int8PerRow),
+            other => Err(format!("unknown WeightCodec tag: {other}")),
+        }
+    }
+
+    pub fn parse_name(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "f32" | "fp32" => Ok(Self::F32),
+            "bf16" => Ok(Self::Bf16),
+            "int8" | "i8" | "int8_per_row" => Ok(Self::Int8PerRow),
+            other => Err(format!("unknown weight codec {other:?} (expected f32, bf16, or int8)")),
+        }
+    }
+}
 pub const VNET_BOARD_DIM: usize = 52;
 pub const VNET_META_DIM: usize = 5;
 pub const VNET_IN_DIM: usize = VNET_BOARD_DIM + NUM_PRIVATE_COMBOS * 2 + VNET_META_DIM; // 2709
@@ -33,12 +70,17 @@ pub struct LayerNormWeights {
 }
 
 #[inline(always)]
-fn f32_to_bf16(v: f32) -> u16 {
+pub(crate) fn f32_to_bf16(v: f32) -> u16 {
     // IEEE round-to-nearest-even FP32 -> BF16
     let bits = v.to_bits();
     let lsb = (bits >> 16) & 1;
     let rounded = bits.wrapping_add(0x7FFF + lsb);
     (rounded >> 16) as u16
+}
+
+#[inline(always)]
+pub(crate) fn bf16_to_f32(v: u16) -> f32 {
+    f32::from_bits((v as u32) << 16)
 }
 
 #[derive(Debug, Clone)]
@@ -550,10 +592,247 @@ struct V5Scratch {
     ffn_buf: Vec<[f32; 16]>,
 }
 
+/// Precomputed exact board-suit orbit decomposition for `EquityGridDominanceV5` leaf inference.
+/// Deduplicates per-combo MLP/AdaLN/blocker/readout GEMMs across suit-isomorphic orbit twins
+/// (~1.75x fewer combos on Two-Tone/Paired flops, ~3.8x fewer on Monotone/Trips flops) while
+/// keeping every 52-card removal aggregation (`card_oct`, `card_emb`, `card_mass`, `Jn`) 100% exact!
+struct LeafOrbitPlan {
+    is_nontrivial: bool,
+    oop_full_pos: Vec<(usize, usize)>,
+    ip_full_pos: Vec<(usize, usize)>,
+    oop_gen_perms: Vec<Vec<u16>>,
+    ip_gen_perms: Vec<Vec<u16>>,
+    oop_rep_pos: Vec<(usize, usize)>,
+    oop_rep_mult: Vec<f32>,
+    oop_to_rep: Vec<u16>,
+    ip_rep_pos: Vec<(usize, usize)>,
+    ip_rep_mult: Vec<f32>,
+    ip_to_rep: Vec<u16>,
+}
+
 thread_local! {
     static VNET2_SCRATCH: RefCell<EqV2Scratch> = RefCell::new(EqV2Scratch::default());
     static VNET4_SCRATCH: RefCell<V4Scratch> = RefCell::new(V4Scratch::default());
     static VNET5_SCRATCH: RefCell<V5Scratch> = RefCell::new(V5Scratch::default());
+    static LEAF_ORBIT_L1: RefCell<HashMap<(u64, u64, u64), Arc<LeafOrbitPlan>>> =
+        RefCell::new(HashMap::with_capacity(32));
+}
+
+#[inline]
+fn hash_combo_slice(board: &Board, combos: &[ComboWeight], seed: u64) -> u64 {
+    let mut h = seed ^ (combos.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    for cw in combos {
+        if board.contains(cw.first) || board.contains(cw.second) {
+            continue;
+        }
+        if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+            h = h
+                .wrapping_mul(0xD6E8_FEB8_6659_FD93)
+                .wrapping_add(idx as u64 + 1);
+            h ^= h >> 27;
+        }
+    }
+    h
+}
+
+fn build_leaf_orbit_plan(
+    board: &Board,
+    oop_combos: &[ComboWeight],
+    ip_combos: &[ComboWeight],
+) -> LeafOrbitPlan {
+    let mut oop_full_pos = Vec::with_capacity(oop_combos.len());
+    let mut oop_idx_to_k = [-1i32; NUM_PRIVATE_COMBOS];
+    for (i, cw) in oop_combos.iter().enumerate() {
+        if board.contains(cw.first) || board.contains(cw.second) {
+            continue;
+        }
+        if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+            oop_idx_to_k[idx] = oop_full_pos.len() as i32;
+            oop_full_pos.push((i, idx));
+        }
+    }
+    let mut ip_full_pos = Vec::with_capacity(ip_combos.len());
+    let mut ip_idx_to_k = [-1i32; NUM_PRIVATE_COMBOS];
+    for (j, cw) in ip_combos.iter().enumerate() {
+        if board.contains(cw.first) || board.contains(cw.second) {
+            continue;
+        }
+        if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+            ip_idx_to_k[idx] = ip_full_pos.len() as i32;
+            ip_full_pos.push((j, idx));
+        }
+    }
+
+    let valid_perms: Vec<SuitPermutation> = all_suit_permutations()
+        .into_iter()
+        .filter(|p| board.cards().iter().all(|&c| board.contains(p.apply_card(c))))
+        .filter(|p| {
+            oop_full_pos.iter().all(|&(i, _)| {
+                let cw = oop_combos[i];
+                combo_index_1326(p.apply_card(cw.first), p.apply_card(cw.second))
+                    .is_some_and(|p_idx| oop_idx_to_k[p_idx] >= 0)
+            }) && ip_full_pos.iter().all(|&(j, _)| {
+                let cw = ip_combos[j];
+                combo_index_1326(p.apply_card(cw.first), p.apply_card(cw.second))
+                    .is_some_and(|p_idx| ip_idx_to_k[p_idx] >= 0)
+            })
+        })
+        .collect();
+
+    if valid_perms.len() <= 1 || oop_full_pos.is_empty() || ip_full_pos.is_empty() {
+        return LeafOrbitPlan {
+            is_nontrivial: false,
+            oop_full_pos,
+            ip_full_pos,
+            oop_gen_perms: Vec::new(),
+            ip_gen_perms: Vec::new(),
+            oop_rep_pos: Vec::new(),
+            oop_rep_mult: Vec::new(),
+            oop_to_rep: Vec::new(),
+            ip_rep_pos: Vec::new(),
+            ip_rep_mult: Vec::new(),
+            ip_to_rep: Vec::new(),
+        };
+    }
+
+    let gens = minimal_suit_generators(&valid_perms);
+    let build_side = |combos: &[ComboWeight],
+                      full_pos: &[(usize, usize)],
+                      idx_to_k: &[i32; NUM_PRIVATE_COMBOS]| {
+        let mut gen_perms = Vec::with_capacity(gens.len());
+        for &g in &gens {
+            let mut map = vec![0u16; full_pos.len()];
+            for (k, &(ci, _)) in full_pos.iter().enumerate() {
+                let cw = combos[ci];
+                let p_idx = combo_index_1326(g.apply_card(cw.first), g.apply_card(cw.second))
+                    .expect("valid perm");
+                map[k] = idx_to_k[p_idx] as u16;
+            }
+            gen_perms.push(map);
+        }
+        let mut vis = vec![false; full_pos.len()];
+        let mut rep_pos = Vec::with_capacity(full_pos.len());
+        let mut rep_mult = Vec::with_capacity(full_pos.len());
+        let mut to_rep = vec![0u16; full_pos.len()];
+        for k0 in 0..full_pos.len() {
+            if vis[k0] {
+                continue;
+            }
+            let r_idx = rep_pos.len() as u16;
+            rep_pos.push(full_pos[k0]);
+            let cw = combos[full_pos[k0].0];
+            let mut cnt = 0usize;
+            for &p in &valid_perms {
+                let p_idx = combo_index_1326(p.apply_card(cw.first), p.apply_card(cw.second))
+                    .expect("valid perm");
+                let pk = idx_to_k[p_idx] as usize;
+                if !vis[pk] {
+                    vis[pk] = true;
+                    to_rep[pk] = r_idx;
+                    cnt += 1;
+                }
+            }
+            rep_mult.push(cnt as f32);
+        }
+        (gen_perms, rep_pos, rep_mult, to_rep)
+    };
+
+    let (oop_gen_perms, oop_rep_pos, oop_rep_mult, oop_to_rep) =
+        build_side(oop_combos, &oop_full_pos, &oop_idx_to_k);
+    let (ip_gen_perms, ip_rep_pos, ip_rep_mult, ip_to_rep) =
+        build_side(ip_combos, &ip_full_pos, &ip_idx_to_k);
+    let is_nontrivial =
+        oop_rep_pos.len() < oop_full_pos.len() || ip_rep_pos.len() < ip_full_pos.len();
+    LeafOrbitPlan {
+        is_nontrivial,
+        oop_full_pos,
+        ip_full_pos,
+        oop_gen_perms,
+        ip_gen_perms,
+        oop_rep_pos,
+        oop_rep_mult,
+        oop_to_rep,
+        ip_rep_pos,
+        ip_rep_mult,
+        ip_to_rep,
+    }
+}
+
+fn cached_leaf_orbit_plan(
+    board: &Board,
+    oop_combos: &[ComboWeight],
+    ip_combos: &[ComboWeight],
+) -> Arc<LeafOrbitPlan> {
+    let board_mask = board
+        .cards()
+        .iter()
+        .fold(0u64, |acc, c| acc | (1u64 << c.index()));
+    let h_o = hash_combo_slice(board, oop_combos, 0xA5A5_5A5A_1234_5678);
+    let h_i = hash_combo_slice(board, ip_combos, 0xD6E8_FEB8_6659_FD93);
+    let key = (board_mask, h_o, h_i);
+    if let Some(hit) = LEAF_ORBIT_L1.with(|tl| tl.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    let plan = Arc::new(build_leaf_orbit_plan(board, oop_combos, ip_combos));
+    LEAF_ORBIT_L1.with(|tl| {
+        let mut map = tl.borrow_mut();
+        if map.len() >= 64 {
+            map.clear();
+        }
+        map.insert(key, Arc::clone(&plan));
+    });
+    plan
+}
+
+#[inline]
+fn leaf_orbit_matches_norms(
+    plan: &LeafOrbitPlan,
+    oop_norm: &[f32; NUM_PRIVATE_COMBOS],
+    ip_norm: &[f32; NUM_PRIVATE_COMBOS],
+) -> bool {
+    if !plan.is_nontrivial {
+        return false;
+    }
+    let mut max_o = 0.0f32;
+    for &(_, idx) in &plan.oop_full_pos {
+        let w = oop_norm[idx];
+        if w > max_o {
+            max_o = w;
+        }
+    }
+    let mut max_i = 0.0f32;
+    for &(_, idx) in &plan.ip_full_pos {
+        let w = ip_norm[idx];
+        if w > max_i {
+            max_i = w;
+        }
+    }
+    let tol_o = 2e-5 * max_o.max(1e-8);
+    let tol_i = 2e-5 * max_i.max(1e-8);
+    for gmap in &plan.oop_gen_perms {
+        for (k, &pk_u16) in gmap.iter().enumerate() {
+            let pk = pk_u16 as usize;
+            if pk <= k {
+                continue;
+            }
+            if (oop_norm[plan.oop_full_pos[k].1] - oop_norm[plan.oop_full_pos[pk].1]).abs() > tol_o
+            {
+                return false;
+            }
+        }
+    }
+    for gmap in &plan.ip_gen_perms {
+        for (k, &pk_u16) in gmap.iter().enumerate() {
+            let pk = pk_u16 as usize;
+            if pk <= k {
+                continue;
+            }
+            if (ip_norm[plan.ip_full_pos[k].1] - ip_norm[plan.ip_full_pos[pk].1]).abs() > tol_i {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 impl EquitySetValueNetModel {
@@ -2306,49 +2585,82 @@ pub struct EquityGridDominanceModel {
     pub diff_game: Option<DiffGameHeadWeights>,
 }
 
-fn read_adaln_block<R: Read>(r: &mut R, dim: usize, ctx_dim: usize) -> Result<AdaLNResBlockWeights, String> {
+fn read_adaln_block_coded<R: Read>(
+    r: &mut R,
+    dim: usize,
+    ctx_dim: usize,
+    codec: WeightCodec,
+) -> Result<AdaLNResBlockWeights, String> {
     Ok(AdaLNResBlockWeights {
         norm1: read_ln(r, dim)?,
-        fc1: read_linear(r, dim, dim)?,
+        fc1: read_linear_coded(r, dim, dim, codec)?,
         norm2: read_ln(r, dim)?,
-        fc2: read_linear(r, dim, dim)?,
-        ada: read_linear(r, ctx_dim, dim * 3)?,
+        fc2: read_linear_coded(r, dim, dim, codec)?,
+        ada: read_linear_coded(r, ctx_dim, dim * 3, codec)?,
     })
 }
 
-fn write_adaln_block<W: Write>(w: &mut W, b: &AdaLNResBlockWeights) -> Result<(), String> {
+fn write_adaln_block_coded<W: Write>(
+    w: &mut W,
+    b: &AdaLNResBlockWeights,
+    codec: WeightCodec,
+) -> Result<(), String> {
     write_ln(w, &b.norm1)?;
-    write_linear(w, &b.fc1)?;
+    write_linear_coded(w, &b.fc1, codec)?;
     write_ln(w, &b.norm2)?;
-    write_linear(w, &b.fc2)?;
-    write_linear(w, &b.ada)
+    write_linear_coded(w, &b.fc2, codec)?;
+    write_linear_coded(w, &b.ada, codec)
 }
 
 impl EquityGridDominanceModel {
     pub fn read_after_magic<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned(r, false, false, false, false, false)
+        Self::read_after_magic_versioned_coded(r, false, false, false, false, false, WeightCodec::F32)
     }
 
     pub fn read_after_magic_v6<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned(r, true, false, false, false, false)
+        Self::read_after_magic_versioned_coded(r, true, false, false, false, false, WeightCodec::F32)
     }
 
     pub fn read_after_magic_v7<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned(r, true, true, false, false, false)
+        Self::read_after_magic_versioned_coded(r, true, true, false, false, false, WeightCodec::F32)
     }
 
     pub fn read_after_magic_v8<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned(r, true, true, true, false, false)
+        Self::read_after_magic_versioned_coded(r, true, true, true, false, false, WeightCodec::F32)
     }
 
     pub fn read_after_magic_v9<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned(r, true, true, true, true, false)
+        Self::read_after_magic_versioned_coded(r, true, true, true, true, false, WeightCodec::F32)
     }
 
     pub fn read_after_magic_v10<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned(r, true, true, true, true, true)
+        Self::read_after_magic_versioned_coded(r, true, true, true, true, true, WeightCodec::F32)
     }
 
+    pub fn read_quantized_after_magic<R: Read>(r: &mut R) -> Result<Self, String> {
+        let mut hdr = [0u8; 9];
+        r.read_exact(&mut hdr)
+            .map_err(|e| format!("failed to read pdrvnq header: {e}"))?;
+        let codec = WeightCodec::from_u8(hdr[0])?;
+        let inner = &hdr[1..9];
+        if inner == PDRVN5_MAGIC {
+            Self::read_after_magic_versioned_coded(r, false, false, false, false, false, codec)
+        } else if inner == PDRVN6_MAGIC {
+            Self::read_after_magic_versioned_coded(r, true, false, false, false, false, codec)
+        } else if inner == PDRVN7_MAGIC {
+            Self::read_after_magic_versioned_coded(r, true, true, false, false, false, codec)
+        } else if inner == PDRVN8_MAGIC {
+            Self::read_after_magic_versioned_coded(r, true, true, true, false, false, codec)
+        } else if inner == PDRVN9_MAGIC {
+            Self::read_after_magic_versioned_coded(r, true, true, true, true, false, codec)
+        } else if inner == PDRVN10_MAGIC {
+            Self::read_after_magic_versioned_coded(r, true, true, true, true, true, codec)
+        } else {
+            Err(format!("unsupported inner magic inside PDRVNQ01: {inner:?}"))
+        }
+    }
+
+    #[cfg(test)]
     fn read_after_magic_versioned<R: Read>(
         r: &mut R,
         use_invariants: bool,
@@ -2356,6 +2668,26 @@ impl EquityGridDominanceModel {
         has_diff_game: bool,
         is_legal_raise: bool,
         exact_xr_posterior: bool,
+    ) -> Result<Self, String> {
+        Self::read_after_magic_versioned_coded(
+            r,
+            use_invariants,
+            is_polar,
+            has_diff_game,
+            is_legal_raise,
+            exact_xr_posterior,
+            WeightCodec::F32,
+        )
+    }
+
+    fn read_after_magic_versioned_coded<R: Read>(
+        r: &mut R,
+        use_invariants: bool,
+        is_polar: bool,
+        has_diff_game: bool,
+        is_legal_raise: bool,
+        exact_xr_posterior: bool,
+        codec: WeightCodec,
     ) -> Result<Self, String> {
         let global_in = read_u32(r)? as usize;
         let combo_in = read_u32(r)? as usize;
@@ -2385,30 +2717,30 @@ impl EquityGridDominanceModel {
                 "invalid pdrvn5/6/7 config combo_h={combo_h} raw_bins={raw_bins} num_heads={num_heads} num_rounds={num_rounds}"
             ));
         }
-        let g_in_proj = read_linear(r, global_in, global_h)?;
+        let g_in_proj = read_linear_coded(r, global_in, global_h, codec)?;
         let g_in_norm = read_ln(r, global_h)?;
         let mut g_blocks = Vec::with_capacity(global_blocks);
         for _ in 0..global_blocks {
             g_blocks.push(ResBlockWeights {
                 norm1: read_ln(r, global_h)?,
-                fc1: read_linear(r, global_h, global_h)?,
+                fc1: read_linear_coded(r, global_h, global_h, codec)?,
                 norm2: read_ln(r, global_h)?,
-                fc2: read_linear(r, global_h, global_h)?,
+                fc2: read_linear_coded(r, global_h, global_h, codec)?,
             });
         }
         let g_out_norm = read_ln(r, global_h)?;
-        let g_out_proj = read_linear(r, global_h, context_dim)?;
+        let g_out_proj = read_linear_coded(r, global_h, context_dim, codec)?;
 
-        let c1_g_proj = read_linear(r, context_dim, combo_h)?;
-        let c1_f_proj = read_linear(r, combo_in, combo_h)?;
+        let c1_g_proj = read_linear_coded(r, context_dim, combo_h, codec)?;
+        let c1_f_proj = read_linear_coded(r, combo_in, combo_h, codec)?;
         let c1_spec_proj = if is_polar {
-            let w = read_f32_vec(r, combo_h * 16)?;
+            let w = read_table_coded(r, combo_h * 16, codec)?;
             Some(LinearWeights::new(16, combo_h, w, vec![0.0; combo_h]))
         } else {
             None
         };
         let c1_in_norm = read_ln(r, combo_h)?;
-        let c1_block = read_adaln_block(r, combo_h, context_dim)?;
+        let c1_block = read_adaln_block_coded(r, combo_h, context_dim, codec)?;
 
         let dh = combo_h / num_heads;
         let read_in_mult = if is_polar { 3 } else { 2 };
@@ -2423,30 +2755,36 @@ impl EquityGridDominanceModel {
         for _ in 0..num_rounds {
             blockers.push(SplitBlockerWeights {
                 norm: read_ln(r, combo_h * 2)?,
-                proj: read_linear(r, combo_h * 2, combo_h)?,
+                proj: read_linear_coded(r, combo_h * 2, combo_h, codec)?,
             });
-            let bin_in_proj = read_linear(r, combo_h + 2, combo_h)?;
-            let bin_pos = read_f32_vec(r, 2 * num_bins * combo_h)?;
+            let bin_in_proj = read_linear_coded(r, combo_h + 2, combo_h, codec)?;
+            let bin_pos = read_table_coded(r, 2 * num_bins * combo_h, codec)?;
             let conv_norm = read_ln(r, combo_h)?;
-            let conv_weight = read_f32_vec(r, combo_h * dh * 5)?;
+            let conv_weight = read_table_coded(r, combo_h * dh * 5, codec)?;
             let conv_bias = read_f32_vec(r, combo_h)?;
-            let conv_out = read_linear(r, combo_h, combo_h)?;
+            let conv_out = read_linear_coded(r, combo_h, combo_h, codec)?;
             let attn_norm = read_ln(r, combo_h)?;
-            let q_proj = read_linear(r, combo_h, combo_h)?;
-            let k_proj = read_linear(r, combo_h, combo_h)?;
-            let v_proj = read_linear(r, combo_h, combo_h)?;
-            let o_proj = read_linear(r, combo_h, combo_h)?;
-            let rel_bias = read_f32_vec(r, rel_len)?;
+            let q_proj = read_linear_coded(r, combo_h, combo_h, codec)?;
+            let k_proj = read_linear_coded(r, combo_h, combo_h, codec)?;
+            let v_proj = read_linear_coded(r, combo_h, combo_h, codec)?;
+            let o_proj = read_linear_coded(r, combo_h, combo_h, codec)?;
+            let rel_bias = read_table_coded(r, rel_len, codec)?;
             let ffn_norm = read_ln(r, combo_h)?;
-            let ffn_fc1 = read_linear(r, combo_h, combo_h * 2)?;
-            let ffn_fc2 = read_linear(r, combo_h * 2, combo_h)?;
+            let ffn_fc1 = read_linear_coded(r, combo_h, combo_h * 2, codec)?;
+            let ffn_fc2 = read_linear_coded(r, combo_h * 2, combo_h, codec)?;
             let read_norm = read_ln(r, combo_h * read_in_mult)?;
-            let read_proj = read_linear(r, combo_h * read_in_mult, combo_h)?;
+            let read_proj = read_linear_coded(r, combo_h * read_in_mult, combo_h, codec)?;
             let (transfer_u, transfer_v) = if is_polar {
                 let tr = read_u32(r)? as usize;
-                (Some(read_linear(r, combo_h, tr)?), Some(read_linear(r, combo_h, tr)?))
+                (
+                    Some(read_linear_coded(r, combo_h, tr, codec)?),
+                    Some(read_linear_coded(r, combo_h, tr, codec)?),
+                )
             } else if use_invariants {
-                (Some(read_linear(r, combo_h, 16)?), Some(read_linear(r, combo_h, 16)?))
+                (
+                    Some(read_linear_coded(r, combo_h, 16, codec)?),
+                    Some(read_linear_coded(r, combo_h, 16, codec)?),
+                )
             } else {
                 (None, None)
             };
@@ -2474,17 +2812,17 @@ impl EquityGridDominanceModel {
                 transfer_u,
                 transfer_v,
             });
-            dec_blocks.push(read_adaln_block(r, combo_h, context_dim)?);
+            dec_blocks.push(read_adaln_block_coded(r, combo_h, context_dim, codec)?);
         }
         let out_norm = read_ln(r, combo_h)?;
-        let out_proj = read_linear(r, combo_h, 2)?;
+        let out_proj = read_linear_coded(r, combo_h, 2, codec)?;
         let diff_game = if has_diff_game {
             let skew_rank = read_u32(r)? as usize;
-            let skew_u = read_linear(r, combo_h, skew_rank)?;
-            let skew_v = read_linear(r, combo_h, skew_rank)?;
+            let skew_u = read_linear_coded(r, combo_h, skew_rank, codec)?;
+            let skew_v = read_linear_coded(r, combo_h, skew_rank, codec)?;
             let strat_dim = if is_legal_raise { 13 } else { 7 };
-            let oop_strat = read_linear(r, combo_h, strat_dim)?;
-            let ip_strat = read_linear(r, combo_h, strat_dim)?;
+            let oop_strat = read_linear_coded(r, combo_h, strat_dim, codec)?;
+            let ip_strat = read_linear_coded(r, combo_h, strat_dim, codec)?;
             let call_temp = read_f32_vec(r, 1)?[0];
             let game_scale = read_f32_vec(r, 1)?[0];
             Some(DiffGameHeadWeights {
@@ -2533,8 +2871,8 @@ impl EquityGridDominanceModel {
         })
     }
 
-    pub fn write_to<W: Write>(&self, w: &mut W) -> Result<(), String> {
-        let magic = if let Some(gh) = &self.diff_game {
+    pub fn inner_magic(&self) -> &'static [u8; 8] {
+        if let Some(gh) = &self.diff_game {
             if gh.exact_xr_posterior {
                 PDRVN10_MAGIC
             } else if gh.is_legal_raise {
@@ -2548,8 +2886,26 @@ impl EquityGridDominanceModel {
             PDRVN6_MAGIC
         } else {
             PDRVN5_MAGIC
-        };
-        w.write_all(magic)
+        }
+    }
+
+    pub fn write_to<W: Write>(&self, w: &mut W) -> Result<(), String> {
+        self.write_to_coded(w, WeightCodec::F32)
+    }
+
+    pub fn write_quantized_to<W: Write>(&self, w: &mut W, codec: WeightCodec) -> Result<(), String> {
+        if codec == WeightCodec::F32 {
+            return self.write_to_coded(w, WeightCodec::F32);
+        }
+        w.write_all(PDRVNQ_MAGIC)
+            .map_err(|e| format!("write pdrvnq magic failed: {e}"))?;
+        w.write_all(&[codec as u8])
+            .map_err(|e| format!("write pdrvnq codec failed: {e}"))?;
+        self.write_to_coded(w, codec)
+    }
+
+    fn write_to_coded<W: Write>(&self, w: &mut W, codec: WeightCodec) -> Result<(), String> {
+        w.write_all(self.inner_magic())
             .map_err(|e| format!("write pdrvn5/6/7 magic failed: {e}"))?;
         write_u32(w, self.global_in as u32)?;
         write_u32(w, self.combo_in as u32)?;
@@ -2565,66 +2921,66 @@ impl EquityGridDominanceModel {
             write_f32_slice(w, &[self.spr_scale])?;
         }
 
-        write_linear(w, &self.g_in_proj)?;
+        write_linear_coded(w, &self.g_in_proj, codec)?;
         write_ln(w, &self.g_in_norm)?;
         for b in &self.g_blocks {
             write_ln(w, &b.norm1)?;
-            write_linear(w, &b.fc1)?;
+            write_linear_coded(w, &b.fc1, codec)?;
             write_ln(w, &b.norm2)?;
-            write_linear(w, &b.fc2)?;
+            write_linear_coded(w, &b.fc2, codec)?;
         }
         write_ln(w, &self.g_out_norm)?;
-        write_linear(w, &self.g_out_proj)?;
+        write_linear_coded(w, &self.g_out_proj, codec)?;
 
-        write_linear(w, &self.c1_g_proj)?;
-        write_linear(w, &self.c1_f_proj)?;
+        write_linear_coded(w, &self.c1_g_proj, codec)?;
+        write_linear_coded(w, &self.c1_f_proj, codec)?;
         if let Some(sp) = &self.c1_spec_proj {
-            write_f32_slice(w, &sp.weight)?;
+            write_table_coded(w, &sp.weight, codec)?;
         }
         write_ln(w, &self.c1_in_norm)?;
-        write_adaln_block(w, &self.c1_block)?;
+        write_adaln_block_coded(w, &self.c1_block, codec)?;
 
         for r in 0..self.num_rounds {
             let bl = &self.blockers[r];
             write_ln(w, &bl.norm)?;
-            write_linear(w, &bl.proj)?;
+            write_linear_coded(w, &bl.proj, codec)?;
             let dm = &self.dom_blocks[r];
-            write_linear(w, &dm.bin_in_proj)?;
-            write_f32_slice(w, &dm.bin_pos)?;
+            write_linear_coded(w, &dm.bin_in_proj, codec)?;
+            write_table_coded(w, &dm.bin_pos, codec)?;
             write_ln(w, &dm.conv_norm)?;
-            write_f32_slice(w, &dm.conv_weight)?;
+            write_table_coded(w, &dm.conv_weight, codec)?;
             write_f32_slice(w, &dm.conv_bias)?;
-            write_linear(w, &dm.conv_out)?;
+            write_linear_coded(w, &dm.conv_out, codec)?;
             write_ln(w, &dm.attn_norm)?;
-            write_linear(w, &dm.q_proj)?;
-            write_linear(w, &dm.k_proj)?;
-            write_linear(w, &dm.v_proj)?;
-            write_linear(w, &dm.o_proj)?;
-            write_f32_slice(w, &dm.rel_bias)?;
+            write_linear_coded(w, &dm.q_proj, codec)?;
+            write_linear_coded(w, &dm.k_proj, codec)?;
+            write_linear_coded(w, &dm.v_proj, codec)?;
+            write_linear_coded(w, &dm.o_proj, codec)?;
+            write_table_coded(w, &dm.rel_bias, codec)?;
             write_ln(w, &dm.ffn_norm)?;
-            write_linear(w, &dm.ffn_fc1)?;
-            write_linear(w, &dm.ffn_fc2)?;
+            write_linear_coded(w, &dm.ffn_fc1, codec)?;
+            write_linear_coded(w, &dm.ffn_fc2, codec)?;
             write_ln(w, &dm.read_norm)?;
-            write_linear(w, &dm.read_proj)?;
+            write_linear_coded(w, &dm.read_proj, codec)?;
             if self.use_invariants {
                 if let (Some(tu), Some(tv)) = (&dm.transfer_u, &dm.transfer_v) {
                     if self.is_polar {
                         write_u32(w, tu.out_dim as u32)?;
                     }
-                    write_linear(w, tu)?;
-                    write_linear(w, tv)?;
+                    write_linear_coded(w, tu, codec)?;
+                    write_linear_coded(w, tv, codec)?;
                 }
             }
-            write_adaln_block(w, &self.dec_blocks[r])?;
+            write_adaln_block_coded(w, &self.dec_blocks[r], codec)?;
         }
         write_ln(w, &self.out_norm)?;
-        write_linear(w, &self.out_proj)?;
+        write_linear_coded(w, &self.out_proj, codec)?;
         if let Some(gh) = &self.diff_game {
             write_u32(w, gh.skew_rank as u32)?;
-            write_linear(w, &gh.skew_u)?;
-            write_linear(w, &gh.skew_v)?;
-            write_linear(w, &gh.oop_strat)?;
-            write_linear(w, &gh.ip_strat)?;
+            write_linear_coded(w, &gh.skew_u, codec)?;
+            write_linear_coded(w, &gh.skew_v, codec)?;
+            write_linear_coded(w, &gh.oop_strat, codec)?;
+            write_linear_coded(w, &gh.ip_strat, codec)?;
             write_f32_slice(w, &[gh.call_temp, gh.game_scale])?;
         }
         Ok(())
@@ -2664,11 +3020,13 @@ impl EquityGridDominanceModel {
         linear_forward(&self.c1_g_proj, ctx, g_emb_out);
     }
 
-    fn compute_blocker_spectrum_into(
+    #[allow(clippy::too_many_arguments)]
+    fn compute_blocker_spectrum_into_mapped(
         own_combos: &[ComboWeight],
         own_pos: &[(usize, usize)],
         opp_combos: &[ComboWeight],
-        opp_pos: &[(usize, usize)],
+        opp_full_pos: &[(usize, usize)],
+        opp_to_rep: Option<&[u16]>,
         opp_norm: &[f32; NUM_PRIVATE_COMBOS],
         opp_eq: &[f32],
         opp_slot: &mut Vec<i32>,
@@ -2677,7 +3035,7 @@ impl EquityGridDominanceModel {
         opp_slot.clear();
         opp_slot.resize(NUM_PRIVATE_COMBOS, -1);
         let mut r_sum = 0.0f32;
-        for &(_, idx) in opp_pos {
+        for &(_, idx) in opp_full_pos {
             let r = opp_norm[idx];
             if r > 0.0 {
                 r_sum += r;
@@ -2686,11 +3044,12 @@ impl EquityGridDominanceModel {
         let inv_r = 1.0 / r_sum.max(1e-8);
         let mut tot_oct = [0.0f32; 8];
         let mut card_oct = [[0.0f32; 8]; 52];
-        for (k, &(j, idx)) in opp_pos.iter().enumerate() {
-            opp_slot[idx] = k as i32;
+        for (k, &(j, idx)) in opp_full_pos.iter().enumerate() {
+            let rep_k = opp_to_rep.map_or(k, |m| m[k] as usize);
+            opp_slot[idx] = rep_k as i32;
             let r = opp_norm[idx] * inv_r;
             if r > 0.0 {
-                let pos = opp_eq[k].clamp(0.0, 1.0) * 7.0;
+                let pos = opp_eq[rep_k].clamp(0.0, 1.0) * 7.0;
                 let q0 = pos.floor().clamp(0.0, 6.0) as usize;
                 let frac = (pos - q0 as f32).clamp(0.0, 1.0);
                 let w0 = r * (1.0 - frac);
@@ -2737,6 +3096,23 @@ impl EquityGridDominanceModel {
                 row[8 + q] = ((v0 - v1).abs() * inv_d).clamp(0.0, 1.5);
             }
         }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn compute_blocker_spectrum_into(
+        own_combos: &[ComboWeight],
+        own_pos: &[(usize, usize)],
+        opp_combos: &[ComboWeight],
+        opp_pos: &[(usize, usize)],
+        opp_norm: &[f32; NUM_PRIVATE_COMBOS],
+        opp_eq: &[f32],
+        opp_slot: &mut Vec<i32>,
+        out_spec: &mut Vec<[f32; 16]>,
+    ) {
+        Self::compute_blocker_spectrum_into_mapped(
+            own_combos, own_pos, opp_combos, opp_pos, None, opp_norm, opp_eq, opp_slot, out_spec,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2834,6 +3210,7 @@ impl EquityGridDominanceModel {
         }
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn forward_split_blocker_into(
         &self,
@@ -2852,6 +3229,31 @@ impl EquityGridDominanceModel {
         buf2_1: &mut Vec<[f32; 16]>,
         buf2: &mut Vec<[f32; 16]>,
     ) {
+        self.forward_split_blocker_into_mapped(
+            bl, own_combos, own_pos, opp_combos, opp_pos, None, opp_norm, opp_emb, opp_slot,
+            card_emb, card_mass, out_blk, state2, buf2_1, buf2,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_split_blocker_into_mapped(
+        &self,
+        bl: &SplitBlockerWeights,
+        own_combos: &[ComboWeight],
+        own_pos: &[(usize, usize)],
+        opp_combos: &[ComboWeight],
+        opp_full_pos: &[(usize, usize)],
+        opp_to_rep: Option<&[u16]>,
+        opp_norm: &[f32; NUM_PRIVATE_COMBOS],
+        opp_emb: &[f32],
+        opp_slot: &mut Vec<i32>,
+        card_emb: &mut Vec<f32>,
+        card_mass: &mut Vec<f32>,
+        out_blk: &mut Vec<f32>,
+        state2: &mut Vec<[f32; 16]>,
+        buf2_1: &mut Vec<[f32; 16]>,
+        buf2: &mut Vec<[f32; 16]>,
+    ) {
         let ch = self.combo_h;
         opp_slot.clear();
         opp_slot.resize(NUM_PRIVATE_COMBOS, -1);
@@ -2860,8 +3262,9 @@ impl EquityGridDominanceModel {
         card_mass.clear();
         card_mass.resize(52, 0.0);
 
-        for (k, &(j, idx)) in opp_pos.iter().enumerate() {
-            opp_slot[idx] = k as i32;
+        for (k, &(j, idx)) in opp_full_pos.iter().enumerate() {
+            let rep_k = opp_to_rep.map_or(k, |m| m[k] as usize);
+            opp_slot[idx] = rep_k as i32;
             let r = opp_norm[idx];
             if r > 0.0 {
                 let cw = opp_combos[j];
@@ -2869,7 +3272,7 @@ impl EquityGridDominanceModel {
                 let c1 = cw.second.index();
                 card_mass[c0] += r;
                 card_mass[c1] += r;
-                let src = &opp_emb[k * ch..(k + 1) * ch];
+                let src = &opp_emb[rep_k * ch..(rep_k + 1) * ch];
                 axpy_f32(&mut card_emb[c0 * ch..(c0 + 1) * ch], src, r);
                 axpy_f32(&mut card_emb[c1 * ch..(c1 + 1) * ch], src, r);
             }
@@ -2963,15 +3366,41 @@ impl EquityGridDominanceModel {
         jn_row_out: &mut Vec<f32>,
         jn_col_out: &mut Vec<f32>,
     ) {
+        self.compute_legal_bin_pair_mass_into_mapped(
+            oop_combos, oop_pos, None, oop_norm, eq_o, vol_o, ip_combos, ip_pos, None, ip_norm,
+            eq_i, vol_i, ip_slot, jn_out, jn_row_out, jn_col_out,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_legal_bin_pair_mass_into_mapped(
+        &self,
+        oop_combos: &[ComboWeight],
+        oop_full_pos: &[(usize, usize)],
+        oop_to_rep: Option<&[u16]>,
+        oop_norm: &[f32; NUM_PRIVATE_COMBOS],
+        eq_o: &[f32],
+        vol_o: &[f32],
+        ip_combos: &[ComboWeight],
+        ip_full_pos: &[(usize, usize)],
+        ip_to_rep: Option<&[u16]>,
+        ip_norm: &[f32; NUM_PRIVATE_COMBOS],
+        eq_i: &[f32],
+        vol_i: &[f32],
+        ip_slot: &mut Vec<i32>,
+        jn_out: &mut Vec<f32>,
+        jn_row_out: &mut Vec<f32>,
+        jn_col_out: &mut Vec<f32>,
+    ) {
         let nb = self.num_bins;
         let be = nb / 2;
         let max_b = (be - 2) as f32;
         let mut ro_sum = 0.0f32;
-        for &(_, idx) in oop_pos {
+        for &(_, idx) in oop_full_pos {
             ro_sum += oop_norm[idx];
         }
         let mut ri_sum = 0.0f32;
-        for &(_, idx) in ip_pos {
+        for &(_, idx) in ip_full_pos {
             ri_sum += ip_norm[idx];
         }
         let inv_ro = 1.0 / ro_sum.max(1e-8);
@@ -2989,21 +3418,23 @@ impl EquityGridDominanceModel {
 
         ip_slot.clear();
         ip_slot.resize(NUM_PRIVATE_COMBOS, -1);
-        for (k, &(_, idx)) in ip_pos.iter().enumerate() {
-            ip_slot[idx] = k as i32;
+        for (k, &(_, idx)) in ip_full_pos.iter().enumerate() {
+            let rep_k = ip_to_rep.map_or(k, |m| m[k] as usize);
+            ip_slot[idx] = rep_k as i32;
         }
 
         // Accumulate m_O, C_O
-        for (k, &(i, idx)) in oop_pos.iter().enumerate() {
+        for (k, &(i, idx)) in oop_full_pos.iter().enumerate() {
             let r = oop_norm[idx] * inv_ro;
             if r <= 0.0 {
                 continue;
             }
-            let pos = eq_o[k].clamp(0.0, 1.0) * (be - 1) as f32;
+            let ko = oop_to_rep.map_or(k, |m| m[k] as usize);
+            let pos = eq_o[ko].clamp(0.0, 1.0) * (be - 1) as f32;
             let b0 = pos.floor().clamp(0.0, max_b) as usize;
             let b1 = b0 + 1;
             let fe = (pos - b0 as f32).clamp(0.0, 1.0);
-            let fv = vol_o[k].clamp(0.0, 1.0);
+            let fv = vol_o[ko].clamp(0.0, 1.0);
             let ws = [
                 (b0, r * (1.0 - fe) * (1.0 - fv)),
                 (b1, r * fe * (1.0 - fv)),
@@ -3020,16 +3451,17 @@ impl EquityGridDominanceModel {
             }
         }
         // Accumulate m_I, C_I
-        for (k, &(i, idx)) in ip_pos.iter().enumerate() {
+        for (k, &(i, idx)) in ip_full_pos.iter().enumerate() {
             let r = ip_norm[idx] * inv_ri;
             if r <= 0.0 {
                 continue;
             }
-            let pos = eq_i[k].clamp(0.0, 1.0) * (be - 1) as f32;
+            let ki = ip_to_rep.map_or(k, |m| m[k] as usize);
+            let pos = eq_i[ki].clamp(0.0, 1.0) * (be - 1) as f32;
             let b0 = pos.floor().clamp(0.0, max_b) as usize;
             let b1 = b0 + 1;
             let fe = (pos - b0 as f32).clamp(0.0, 1.0);
-            let fv = vol_i[k].clamp(0.0, 1.0);
+            let fv = vol_i[ki].clamp(0.0, 1.0);
             let ws = [
                 (b0, r * (1.0 - fe) * (1.0 - fv)),
                 (b1, r * fe * (1.0 - fv)),
@@ -3070,7 +3502,7 @@ impl EquityGridDominanceModel {
             }
         }
         // Add same-combo double-subtraction correction + sum_h A[h, k] * B[h, l]
-        for (ko, &(_, idx)) in oop_pos.iter().enumerate() {
+        for (k, &(_, idx)) in oop_full_pos.iter().enumerate() {
             let ki = ip_slot[idx];
             if ki < 0 {
                 continue;
@@ -3081,6 +3513,7 @@ impl EquityGridDominanceModel {
             if ro <= 0.0 || ri <= 0.0 {
                 continue;
             }
+            let ko = oop_to_rep.map_or(k, |m| m[k] as usize);
             let po = eq_o[ko].clamp(0.0, 1.0) * (be - 1) as f32;
             let bo0 = po.floor().clamp(0.0, max_b) as usize;
             let feo = (po - bo0 as f32).clamp(0.0, 1.0);
@@ -4552,9 +4985,42 @@ impl ValueNetLeafEvaluator {
         } else if &magic == PDRVN10_MAGIC {
             let model = EquityGridDominanceModel::read_after_magic_v10(&mut reader)?;
             Ok(Self::new_v5(model))
+        } else if &magic == PDRVNQ_MAGIC {
+            let model = EquityGridDominanceModel::read_quantized_after_magic(&mut reader)?;
+            Ok(Self::new_v5(model))
         } else {
             Err(format!("unknown .pdrvn magic: {magic:?}"))
         }
+    }
+
+    pub fn save_quantized_file(
+        &self,
+        path: impl AsRef<Path>,
+        codec: WeightCodec,
+    ) -> Result<(), String> {
+        if let Some(parent) = path.as_ref().parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create dir {}: {e}", parent.display()))?;
+            }
+        }
+        let file = File::create(path.as_ref())
+            .map_err(|e| format!("failed to create {}: {e}", path.as_ref().display()))?;
+        let mut writer = BufWriter::new(file);
+        match &self.backend {
+            ValueNetBackend::EquityGridDominanceV5(model) => {
+                model.write_quantized_to(&mut writer, codec)?;
+            }
+            _ => {
+                return Err(
+                    "quantized export (PDRVNQ01) is supported for EquityGridDominanceV5 (PDRVN005..010) models"
+                        .to_string(),
+                );
+            }
+        }
+        writer
+            .flush()
+            .map_err(|e| format!("failed to flush {}: {e}", path.as_ref().display()))
     }
 }
 
@@ -4580,8 +5046,21 @@ impl ValueNetLeafEvaluator {
     fn evaluate_leaf_inner(
         &self,
         ctx: &LeafEvalContext<'_>,
+        out_oop: Option<&mut [f32]>,
+        out_ip: Option<&mut [f32]>,
+    ) -> Result<(), String> {
+        static ISO_DISABLED: OnceLock<bool> = OnceLock::new();
+        let allow_iso = !*ISO_DISABLED
+            .get_or_init(|| std::env::var_os("POKEDR_DISABLE_ISO_LEAF").is_some());
+        self.evaluate_leaf_inner_ex(ctx, out_oop, out_ip, allow_iso)
+    }
+
+    pub(crate) fn evaluate_leaf_inner_ex(
+        &self,
+        ctx: &LeafEvalContext<'_>,
         mut out_oop: Option<&mut [f32]>,
         mut out_ip: Option<&mut [f32]>,
+        allow_iso: bool,
     ) -> Result<(), String> {
         if let Some(o) = out_oop.as_deref_mut() {
             o.fill(0.0);
@@ -5450,11 +5929,12 @@ impl ValueNetLeafEvaluator {
                 });
             }
             ValueNetBackend::EquityGridDominanceV5(model) => {
-                let eq_feat = compute_exact_equity_features_for_combos(
+                let eq_feat = compute_exact_equity_features_for_combos_ex(
                     ctx.board,
                     &oop_norm,
                     &ip_norm,
                     Some((ctx.oop_combos, ctx.ip_combos)),
+                    allow_iso,
                 )?;
                 let oop_stats =
                     OpponentRemovalStats::from_range(ctx.oop_combos, &oop_norm, &eq_feat.eq_oop);
@@ -5477,6 +5957,16 @@ impl ValueNetLeafEvaluator {
                     return Ok(());
                 }
                 let spr_feat = g_in[47];
+                let orbit_plan = if allow_iso {
+                    let plan = cached_leaf_orbit_plan(ctx.board, ctx.oop_combos, ctx.ip_combos);
+                    if leaf_orbit_matches_norms(&plan, &oop_norm, &ip_norm) {
+                        Some(plan)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 VNET2_SCRATCH.with(|cell2| {
                     VNET5_SCRATCH.with(|cell5| {
                         let mut g2 = cell2.borrow_mut();
@@ -5518,12 +6008,16 @@ impl ValueNetLeafEvaluator {
                         oop_pos.clear();
                         oop_feats.clear();
                         g5.eq_o.clear();
-                        for (i, cw) in ctx.oop_combos.iter().enumerate() {
-                            if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
-                                continue;
-                            }
-                            if let Some(idx) = combo_index_1326(cw.first, cw.second) {
-                                oop_pos.push((i, idx));
+                        ip_pos.clear();
+                        ip_feats.clear();
+                        g5.eq_i.clear();
+                        if let Some(ref plan) = orbit_plan {
+                            // Exact zero-approximation suit-orbit deduplication: evaluate per-combo
+                            // features, MLP, AdaLN, blocker readout, dominance readout, and EQR head
+                            // ONLY on canonical orbit representatives (~1.75x fewer on S_2, ~3.8x on S_3)!
+                            oop_pos.extend_from_slice(&plan.oop_rep_pos);
+                            for &(i, idx) in oop_pos.iter() {
+                                let cw = ctx.oop_combos[i];
                                 g5.eq_o.push(eq_feat.eq_oop[idx]);
                                 oop_feats.push(encode_eqv2_combo(
                                     cw.first,
@@ -5540,17 +6034,9 @@ impl ValueNetLeafEvaluator {
                                     &ip_stats,
                                 ));
                             }
-                        }
-
-                        ip_pos.clear();
-                        ip_feats.clear();
-                        g5.eq_i.clear();
-                        for (j, cw) in ctx.ip_combos.iter().enumerate() {
-                            if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
-                                continue;
-                            }
-                            if let Some(idx) = combo_index_1326(cw.first, cw.second) {
-                                ip_pos.push((j, idx));
+                            ip_pos.extend_from_slice(&plan.ip_rep_pos);
+                            for &(j, idx) in ip_pos.iter() {
+                                let cw = ctx.ip_combos[j];
                                 g5.eq_i.push(eq_feat.eq_ip[idx]);
                                 ip_feats.push(encode_eqv2_combo(
                                     cw.first,
@@ -5567,12 +6053,60 @@ impl ValueNetLeafEvaluator {
                                     &oop_stats,
                                 ));
                             }
+                        } else {
+                            for (i, cw) in ctx.oop_combos.iter().enumerate() {
+                                if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
+                                    continue;
+                                }
+                                if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                                    oop_pos.push((i, idx));
+                                    g5.eq_o.push(eq_feat.eq_oop[idx]);
+                                    oop_feats.push(encode_eqv2_combo(
+                                        cw.first,
+                                        cw.second,
+                                        idx,
+                                        false,
+                                        spr_feat,
+                                        &oop_norm,
+                                        &ip_norm,
+                                        &eq_feat.eq_oop,
+                                        &eq_feat.eq_ip,
+                                        &eq_feat.std_oop,
+                                        &eq_feat.nut_oop,
+                                        &ip_stats,
+                                    ));
+                                }
+                            }
+                            for (j, cw) in ctx.ip_combos.iter().enumerate() {
+                                if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
+                                    continue;
+                                }
+                                if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                                    ip_pos.push((j, idx));
+                                    g5.eq_i.push(eq_feat.eq_ip[idx]);
+                                    ip_feats.push(encode_eqv2_combo(
+                                        cw.first,
+                                        cw.second,
+                                        idx,
+                                        true,
+                                        spr_feat,
+                                        &ip_norm,
+                                        &oop_norm,
+                                        &eq_feat.eq_ip,
+                                        &eq_feat.eq_oop,
+                                        &eq_feat.std_ip,
+                                        &eq_feat.nut_ip,
+                                        &oop_stats,
+                                    ));
+                                }
+                            }
                         }
 
                         g5.wo.clear();
                         let mut wo_sum = 0.0f32;
                         for (k, &(_, idx)) in oop_pos.iter().enumerate() {
-                            let w = oop_norm[idx] * oop_feats[k][5];
+                            let mult = orbit_plan.as_ref().map_or(1.0, |p| p.oop_rep_mult[k]);
+                            let w = mult * oop_norm[idx] * oop_feats[k][5];
                             g5.wo.push(w);
                             wo_sum += w;
                         }
@@ -5583,7 +6117,8 @@ impl ValueNetLeafEvaluator {
                         g5.wi.clear();
                         let mut wi_sum = 0.0f32;
                         for (k, &(_, idx)) in ip_pos.iter().enumerate() {
-                            let w = ip_norm[idx] * ip_feats[k][5];
+                            let mult = orbit_plan.as_ref().map_or(1.0, |p| p.ip_rep_mult[k]);
+                            let w = mult * ip_norm[idx] * ip_feats[k][5];
                             g5.wi.push(w);
                             wi_sum += w;
                         }
@@ -5592,23 +6127,36 @@ impl ValueNetLeafEvaluator {
                             *w *= inv_wi;
                         }
 
+                        let oop_full_slice: &[(usize, usize)] = orbit_plan
+                            .as_deref()
+                            .map_or(oop_pos.as_slice(), |p| p.oop_full_pos.as_slice());
+                        let ip_full_slice: &[(usize, usize)] = orbit_plan
+                            .as_deref()
+                            .map_or(ip_pos.as_slice(), |p| p.ip_full_pos.as_slice());
+                        let oop_to_rep_opt: Option<&[u16]> =
+                            orbit_plan.as_deref().map(|p| p.oop_to_rep.as_slice());
+                        let ip_to_rep_opt: Option<&[u16]> =
+                            orbit_plan.as_deref().map(|p| p.ip_to_rep.as_slice());
+
                         // Optional PDRVN007 exact 52x8 blocker spectra & volatility coords
                         let (spec_o_opt, spec_i_opt, vol_o_opt, vol_i_opt) = if model.is_polar {
-                            EquityGridDominanceModel::compute_blocker_spectrum_into(
+                            EquityGridDominanceModel::compute_blocker_spectrum_into_mapped(
                                 ctx.oop_combos,
                                 oop_pos,
                                 ctx.ip_combos,
-                                ip_pos,
+                                ip_full_slice,
+                                ip_to_rep_opt,
                                 &ip_norm,
                                 &g5.eq_i,
                                 &mut g5.ip_slot,
                                 &mut g5.spec_oop,
                             );
-                            EquityGridDominanceModel::compute_blocker_spectrum_into(
+                            EquityGridDominanceModel::compute_blocker_spectrum_into_mapped(
                                 ctx.ip_combos,
                                 ip_pos,
                                 ctx.oop_combos,
-                                oop_pos,
+                                oop_full_slice,
+                                oop_to_rep_opt,
                                 &oop_norm,
                                 &g5.eq_o,
                                 &mut g5.oop_slot,
@@ -5663,14 +6211,16 @@ impl ValueNetLeafEvaluator {
                         g5.t_ip.resize(ip_feats.len(), 0.0);
                         let use_legal_pair = model.diff_game.as_ref().is_some_and(|gh| gh.is_legal_raise);
                         if use_legal_pair {
-                            model.compute_legal_bin_pair_mass_into(
+                            model.compute_legal_bin_pair_mass_into_mapped(
                                 ctx.oop_combos,
-                                oop_pos,
+                                oop_full_slice,
+                                oop_to_rep_opt,
                                 &oop_norm,
                                 &g5.eq_o,
                                 &g5.vol_o,
                                 ctx.ip_combos,
-                                ip_pos,
+                                ip_full_slice,
+                                ip_to_rep_opt,
                                 &ip_norm,
                                 &g5.eq_i,
                                 &g5.vol_i,
@@ -5686,12 +6236,13 @@ impl ValueNetLeafEvaluator {
                             None
                         };
                         for r in 0..model.num_rounds {
-                            model.forward_split_blocker_into(
+                            model.forward_split_blocker_into_mapped(
                                 &model.blockers[r],
                                 ctx.oop_combos,
                                 oop_pos,
                                 ctx.ip_combos,
-                                ip_pos,
+                                ip_full_slice,
+                                ip_to_rep_opt,
                                 &ip_norm,
                                 &g5.c_ip,
                                 &mut g5.ip_slot,
@@ -5702,12 +6253,13 @@ impl ValueNetLeafEvaluator {
                                 &mut g5.buf2_1,
                                 c_buf2,
                             );
-                            model.forward_split_blocker_into(
+                            model.forward_split_blocker_into_mapped(
                                 &model.blockers[r],
                                 ctx.ip_combos,
                                 ip_pos,
                                 ctx.oop_combos,
-                                oop_pos,
+                                oop_full_slice,
+                                oop_to_rep_opt,
                                 &oop_norm,
                                 &g5.c_oop,
                                 &mut g5.oop_slot,
@@ -5827,22 +6379,43 @@ impl ValueNetLeafEvaluator {
                             }
                         }
 
-                        for (k, &(i, idx)) in oop_pos.iter().enumerate() {
-                            let p = oop_deltas[k];
-                            pred_oop[i] = p;
-                            let r_h = oop_norm[idx];
-                            if r_h > 0.0 {
-                                let m_ip = oop_feats[k][5];
-                                ev_oop += r_h * m_ip * p;
+                        if let Some(ref plan) = orbit_plan {
+                            for (k, &(i, _)) in plan.oop_full_pos.iter().enumerate() {
+                                pred_oop[i] = oop_deltas[plan.oop_to_rep[k] as usize];
                             }
-                        }
-                        for (k, &(j, idx)) in ip_pos.iter().enumerate() {
-                            let p = ip_deltas[k];
-                            pred_ip[j] = p;
-                            let r_v = ip_norm[idx];
-                            if r_v > 0.0 {
-                                let m_oop = ip_feats[k][5];
-                                ev_ip += r_v * m_oop * p;
+                            for (k, &(j, _)) in plan.ip_full_pos.iter().enumerate() {
+                                pred_ip[j] = ip_deltas[plan.ip_to_rep[k] as usize];
+                            }
+                            for (r, &(_, idx)) in oop_pos.iter().enumerate() {
+                                let r_h = oop_norm[idx];
+                                if r_h > 0.0 {
+                                    ev_oop += plan.oop_rep_mult[r] * r_h * oop_feats[r][5] * oop_deltas[r];
+                                }
+                            }
+                            for (r, &(_, idx)) in ip_pos.iter().enumerate() {
+                                let r_v = ip_norm[idx];
+                                if r_v > 0.0 {
+                                    ev_ip += plan.ip_rep_mult[r] * r_v * ip_feats[r][5] * ip_deltas[r];
+                                }
+                            }
+                        } else {
+                            for (k, &(i, idx)) in oop_pos.iter().enumerate() {
+                                let p = oop_deltas[k];
+                                pred_oop[i] = p;
+                                let r_h = oop_norm[idx];
+                                if r_h > 0.0 {
+                                    let m_ip = oop_feats[k][5];
+                                    ev_oop += r_h * m_ip * p;
+                                }
+                            }
+                            for (k, &(j, idx)) in ip_pos.iter().enumerate() {
+                                let p = ip_deltas[k];
+                                pred_ip[j] = p;
+                                let r_v = ip_norm[idx];
+                                if r_v > 0.0 {
+                                    let m_oop = ip_feats[k][5];
+                                    ev_ip += r_v * m_oop * p;
+                                }
                             }
                         }
                     });
@@ -7531,13 +8104,113 @@ pub(crate) fn write_ln<W: Write>(w: &mut W, ln: &LayerNormWeights) -> Result<(),
 }
 
 pub(crate) fn read_linear<R: Read>(r: &mut R, in_dim: usize, out_dim: usize) -> Result<LinearWeights, String> {
-    let weight = read_f32_vec(r, in_dim * out_dim)?;
+    read_linear_coded(r, in_dim, out_dim, WeightCodec::F32)
+}
+
+pub(crate) fn write_linear<W: Write>(w: &mut W, lin: &LinearWeights) -> Result<(), String> {
+    write_linear_coded(w, lin, WeightCodec::F32)
+}
+
+pub(crate) fn read_bf16_vec<R: Read>(r: &mut R, len: usize) -> Result<Vec<f32>, String> {
+    let mut bytes = vec![0u8; len * 2];
+    r.read_exact(&mut bytes)
+        .map_err(|e| format!("failed to read bf16 vec of len {len}: {e}"))?;
+    let mut out = Vec::with_capacity(len);
+    for chunk in bytes.chunks_exact(2) {
+        out.push(bf16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]])));
+    }
+    Ok(out)
+}
+
+pub(crate) fn write_bf16_slice<W: Write>(w: &mut W, data: &[f32]) -> Result<(), String> {
+    let mut bytes = Vec::with_capacity(data.len() * 2);
+    for &v in data {
+        bytes.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+    }
+    w.write_all(&bytes)
+        .map_err(|e| format!("failed to write bf16 slice: {e}"))
+}
+
+pub(crate) fn read_table_coded<R: Read>(
+    r: &mut R,
+    len: usize,
+    codec: WeightCodec,
+) -> Result<Vec<f32>, String> {
+    match codec {
+        WeightCodec::F32 => read_f32_vec(r, len),
+        WeightCodec::Bf16 | WeightCodec::Int8PerRow => read_bf16_vec(r, len),
+    }
+}
+
+pub(crate) fn write_table_coded<W: Write>(
+    w: &mut W,
+    data: &[f32],
+    codec: WeightCodec,
+) -> Result<(), String> {
+    match codec {
+        WeightCodec::F32 => write_f32_slice(w, data),
+        WeightCodec::Bf16 | WeightCodec::Int8PerRow => write_bf16_slice(w, data),
+    }
+}
+
+pub(crate) fn read_linear_coded<R: Read>(
+    r: &mut R,
+    in_dim: usize,
+    out_dim: usize,
+    codec: WeightCodec,
+) -> Result<LinearWeights, String> {
+    let weight = match codec {
+        WeightCodec::F32 => read_f32_vec(r, in_dim * out_dim)?,
+        WeightCodec::Bf16 => read_bf16_vec(r, in_dim * out_dim)?,
+        WeightCodec::Int8PerRow => {
+            let scales = read_f32_vec(r, out_dim)?;
+            let mut qbytes = vec![0u8; in_dim * out_dim];
+            r.read_exact(&mut qbytes)
+                .map_err(|e| format!("failed to read int8 weights ({out_dim}x{in_dim}): {e}"))?;
+            let mut w = Vec::with_capacity(in_dim * out_dim);
+            for o in 0..out_dim {
+                let sc = scales[o];
+                let row = &qbytes[o * in_dim..(o + 1) * in_dim];
+                for &qb in row {
+                    w.push((qb as i8) as f32 * sc);
+                }
+            }
+            w
+        }
+    };
     let bias = read_f32_vec(r, out_dim)?;
     Ok(LinearWeights::new(in_dim, out_dim, weight, bias))
 }
 
-pub(crate) fn write_linear<W: Write>(w: &mut W, lin: &LinearWeights) -> Result<(), String> {
-    write_f32_slice(w, &lin.weight)?;
+pub(crate) fn write_linear_coded<W: Write>(
+    w: &mut W,
+    lin: &LinearWeights,
+    codec: WeightCodec,
+) -> Result<(), String> {
+    match codec {
+        WeightCodec::F32 => write_f32_slice(w, &lin.weight)?,
+        WeightCodec::Bf16 => write_bf16_slice(w, &lin.weight)?,
+        WeightCodec::Int8PerRow => {
+            let in_dim = lin.in_dim;
+            let out_dim = lin.out_dim;
+            let mut scales = Vec::with_capacity(out_dim);
+            let mut qbytes = Vec::with_capacity(in_dim * out_dim);
+            for o in 0..out_dim {
+                let row = &lin.weight[o * in_dim..(o + 1) * in_dim];
+                let max_abs = row.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                let sc = if max_abs > 1e-12 { max_abs / 127.0 } else { 0.0 };
+                scales.push(sc);
+                let inv = if sc > 0.0 { 1.0 / sc } else { 0.0 };
+                for &v in row {
+                    let q = (v * inv).round().clamp(-127.0, 127.0) as i8;
+                    qbytes.push(q as u8);
+                }
+            }
+            write_f32_slice(w, &scales)?;
+            w.write_all(&qbytes)
+                .map_err(|e| format!("failed to write int8 weights: {e}"))?;
+        }
+    }
     write_f32_slice(w, &lin.bias)
 }
 
@@ -9183,5 +9856,326 @@ mod tests {
             diff > 0.1,
             "global_in=53 model must propagate g_in[52]=can_donk into ctx, diff={diff}"
         );
+    }
+
+    #[test]
+    fn v5_leaf_suit_isomorphism_matches_exact_full_path_on_production_models() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let flop_path = manifest.join("../../work/models/flop_end_v12_c48_r2_g52_ep24.pdrvn");
+        let river_path = manifest.join("../../work/models/river_v6_r2_100k_c48.pdrvn");
+        if !flop_path.exists() || !river_path.exists() {
+            return;
+        }
+        let flop_eval = ValueNetLeafEvaluator::load_file(&flop_path).unwrap();
+        let river_eval = ValueNetLeafEvaluator::load_file(&river_path).unwrap();
+        let all = crate::belief::all_1326_combos();
+
+        let cases: &[(&str, &ValueNetLeafEvaluator, &str, bool)] = &[
+            ("FlopTwoTone", &flop_eval, "9sQhTh", false),
+            ("FlopPairedRainbow", &flop_eval, "9s9cJh", false),
+            ("FlopPairedTwoTone", &flop_eval, "6hQsQd", false),
+            ("FlopMonotone", &flop_eval, "As8s4s", false),
+            ("FlopTrips", &flop_eval, "5h5d5c", false),
+            ("FlopRainbow", &flop_eval, "As7h2c", false),
+            ("FlopTwoToneAsymmetric", &flop_eval, "9sQhTh", true),
+            ("RiverFourFlush", &river_eval, "Jh4d3d8d2d", false),
+        ];
+
+        for &(label, eval, board_str, break_sym) in cases {
+            let board = Board::from_str(board_str).unwrap();
+            let mut oop_combos = Vec::new();
+            let mut ip_combos = Vec::new();
+            let mut oop_reach = Vec::new();
+            let mut ip_reach = Vec::new();
+            for &(_idx, (c1, c2)) in all.iter().enumerate().collect::<Vec<_>>().iter() {
+                if board.contains(*c1) || board.contains(*c2) {
+                    continue;
+                }
+                let r_sum = (c1.rank.index() + c2.rank.index()) as f32;
+                let suited = c1.suit == c2.suit;
+                if c1.rank.index() >= 5 || suited {
+                    let w = 0.25 + 0.03 * r_sum;
+                    oop_combos.push(ComboWeight { first: *c1, second: *c2, weight: w });
+                    oop_reach.push(w);
+                }
+                if c2.rank.index() >= 5 || c1.rank == c2.rank {
+                    let w = 0.30 + 0.025 * r_sum;
+                    ip_combos.push(ComboWeight { first: *c1, second: *c2, weight: w });
+                    ip_reach.push(w);
+                }
+            }
+            if break_sym {
+                if let Some(pos) = oop_combos.iter().position(|cw| {
+                    (cw.first == pokedr_core::Card::from_str("Ac").unwrap()
+                        && cw.second == pokedr_core::Card::from_str("Kd").unwrap())
+                        || (cw.second == pokedr_core::Card::from_str("Ac").unwrap()
+                            && cw.first == pokedr_core::Card::from_str("Kd").unwrap())
+                }) {
+                    oop_reach[pos] *= 9.0;
+                }
+            }
+            let ctx = LeafEvalContext {
+                board: &board,
+                pot: 1800,
+                oop_total_commit: 900,
+                ip_total_commit: 900,
+                oop_stack: 19100,
+                ip_stack: 19100,
+                can_donk: false,
+                update_player: Player::Oop,
+                oop_combos: &oop_combos,
+                ip_combos: &ip_combos,
+                oop_reach: &oop_reach,
+                ip_reach: &ip_reach,
+            };
+            let mut fast_o = vec![0.0f32; oop_combos.len()];
+            let mut fast_i = vec![0.0f32; ip_combos.len()];
+            let mut ref_o = vec![0.0f32; oop_combos.len()];
+            let mut ref_i = vec![0.0f32; ip_combos.len()];
+            eval.evaluate_leaf_inner_ex(&ctx, Some(&mut fast_o), Some(&mut fast_i), true)
+                .unwrap();
+            eval.evaluate_leaf_inner_ex(&ctx, Some(&mut ref_o), Some(&mut ref_i), false)
+                .unwrap();
+
+            let oop_sum: f32 = oop_reach.iter().sum();
+            let ip_sum: f32 = ip_reach.iter().sum();
+            // Compare normalized conditional pot-fraction CFVs (`cfv / (opp_sum * pot)`)
+            let scale_o = 1.0 / (ip_sum * 1800.0).max(1.0);
+            let scale_i = 1.0 / (oop_sum * 1800.0).max(1.0);
+            let max_err_o = fast_o
+                .iter()
+                .zip(&ref_o)
+                .map(|(a, b)| (a - b).abs() * scale_o)
+                .fold(0.0f32, f32::max);
+            let max_err_i = fast_i
+                .iter()
+                .zip(&ref_i)
+                .map(|(a, b)| (a - b).abs() * scale_i)
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err_o < 5e-4 && max_err_i < 5e-4,
+                "{label} ({board_str}): V5 iso fast path diverged! max_err_o={max_err_o:.6} max_err_i={max_err_i:.6}"
+            );
+        }
+    }
+
+    #[test]
+    fn quantized_pdrvn_bf16_and_int8_roundtrip_and_parity_on_production_models() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let flop_path = manifest.join("../../work/models/flop_end_v12_c48_r2_g52_ep24.pdrvn");
+        let river_path = manifest.join("../../work/models/river_v6_r2_100k_c48.pdrvn");
+        if !flop_path.exists() || !river_path.exists() {
+            return;
+        }
+        let all = crate::belief::all_1326_combos();
+        for (label, path, board_str) in [
+            ("flop_v12", &flop_path, "9sQhTh"),
+            ("river_v6", &river_path, "Kd8c3s2h5d"),
+        ] {
+            let orig_bytes = std::fs::metadata(path).unwrap().len() as f64;
+            let eval_f32 = ValueNetLeafEvaluator::load_file(path).unwrap();
+            let board = Board::from_str(board_str).unwrap();
+            let mut oop_combos = Vec::new();
+            let mut ip_combos = Vec::new();
+            let mut oop_reach = Vec::new();
+            let mut ip_reach = Vec::new();
+            for &(c1, c2) in &all {
+                if board.contains(c1) || board.contains(c2) {
+                    continue;
+                }
+                if c1.rank.index() >= 7 {
+                    oop_combos.push(ComboWeight { first: c1, second: c2, weight: 1.0 });
+                    oop_reach.push(1.0);
+                }
+                if c2.rank.index() >= 6 {
+                    ip_combos.push(ComboWeight { first: c1, second: c2, weight: 1.0 });
+                    ip_reach.push(1.0);
+                }
+            }
+            let ctx = LeafEvalContext {
+                board: &board,
+                pot: 1800,
+                oop_total_commit: 900,
+                ip_total_commit: 900,
+                oop_stack: 19100,
+                ip_stack: 19100,
+                can_donk: false,
+                update_player: Player::Oop,
+                oop_combos: &oop_combos,
+                ip_combos: &ip_combos,
+                oop_reach: &oop_reach,
+                ip_reach: &ip_reach,
+            };
+            let mut ref_o = vec![0.0f32; oop_combos.len()];
+            let mut ref_i = vec![0.0f32; ip_combos.len()];
+            eval_f32.evaluate_leaf_both(&ctx, &mut ref_o, &mut ref_i).unwrap();
+            let scale_o = 1.0 / (ip_reach.iter().sum::<f32>() * 1800.0);
+            let scale_i = 1.0 / (oop_reach.iter().sum::<f32>() * 1800.0);
+
+            for (codec, min_ratio, max_mae) in [
+                (WeightCodec::Bf16, 1.90, 0.002f32),
+                (WeightCodec::Int8PerRow, 3.20, 0.008f32),
+            ] {
+                let tmp = std::env::temp_dir().join(format!("pokedr_qtest_{label}_{:?}.pdrvn", codec));
+                eval_f32.save_quantized_file(&tmp, codec).unwrap();
+                let q_bytes = std::fs::metadata(&tmp).unwrap().len() as f64;
+                let ratio = orig_bytes / q_bytes;
+                let eval_q = ValueNetLeafEvaluator::load_file(&tmp).unwrap();
+                let _ = std::fs::remove_file(&tmp);
+
+                let mut q_o = vec![0.0f32; oop_combos.len()];
+                let mut q_i = vec![0.0f32; ip_combos.len()];
+                eval_q.evaluate_leaf_both(&ctx, &mut q_o, &mut q_i).unwrap();
+                let mae_o = q_o
+                    .iter()
+                    .zip(&ref_o)
+                    .map(|(a, b)| (a - b).abs() * scale_o)
+                    .sum::<f32>()
+                    / q_o.len() as f32;
+                let mae_i = q_i
+                    .iter()
+                    .zip(&ref_i)
+                    .map(|(a, b)| (a - b).abs() * scale_i)
+                    .sum::<f32>()
+                    / q_i.len() as f32;
+                assert!(
+                    ratio >= min_ratio,
+                    "{label} {codec:?}: compression ratio {ratio:.2}x < {min_ratio:.2}x"
+                );
+                assert!(
+                    mae_o < max_mae && mae_i < max_mae,
+                    "{label} {codec:?}: quantized MAE too high! mae_o={mae_o:.6} mae_i={mae_i:.6}"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn bench_flop_iso_exact_cputime_speedup() {
+        #[repr(C)]
+        struct Timespec {
+            tv_sec: i64,
+            tv_nsec: i64,
+        }
+        unsafe extern "C" {
+            fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32;
+        }
+        const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+        let thread_cpu_ns = || -> u64 {
+            let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
+            unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+            (ts.tv_sec as u64) * 1_000_000_000 + (ts.tv_nsec as u64)
+        };
+
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let flop_path = manifest.join("../../work/models/flop_end_v12_c48_r2_g52_ep24.pdrvn");
+        if !flop_path.exists() {
+            return;
+        }
+        let flop_eval = ValueNetLeafEvaluator::load_file(&flop_path).unwrap();
+        let all = crate::belief::all_1326_combos();
+        println!(
+            "{:<18} | {:>5} | {:>9} | {:>9} | {:>7} | {:>9} | {:>9} | {:>7}",
+            "Texture", "Group", "EqOFF(us)", "EqON(us)", "EqSpdup", "LeafOFF", "LeafON", "LeafSpd"
+        );
+        for (label, grp, board_str) in [
+            ("Rainbow", "S1", "As7h2c"),
+            ("TwoTone", "S2", "9sQhTh"),
+            ("PairedRainbow", "S2", "9s9cJh"),
+            ("PairedTwoTone", "S2", "6hQsQd"),
+            ("Monotone", "S3", "As8s4s"),
+            ("Trips", "S3", "5h5d5c"),
+        ] {
+            let board = Board::from_str(board_str).unwrap();
+            let mut oop_combos = Vec::new();
+            let mut ip_combos = Vec::new();
+            let mut oop_reach = Vec::new();
+            let mut ip_reach = Vec::new();
+            let mut oop_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+            let mut ip_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+            for (idx, &(c1, c2)) in all.iter().enumerate() {
+                if board.contains(c1) || board.contains(c2) {
+                    continue;
+                }
+                let r_sum = (c1.rank.index() + c2.rank.index()) as f32;
+                let suited = c1.suit == c2.suit;
+                if c1.rank.index() >= 5 || suited {
+                    let w = 0.25 + 0.03 * r_sum;
+                    oop_combos.push(ComboWeight { first: c1, second: c2, weight: w });
+                    oop_reach.push(w);
+                    oop_norm[idx] = w;
+                }
+                if c2.rank.index() >= 5 || c1.rank == c2.rank {
+                    let w = 0.30 + 0.025 * r_sum;
+                    ip_combos.push(ComboWeight { first: c1, second: c2, weight: w });
+                    ip_reach.push(w);
+                    ip_norm[idx] = w;
+                }
+            }
+            let so: f32 = oop_norm.iter().sum();
+            let si: f32 = ip_norm.iter().sum();
+            for x in &mut oop_norm { *x /= so; }
+            for x in &mut ip_norm { *x /= si; }
+            let ctx = LeafEvalContext {
+                board: &board,
+                pot: 1800,
+                oop_total_commit: 900,
+                ip_total_commit: 900,
+                oop_stack: 19100,
+                ip_stack: 19100,
+                can_donk: false,
+                update_player: Player::Oop,
+                oop_combos: &oop_combos,
+                ip_combos: &ip_combos,
+                oop_reach: &oop_reach,
+                ip_reach: &ip_reach,
+            };
+            let mut out_o = vec![0.0f32; oop_combos.len()];
+            let mut out_i = vec![0.0f32; ip_combos.len()];
+
+            // Warmup caches
+            let _ = compute_exact_equity_features_for_combos_ex(&board, &oop_norm, &ip_norm, Some((&oop_combos, &ip_combos)), false);
+            let _ = compute_exact_equity_features_for_combos_ex(&board, &oop_norm, &ip_norm, Some((&oop_combos, &ip_combos)), true);
+            flop_eval.evaluate_leaf_inner_ex(&ctx, Some(&mut out_o), Some(&mut out_i), false).unwrap();
+            flop_eval.evaluate_leaf_inner_ex(&ctx, Some(&mut out_o), Some(&mut out_i), true).unwrap();
+
+            const REPS: u64 = 20;
+            let mut eq_off = 0u64;
+            let mut eq_on = 0u64;
+            let mut lf_off = 0u64;
+            let mut lf_on = 0u64;
+            for _ in 0..REPS {
+                let t0 = thread_cpu_ns();
+                let _ = compute_exact_equity_features_for_combos_ex(&board, &oop_norm, &ip_norm, Some((&oop_combos, &ip_combos)), false);
+                eq_off += thread_cpu_ns() - t0;
+                let t1 = thread_cpu_ns();
+                let _ = compute_exact_equity_features_for_combos_ex(&board, &oop_norm, &ip_norm, Some((&oop_combos, &ip_combos)), true);
+                eq_on += thread_cpu_ns() - t1;
+
+                let t2 = thread_cpu_ns();
+                flop_eval.evaluate_leaf_inner_ex(&ctx, Some(&mut out_o), Some(&mut out_i), false).unwrap();
+                lf_off += thread_cpu_ns() - t2;
+                let t3 = thread_cpu_ns();
+                flop_eval.evaluate_leaf_inner_ex(&ctx, Some(&mut out_o), Some(&mut out_i), true).unwrap();
+                lf_on += thread_cpu_ns() - t3;
+            }
+            let eq_off_us = eq_off as f64 / (REPS as f64 * 1000.0);
+            let eq_on_us = eq_on as f64 / (REPS as f64 * 1000.0);
+            let lf_off_us = lf_off as f64 / (REPS as f64 * 1000.0);
+            let lf_on_us = lf_on as f64 / (REPS as f64 * 1000.0);
+            println!(
+                "{:<18} | {:>5} | {:>9.1} | {:>9.1} | {:>6.2}x | {:>9.1} | {:>9.1} | {:>6.2}x",
+                label,
+                grp,
+                eq_off_us,
+                eq_on_us,
+                eq_off_us / eq_on_us.max(1.0),
+                lf_off_us,
+                lf_on_us,
+                lf_off_us / lf_on_us.max(1.0),
+            );
+        }
     }
 }

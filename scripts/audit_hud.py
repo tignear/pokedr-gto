@@ -306,15 +306,24 @@ def compute_unbiased_aivat(rows: list[dict[str, Any]], ev_vals: list[float], k_f
         return list(ev_vals), 1.0
     feats: list[list[float]] = []
     has_action_cv = any(abs(float(r.get("action_cv", 0.0))) > 1e-9 for r in rows)
+    # Only include opponent preflop deal basis when bot_hole_cards is revealed on 100% of hands
+    # (e.g., Duplicate H2H); including showdown-only bot_hole_cards would introduce selection bias!
+    has_all_bot_cards = all(
+        bool(r.get("bot_hole_cards")) and len(r["bot_hole_cards"]) == 2 for r in rows
+    )
     for r in rows:
         if r.get("hole_cards") and len(r["hole_cards"]) == 2:
             z1, z2 = hand_deal_features_zero_mean(r["hole_cards"])
         else:
             z1, z2 = 0.0, 0.0
         row_f = [z1, z2]
+        if has_all_bot_cards:
+            bz1, bz2 = hand_deal_features_zero_mean(r["bot_hole_cards"])
+            row_f.extend([bz1, bz2])
         if has_action_cv:
             row_f.append(float(r.get("action_cv", 0.0)))
         feats.append(row_f)
+    n_orthonormal = 4 if has_all_bot_cards else 2
     d = len(feats[0])
     aivat = list(ev_vals)
     # Fit separately per position (pos=0 BB, pos=1 SB) using K-fold cross-fitting
@@ -340,7 +349,7 @@ def compute_unbiased_aivat(rows: list[dict[str, Any]], ev_vals: list[float], k_f
                 c_sq = sum(feats[i][k] * feats[i][k] for i in train)
                 if c_sq < 1e-9:
                     continue
-                if k < 2:
+                if k < n_orthonormal:
                     # Exact population variance is 1.0 -> denominator is exact m (even lower variance!)
                     prods = [(ev_vals[i] - y_mean) * feats[i][k] for i in train]
                     b_hat = sum(prods) / m
@@ -364,7 +373,7 @@ def compute_unbiased_aivat(rows: list[dict[str, Any]], ev_vals: list[float], k_f
     return aivat, vr
 
 
-def audit_rows(rows: list[dict[str, Any]], title: str) -> None:
+def audit_rows(rows: list[dict[str, Any]], title: str, forensic_top: int = 0) -> None:
     n = len(rows)
     if n == 0:
         print(f"Empty log: {title}")
@@ -567,7 +576,7 @@ def audit_rows(rows: list[dict[str, Any]], title: str) -> None:
             b, c, zs = bb100_ci95(sub)
             print(f"  {label:19s} : n={len(sub):3d} chips={sum(sub):+8.0f} | {b:+7.2f} ± {c:6.2f} BB/100 (z={zs:+.2f})")
 
-    # Latency & iteration audit
+    # Latency & iteration audit (with starvation alerts)
     print("\nDecision Latency & Iterations:")
     by_st_ms: dict[str, list[float]] = {}
     by_st_it: dict[str, list[int]] = {}
@@ -581,25 +590,75 @@ def audit_rows(rows: list[dict[str, Any]], title: str) -> None:
         its = by_st_it.get(st, [])
         if ms:
             ms_s = sorted(ms)
+            it_s = sorted(its)
             p95 = ms_s[min(len(ms_s) - 1, int(len(ms_s) * 0.95))]
             avg_it = sum(its) / max(len(its), 1)
-            print(f"  {st:8s}: n={len(ms):5d} avg_ms={sum(ms)/len(ms):6.1f} p95_ms={p95:6.1f} avg_iters={avg_it:5.1f}")
+            min_it = it_s[0]
+            p10_it = it_s[len(it_s) // 10]
+            lt16 = sum(1 for x in its if x < 16)
+            lt32 = sum(1 for x in its if x < 32)
+            alert = ""
+            if st in ("flop", "turn", "river") and lt16 > 0:
+                alert = f"  [ALERT: {lt16} decisions <16 iters!]"
+            lt32_str = f"{lt32}" if st != "preflop" else "-"
+            print(
+                f"  {st:8s}: n={len(ms):5d} avg_ms={sum(ms)/len(ms):6.1f} p95_ms={p95:6.1f} "
+                f"avg_it={avg_it:5.1f} p10_it={p10_it:4d} min_it={min_it:3d} lt32={lt32_str}{alert}"
+            )
+
+    if forensic_top > 0:
+        print(f"\nForensic Top-{forensic_top} Worst Hands:")
+        worst = sorted(rows, key=lambda r: float(r["winnings"]))[:forensic_top]
+        for r in worst:
+            pos = "SB" if r.get("client_pos") == 1 else "BB"
+            hc = "".join(r.get("hole_cards") or [])
+            vc = "".join(r.get("bot_hole_cards") or [])
+            bd = "".join(r.get("board") or [])
+            min_post_it = min(
+                (int(d.get("iters", 0)) for d in r.get("decisions", []) if d.get("street") != "preflop"),
+                default=0,
+            )
+            print(
+                f"  {str(r.get('hand','')):7s} Hero({pos})={hc:4s} Vil={vc:4s} bd={bd:10s} "
+                f"w={float(r['winnings']):+8.0f} min_it={min_post_it:3d} act={r.get('action','')}"
+            )
+        # If duplicate pairs exist (hand ids ending in 'a'/'b'), also show worst net pairs!
+        by_pair: dict[str, list[dict[str, Any]]] = {}
+        for r in rows:
+            hid = str(r.get("hand", ""))
+            if len(hid) >= 2 and hid[-1] in ("a", "b"):
+                by_pair.setdefault(hid[:-1], []).append(r)
+        pairs_2 = [(sum(float(x["winnings"]) for x in hs), pid, hs) for pid, hs in by_pair.items() if len(hs) == 2]
+        if pairs_2:
+            pairs_2.sort(key=lambda x: x[0])
+            print(f"\nForensic Top-{min(forensic_top, len(pairs_2))} Worst Duplicate Pairs (deal luck canceled):")
+            for net, pid, hs in pairs_2[:forensic_top]:
+                print(f"  Pair {pid:6s} NET={net:+8.0f}:")
+                for h in hs:
+                    pos = "SB" if h.get("client_pos") == 1 else "BB"
+                    print(
+                        f"    Hero({pos})={''.join(h.get('hole_cards') or []):4s} "
+                        f"Vil={''.join(h.get('bot_hole_cards') or []):4s} "
+                        f"bd={''.join(h.get('board') or []):10s} "
+                        f"w={float(h['winnings']):+8.0f} act={h.get('action','')}"
+                    )
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="PokerTracker-style HUD & Leak Audit for Slumbot logs")
     parser.add_argument("logs", nargs="+", type=Path, help="JSONL hand log file(s)")
     parser.add_argument("--merge", action="store_true", help="Merge all given logs into a single combined audit")
+    parser.add_argument("--forensic", type=int, default=0, help="Print Top-N worst hands (and duplicate pairs if present)")
     args = parser.parse_args()
     if args.merge:
         merged: list[dict[str, Any]] = []
         for p in args.logs:
             merged.extend(json.loads(line) for line in p.open(encoding="utf-8") if line.strip())
-        audit_rows(merged, "+".join(p.name for p in args.logs))
+        audit_rows(merged, "+".join(p.name for p in args.logs), forensic_top=args.forensic)
     else:
         for p in args.logs:
             rows = [json.loads(line) for line in p.open(encoding="utf-8") if line.strip()]
-            audit_rows(rows, p.name)
+            audit_rows(rows, p.name, forensic_top=args.forensic)
             print()
     return 0
 

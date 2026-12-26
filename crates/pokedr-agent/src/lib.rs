@@ -37,7 +37,7 @@ pub use preflop_solver::{
     solve_preflop_blueprint_with_flop_vnet, solve_preflop_safe_offtree_subgame,
 };
 pub use preflop_vnet::{
-    PDRPFDS_MAGIC, PDRPFVN_MAGIC, PF_CLASS_DIM, PF_GLOBAL_DIM, PreflopFlopAvgNet,
+    PDRPFDS_MAGIC, PDRPFQ_MAGIC, PDRPFVN_MAGIC, PF_CLASS_DIM, PF_GLOBAL_DIM, PreflopFlopAvgNet,
     compute_preflop_exact_eq_and_mass, generate_preflop_flop_avg_dataset, normalize_reach_169,
     preflop_pair_weights_169,
 };
@@ -52,8 +52,8 @@ pub use subgame::{
 };
 pub use value_net::{
     BlockerAttnValueNetModel, EquitySetValueNetModel, PDRVN_MAGIC, PDRVN2_MAGIC, PDRVN3_MAGIC,
-    PDRVN4_MAGIC, TwoRoundDeepSetValueNetModel, VNET_IN_DIM, VNET_OUT_DIM,
-    ValueNetLeafEvaluator, ValueNetModel, encode_pbs_input,
+    PDRVN4_MAGIC, PDRVNQ_MAGIC, TwoRoundDeepSetValueNetModel, VNET_IN_DIM, VNET_OUT_DIM,
+    ValueNetLeafEvaluator, ValueNetModel, WeightCodec, encode_pbs_input,
 };
 
 use pokedr_core::{

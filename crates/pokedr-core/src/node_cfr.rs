@@ -696,36 +696,6 @@ impl Drop for PooledNodeLocalScratch<'_> {
     }
 }
 
-struct NodeLocalChanceAccumulator<'a> {
-    out: Vec<f32>,
-    child_values: Vec<f32>,
-    scratch: Option<PooledNodeLocalScratch<'a>>,
-    terminal_evals: usize,
-    error: Option<String>,
-}
-
-impl<'a> NodeLocalChanceAccumulator<'a> {
-    fn new(solver: &'a NodeLocalCfrSolver, value_len: usize) -> Self {
-        Self {
-            out: vec![0.0; value_len],
-            child_values: vec![0.0; value_len],
-            scratch: Some(PooledNodeLocalScratch::new(solver)),
-            terminal_evals: 0,
-            error: None,
-        }
-    }
-
-    fn new_empty(value_len: usize) -> Self {
-        Self {
-            out: vec![0.0; value_len],
-            child_values: Vec::new(),
-            scratch: None,
-            terminal_evals: 0,
-            error: None,
-        }
-    }
-}
-
 impl NodeLocalCfrSolver {
     pub fn new(
         tree: PublicTree,
@@ -3303,79 +3273,50 @@ impl NodeLocalCfrSolver {
                 let chance_weight = 1.0 / chance_divisor_for_live_pair(node.chance_concrete_events);
                 let target_len = out.len();
                 if should_parallel_node(node, target_len) {
-                    let result = node
-                        .children
-                        .par_iter()
-                        .copied()
+                    let n_children = node.children.len();
+                    let mut all_child_values = vec![0.0f32; n_children * target_len];
+                    let evals_per_child = all_child_values
+                        .par_chunks_mut(target_len)
                         .enumerate()
-                        .fold(
-                            || NodeLocalChanceAccumulator::new(self, target_len),
-                            |mut accumulator, (action_index, child)| {
-                                if accumulator.error.is_some() {
-                                    return accumulator;
-                                }
-                                accumulator.child_values.resize(target_len, 0.0);
-                                let Some(local_scratch) = accumulator.scratch.as_mut() else {
-                                    accumulator.error =
-                                        Some("chance accumulator scratch is missing".to_string());
-                                    return accumulator;
-                                };
-                                match self.traverse_update_side_into(
+                        .map_init(
+                            || PooledNodeLocalScratch::new(self),
+                            |local_scratch, (action_index, child_out)| {
+                                let child = node.children[action_index];
+                                self.traverse_update_side_into(
                                     child,
                                     update_player,
                                     oop_reach,
                                     ip_reach,
                                     average_weight,
                                     config,
-                                    &mut accumulator.child_values,
+                                    child_out,
                                     local_scratch,
-                                ) {
-                                    Ok(terminal_evals) => {
-                                        accumulator.terminal_evals += terminal_evals;
-                                    }
-                                    Err(error) => {
-                                        accumulator.error = Some(error);
-                                        return accumulator;
-                                    }
-                                }
-                                for code in &node.chance_permutation_codes[action_index] {
-                                    let Some(maps) = self.combo_permutations.get(code) else {
-                                        accumulator.error = Some(
-                                            "chance isomorphism permutation is missing combo maps"
-                                                .to_string(),
-                                        );
-                                        return accumulator;
-                                    };
-                                    let source_to_target = match update_player {
-                                        Player::Oop => &maps.oop_source_to_target,
-                                        Player::Ip => &maps.ip_source_to_target,
-                                    };
-                                    add_permuted_scaled_slice(
-                                        &mut accumulator.out,
-                                        &accumulator.child_values,
-                                        source_to_target,
-                                        chance_weight,
-                                    );
-                                }
-                                accumulator
+                                )
                             },
                         )
-                        .reduce(
-                            || NodeLocalChanceAccumulator::new_empty(target_len),
-                            |mut left, right| {
-                                if left.error.is_none() {
-                                    left.error = right.error;
-                                }
-                                left.terminal_evals += right.terminal_evals;
-                                add_slice(&mut left.out, &right.out);
-                                left
-                            },
-                        );
-                    if let Some(error) = result.error {
-                        return Err(error);
+                        .collect::<Result<Vec<usize>, String>>()?;
+                    // Deterministic child-index summation: guarantees bit-exact identical
+                    // trajectories across any RAYON_NUM_THREADS (1..N) with zero tie-flip drift!
+                    for (action_index, child_values) in
+                        all_child_values.chunks_exact(target_len).enumerate()
+                    {
+                        for code in &node.chance_permutation_codes[action_index] {
+                            let maps = self.combo_permutations.get(code).ok_or_else(|| {
+                                "chance isomorphism permutation is missing combo maps".to_string()
+                            })?;
+                            let source_to_target = match update_player {
+                                Player::Oop => &maps.oop_source_to_target,
+                                Player::Ip => &maps.ip_source_to_target,
+                            };
+                            add_permuted_scaled_slice(
+                                out,
+                                child_values,
+                                source_to_target,
+                                chance_weight,
+                            );
+                        }
                     }
-                    out.copy_from_slice(&result.out);
-                    return Ok(result.terminal_evals);
+                    return Ok(evals_per_child.into_iter().sum());
                 }
                 scratch.child_values.resize(target_len, 0.0);
                 let mut terminal_evals = 0usize;
@@ -3839,78 +3780,47 @@ impl NodeLocalCfrSolver {
                 let chance_weight = 1.0 / chance_divisor_for_live_pair(node.chance_concrete_events);
                 let target_len = out.len();
                 if should_parallel_node(node, target_len) {
-                    let result = node
-                        .children
-                        .par_iter()
-                        .copied()
+                    let n_children = node.children.len();
+                    let mut all_child_values = vec![0.0f32; n_children * target_len];
+                    let evals_per_child = all_child_values
+                        .par_chunks_mut(target_len)
                         .enumerate()
-                        .fold(
-                            || NodeLocalChanceAccumulator::new(self, target_len),
-                            |mut accumulator, (action_index, child)| {
-                                if accumulator.error.is_some() {
-                                    return accumulator;
-                                }
-                                accumulator.child_values.resize(target_len, 0.0);
-                                let Some(local_scratch) = accumulator.scratch.as_mut() else {
-                                    accumulator.error =
-                                        Some("chance accumulator scratch is missing".to_string());
-                                    return accumulator;
-                                };
-                                match self.evaluate_side_into(
+                        .map_init(
+                            || PooledNodeLocalScratch::new(self),
+                            |local_scratch, (action_index, child_out)| {
+                                let child = node.children[action_index];
+                                self.evaluate_side_into(
                                     child,
                                     value_player,
                                     own_reach,
                                     opponent_reach,
                                     mode,
-                                    &mut accumulator.child_values,
+                                    child_out,
                                     local_scratch,
-                                ) {
-                                    Ok(terminal_evals) => {
-                                        accumulator.terminal_evals += terminal_evals;
-                                    }
-                                    Err(error) => {
-                                        accumulator.error = Some(error);
-                                        return accumulator;
-                                    }
-                                }
-                                for code in &node.chance_permutation_codes[action_index] {
-                                    let Some(maps) = self.combo_permutations.get(code) else {
-                                        accumulator.error = Some(
-                                            "chance isomorphism permutation is missing combo maps"
-                                                .to_string(),
-                                        );
-                                        return accumulator;
-                                    };
-                                    let source_to_target = match value_player {
-                                        Player::Oop => &maps.oop_source_to_target,
-                                        Player::Ip => &maps.ip_source_to_target,
-                                    };
-                                    add_permuted_scaled_slice(
-                                        &mut accumulator.out,
-                                        &accumulator.child_values,
-                                        source_to_target,
-                                        chance_weight,
-                                    );
-                                }
-                                accumulator
+                                )
                             },
                         )
-                        .reduce(
-                            || NodeLocalChanceAccumulator::new_empty(target_len),
-                            |mut left, right| {
-                                if left.error.is_none() {
-                                    left.error = right.error;
-                                }
-                                left.terminal_evals += right.terminal_evals;
-                                add_slice(&mut left.out, &right.out);
-                                left
-                            },
-                        );
-                    if let Some(error) = result.error {
-                        return Err(error);
+                        .collect::<Result<Vec<usize>, String>>()?;
+                    for (action_index, child_values) in
+                        all_child_values.chunks_exact(target_len).enumerate()
+                    {
+                        for code in &node.chance_permutation_codes[action_index] {
+                            let maps = self.combo_permutations.get(code).ok_or_else(|| {
+                                "chance isomorphism permutation is missing combo maps".to_string()
+                            })?;
+                            let source_to_target = match value_player {
+                                Player::Oop => &maps.oop_source_to_target,
+                                Player::Ip => &maps.ip_source_to_target,
+                            };
+                            add_permuted_scaled_slice(
+                                out,
+                                child_values,
+                                source_to_target,
+                                chance_weight,
+                            );
+                        }
                     }
-                    out.copy_from_slice(&result.out);
-                    return Ok(result.terminal_evals);
+                    return Ok(evals_per_child.into_iter().sum());
                 }
                 let mut child_values = std::mem::take(&mut scratch.child_values);
                 child_values.resize(out.len(), 0.0);
@@ -7375,5 +7285,81 @@ mod tests {
             }
             assert!(max_rel_err < 5e-5);
         }
+    }
+
+    #[test]
+    fn audit_low_reach_time_average_has_no_last_iterate_oscillation() {
+        // Regression invariant: on River raise nodes where a combo's own reach falls below
+        // 1% of root weight (`own_r < 0.01 * root_w`), `strategy_at_node` MUST still return the
+        // smooth DCFR+ time-average rather than falling back to last-iterate `reg_strat`
+        // (which oscillated 0% <-> 100% between consecutive iterations!).
+        use crate::tree::{PublicState, TreeBuilder, TreeTemplate};
+        let board = Board::from_str("KsQs8s3c5h").unwrap();
+        let oop = RangeSpec::from_str("AA,KK,QQ,AKs,AQs,Q9s,J9s,T9s,76s,65s,54s").unwrap();
+        let ip = RangeSpec::from_str("AA,KK,QQ,JJ,TT,AKs,AQs,KQs,QJs,JTs,87s,76s,65s").unwrap();
+        let state = PublicState {
+            street: Street::River,
+            board,
+            pot: 1_000,
+            oop_stack: 9_500,
+            ip_stack: 9_500,
+            oop_street_commit: 0,
+            ip_street_commit: 0,
+            last_raise_size: 100,
+            raises_this_street: 0,
+            checks_this_street: 0,
+            can_donk: true,
+            player: Player::Oop,
+        };
+        let template = TreeTemplate::conservative_default();
+        let (tree, _) = TreeBuilder::new(template)
+            .unwrap()
+            .build_from_state_with_forced_path(
+                state,
+                oop.clone(),
+                ip.clone(),
+                crate::DepthLimit::None,
+                &[],
+                None,
+            )
+            .unwrap();
+        let mut solver = NodeLocalCfrSolver::new(tree, oop, ip).unwrap();
+        let cfg1 = RealCfrConfig {
+            iterations: 128,
+            variant: RealCfrVariant::DcfrPlus { alpha: 1.5, gamma: 3.5 },
+            average_strategy: RealCfrAverageStrategy::ReachWeighted,
+        };
+        solver.run_with_progress(cfg1, |_| {}).unwrap();
+        // Find a raise-response decision node (depth >= 2)
+        let target_nid = (0..solver.nodes.len())
+            .find(|&nid| {
+                matches!(solver.nodes[nid].get().kind, NodeLocalKind::Decision { .. })
+                    && solver.nodes[nid].get().pot > 1_000
+                    && solver.actions_at_node(nid).len() >= 2
+            })
+            .expect("expected raise-response node");
+        let s128 = solver.strategy_at_node(target_nid).unwrap();
+        let cfg2 = RealCfrConfig {
+            iterations: 1,
+            variant: RealCfrVariant::DcfrPlus { alpha: 1.5, gamma: 3.5 },
+            average_strategy: RealCfrAverageStrategy::ReachWeighted,
+        };
+        solver.run_with_progress(cfg2, |_| {}).unwrap();
+        let s129 = solver.strategy_at_node(target_nid).unwrap();
+        assert_eq!(s128.action_major.len(), s129.action_major.len());
+        let n_act = s128.actions;
+        let n_c = s128.combos;
+        let mut max_l1 = 0.0f32;
+        for c in 0..n_c {
+            let mut l1 = 0.0f32;
+            for a in 0..n_act {
+                l1 += (s128.action_major[a * n_c + c] - s129.action_major[a * n_c + c]).abs();
+            }
+            max_l1 = max_l1.max(l1);
+        }
+        assert!(
+            max_l1 < 0.08,
+            "low-reach node exhibited last-iterate oscillation between iter 128 and 129: max_l1={max_l1:.4}"
+        );
     }
 }

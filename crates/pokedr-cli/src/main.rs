@@ -221,6 +221,15 @@ enum Command {
         #[arg(long)]
         chunk_mib: Option<u32>,
     },
+    #[command(about = "Quantize a .pdrvn or .pdrpfvn ValueNet into compact BF16 or per-row INT8 format")]
+    QuantizeModel {
+        #[arg(long, help = "Input FP32/quantized .pdrvn or .pdrpfvn model path")]
+        input: PathBuf,
+        #[arg(long, help = "Output compact model path")]
+        output: PathBuf,
+        #[arg(long, default_value = "bf16", help = "Weight codec: bf16 (~2x smaller) or int8 (~3.4x smaller)")]
+        codec: String,
+    },
     #[command(about = "Run the HUNL 200BB agent over JSON Lines stdin/stdout (for Slumbot/external harnesses)")]
     AgentStdio {
         #[arg(long, default_value = "fast")]
@@ -796,6 +805,13 @@ fn main() -> Result<(), String> {
             }
             let plan = plan_hu_full_game(&full_game)?;
             print_full_game_plan(&full_game, &plan);
+        }
+        Command::QuantizeModel {
+            input,
+            output,
+            codec,
+        } => {
+            agent_cli::run_quantize_model(&input, &output, &codec)?;
         }
         Command::AgentStdio {
             mode,

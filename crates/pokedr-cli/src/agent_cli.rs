@@ -209,7 +209,67 @@ pub fn build_agent_config(
         cfg.turn_depth_limit = DepthLimit::None;
         cfg.turn_iterations = 256;
     }
+    // Optional deterministic audit override (`POKEDR_AUDIT_FIXED_ITERS=flop,turn,river`):
+    // Pins per-street iteration caps and lifts wall-clock budgets so regression audits
+    // (audit_suite.py, FP32/BF16/INT8 parity checks) are 100% immune to host CPU load jitter.
+    if let Ok(spec) = std::env::var("POKEDR_AUDIT_FIXED_ITERS") {
+        let parts: Vec<u32> = spec
+            .split(',')
+            .filter_map(|s| s.trim().parse::<u32>().ok())
+            .collect();
+        if parts.len() == 3 && parts.iter().all(|&n| n > 0) {
+            cfg.flop_iterations = parts[0];
+            cfg.turn_iterations = parts[1];
+            cfg.river_iterations = parts[2];
+            cfg.flop_budget_ms = 120_000;
+            cfg.turn_budget_ms = 120_000;
+            cfg.river_budget_ms = 120_000;
+            cfg.decision_budget_ms = 360_000;
+        }
+    }
     Ok(cfg)
+}
+
+pub fn run_quantize_model(
+    input: &std::path::Path,
+    output: &std::path::Path,
+    codec_str: &str,
+) -> Result<(), String> {
+    use std::io::Read;
+    let codec = pokedr_agent::WeightCodec::parse_name(codec_str)?;
+    let in_bytes = std::fs::metadata(input)
+        .map_err(|e| format!("failed to stat {}: {e}", input.display()))?
+        .len();
+    let mut magic = [0u8; 8];
+    {
+        let mut f = std::fs::File::open(input)
+            .map_err(|e| format!("failed to open {}: {e}", input.display()))?;
+        f.read_exact(&mut magic)
+            .map_err(|e| format!("failed to read magic from {}: {e}", input.display()))?;
+    }
+    let kind = if &magic == pokedr_agent::PDRPFVN_MAGIC || &magic == pokedr_agent::PDRPFQ_MAGIC {
+        let model = pokedr_agent::PreflopFlopAvgNet::load_file(input)?;
+        model.save_quantized_file(output, codec)?;
+        let _verified = pokedr_agent::PreflopFlopAvgNet::load_file(output)?;
+        "PreflopFlopAvgNet"
+    } else {
+        let eval = pokedr_agent::ValueNetLeafEvaluator::load_file(input)?;
+        eval.save_quantized_file(output, codec)?;
+        let _verified = pokedr_agent::ValueNetLeafEvaluator::load_file(output)?;
+        "PostflopValueNet"
+    };
+    let out_bytes = std::fs::metadata(output)
+        .map_err(|e| format!("failed to stat {}: {e}", output.display()))?
+        .len();
+    let ratio = in_bytes as f64 / out_bytes.max(1) as f64;
+    println!(
+        "quantize_done kind={kind} codec={codec:?} in={} ({:.1} KiB) -> out={} ({:.1} KiB) ratio={ratio:.2}x (verified)",
+        input.display(),
+        in_bytes as f64 / 1024.0,
+        output.display(),
+        out_bytes as f64 / 1024.0
+    );
+    Ok(())
 }
 
 pub fn run_solve_preflop(

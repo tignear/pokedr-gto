@@ -15,9 +15,10 @@ use crate::preflop_solver::{
 };
 use crate::state::{HUNL_BIG_BLIND, HUNL_DEFAULT_STACK, HUNL_SMALL_BLIND, HunlAction, HunlState, Seat};
 use crate::value_net::{
-    AdaLNResBlockWeights, LayerNormWeights, LinearWeights, ResBlockWeights, layer_norm_batch16,
-    layer_norm_into, linear_batch16, linear_forward, read_f32_vec, read_linear, read_ln, read_u32,
-    silu_batch16, silu_inplace, write_f32_slice, write_linear, write_ln, write_u32,
+    AdaLNResBlockWeights, LayerNormWeights, LinearWeights, ResBlockWeights, WeightCodec,
+    layer_norm_batch16, layer_norm_into, linear_batch16, linear_forward, read_f32_vec,
+    read_linear_coded, read_ln, read_table_coded, read_u32, silu_batch16, silu_inplace,
+    write_f32_slice, write_linear_coded, write_ln, write_table_coded, write_u32,
 };
 use pokedr_core::{Card, LeafValueEvaluator};
 use std::cell::RefCell;
@@ -29,6 +30,7 @@ use std::time::Instant;
 
 pub const PDRPFDS_MAGIC: &[u8; 8] = b"PDRPFDS1";
 pub const PDRPFVN_MAGIC: &[u8; 8] = b"PDRPFVN1";
+pub const PDRPFQ_MAGIC: &[u8; 8] = b"PDRPFQ01";
 
 pub const PF_GLOBAL_DIM: usize = 39;
 pub const PF_CLASS_DIM: usize = 16;
@@ -480,58 +482,104 @@ impl PreflopFlopAvgNet {
         w.flush().map_err(|e| format!("flush failed: {e}"))
     }
 
+    pub fn save_quantized_file(
+        &self,
+        path: impl AsRef<Path>,
+        codec: WeightCodec,
+    ) -> Result<(), String> {
+        if let Some(parent) = path.as_ref().parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create dir {}: {e}", parent.display()))?;
+            }
+        }
+        let f = File::create(path.as_ref())
+            .map_err(|e| format!("failed to create {}: {e}", path.as_ref().display()))?;
+        let mut w = BufWriter::new(f);
+        self.write_quantized_to(&mut w, codec)?;
+        w.flush().map_err(|e| format!("flush failed: {e}"))
+    }
+
     pub fn write_to<W: Write>(&self, w: &mut W) -> Result<(), String> {
-        w.write_all(PDRPFVN_MAGIC)
-            .map_err(|e| format!("write magic failed: {e}"))?;
+        self.write_to_coded(w, WeightCodec::F32)
+    }
+
+    pub fn write_quantized_to<W: Write>(&self, w: &mut W, codec: WeightCodec) -> Result<(), String> {
+        if codec == WeightCodec::F32 {
+            return self.write_to_coded(w, WeightCodec::F32);
+        }
+        w.write_all(PDRPFQ_MAGIC)
+            .map_err(|e| format!("write pdrpfq magic failed: {e}"))?;
+        w.write_all(&[codec as u8])
+            .map_err(|e| format!("write pdrpfq codec failed: {e}"))?;
+        self.write_to_coded(w, codec)
+    }
+
+    fn write_to_coded<W: Write>(&self, w: &mut W, codec: WeightCodec) -> Result<(), String> {
+        if codec == WeightCodec::F32 {
+            w.write_all(PDRPFVN_MAGIC)
+                .map_err(|e| format!("write magic failed: {e}"))?;
+        }
         write_u32(w, self.global_h as u32)?;
         write_u32(w, self.combo_h as u32)?;
         write_u32(w, self.num_bins as u32)?;
         write_u32(w, self.num_heads as u32)?;
         write_u32(w, self.transfer_rank as u32)?;
-        write_f32_slice(w, &self.equity_169x169)?;
-        write_linear(w, &self.g_in_proj)?;
+        if codec == WeightCodec::F32 {
+            write_f32_slice(w, &self.equity_169x169)?;
+        } else {
+            // Exact [0, 1] fixed-point u16 storage (max error < 7.6e-6, 2x smaller: 57 KiB vs 114 KiB)
+            let mut bytes = Vec::with_capacity(self.equity_169x169.len() * 2);
+            for &v in &self.equity_169x169 {
+                let q = (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
+                bytes.extend_from_slice(&q.to_le_bytes());
+            }
+            w.write_all(&bytes)
+                .map_err(|e| format!("write u16 equity table failed: {e}"))?;
+        }
+        write_linear_coded(w, &self.g_in_proj, codec)?;
         write_ln(w, &self.g_in_norm)?;
         write_ln(w, &self.g_block.norm1)?;
-        write_linear(w, &self.g_block.fc1)?;
+        write_linear_coded(w, &self.g_block.fc1, codec)?;
         write_ln(w, &self.g_block.norm2)?;
-        write_linear(w, &self.g_block.fc2)?;
-        write_linear(w, &self.g_to_c)?;
-        write_linear(w, &self.c1_f_proj)?;
-        write_f32_slice(w, &self.class_emb)?;
-        write_f32_slice(w, &self.seat_emb)?;
+        write_linear_coded(w, &self.g_block.fc2, codec)?;
+        write_linear_coded(w, &self.g_to_c, codec)?;
+        write_linear_coded(w, &self.c1_f_proj, codec)?;
+        write_table_coded(w, &self.class_emb, codec)?;
+        write_table_coded(w, &self.seat_emb, codec)?;
         write_ln(w, &self.c1_in_norm)?;
         write_ln(w, &self.c1_block.norm1)?;
-        write_linear(w, &self.c1_block.fc1)?;
+        write_linear_coded(w, &self.c1_block.fc1, codec)?;
         write_ln(w, &self.c1_block.norm2)?;
-        write_linear(w, &self.c1_block.fc2)?;
-        write_linear(w, &self.c1_block.ada)?;
+        write_linear_coded(w, &self.c1_block.fc2, codec)?;
+        write_linear_coded(w, &self.c1_block.ada, codec)?;
         write_ln(w, &self.blk_norm)?;
-        write_linear(w, &self.blk_proj)?;
+        write_linear_coded(w, &self.blk_proj, codec)?;
         write_ln(w, &self.pool_norm)?;
-        write_linear(w, &self.pool_fc1)?;
-        write_linear(w, &self.pool_fc2)?;
-        write_linear(w, &self.dom.bin_in_proj)?;
-        write_f32_slice(w, &self.dom.bin_pos)?;
+        write_linear_coded(w, &self.pool_fc1, codec)?;
+        write_linear_coded(w, &self.pool_fc2, codec)?;
+        write_linear_coded(w, &self.dom.bin_in_proj, codec)?;
+        write_table_coded(w, &self.dom.bin_pos, codec)?;
         write_ln(w, &self.dom.attn_norm)?;
-        write_linear(w, &self.dom.q_proj)?;
-        write_linear(w, &self.dom.k_proj)?;
-        write_linear(w, &self.dom.v_proj)?;
-        write_linear(w, &self.dom.o_proj)?;
-        write_f32_slice(w, &self.dom.rel_bias)?;
+        write_linear_coded(w, &self.dom.q_proj, codec)?;
+        write_linear_coded(w, &self.dom.k_proj, codec)?;
+        write_linear_coded(w, &self.dom.v_proj, codec)?;
+        write_linear_coded(w, &self.dom.o_proj, codec)?;
+        write_table_coded(w, &self.dom.rel_bias, codec)?;
         write_ln(w, &self.dom.ffn_norm)?;
-        write_linear(w, &self.dom.ffn_fc1)?;
-        write_linear(w, &self.dom.ffn_fc2)?;
+        write_linear_coded(w, &self.dom.ffn_fc1, codec)?;
+        write_linear_coded(w, &self.dom.ffn_fc2, codec)?;
         write_ln(w, &self.dom.read_norm)?;
-        write_linear(w, &self.dom.read_proj)?;
-        write_linear(w, &self.dom.transfer_u)?;
-        write_linear(w, &self.dom.transfer_v)?;
+        write_linear_coded(w, &self.dom.read_proj, codec)?;
+        write_linear_coded(w, &self.dom.transfer_u, codec)?;
+        write_linear_coded(w, &self.dom.transfer_v, codec)?;
         write_ln(w, &self.dec_block.norm1)?;
-        write_linear(w, &self.dec_block.fc1)?;
+        write_linear_coded(w, &self.dec_block.fc1, codec)?;
         write_ln(w, &self.dec_block.norm2)?;
-        write_linear(w, &self.dec_block.fc2)?;
-        write_linear(w, &self.dec_block.ada)?;
+        write_linear_coded(w, &self.dec_block.fc2, codec)?;
+        write_linear_coded(w, &self.dec_block.ada, codec)?;
         write_ln(w, &self.out_norm)?;
-        write_linear(w, &self.out_proj)?;
+        write_linear_coded(w, &self.out_proj, codec)?;
         write_f32_slice(w, &[self.spr_scale])
     }
 
@@ -539,66 +587,85 @@ impl PreflopFlopAvgNet {
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)
             .map_err(|e| format!("failed to read pdrpfvn magic: {e}"))?;
-        if &magic != PDRPFVN_MAGIC {
+        let codec = if &magic == PDRPFVN_MAGIC {
+            WeightCodec::F32
+        } else if &magic == PDRPFQ_MAGIC {
+            let mut c = [0u8; 1];
+            r.read_exact(&mut c)
+                .map_err(|e| format!("failed to read pdrpfq codec: {e}"))?;
+            WeightCodec::from_u8(c[0])?
+        } else {
             return Err(format!("invalid pdrpfvn magic: {magic:?}"));
-        }
+        };
         let gh = read_u32(r)? as usize;
         let ch = read_u32(r)? as usize;
         let nb = read_u32(r)? as usize;
         let nh = read_u32(r)? as usize;
         let tr = read_u32(r)? as usize;
-        let equity_169x169 = read_f32_vec(r, NUM_CLASSES_169 * NUM_CLASSES_169)?;
-        let g_in_proj = read_linear(r, PF_GLOBAL_DIM, gh)?;
+        let eq_len = NUM_CLASSES_169 * NUM_CLASSES_169;
+        let equity_169x169 = if codec == WeightCodec::F32 {
+            read_f32_vec(r, eq_len)?
+        } else {
+            let mut bytes = vec![0u8; eq_len * 2];
+            r.read_exact(&mut bytes)
+                .map_err(|e| format!("failed to read u16 equity table: {e}"))?;
+            let mut eq = Vec::with_capacity(eq_len);
+            for chunk in bytes.chunks_exact(2) {
+                eq.push(u16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 65535.0);
+            }
+            eq
+        };
+        let g_in_proj = read_linear_coded(r, PF_GLOBAL_DIM, gh, codec)?;
         let g_in_norm = read_ln(r, gh)?;
         let g_block = ResBlockWeights {
             norm1: read_ln(r, gh)?,
-            fc1: read_linear(r, gh, gh)?,
+            fc1: read_linear_coded(r, gh, gh, codec)?,
             norm2: read_ln(r, gh)?,
-            fc2: read_linear(r, gh, gh)?,
+            fc2: read_linear_coded(r, gh, gh, codec)?,
         };
-        let g_to_c = read_linear(r, gh, ch)?;
-        let c1_f_proj = read_linear(r, PF_CLASS_DIM, ch)?;
-        let class_emb = read_f32_vec(r, NUM_CLASSES_169 * ch)?;
-        let seat_emb = read_f32_vec(r, 2 * ch)?;
+        let g_to_c = read_linear_coded(r, gh, ch, codec)?;
+        let c1_f_proj = read_linear_coded(r, PF_CLASS_DIM, ch, codec)?;
+        let class_emb = read_table_coded(r, NUM_CLASSES_169 * ch, codec)?;
+        let seat_emb = read_table_coded(r, 2 * ch, codec)?;
         let c1_in_norm = read_ln(r, ch)?;
         let c1_block = AdaLNResBlockWeights {
             norm1: read_ln(r, ch)?,
-            fc1: read_linear(r, ch, ch)?,
+            fc1: read_linear_coded(r, ch, ch, codec)?,
             norm2: read_ln(r, ch)?,
-            fc2: read_linear(r, ch, ch)?,
-            ada: read_linear(r, gh, ch * 3)?,
+            fc2: read_linear_coded(r, ch, ch, codec)?,
+            ada: read_linear_coded(r, gh, ch * 3, codec)?,
         };
         let blk_norm = read_ln(r, ch * 2)?;
-        let blk_proj = read_linear(r, ch * 2, ch)?;
+        let blk_proj = read_linear_coded(r, ch * 2, ch, codec)?;
         let pool_norm = read_ln(r, ch * 4)?;
-        let pool_fc1 = read_linear(r, ch * 4, ch)?;
-        let pool_fc2 = read_linear(r, ch, ch)?;
+        let pool_fc1 = read_linear_coded(r, ch * 4, ch, codec)?;
+        let pool_fc2 = read_linear_coded(r, ch, ch, codec)?;
         let dom = PreflopDominanceBlock {
-            bin_in_proj: read_linear(r, ch + 2, ch)?,
-            bin_pos: read_f32_vec(r, 2 * nb * ch)?,
+            bin_in_proj: read_linear_coded(r, ch + 2, ch, codec)?,
+            bin_pos: read_table_coded(r, 2 * nb * ch, codec)?,
             attn_norm: read_ln(r, ch)?,
-            q_proj: read_linear(r, ch, ch)?,
-            k_proj: read_linear(r, ch, ch)?,
-            v_proj: read_linear(r, ch, ch)?,
-            o_proj: read_linear(r, ch, ch)?,
-            rel_bias: read_f32_vec(r, nh * 4 * (2 * nb - 1))?,
+            q_proj: read_linear_coded(r, ch, ch, codec)?,
+            k_proj: read_linear_coded(r, ch, ch, codec)?,
+            v_proj: read_linear_coded(r, ch, ch, codec)?,
+            o_proj: read_linear_coded(r, ch, ch, codec)?,
+            rel_bias: read_table_coded(r, nh * 4 * (2 * nb - 1), codec)?,
             ffn_norm: read_ln(r, ch)?,
-            ffn_fc1: read_linear(r, ch, ch * 2)?,
-            ffn_fc2: read_linear(r, ch * 2, ch)?,
+            ffn_fc1: read_linear_coded(r, ch, ch * 2, codec)?,
+            ffn_fc2: read_linear_coded(r, ch * 2, ch, codec)?,
             read_norm: read_ln(r, ch * 2)?,
-            read_proj: read_linear(r, ch * 2, ch)?,
-            transfer_u: read_linear(r, ch, tr)?,
-            transfer_v: read_linear(r, ch, tr)?,
+            read_proj: read_linear_coded(r, ch * 2, ch, codec)?,
+            transfer_u: read_linear_coded(r, ch, tr, codec)?,
+            transfer_v: read_linear_coded(r, ch, tr, codec)?,
         };
         let dec_block = AdaLNResBlockWeights {
             norm1: read_ln(r, ch)?,
-            fc1: read_linear(r, ch, ch)?,
+            fc1: read_linear_coded(r, ch, ch, codec)?,
             norm2: read_ln(r, ch)?,
-            fc2: read_linear(r, ch, ch)?,
-            ada: read_linear(r, gh, ch * 3)?,
+            fc2: read_linear_coded(r, ch, ch, codec)?,
+            ada: read_linear_coded(r, gh, ch * 3, codec)?,
         };
         let out_norm = read_ln(r, ch)?;
-        let out_proj = read_linear(r, ch, 2)?;
+        let out_proj = read_linear_coded(r, ch, 2, codec)?;
         let spr_scale = read_f32_vec(r, 1)?[0];
         Ok(Self {
             global_h: gh,
@@ -1902,5 +1969,56 @@ mod tests {
             max_err < 3e-3,
             "PDRPFVN1 PyTorch parity mismatch: max_err={max_err}"
         );
+    }
+
+    #[test]
+    fn quantized_pdrpfvn_bf16_and_int8_roundtrip_and_parity() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../work/models/preflop_flop_avg_v2.pdrpfvn");
+        if !path.exists() {
+            return;
+        }
+        let orig_bytes = std::fs::metadata(&path).unwrap().len() as f64;
+        let model = PreflopFlopAvgNet::load_file(&path).unwrap();
+        let mut sb_r = [0.0f32; NUM_CLASSES_169];
+        let mut bb_r = [0.0f32; NUM_CLASSES_169];
+        for c in 0..NUM_CLASSES_169 {
+            sb_r[c] = if c % 2 == 0 { 1.0 } else { 0.3 };
+            bb_r[c] = if c % 3 == 0 { 1.0 } else { 0.25 };
+        }
+        let (sb_n, _) = normalize_reach_169(&sb_r);
+        let (bb_n, _) = normalize_reach_169(&bb_r);
+        let (ref_sb, ref_bb, _, _, _) = model.forward_raw_cond_ev(1800, 19100, &sb_n, &bb_n);
+
+        for (codec, min_ratio, max_mae) in [
+            (WeightCodec::Bf16, 1.90, 0.002f32),
+            (WeightCodec::Int8PerRow, 2.80, 0.008f32),
+        ] {
+            let mut buf = Vec::new();
+            model.write_quantized_to(&mut buf, codec).unwrap();
+            let ratio = orig_bytes / buf.len() as f64;
+            let loaded = PreflopFlopAvgNet::read_from(&mut buf.as_slice()).unwrap();
+            let (q_sb, q_bb, _, _, _) = loaded.forward_raw_cond_ev(1800, 19100, &sb_n, &bb_n);
+            let mae_sb = q_sb
+                .iter()
+                .zip(&ref_sb)
+                .map(|(a, b)| (a - b).abs())
+                .sum::<f32>()
+                / NUM_CLASSES_169 as f32;
+            let mae_bb = q_bb
+                .iter()
+                .zip(&ref_bb)
+                .map(|(a, b)| (a - b).abs())
+                .sum::<f32>()
+                / NUM_CLASSES_169 as f32;
+            assert!(
+                ratio >= min_ratio,
+                "pdrpfvn {codec:?}: ratio {ratio:.2}x < {min_ratio:.2}x"
+            );
+            assert!(
+                mae_sb < max_mae && mae_bb < max_mae,
+                "pdrpfvn {codec:?}: mae_sb={mae_sb:.6} mae_bb={mae_bb:.6}"
+            );
+        }
     }
 }

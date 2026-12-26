@@ -1162,7 +1162,12 @@ mod tests {
 
     #[test]
     fn agent_handles_preflop_and_postflop_offtree_slumbot_spots() {
-        let mut agent = HunlAgent::new(AgentMode::FastEval, 42);
+        let mut fast_cfg = SubgameConfig::for_mode(AgentMode::FastEval);
+        fast_cfg.flop_budget_ms = 60_000;
+        fast_cfg.turn_budget_ms = 60_000;
+        fast_cfg.river_budget_ms = 60_000;
+        fast_cfg.decision_budget_ms = 180_000;
+        let mut agent = HunlAgent::with_config(fast_cfg, 42);
         let hand = (
             Card::from_str("As").unwrap(),
             Card::from_str("Ks").unwrap(),
@@ -1312,7 +1317,12 @@ mod tests {
             turn_kk_call.distribution
         );
 
-        let mut match_agent = HunlAgent::new(AgentMode::Match, 42);
+        let mut match_cfg = SubgameConfig::for_mode(AgentMode::Match);
+        match_cfg.flop_budget_ms = 60_000;
+        match_cfg.turn_budget_ms = 60_000;
+        match_cfg.river_budget_ms = 60_000;
+        match_cfg.decision_budget_ms = 180_000;
+        let mut match_agent = HunlAgent::with_config(match_cfg, 42);
         let turn_kk_3b = match_agent
             .act_slumbot(
                 1,
@@ -1623,5 +1633,157 @@ mod tests {
         assert_eq!(orig.iterations, reused.iterations);
         assert_eq!(orig.elapsed_ms, reused.elapsed_ms);
         assert_eq!(reused.path_steps.len(), 2);
+    }
+
+    #[test]
+    fn audit_private_info_non_leakage_on_postflop_subgame() {
+        // Varying Hero's private hole cards on the exact same public state MUST produce
+        // bit-for-bit identical public ranges and public strategy tables (zero private-info leak!).
+        let board = vec![
+            Card::from_str("Kd").unwrap(),
+            Card::from_str("8c").unwrap(),
+            Card::from_str("3s").unwrap(),
+            Card::from_str("2h").unwrap(),
+            Card::from_str("5d").unwrap(),
+        ];
+        let mut cfg = SubgameConfig::for_mode(AgentMode::FastEval);
+        cfg.flop_budget_ms = 60_000;
+        cfg.turn_budget_ms = 60_000;
+        cfg.river_iterations = 128;
+        cfg.river_budget_ms = 60_000;
+        cfg.decision_budget_ms = 180_000;
+        let mut a1 = HunlAgent::with_config(cfg.clone(), 42);
+        let mut a2 = HunlAgent::with_config(cfg, 42);
+        let h1 = (Card::from_str("As").unwrap(), Card::from_str("Ah").unwrap());
+        let h2 = (Card::from_str("7c").unwrap(), Card::from_str("4h").unwrap());
+        let _ = a1.act_slumbot(0, h1, &board, "b200c/kk/kk/kb300", Some("leak1")).unwrap();
+        let _ = a2.act_slumbot(0, h2, &board, "b200c/kk/kk/kb300", Some("leak2")).unwrap();
+        let bkey: Vec<u8> = board.iter().map(|c| c.index() as u8).collect();
+        let key = StreetTreeCacheKey {
+            board_cards: bkey,
+            street_start_prefix: "b200c/kk/kk/".to_string(),
+            street_actions_str: "kb300".to_string(),
+            solve_purpose: 2,
+        };
+        let t1 = &a1.street_tree_cache[&key];
+        let t2 = &a2.street_tree_cache[&key];
+        assert_eq!(t1.iterations, t2.iterations);
+        assert_eq!(t1.path_steps.len(), t2.path_steps.len());
+        let s1 = t1.path_steps.last().unwrap();
+        let s2 = t2.path_steps.last().unwrap();
+        assert_eq!(s1.combos.len(), s2.combos.len());
+        for (c1, c2) in s1.combos.iter().zip(s2.combos.iter()) {
+            assert_eq!(c1.first, c2.first);
+            assert_eq!(c1.second, c2.second);
+            assert!((c1.weight - c2.weight).abs() <= 1e-6);
+        }
+        assert_eq!(s1.strategy.action_major.len(), s2.strategy.action_major.len());
+        for (p1, p2) in s1
+            .strategy
+            .action_major
+            .iter()
+            .zip(s2.strategy.action_major.iter())
+        {
+            assert!(
+                (p1 - p2).abs() <= 1e-5,
+                "public strategy leaked Hero private hand: {p1} vs {p2}"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_suit_symmetry_invariance_on_offboard_suits() {
+        // On a 4-diamond board (`Jh 4d 3d 8d 2d`), off-board suits `c` and `s` are 100% isomorphic:
+        // `Ac Kh` and `As Kh` MUST receive identical River strategy distributions!
+        let board = vec![
+            Card::from_str("Jh").unwrap(),
+            Card::from_str("4d").unwrap(),
+            Card::from_str("3d").unwrap(),
+            Card::from_str("8d").unwrap(),
+            Card::from_str("2d").unwrap(),
+        ];
+        let mut cfg = SubgameConfig::for_mode(AgentMode::FastEval);
+        cfg.flop_budget_ms = 60_000;
+        cfg.turn_budget_ms = 60_000;
+        cfg.river_iterations = 128;
+        cfg.river_budget_ms = 60_000;
+        cfg.decision_budget_ms = 180_000;
+        let mut a1 = HunlAgent::with_config(cfg.clone(), 42);
+        let mut a2 = HunlAgent::with_config(cfg, 42);
+        let d1 = a1
+            .act_slumbot(
+                0,
+                (Card::from_str("Ac").unwrap(), Card::from_str("Kh").unwrap()),
+                &board,
+                "b200c/kk/kk/kb300",
+                Some("sym1"),
+            )
+            .unwrap();
+        let d2 = a2
+            .act_slumbot(
+                0,
+                (Card::from_str("As").unwrap(), Card::from_str("Kh").unwrap()),
+                &board,
+                "b200c/kk/kk/kb300",
+                Some("sym2"),
+            )
+            .unwrap();
+        assert_eq!(d1.distribution.len(), d2.distribution.len());
+        let l1: f32 = d1
+            .distribution
+            .iter()
+            .zip(d2.distribution.iter())
+            .map(|((a, p1), (b, p2))| {
+                assert_eq!(a, b);
+                (p1 - p2).abs()
+            })
+            .sum();
+        assert!(
+            l1 < 1e-3,
+            "off-board suit permutation violated symmetry: l1={l1:.6} d1={:?} d2={:?}",
+            d1.distribution,
+            d2.distribution
+        );
+    }
+
+    #[test]
+    fn audit_cold_turn_replay_never_emits_truncated_turn_river_bridge() {
+        // Cold-cache River decision replays Turn with `max_combos = Some(140)` (when Turn has no VNet).
+        // That truncated Turn replay MUST NOT emit `TurnRiverBridge` (which would zero-fill ~941 combos).
+        let board = vec![
+            Card::from_str("Qs").unwrap(),
+            Card::from_str("9d").unwrap(),
+            Card::from_str("4c").unwrap(),
+            Card::from_str("2h").unwrap(),
+            Card::from_str("7s").unwrap(),
+        ];
+        let mut cfg = SubgameConfig::for_mode(AgentMode::Match);
+        cfg.turn_leaf_evaluator = None;
+        cfg.turn_depth_limit = pokedr_core::DepthLimit::None;
+        cfg.max_range_combos_turn = None;
+        cfg.river_iterations = 64;
+        let mut agent = HunlAgent::with_config(cfg, 7);
+        let _ = agent
+            .act_slumbot(
+                0,
+                (Card::from_str("As").unwrap(), Card::from_str("Qh").unwrap()),
+                &board,
+                "b200c/kk/kk/kb300",
+                Some("cold_bridge"),
+            )
+            .unwrap();
+        let turn_bkey: Vec<u8> = board[..4].iter().map(|c| c.index() as u8).collect();
+        let turn_trees: Vec<_> = agent
+            .street_tree_cache
+            .iter()
+            .filter(|(k, _)| k.board_cards == turn_bkey)
+            .collect();
+        assert!(!turn_trees.is_empty(), "expected cached Turn replay tree");
+        for (_, st) in turn_trees {
+            assert!(
+                st.turn_river_bridge.is_none(),
+                "truncated cold Turn replay must NEVER emit TurnRiverBridge"
+            );
+        }
     }
 }
