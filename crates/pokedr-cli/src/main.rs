@@ -2159,6 +2159,7 @@ fn format_bet_size_spec(value: &BetSizeSpec) -> String {
 fn format_raise_size_spec(value: &RaiseSizeSpec) -> String {
     match value {
         RaiseSizeSpec::PotFraction(fraction) => format!("{fraction}p"),
+        RaiseSizeSpec::StreetPotFraction(fraction) => format!("{fraction}sp"),
         RaiseSizeSpec::PreviousBetMultiplier(multiplier) => format!("{multiplier}x"),
         RaiseSizeSpec::Geometric {
             streets,

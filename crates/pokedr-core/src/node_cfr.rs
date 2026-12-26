@@ -140,6 +140,52 @@ pub struct NodeLocalStrategyEv {
     pub terminal_evals: usize,
 }
 
+/// How downstream non-AllIn `Raise { to }` actions react when perturbing a bet/raise size `b`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DownstreamRaiseSensitivity {
+    /// True NLHE / fixed street-pot-anchored raise grid (`RaiseSizeSpec::StreetPotFraction` + `AllIn`):
+    /// interior raises (`to > min_raise_to`) have `d(to)/db = 0`, while binding min-raises
+    /// (`to <= min_raise_to`) follow exact min-raise sensitivity.
+    FixedGrid { min_bet: u32 },
+    /// Legacy proportional-multiplier raise tree (`RaiseSizeSpec::PreviousBetMultiplier(m)`):
+    /// interior raises move with slope `m * d(opp_commit)/db`, binding min-raises follow min-raise.
+    ProportionalMultiplier { multiplier: f32, min_bet: u32 },
+}
+
+/// Exact 1-pass Envelope-Theorem derivative of the zero-sum saddle-point value (including active
+/// `Bounded` / `Maxmargin` Safe Re-Solving Gadgets) with respect to a single non-AllIn bet or raise
+/// action size at a decision node.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BetEnvelopeGradient {
+    pub decision_node: usize,
+    pub action_index: usize,
+    pub actor: Player,
+    pub action: ActionKind,
+    /// Action bet amount (or raise-to street commitment) divided by root pot (`b = chips / P_0`).
+    pub bet_fraction: f64,
+    /// `d(U_actor* / P_0) / db = d(U_actor_chips*) / d(b_chips)` in pot-normalized units.
+    pub d_actor_ev_db: f64,
+    /// Log-space derivative `d(U_actor* / P_0) / d[ln(1 + b)] = (1 + b) * d_actor_ev_db`.
+    pub d_actor_ev_dlog1p_b: f64,
+    /// Same derivative signed from OOP's perspective (`+d_actor_ev_db` for OOP, `-d_actor_ev_db` for IP).
+    pub d_oop_ev_db: f64,
+    pub terminal_evals: usize,
+}
+
+/// Exact 1-pass Scaling Envelope-Theorem Sobolev label `dV_O* / d[ln(1 + s)]` for zero-rake
+/// threshold-free, non-geometric fixed-pot-fraction + explicit-AllIn trees (`s = S_0 / P_0`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StackScalingSobolevGradient {
+    pub root_pot: u32,
+    pub effective_stack: u32,
+    pub spr: f64,
+    /// `d(V_O*) / ds` in pot-normalized units (dimensionless = `d(U_O_chips*) / d(S_0_chips)`).
+    pub d_oop_ev_dspr: f64,
+    /// Log-space derivative `d(V_O*) / d[ln(1 + s)] = (1 + s) * d(V_O*) / ds`.
+    pub d_oop_ev_dlog1p_spr: f64,
+    pub allin_terminal_evals: usize,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodeLocalActionEv {
     pub board: Board,
@@ -2708,6 +2754,656 @@ impl NodeLocalCfrSolver {
         Ok((oop_cfv, ip_cfv))
     }
 
+    /// Normalization denominator and effective root reaches matching `exploitability()` across
+    /// unconstrained, `Bounded`, and `Maxmargin` safe-resolving games.
+    fn saddle_normalization_denominator(&self) -> (f64, Vec<f32>, Vec<f32>) {
+        let (eff_oop, eff_ip) = self.effective_root_reaches();
+        let denom = match &self.safe_gadget {
+            Some(g) => match &g.kind {
+                SafeGadgetKind::Bounded { .. } => {
+                    let base_oop: Vec<f32> = self.oop_combos.iter().map(|c| c.weight).collect();
+                    let base_ip: Vec<f32> = self.ip_combos.iter().map(|c| c.weight).collect();
+                    self.legal_joint_weight(&base_oop, &base_ip) as f64
+                }
+                SafeGadgetKind::Maxmargin {
+                    hero_total_mass, ..
+                } => *hero_total_mass as f64,
+            },
+            None => self.legal_joint_weight(&eff_oop, &eff_ip) as f64,
+        };
+        (denom, eff_oop, eff_ip)
+    }
+
+    /// Exact 1-pass Scaling Envelope-Theorem Sobolev derivative `dV_O* / d[ln(1 + s)]` where
+    /// `s = effective_stack / root_pot` and `V_O* = U_O* / root_pot`.
+    ///
+    /// Exact for zero-rake trees built without stack-dependent thresholds or `Geometric` sizings
+    /// (i.e. fixed pot-fraction / street-pot-fraction / multiplier bets/raises + explicit `AllIn`),
+    /// where only `TerminalReason::AllIn` showdowns depend on effective stack `S_0` with exact
+    /// partial derivative `2 * Eq_O - 1`. Automatically respects `effective_root_reaches()` for
+    /// active `Bounded` / `Maxmargin` gadgets and exact suit-isomorphic chance nodes.
+    pub fn stack_scaling_sobolev_gradient(&self) -> Result<StackScalingSobolevGradient, String> {
+        if self.leaf_evaluator.is_some() {
+            return Err(
+                "stack_scaling_sobolev_gradient requires an exact terminal tree (no neural leaf evaluator)"
+                    .to_string(),
+            );
+        }
+        let root_state = &self.tree.nodes[0].state;
+        let root_pot = root_state.pot;
+        let effective_stack = root_state.oop_stack.min(root_state.ip_stack);
+        if root_pot == 0 {
+            return Err("root pot must be non-zero".to_string());
+        }
+        let spr = effective_stack as f64 / root_pot as f64;
+        let (denom, eff_oop, eff_ip) = self.saddle_normalization_denominator();
+        if denom <= 1e-12 {
+            return Ok(StackScalingSobolevGradient {
+                root_pot,
+                effective_stack,
+                spr,
+                d_oop_ev_dspr: 0.0,
+                d_oop_ev_dlog1p_spr: 0.0,
+                allin_terminal_evals: 0,
+            });
+        }
+        let mut has_allin = vec![false; self.nodes.len()];
+        self.mark_allin_descendants(0, &mut has_allin);
+        let mut out_oop = vec![0.0f32; self.oop_combos.len()];
+        let mut scratch = NodeLocalScratch::new(self);
+        let allin_terminal_evals = self.evaluate_stack_deriv_side_into(
+            0,
+            &eff_oop,
+            &eff_ip,
+            &has_allin,
+            &mut out_oop,
+            &mut scratch,
+        )?;
+        let mut num = 0.0f64;
+        for (&r, &v) in eff_oop.iter().zip(&out_oop) {
+            num += (r as f64) * (v as f64);
+        }
+        let d_oop_ev_dspr = num / denom;
+        let d_oop_ev_dlog1p_spr = (1.0 + spr) * d_oop_ev_dspr;
+        Ok(StackScalingSobolevGradient {
+            root_pot,
+            effective_stack,
+            spr,
+            d_oop_ev_dspr,
+            d_oop_ev_dlog1p_spr,
+            allin_terminal_evals,
+        })
+    }
+
+    fn mark_allin_descendants(&self, node_index: usize, has_allin: &mut [bool]) -> bool {
+        let node = self.nodes[node_index].get();
+        let flag = match node.kind {
+            NodeLocalKind::Terminal { reason, .. } => {
+                reason == TerminalReason::AllIn
+                    || (reason == TerminalReason::Showdown
+                        && (node.oop_stack == 0 || node.ip_stack == 0))
+            }
+            NodeLocalKind::Chance | NodeLocalKind::Decision { .. } => {
+                let mut any = false;
+                for &child in &node.children {
+                    if self.mark_allin_descendants(child, has_allin) {
+                        any = true;
+                    }
+                }
+                any
+            }
+        };
+        has_allin[node_index] = flag;
+        flag
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_stack_deriv_side_into(
+        &self,
+        node_index: usize,
+        oop_reach: &[f32],
+        ip_reach: &[f32],
+        has_allin: &[bool],
+        out: &mut [f32],
+        scratch: &mut NodeLocalScratch,
+    ) -> Result<usize, String> {
+        if !has_allin[node_index] {
+            out.fill(0.0);
+            return Ok(0);
+        }
+        let node = self.nodes[node_index].get();
+        match node.kind {
+            NodeLocalKind::Terminal { reason, .. } => {
+                let is_allin = reason == TerminalReason::AllIn
+                    || (reason == TerminalReason::Showdown
+                        && (node.oop_stack == 0 || node.ip_stack == 0));
+                if !is_allin {
+                    out.fill(0.0);
+                    return Ok(0);
+                }
+                self.showdown_side_linear_into(
+                    node_index,
+                    Player::Oop,
+                    1.0,
+                    0.0,
+                    oop_reach,
+                    ip_reach,
+                    out,
+                    scratch,
+                )
+            }
+            NodeLocalKind::Chance => {
+                out.fill(0.0);
+                let chance_weight = 1.0 / chance_divisor_for_live_pair(node.chance_concrete_events);
+                let target_len = out.len();
+                if should_parallel_node(node, target_len) {
+                    let n_children = node.children.len();
+                    let mut all_child_values = vec![0.0f32; n_children * target_len];
+                    let evals_per_child = all_child_values
+                        .par_chunks_mut(target_len)
+                        .enumerate()
+                        .map_init(
+                            || PooledNodeLocalScratch::new(self),
+                            |local_scratch, (action_index, child_out)| {
+                                let child = node.children[action_index];
+                                self.evaluate_stack_deriv_side_into(
+                                    child,
+                                    oop_reach,
+                                    ip_reach,
+                                    has_allin,
+                                    child_out,
+                                    local_scratch,
+                                )
+                            },
+                        )
+                        .collect::<Result<Vec<usize>, String>>()?;
+                    for (action_index, child_values) in
+                        all_child_values.chunks_exact(target_len).enumerate()
+                    {
+                        if !has_allin[node.children[action_index]] {
+                            continue;
+                        }
+                        for code in &node.chance_permutation_codes[action_index] {
+                            let maps = self.combo_permutations.get(code).ok_or_else(|| {
+                                "chance isomorphism permutation is missing combo maps".to_string()
+                            })?;
+                            add_permuted_scaled_slice(
+                                out,
+                                child_values,
+                                &maps.oop_source_to_target,
+                                chance_weight,
+                            );
+                        }
+                    }
+                    return Ok(evals_per_child.into_iter().sum());
+                }
+                let mut child_values = std::mem::take(&mut scratch.child_values);
+                child_values.resize(target_len, 0.0);
+                let mut terminal_evals = 0usize;
+                for (action_index, child) in node.children.iter().copied().enumerate() {
+                    if !has_allin[child] {
+                        continue;
+                    }
+                    terminal_evals += self.evaluate_stack_deriv_side_into(
+                        child,
+                        oop_reach,
+                        ip_reach,
+                        has_allin,
+                        &mut child_values,
+                        scratch,
+                    )?;
+                    for code in &node.chance_permutation_codes[action_index] {
+                        let maps = self.combo_permutations.get(code).ok_or_else(|| {
+                            "chance isomorphism permutation is missing combo maps".to_string()
+                        })?;
+                        add_permuted_scaled_slice(
+                            out,
+                            &child_values,
+                            &maps.oop_source_to_target,
+                            chance_weight,
+                        );
+                    }
+                }
+                scratch.child_values = child_values;
+                Ok(terminal_evals)
+            }
+            NodeLocalKind::Decision { player, actions } => {
+                if actions == 1 {
+                    return self.evaluate_stack_deriv_side_into(
+                        node.children[0],
+                        oop_reach,
+                        ip_reach,
+                        has_allin,
+                        out,
+                        scratch,
+                    );
+                }
+                let acting_combos = match player {
+                    Player::Oop => self.oop_combos.len(),
+                    Player::Ip => self.ip_combos.len(),
+                };
+                let mut strategies = std::mem::take(&mut scratch.strategies);
+                let mut denominators = std::mem::take(&mut scratch.denominators);
+                average_strategies_action_major_into(
+                    &node.strategy_sum,
+                    acting_combos,
+                    actions,
+                    &mut strategies,
+                    &mut denominators,
+                );
+                let target_len = out.len();
+                let mut action_values = std::mem::take(&mut scratch.action_values);
+                action_values.resize(actions * target_len, 0.0);
+                let terminal_evals = match player {
+                    Player::Oop => {
+                        let mut evals = 0usize;
+                        for action in 0..actions {
+                            let child = node.children[action];
+                            let slice = &mut action_values[action * target_len..(action + 1) * target_len];
+                            if !has_allin[child] {
+                                slice.fill(0.0);
+                                continue;
+                            }
+                            evals += self.evaluate_stack_deriv_side_into(
+                                child,
+                                oop_reach,
+                                ip_reach,
+                                has_allin,
+                                slice,
+                                scratch,
+                            )?;
+                        }
+                        combine_acting_action_major_values(out, &action_values, &strategies, actions);
+                        evals
+                    }
+                    Player::Ip => {
+                        let mut next_ip = std::mem::take(&mut scratch.next_ip);
+                        next_ip.resize(ip_reach.len(), 0.0);
+                        let mut evals = 0usize;
+                        for action in 0..actions {
+                            let child = node.children[action];
+                            let slice = &mut action_values[action * target_len..(action + 1) * target_len];
+                            if !has_allin[child] {
+                                slice.fill(0.0);
+                                continue;
+                            }
+                            strategy_reach_action_major_into(
+                                &mut next_ip,
+                                ip_reach,
+                                &strategies,
+                                acting_combos,
+                                actions,
+                                action,
+                            );
+                            evals += self.evaluate_stack_deriv_side_into(
+                                child,
+                                oop_reach,
+                                &next_ip,
+                                has_allin,
+                                slice,
+                                scratch,
+                            )?;
+                        }
+                        scratch.next_ip = next_ip;
+                        combine_nonacting_action_major_values(out, &action_values, actions);
+                        evals
+                    }
+                };
+                scratch.action_values = action_values;
+                scratch.strategies = strategies;
+                scratch.denominators = denominators;
+                Ok(terminal_evals)
+            }
+        }
+    }
+
+    /// Exact 1-pass Envelope-Theorem gradients `d(U_actor* / P_0) / db` for every non-AllIn
+    /// `Bet { amount }` and `Raise { to }` action at `decision_node` on the root street (supports
+    /// OOP opening bets, IP bets after check, facing-bet raises, and active `Bounded` / `Maxmargin`
+    /// Safe Re-Solving Gadgets via `effective_root_reaches()`).
+    pub fn bet_envelope_gradients_at_node(
+        &self,
+        decision_node: usize,
+        sensitivity: DownstreamRaiseSensitivity,
+    ) -> Result<Vec<BetEnvelopeGradient>, String> {
+        if self.leaf_evaluator.is_some() {
+            return Err(
+                "bet_envelope_gradients_at_node currently requires an exact terminal tree (no neural leaf evaluator)"
+                    .to_string(),
+            );
+        }
+        let node = self
+            .nodes
+            .get(decision_node)
+            .ok_or_else(|| format!("unknown node {decision_node}"))?
+            .get();
+        let NodeLocalKind::Decision { player: actor, actions: n_actions } = node.kind else {
+            return Err(format!("node {decision_node} is not a decision node"));
+        };
+        let pub_node = &self.tree.nodes[node.public_node];
+        let PublicNodeKind::Decision { actions: pub_actions, .. } = &pub_node.kind else {
+            return Err(format!("public node {} is not a decision node", node.public_node));
+        };
+        if pub_actions.len() != n_actions {
+            return Err("public action count mismatch".to_string());
+        }
+        let root_pot = self.tree.nodes[0].state.pot;
+        if root_pot == 0 {
+            return Err("root pot must be non-zero".to_string());
+        }
+        let (denom, _, _) = self.saddle_normalization_denominator();
+        let (oop_at_node, ip_at_node) = self.profile_reach_at_node(decision_node)?;
+
+        let acting_combos = match actor {
+            Player::Oop => self.oop_combos.len(),
+            Player::Ip => self.ip_combos.len(),
+        };
+        let mut strategies = Vec::new();
+        let mut denominators = Vec::new();
+        if n_actions == 1 {
+            uniform_strategies_action_major_into(acting_combos, 1, &mut strategies);
+        } else if node.strategy_sum.len() == acting_combos * n_actions {
+            average_strategies_action_major_into(
+                &node.strategy_sum,
+                acting_combos,
+                n_actions,
+                &mut strategies,
+                &mut denominators,
+            );
+        } else {
+            uniform_strategies_action_major_into(acting_combos, n_actions, &mut strategies);
+        }
+
+        let mut scratch = NodeLocalScratch::new(self);
+        let mut out_oop = vec![0.0f32; self.oop_combos.len()];
+        let mut child_actor_reach = vec![0.0f32; acting_combos];
+        let mut results = Vec::new();
+
+        for (action_index, &action) in pub_actions.iter().enumerate() {
+            let bet_chips = match action {
+                ActionKind::Bet { amount } => amount,
+                ActionKind::Raise { to } => to,
+                _ => continue,
+            };
+            let bet_fraction = bet_chips as f64 / root_pot as f64;
+            if denom <= 1e-12 {
+                results.push(BetEnvelopeGradient {
+                    decision_node,
+                    action_index,
+                    actor,
+                    action,
+                    bet_fraction,
+                    d_actor_ev_db: 0.0,
+                    d_actor_ev_dlog1p_b: 0.0,
+                    d_oop_ev_db: 0.0,
+                    terminal_evals: 0,
+                });
+                continue;
+            }
+            let (child_oop, child_ip, dot_c_o, dot_c_i) = match actor {
+                Player::Oop => {
+                    strategy_reach_action_major_into(
+                        &mut child_actor_reach,
+                        &oop_at_node,
+                        &strategies,
+                        acting_combos,
+                        n_actions,
+                        action_index,
+                    );
+                    (child_actor_reach.as_slice(), ip_at_node.as_slice(), 1.0f32, 0.0f32)
+                }
+                Player::Ip => {
+                    strategy_reach_action_major_into(
+                        &mut child_actor_reach,
+                        &ip_at_node,
+                        &strategies,
+                        acting_combos,
+                        n_actions,
+                        action_index,
+                    );
+                    (oop_at_node.as_slice(), child_actor_reach.as_slice(), 0.0f32, 1.0f32)
+                }
+            };
+            scratch.side_cache.entries.clear();
+            let child = node.children[action_index];
+            let terminal_evals = self.evaluate_commit_deriv_side_into(
+                child,
+                dot_c_o,
+                dot_c_i,
+                1.0,
+                sensitivity,
+                child_oop,
+                child_ip,
+                &mut out_oop,
+                &mut scratch,
+            )?;
+            let mut num = 0.0f64;
+            for (&r, &v) in child_oop.iter().zip(&out_oop) {
+                num += (r as f64) * (v as f64);
+            }
+            let d_oop_ev_db = num / denom;
+            let d_actor_ev_db = match actor {
+                Player::Oop => d_oop_ev_db,
+                Player::Ip => -d_oop_ev_db,
+            };
+            results.push(BetEnvelopeGradient {
+                decision_node,
+                action_index,
+                actor,
+                action,
+                bet_fraction,
+                d_actor_ev_db,
+                d_actor_ev_dlog1p_b: (1.0 + bet_fraction) * d_actor_ev_db,
+                d_oop_ev_db,
+                terminal_evals,
+            });
+        }
+        Ok(results)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_commit_deriv_side_into(
+        &self,
+        node_index: usize,
+        dot_c_o: f32,
+        dot_c_i: f32,
+        dot_last_raise: f32,
+        sensitivity: DownstreamRaiseSensitivity,
+        oop_reach: &[f32],
+        ip_reach: &[f32],
+        out: &mut [f32],
+        scratch: &mut NodeLocalScratch,
+    ) -> Result<usize, String> {
+        if dot_c_o == 0.0 && dot_c_i == 0.0 && dot_last_raise == 0.0 {
+            out.fill(0.0);
+            return Ok(0);
+        }
+        let node = self.nodes[node_index].get();
+        match node.kind {
+            NodeLocalKind::Terminal {
+                reason,
+                folding_player,
+            } => match reason {
+                TerminalReason::Fold => {
+                    let payoff = match folding_player {
+                        Player::Oop => -dot_c_o,
+                        Player::Ip => dot_c_i,
+                    };
+                    self.fold_side_payoff_into(
+                        node,
+                        Player::Oop,
+                        payoff,
+                        oop_reach,
+                        ip_reach,
+                        out,
+                    );
+                    Ok(0)
+                }
+                TerminalReason::Showdown | TerminalReason::AllIn => {
+                    let outcome_scale = 0.5 * (dot_c_o + dot_c_i);
+                    let net_offset = 0.5 * (dot_c_i - dot_c_o);
+                    self.showdown_side_linear_into(
+                        node_index,
+                        Player::Oop,
+                        outcome_scale,
+                        net_offset,
+                        oop_reach,
+                        ip_reach,
+                        out,
+                        scratch,
+                    )
+                }
+                TerminalReason::Leaf => Err(
+                    "bet_envelope_gradients_at_node does not support Leaf terminals yet".to_string(),
+                ),
+            },
+            NodeLocalKind::Chance => Err(
+                "bet_envelope_gradients_at_node does not yet traverse cross-street Chance nodes"
+                    .to_string(),
+            ),
+            NodeLocalKind::Decision { player, actions } => {
+                let pub_node = &self.tree.nodes[node.public_node];
+                let PublicNodeKind::Decision {
+                    actions: pub_actions,
+                    ..
+                } = &pub_node.kind
+                else {
+                    return Err("public node kind mismatch".to_string());
+                };
+                let step_dots = |act: ActionKind| -> (f32, f32, f32) {
+                    match act {
+                        ActionKind::Fold | ActionKind::Check => (dot_c_o, dot_c_i, dot_last_raise),
+                        ActionKind::Call { .. } => match player {
+                            Player::Oop => (dot_c_i, dot_c_i, 0.0),
+                            Player::Ip => (dot_c_o, dot_c_o, 0.0),
+                        },
+                        ActionKind::AllIn { .. } => match player {
+                            Player::Oop => (0.0, dot_c_i, 0.0),
+                            Player::Ip => (dot_c_o, 0.0, 0.0),
+                        },
+                        ActionKind::Raise { to } => {
+                            let state = &pub_node.state;
+                            let (opp_commit, dot_opp) = match player {
+                                Player::Oop => (state.ip_street_commit, dot_c_i),
+                                Player::Ip => (state.oop_street_commit, dot_c_o),
+                            };
+                            let (min_bet, prop_mult) = match sensitivity {
+                                DownstreamRaiseSensitivity::FixedGrid { min_bet } => (min_bet, None),
+                                DownstreamRaiseSensitivity::ProportionalMultiplier {
+                                    multiplier,
+                                    min_bet,
+                                } => (min_bet, Some(multiplier)),
+                            };
+                            let min_raise_to = opp_commit + state.last_raise_size.max(min_bet);
+                            let dot_to = if to <= min_raise_to {
+                                if state.last_raise_size >= min_bet {
+                                    dot_opp + dot_last_raise
+                                } else {
+                                    dot_opp
+                                }
+                            } else if let Some(m) = prop_mult {
+                                m * dot_opp
+                            } else {
+                                0.0
+                            };
+                            let dot_new_lr = dot_to - dot_opp;
+                            match player {
+                                Player::Oop => (dot_to, dot_c_i, dot_new_lr),
+                                Player::Ip => (dot_c_o, dot_to, dot_new_lr),
+                            }
+                        }
+                        ActionKind::Bet { .. } => (dot_c_o, dot_c_i, dot_last_raise),
+                    }
+                };
+                if actions == 1 {
+                    let (nc_o, nc_i, n_lr) = step_dots(pub_actions[0]);
+                    return self.evaluate_commit_deriv_side_into(
+                        node.children[0],
+                        nc_o,
+                        nc_i,
+                        n_lr,
+                        sensitivity,
+                        oop_reach,
+                        ip_reach,
+                        out,
+                        scratch,
+                    );
+                }
+                let acting_combos = match player {
+                    Player::Oop => self.oop_combos.len(),
+                    Player::Ip => self.ip_combos.len(),
+                };
+                let mut strategies = std::mem::take(&mut scratch.strategies);
+                let mut denominators = std::mem::take(&mut scratch.denominators);
+                average_strategies_action_major_into(
+                    &node.strategy_sum,
+                    acting_combos,
+                    actions,
+                    &mut strategies,
+                    &mut denominators,
+                );
+                let target_len = out.len();
+                let mut action_values = std::mem::take(&mut scratch.action_values);
+                action_values.resize(actions * target_len, 0.0);
+                let terminal_evals = match player {
+                    Player::Oop => {
+                        let mut evals = 0usize;
+                        for (action, &act) in pub_actions.iter().enumerate() {
+                            let (nc_o, nc_i, n_lr) = step_dots(act);
+                            evals += self.evaluate_commit_deriv_side_into(
+                                node.children[action],
+                                nc_o,
+                                nc_i,
+                                n_lr,
+                                sensitivity,
+                                oop_reach,
+                                ip_reach,
+                                &mut action_values[action * target_len..(action + 1) * target_len],
+                                scratch,
+                            )?;
+                        }
+                        combine_acting_action_major_values(out, &action_values, &strategies, actions);
+                        evals
+                    }
+                    Player::Ip => {
+                        let mut next_ip = std::mem::take(&mut scratch.next_ip);
+                        next_ip.resize(ip_reach.len(), 0.0);
+                        let mut evals = 0usize;
+                        for (action, &act) in pub_actions.iter().enumerate() {
+                            let (nc_o, nc_i, n_lr) = step_dots(act);
+                            strategy_reach_action_major_into(
+                                &mut next_ip,
+                                ip_reach,
+                                &strategies,
+                                acting_combos,
+                                actions,
+                                action,
+                            );
+                            evals += self.evaluate_commit_deriv_side_into(
+                                node.children[action],
+                                nc_o,
+                                nc_i,
+                                n_lr,
+                                sensitivity,
+                                oop_reach,
+                                &next_ip,
+                                &mut action_values[action * target_len..(action + 1) * target_len],
+                                scratch,
+                            )?;
+                        }
+                        scratch.next_ip = next_ip;
+                        combine_nonacting_action_major_values(out, &action_values, actions);
+                        evals
+                    }
+                };
+                scratch.action_values = action_values;
+                scratch.strategies = strategies;
+                scratch.denominators = denominators;
+                Ok(terminal_evals)
+            }
+        }
+    }
+
     /// Extract exact converged Nash CFVs and reach distributions at every reached Flop->Turn
     /// chance node (`board.len() == 3`, `oop_stack > 0`, `ip_stack > 0`) in a solved full-tree
     /// Flop-to-River game (`DepthLimit::None`), for zero-bootstrap-error `Flop-End` distillation.
@@ -4401,10 +5097,6 @@ impl NodeLocalCfrSolver {
         ip_reach: &[f32],
         out: &mut [f32],
     ) {
-        let fold_cache = node
-            .fold_cache_index
-            .and_then(|index| self.fold_cache.get(index))
-            .expect("fold terminal node is missing fold cache");
         let update_commit = match update_player {
             Player::Oop => node.oop_total_commit,
             Player::Ip => node.ip_total_commit,
@@ -4414,6 +5106,26 @@ impl NodeLocalCfrSolver {
         } else {
             pot as f32 - update_commit
         };
+        self.fold_side_payoff_into(node, update_player, payoff, oop_reach, ip_reach, out);
+    }
+
+    fn fold_side_payoff_into(
+        &self,
+        node: &NodeLocalNode,
+        update_player: Player,
+        payoff: f32,
+        oop_reach: &[f32],
+        ip_reach: &[f32],
+        out: &mut [f32],
+    ) {
+        if payoff == 0.0 {
+            out.fill(0.0);
+            return;
+        }
+        let fold_cache = node
+            .fold_cache_index
+            .and_then(|index| self.fold_cache.get(index))
+            .expect("fold terminal node is missing fold cache");
         match update_player {
             Player::Oop => opponent_weights_for_fast_into(
                 ip_reach,
@@ -4444,19 +5156,51 @@ impl NodeLocalCfrSolver {
         out: &mut [f32],
         scratch: &mut NodeLocalScratch,
     ) -> Result<usize, String> {
+        let node = self.nodes[node_index].get();
+        let pot_f = pot as f32;
+        let own_commit = match update_player {
+            Player::Oop => node.oop_total_commit,
+            Player::Ip => node.ip_total_commit,
+        } as f32;
+        let outcome_scale = pot_f * 0.5;
+        let net_offset = pot_f * 0.5 - own_commit;
+        self.showdown_side_linear_into(
+            node_index,
+            update_player,
+            outcome_scale,
+            net_offset,
+            oop_reach,
+            ip_reach,
+            out,
+            scratch,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn showdown_side_linear_into(
+        &self,
+        node_index: usize,
+        update_player: Player,
+        outcome_scale: f32,
+        net_offset: f32,
+        oop_reach: &[f32],
+        ip_reach: &[f32],
+        out: &mut [f32],
+        scratch: &mut NodeLocalScratch,
+    ) -> Result<usize, String> {
         out.fill(0.0);
+        if outcome_scale == 0.0 && net_offset == 0.0 {
+            return Ok(0);
+        }
         let node = self.nodes[node_index].get();
         if node.board.cards().len() == 3 {
             if let Some(m) = &self.flop_allin_matrix {
-                let pot_f = pot as f32;
-                let own_commit = match update_player {
-                    Player::Oop => node.oop_total_commit,
-                    Player::Ip => node.ip_total_commit,
-                } as f32;
+                let win_scale = 2.0 * outcome_scale;
                 let n_o = m.n_o;
                 let n_i = m.n_i;
                 match update_player {
                     Player::Oop => {
+                        let base_offset = net_offset - outcome_scale;
                         let mut ip_tot = 0.0f32;
                         let mut ip_card = [0.0f32; 52];
                         for j in 0..n_i {
@@ -4485,11 +5229,12 @@ impl NodeLocalCfrSolver {
                                 for j in 0..n_i {
                                     win_mass += row[j] * ip_reach[j];
                                 }
-                                out[i] = pot_f * win_mass - own_commit * compat;
+                                out[i] = win_scale * win_mass + base_offset * compat;
                             }
                         }
                     }
                     Player::Ip => {
+                        let win_pay = outcome_scale + net_offset;
                         let mut oop_tot = 0.0f32;
                         let mut oop_card = [0.0f32; 52];
                         for i in 0..n_o {
@@ -4509,7 +5254,6 @@ impl NodeLocalCfrSolver {
                             }
                         }
                         if oop_tot > 0.0 {
-                            let win_pay = pot_f - own_commit;
                             for j in 0..n_i {
                                 if !m.ip_live[j] {
                                     out[j] = 0.0;
@@ -4520,7 +5264,7 @@ impl NodeLocalCfrSolver {
                                     .map_or(0.0, |i| oop_reach[i]);
                                 let compat =
                                     (oop_tot - oop_card[c1] - oop_card[c2] + same).max(0.0);
-                                out[j] = win_pay * compat - pot_f * out[j];
+                                out[j] = win_pay * compat - win_scale * out[j];
                             }
                         }
                     }
@@ -4529,13 +5273,6 @@ impl NodeLocalCfrSolver {
             }
         }
         let cache_indices = &node.terminal_cache_indices;
-        let pot = pot as f32;
-        let own_commit = match update_player {
-            Player::Oop => node.oop_total_commit,
-            Player::Ip => node.ip_total_commit,
-        } as f32;
-        let outcome_scale = pot * 0.5;
-        let net_offset = pot * 0.5 - own_commit;
         if self.terminal_side_cache_enabled {
             scratch.terminal_counts.resize(out.len(), 0.0);
             scratch.terminal_counts.fill(0.0);

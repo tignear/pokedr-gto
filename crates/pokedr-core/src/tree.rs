@@ -137,6 +137,11 @@ pub enum BetSizeSpec {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RaiseSizeSpec {
     PotFraction(f32),
+    /// Raise to a fixed multiple of the street-start pot (`pot - oop_street_commit - ip_street_commit`),
+    /// clamped only by `[min_raise_to, all_in]`. Unlike `PotFraction` / `PreviousBetMultiplier`,
+    /// interior raises do not move with the facing bet size, avoiding artificial raise-chain bias
+    /// during continuous bet-size optimization.
+    StreetPotFraction(f32),
     PreviousBetMultiplier(f32),
     Geometric { streets: u8, max_pot_fraction: f32 },
     AllIn,
@@ -793,6 +798,13 @@ impl TreeBuilder {
             RaiseSizeSpec::PotFraction(fraction) => {
                 opponent_commit + ((pot_after_call as f32) * fraction).round() as u32
             }
+            RaiseSizeSpec::StreetPotFraction(fraction) => {
+                let street_start_pot = state
+                    .pot
+                    .saturating_sub(state.oop_street_commit)
+                    .saturating_sub(state.ip_street_commit);
+                ((street_start_pot as f32) * fraction).round() as u32
+            }
             RaiseSizeSpec::PreviousBetMultiplier(multiplier) => {
                 ((opponent_commit as f32) * multiplier).round() as u32
             }
@@ -1107,9 +1119,9 @@ fn streets_for_raise_geometric(street: Street, configured: u8, raises_this_stree
 impl RaiseSizeSpec {
     fn valid(self) -> bool {
         match self {
-            Self::PotFraction(value) | Self::PreviousBetMultiplier(value) => {
-                value.is_finite() && value > 0.0
-            }
+            Self::PotFraction(value)
+            | Self::StreetPotFraction(value)
+            | Self::PreviousBetMultiplier(value) => value.is_finite() && value > 0.0,
             Self::Geometric {
                 max_pot_fraction, ..
             } => max_pot_fraction.is_finite() || max_pot_fraction.is_infinite(),
