@@ -159,21 +159,44 @@ pub struct HunlState {
 
 impl HunlState {
     pub fn new_hand(small_blind: u32, big_blind: u32, stack: u32) -> Self {
-        let sb_post = small_blind.min(stack);
-        let bb_post = big_blind.min(stack);
+        Self::new_hand_with_antes(small_blind, big_blind, stack, stack, 0, 0, 0)
+    }
+
+    /// Construct a heads-up hand with arbitrary asymmetric stacks, per-seat dead antes
+    /// (`sb_ante`, `bb_ante`), and optional extra `dead_pot` (e.g., folded blinds/antes from
+    /// multi-way tables).
+    ///
+    /// Follows standard TDA tournament BB-ante posting order: blinds are posted first (live
+    /// `street_commit`), then dead antes are posted from the remaining stack (added to `pot`
+    /// and `total_commit`, NOT `street_commit`, so antes never count toward calling a bet).
+    pub fn new_hand_with_antes(
+        small_blind: u32,
+        big_blind: u32,
+        sb_initial_stack: u32,
+        bb_initial_stack: u32,
+        sb_ante: u32,
+        bb_ante: u32,
+        dead_pot: u32,
+    ) -> Self {
+        let sb_post = small_blind.min(sb_initial_stack);
+        let bb_post = big_blind.min(bb_initial_stack);
+        let sb_ante_post = sb_ante.min(sb_initial_stack - sb_post);
+        let bb_ante_post = bb_ante.min(bb_initial_stack - bb_post);
+        let sb_total = sb_post + sb_ante_post;
+        let bb_total = bb_post + bb_ante_post;
         Self {
             small_blind,
             big_blind,
-            initial_stack: stack,
+            initial_stack: sb_initial_stack.min(bb_initial_stack),
             street: HandStreet::Preflop,
             board: Board::new(Vec::new()).unwrap(),
-            pot: sb_post + bb_post,
-            sb_stack: stack - sb_post,
-            bb_stack: stack - bb_post,
+            pot: sb_total + bb_total + dead_pot,
+            sb_stack: sb_initial_stack - sb_total,
+            bb_stack: bb_initial_stack - bb_total,
             sb_street_commit: sb_post,
             bb_street_commit: bb_post,
-            sb_total_commit: sb_post,
-            bb_total_commit: bb_post,
+            sb_total_commit: sb_total,
+            bb_total_commit: bb_total,
             last_raise_size: bb_post.saturating_sub(sb_post).max(big_blind),
             raises_this_street: 0,
             actions_this_street: 0,
@@ -388,6 +411,23 @@ impl HunlState {
     }
 
     fn advance_street_after_close(&mut self, can_donk_next: bool) {
+        // Return any uncalled excess chips when an all-in call-for-less closes the street
+        // (essential for asymmetric stacks and BB-ante spots where live stacks differ).
+        if self.sb_street_commit != self.bb_street_commit {
+            if self.sb_street_commit > self.bb_street_commit {
+                let excess = self.sb_street_commit - self.bb_street_commit;
+                self.sb_street_commit -= excess;
+                self.sb_total_commit -= excess;
+                self.sb_stack += excess;
+                self.pot -= excess;
+            } else {
+                let excess = self.bb_street_commit - self.sb_street_commit;
+                self.bb_street_commit -= excess;
+                self.bb_total_commit -= excess;
+                self.bb_stack += excess;
+                self.pot -= excess;
+            }
+        }
         if self.is_all_in() || self.street == HandStreet::River {
             self.outcome = HandOutcome::Showdown;
             return;
@@ -601,5 +641,32 @@ mod tests {
         assert_eq!(state.street, HandStreet::Flop);
         assert_eq!(state.to_act, Seat::Bb);
         assert_eq!(state.pot, 200);
+    }
+
+    #[test]
+    fn bb_ante_and_asymmetric_allin_returns_uncalled_chips() {
+        // 20BB with 1BB BB-ante: SB posts 50 (1950 behind), BB posts 100 blind + 100 dead ante (1800 behind).
+        let mut st = HunlState::new_hand_with_antes(50, 100, 2_000, 2_000, 0, 100, 0);
+        assert_eq!(st.pot, 250);
+        assert_eq!(st.sb_street_commit, 50);
+        assert_eq!(st.bb_street_commit, 100);
+        assert_eq!(st.sb_total_commit, 50);
+        assert_eq!(st.bb_total_commit, 200);
+        assert_eq!(st.sb_stack, 1_950);
+        assert_eq!(st.bb_stack, 1_800);
+        assert_eq!(st.to_call(), 50);
+
+        // SB jams full 2000 (100 uncalled over BB's 1900 live max commit), BB calls all-in ->
+        // uncalled 100 must be returned to SB so total contested pot = 3900, SB stack = 100, BB stack = 0.
+        st.apply_action(HunlAction::BetTo(2_000)).unwrap();
+        let closed = st.apply_action(HunlAction::Call).unwrap();
+        assert!(closed);
+        assert_eq!(st.outcome, HandOutcome::Showdown);
+        assert_eq!(st.pot, 3_900);
+        assert_eq!(st.sb_total_commit, 1_900);
+        assert_eq!(st.bb_total_commit, 2_000);
+        assert_eq!(st.sb_stack, 100);
+        assert_eq!(st.bb_stack, 0);
+        assert_eq!(st.sb_total_commit + st.bb_total_commit, st.pot);
     }
 }

@@ -257,6 +257,7 @@ enum PfNodeKind {
     },
     Fold {
         winner: Seat,
+        pot: u32,
         sb_commit: u32,
         bb_commit: u32,
     },
@@ -713,6 +714,7 @@ fn build_preflop_tree(nodes: &mut Vec<PfNode>, state: &HunlState, key: String) -
         key: key.clone(),
         kind: PfNodeKind::Fold {
             winner: Seat::Sb,
+            pot: 0,
             sb_commit: 0,
             bb_commit: 0,
         },
@@ -724,6 +726,7 @@ fn build_preflop_tree(nodes: &mut Vec<PfNode>, state: &HunlState, key: String) -
         crate::state::HandOutcome::Folded { winner } => {
             nodes[id].kind = PfNodeKind::Fold {
                 winner,
+                pot: state.pot,
                 sb_commit: state.sb_total_commit,
                 bb_commit: state.bb_total_commit,
             };
@@ -758,50 +761,95 @@ fn build_preflop_tree(nodes: &mut Vec<PfNode>, state: &HunlState, key: String) -
     let actor = state.to_act;
     let opp = actor.other();
     let opp_commit = state.street_commit(opp);
-    let max_to = state.max_street_commit(actor);
-    let min_raise = state.min_bet_or_raise_to();
+    // Cap tree bet sizes to effective stack (avoid redundant over-shoves above opponent's stack)
+    let max_to = state
+        .max_street_commit(actor)
+        .min(state.max_street_commit(opp));
+    let min_raise = state.min_bet_or_raise_to().min(max_to);
     let to_call = state.to_call();
+    let eff_bb = max_to as f32 / state.big_blind.max(1) as f32;
 
     let mut actions = Vec::new();
     if actor == Seat::Sb && state.actions_this_street == 0 {
-        // SB First-in at 200BB: Fold, Limp, 2bb, 2.25bb, 2.5bb, 3bb
         actions.push(HunlAction::Fold);
         actions.push(HunlAction::Call);
-        for &sz in &[200u32, 225, 250, 300] {
-            if sz <= max_to {
-                actions.push(HunlAction::BetTo(sz));
+        if eff_bb > 60.0 {
+            // Deep 200BB grid (bit-identical to v4): Fold, Limp, 2bb, 2.25bb, 2.5bb, 3bb
+            for &sz in &[200u32, 225, 250, 300] {
+                if sz <= max_to {
+                    push_unique(&mut actions, HunlAction::BetTo(sz));
+                }
+            }
+        } else {
+            // Tournament / short-to-mid stack grid (5BB..60BB):
+            // Fold, Limp, min-raise 2bb, 2.5bb (if >=16BB), and explicit Open-Shove (if <=25BB)
+            let bb = state.big_blind;
+            let open2 = (2 * bb).max(min_raise).min(max_to);
+            if open2 > state.street_commit(actor) {
+                push_unique(&mut actions, HunlAction::BetTo(open2));
+            }
+            if eff_bb >= 16.0 {
+                let open25 = ((2.5 * bb as f32).round() as u32).max(min_raise).min(max_to);
+                if open25 > state.street_commit(actor) {
+                    push_unique(&mut actions, HunlAction::BetTo(open25));
+                }
+            }
+            if eff_bb <= 25.0 && max_to > state.street_commit(actor) {
+                push_unique(&mut actions, HunlAction::BetTo(max_to));
             }
         }
     } else if actor == Seat::Bb && to_call == 0 {
-        // BB vs SB limp: Check, Iso 3.5bb, Iso 4.5bb
+        // BB vs SB limp: Check, Iso sizes (+ AllIn at short stacks <= 25BB)
         actions.push(HunlAction::Check);
-        for &iso_target in &[350u32, 450] {
+        let bb = state.big_blind;
+        let iso_targets: &[u32] = if eff_bb > 60.0 {
+            &[350, 450]
+        } else {
+            &[3 * bb, 4 * bb]
+        };
+        for &iso_target in iso_targets {
             let iso = iso_target.max(min_raise).min(max_to);
             if iso > state.street_commit(actor) {
                 push_unique(&mut actions, HunlAction::BetTo(iso));
             }
         }
+        if eff_bb <= 25.0 && max_to > state.street_commit(actor) {
+            push_unique(&mut actions, HunlAction::BetTo(max_to));
+        }
     } else {
         actions.push(HunlAction::Fold);
         actions.push(HunlAction::Call);
-        if state.stack(opp) > 0 && state.stack(actor) > to_call {
+        if state.stack(opp) > 0 && state.stack(actor) > to_call && max_to > opp_commit {
             match state.raises_this_street {
-                // Facing SB open (or BB iso): dual 3-bet sizing (3.0x & 4.0x) on ALL SB opens
-                // (200->{600,800}, 225->{675,900}, 250->{750,1000}, 300->{900,1200}) so both BB
-                // 3-betting and SB 3-bet defense cover standard 3.0x and deep 4.0x sizings exactly!
+                // Facing SB open (or BB iso)
                 1 => {
                     if actor == Seat::Bb {
-                        for mult in [3.0f32, 4.0f32] {
+                        let mults: &[f32] = if eff_bb > 60.0 { &[3.0, 4.0] } else { &[3.0] };
+                        for &mult in mults {
                             let r = ((opp_commit as f32 * mult).round() as u32)
                                 .max(min_raise)
                                 .min(max_to);
-                            push_unique(&mut actions, HunlAction::BetTo(r));
+                            if (r as f32) >= max_to as f32 * 0.45 {
+                                push_unique(&mut actions, HunlAction::BetTo(max_to));
+                            } else {
+                                push_unique(&mut actions, HunlAction::BetTo(r));
+                            }
+                        }
+                        if eff_bb <= 30.0 {
+                            push_unique(&mut actions, HunlAction::BetTo(max_to));
                         }
                     } else {
                         let r = ((opp_commit as f32 * 3.2).round() as u32)
                             .max(min_raise)
                             .min(max_to);
-                        push_unique(&mut actions, HunlAction::BetTo(r));
+                        if (r as f32) >= max_to as f32 * 0.45 {
+                            push_unique(&mut actions, HunlAction::BetTo(max_to));
+                        } else {
+                            push_unique(&mut actions, HunlAction::BetTo(r));
+                        }
+                        if eff_bb <= 30.0 {
+                            push_unique(&mut actions, HunlAction::BetTo(max_to));
+                        }
                     }
                 }
                 // Facing 3-bet
@@ -980,13 +1028,14 @@ fn eval_terminal_cfv(
     match *kind {
         PfNodeKind::Fold {
             winner,
+            pot,
             sb_commit,
             bb_commit,
         } => {
             let payoff = match (update_seat, winner) {
-                (Seat::Sb, Seat::Sb) => bb_commit as f32,
+                (Seat::Sb, Seat::Sb) => (pot as i64 - sb_commit as i64) as f32,
                 (Seat::Sb, Seat::Bb) => -(sb_commit as f32),
-                (Seat::Bb, Seat::Bb) => sb_commit as f32,
+                (Seat::Bb, Seat::Bb) => (pot as i64 - bb_commit as i64) as f32,
                 (Seat::Bb, Seat::Sb) => -(bb_commit as f32),
             };
             for own in 0..NUM_CLASSES_169 {
@@ -1823,9 +1872,9 @@ pub fn solve_preflop_blueprint_with_flop_vnet(
         }
     }
     Ok(PreflopBlueprint {
-        stack: HUNL_DEFAULT_STACK,
-        small_blind: HUNL_SMALL_BLIND,
-        big_blind: HUNL_BIG_BLIND,
+        stack: root_state.initial_stack,
+        small_blind: root_state.small_blind,
+        big_blind: root_state.big_blind,
         exploitability_bb100,
         iterations,
         nodes: map,
@@ -1844,9 +1893,26 @@ pub fn solve_preflop_blueprint_with_flop_avg_net(
     preflop_vnet: &crate::preflop_vnet::PreflopFlopAvgNet,
     log_interval: u32,
 ) -> Result<PreflopBlueprint, String> {
+    let root_state = HunlState::new_hand(HUNL_SMALL_BLIND, HUNL_BIG_BLIND, HUNL_DEFAULT_STACK);
+    solve_preflop_blueprint_for_root_with_flop_avg_net(
+        root_state,
+        iterations,
+        preflop_vnet,
+        log_interval,
+    )
+}
+
+/// General arbitrary-stack / ante / BB-ante Preflop GTO Blueprint solver backed by the
+/// 1,755-Flop-Integrated `PreflopFlopAvgNet` (`PDRPFVN2`), using Phase-1 Alternating `PCFR+`
+/// + Phase-2 Exact Zero-Sum Pot-Scaled Optimistic Hedge (`OMWU`) polish.
+pub fn solve_preflop_blueprint_for_root_with_flop_avg_net(
+    root_state: HunlState,
+    iterations: u32,
+    preflop_vnet: &crate::preflop_vnet::PreflopFlopAvgNet,
+    log_interval: u32,
+) -> Result<PreflopBlueprint, String> {
     let started = Instant::now();
     let eq_table = preflop_vnet.equity_table();
-    let root_state = HunlState::new_hand(HUNL_SMALL_BLIND, HUNL_BIG_BLIND, HUNL_DEFAULT_STACK);
     let mut nodes = Vec::new();
     build_preflop_tree(&mut nodes, &root_state, String::new());
     let n_nodes = nodes.len();
@@ -2484,9 +2550,9 @@ pub fn solve_preflop_blueprint_with_flop_avg_net(
         }
     }
     Ok(PreflopBlueprint {
-        stack: HUNL_DEFAULT_STACK,
-        small_blind: HUNL_SMALL_BLIND,
-        big_blind: HUNL_BIG_BLIND,
+        stack: root_state.initial_stack,
+        small_blind: root_state.small_blind,
+        big_blind: root_state.big_blind,
         exploitability_bb100,
         iterations,
         nodes: map,
@@ -2569,6 +2635,7 @@ fn build_dynamic_preflop_subtree(
         key: key.clone(),
         kind: PfNodeKind::Fold {
             winner: Seat::Sb,
+            pot: 0,
             sb_commit: 0,
             bb_commit: 0,
         },
@@ -2579,6 +2646,7 @@ fn build_dynamic_preflop_subtree(
         crate::state::HandOutcome::Folded { winner } => {
             nodes[id].kind = PfNodeKind::Fold {
                 winner,
+                pot: state.pot,
                 sb_commit: state.sb_total_commit,
                 bb_commit: state.bb_total_commit,
             };

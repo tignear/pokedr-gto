@@ -44,8 +44,9 @@ pub use preflop_solver::{
     PreflopEquityTable, PreflopRealtimeTrace, SolvedPreflopOfftreeNode, canonical_1755_flops,
     class169_combo_count, class169_from_cards, class169_from_index, class169_index, class169_label,
     compute_preflop_equity_table, default_preflop_blueprint, replay_preflop_with_realtime_solver,
-    solve_preflop_blueprint, solve_preflop_blueprint_with_flop_avg_net,
-    solve_preflop_blueprint_with_flop_vnet, solve_preflop_safe_offtree_subgame,
+    solve_preflop_blueprint, solve_preflop_blueprint_for_root_with_flop_avg_net,
+    solve_preflop_blueprint_with_flop_avg_net, solve_preflop_blueprint_with_flop_vnet,
+    solve_preflop_safe_offtree_subgame,
 };
 pub use preflop_vnet::{
     PDRPFDS_MAGIC, PDRPFDS2_MAGIC, PDRPFQ_MAGIC, PDRPFQ2_MAGIC, PDRPFVN_MAGIC, PDRPFVN2_MAGIC,

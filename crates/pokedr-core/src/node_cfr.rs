@@ -1,4 +1,5 @@
 use crate::cards::{Board, Card};
+use crate::icm::IcmConfig;
 use crate::isomorphism::{all_suit_permutations, private_combo_permutation_indices};
 use crate::range::{ComboWeight, RangeSpec};
 use crate::terminal_cfv::{
@@ -381,6 +382,8 @@ struct FlopAllInMatrix {
     ip_cards: Vec<(usize, usize)>,
     /// Row-major `[n_o, n_i]` exact 1,176-runout OOP equity (`0.0` for conflicting/dead pairs).
     eq_oop: Vec<f32>,
+    /// Row-major `[n_o, n_i]` exact 1,176-runout tie probability (`0.0` for conflicting/dead pairs).
+    tie_oop: Vec<f32>,
 }
 
 impl FlopAllInMatrix {
@@ -485,6 +488,7 @@ impl FlopAllInMatrix {
 
         let n_u = active_holes.len();
         let mut eq_oop = vec![0.0f32; n_o * n_i];
+        let mut tie_oop = vec![0.0f32; n_o * n_i];
         if n_o > 0 && n_i > 0 && n_u > 1 {
             let rem = board.remaining_deck();
             let mut runout_pairs: Vec<(Card, Card)> =
@@ -516,20 +520,21 @@ impl FlopAllInMatrix {
                         }
                     }
                 });
-            let upper_rows: Vec<Vec<u16>> = (0..n_u)
+            let upper_rows: Vec<Vec<u32>> = (0..n_u)
                 .into_par_iter()
                 .map(|u| {
                     let len = n_u - (u + 1);
-                    let mut acc = vec![0u16; len];
+                    let mut acc = vec![0u32; len];
                     let mut r_off = 0usize;
                     for _ in 0..n_r {
                         let su = unsafe { *all_s.get_unchecked(r_off + u) };
                         if su != 0 {
                             let row_v = &all_s[r_off + u + 1..r_off + n_u];
                             for (dst, &sv) in acc.iter_mut().zip(row_v.iter()) {
-                                let live = (sv != 0) as u16;
-                                let w = (((su > sv) as u16) << 1) | ((su == sv) as u16);
-                                *dst += live * w;
+                                let live = (sv != 0) as u32;
+                                let is_tie = (su == sv) as u32;
+                                let w = (((su > sv) as u32) << 1) | is_tie;
+                                *dst += live * ((is_tie << 16) | w);
                             }
                         }
                         r_off += n_u;
@@ -539,6 +544,7 @@ impl FlopAllInMatrix {
                 .collect();
 
             const INV_1980: f32 = 1.0 / 1980.0;
+            const INV_990: f32 = 1.0 / 990.0;
             for i in 0..n_o {
                 if !oop_live[i] {
                     continue;
@@ -546,6 +552,7 @@ impl FlopAllInMatrix {
                 let (oc1, oc2) = oop_cards[i];
                 let u = oop_u[i];
                 let e_row = &mut eq_oop[i * n_i..(i + 1) * n_i];
+                let t_row = &mut tie_oop[i * n_i..(i + 1) * n_i];
                 for j in 0..n_i {
                     if !ip_live[j] {
                         continue;
@@ -553,12 +560,15 @@ impl FlopAllInMatrix {
                     let (ic1, ic2) = ip_cards[j];
                     if oc1 != ic1 && oc1 != ic2 && oc2 != ic1 && oc2 != ic2 {
                         let v = ip_u[j];
-                        let w_x2 = if u < v {
-                            upper_rows[u][v - (u + 1)]
+                        let (w_x2, tie_cnt) = if u < v {
+                            let packed = upper_rows[u][v - (u + 1)];
+                            (packed & 0xFFFF, packed >> 16)
                         } else {
-                            1980u16.saturating_sub(upper_rows[v][u - (v + 1)])
+                            let packed = upper_rows[v][u - (v + 1)];
+                            (1980u32.saturating_sub(packed & 0xFFFF), packed >> 16)
                         };
                         e_row[j] = w_x2 as f32 * INV_1980;
+                        t_row[j] = tie_cnt as f32 * INV_990;
                     }
                 }
             }
@@ -571,6 +581,7 @@ impl FlopAllInMatrix {
             oop_cards,
             ip_cards,
             eq_oop,
+            tie_oop,
         }
     }
 }
@@ -602,6 +613,7 @@ pub struct NodeLocalCfrSolver {
     simultaneous_leaf_updates: bool,
     safe_gadget: Option<SafeGadgetState>,
     rake: RakeConfig,
+    icm: Option<IcmConfig>,
 }
 
 #[derive(Debug, Default)]
@@ -1018,6 +1030,7 @@ impl NodeLocalCfrSolver {
             simultaneous_leaf_updates: true,
             safe_gadget: None,
             rake: RakeConfig::NONE,
+            icm: None,
         };
         let board = solver.tree.spot.board.clone();
         solver.collect_node(0, &board)?;
@@ -1031,6 +1044,9 @@ impl NodeLocalCfrSolver {
                 "cannot change rake after CFR iterations have already been executed".into(),
             );
         }
+        if rake.is_raked() && self.icm.is_some() {
+            return Err("cannot combine non-zero rake with tournament ICM".into());
+        }
         self.rake = rake;
         Ok(())
     }
@@ -1042,6 +1058,37 @@ impl NodeLocalCfrSolver {
 
     pub fn rake(&self) -> RakeConfig {
         self.rake
+    }
+
+    /// Attach an exact Malmuth-Harville tournament ICM payoff model to this exact subgame solver.
+    /// Requires `completed_iterations == 0`, zero rake, and exact terminal leaves (no ChipEV neural leaf).
+    pub fn set_icm(&mut self, icm: IcmConfig) -> Result<(), String> {
+        icm.validate()?;
+        if self.completed_iterations > 0 {
+            return Err(
+                "cannot change ICM after CFR iterations have already been executed".into(),
+            );
+        }
+        if self.rake.is_raked() {
+            return Err("cannot combine tournament ICM with non-zero cash-game rake".into());
+        }
+        if self.has_leaf_nodes {
+            return Err(
+                "exact ICM currently requires DepthLimit::None (no ChipEV neural leaf evaluator)"
+                    .into(),
+            );
+        }
+        self.icm = Some(icm);
+        Ok(())
+    }
+
+    pub fn with_icm(mut self, icm: IcmConfig) -> Result<Self, String> {
+        self.set_icm(icm)?;
+        Ok(self)
+    }
+
+    pub fn icm(&self) -> Option<&IcmConfig> {
+        self.icm.as_ref()
     }
 
     pub fn set_simultaneous_leaf_updates(&mut self, enabled: bool) {
@@ -3008,6 +3055,7 @@ impl NodeLocalCfrSolver {
                     Player::Oop,
                     1.0 - mr,
                     -mr,
+                    0.0,
                     oop_reach,
                     ip_reach,
                     out,
@@ -3377,6 +3425,7 @@ impl NodeLocalCfrSolver {
                         Player::Oop,
                         outcome_scale,
                         net_offset,
+                        0.0,
                         oop_reach,
                         ip_reach,
                         out,
@@ -5257,18 +5306,37 @@ impl NodeLocalCfrSolver {
         ip_reach: &[f32],
         out: &mut [f32],
     ) {
-        let update_commit = match update_player {
-            Player::Oop => node.oop_total_commit,
-            Player::Ip => node.ip_total_commit,
-        } as f32;
-        let is_preflop_fold = node.board.cards().is_empty();
-        // Uncalled chips are returned rake-free; only the contested (matched) pot is raked.
-        let contested_pot = pot.saturating_sub(node.oop_total_commit.abs_diff(node.ip_total_commit));
-        let eff_pot = pot as f32 - self.rake.rake_for_pot(contested_pot, is_preflop_fold);
-        let payoff = if folding_player == update_player {
-            -update_commit
+        let payoff = if let Some(icm) = &self.icm {
+            let (oop_end, ip_end) = match folding_player {
+                Player::Oop => (
+                    icm.oop_root_stack - node.oop_total_commit as f64,
+                    icm.ip_root_stack + pot as f64 - node.ip_total_commit as f64,
+                ),
+                Player::Ip => (
+                    icm.oop_root_stack + pot as f64 - node.oop_total_commit as f64,
+                    icm.ip_root_stack - node.ip_total_commit as f64,
+                ),
+            };
+            let (u_o, u_i) = icm.terminal_utilities(oop_end, ip_end);
+            match update_player {
+                Player::Oop => u_o,
+                Player::Ip => u_i,
+            }
         } else {
-            eff_pot - update_commit
+            let update_commit = match update_player {
+                Player::Oop => node.oop_total_commit,
+                Player::Ip => node.ip_total_commit,
+            } as f32;
+            let is_preflop_fold = node.board.cards().is_empty();
+            // Uncalled chips are returned rake-free; only the contested (matched) pot is raked.
+            let contested_pot =
+                pot.saturating_sub(node.oop_total_commit.abs_diff(node.ip_total_commit));
+            let eff_pot = pot as f32 - self.rake.rake_for_pot(contested_pot, is_preflop_fold);
+            if folding_player == update_player {
+                -update_commit
+            } else {
+                eff_pot - update_commit
+            }
         };
         self.fold_side_payoff_into(node, update_player, payoff, oop_reach, ip_reach, out);
     }
@@ -5321,18 +5389,40 @@ impl NodeLocalCfrSolver {
         scratch: &mut NodeLocalScratch,
     ) -> Result<usize, String> {
         let node = self.nodes[node_index].get();
-        let eff_pot = pot as f32 - self.rake.rake_for_pot(pot, false);
-        let own_commit = match update_player {
-            Player::Oop => node.oop_total_commit,
-            Player::Ip => node.ip_total_commit,
-        } as f32;
-        let outcome_scale = eff_pot * 0.5;
-        let net_offset = eff_pot * 0.5 - own_commit;
+        let (outcome_scale, net_offset, tie_bonus) = if let Some(icm) = &self.icm {
+            let pot_f64 = pot as f64;
+            let oc = node.oop_total_commit as f64;
+            let ic = node.ip_total_commit as f64;
+            let (u_o_win, u_i_lose) =
+                icm.terminal_utilities(icm.oop_root_stack + pot_f64 - oc, icm.ip_root_stack - ic);
+            let (u_o_tie, u_i_tie) = icm.terminal_utilities(
+                icm.oop_root_stack + 0.5 * pot_f64 - oc,
+                icm.ip_root_stack + 0.5 * pot_f64 - ic,
+            );
+            let (u_o_lose, u_i_win) =
+                icm.terminal_utilities(icm.oop_root_stack - oc, icm.ip_root_stack + pot_f64 - ic);
+            let (w_win, w_tie, w_lose) = match update_player {
+                Player::Oop => (u_o_win, u_o_tie, u_o_lose),
+                Player::Ip => (u_i_win, u_i_tie, u_i_lose),
+            };
+            let os = 0.5 * (w_win - w_lose);
+            let no = 0.5 * (w_win + w_lose);
+            let tb = w_tie - no;
+            (os, no, tb)
+        } else {
+            let eff_pot = pot as f32 - self.rake.rake_for_pot(pot, false);
+            let own_commit = match update_player {
+                Player::Oop => node.oop_total_commit,
+                Player::Ip => node.ip_total_commit,
+            } as f32;
+            (eff_pot * 0.5, eff_pot * 0.5 - own_commit, 0.0)
+        };
         self.showdown_side_linear_into(
             node_index,
             update_player,
             outcome_scale,
             net_offset,
+            tie_bonus,
             oop_reach,
             ip_reach,
             out,
@@ -5347,13 +5437,14 @@ impl NodeLocalCfrSolver {
         update_player: Player,
         outcome_scale: f32,
         net_offset: f32,
+        tie_bonus: f32,
         oop_reach: &[f32],
         ip_reach: &[f32],
         out: &mut [f32],
         scratch: &mut NodeLocalScratch,
     ) -> Result<usize, String> {
         out.fill(0.0);
-        if outcome_scale == 0.0 && net_offset == 0.0 {
+        if outcome_scale == 0.0 && net_offset == 0.0 && tie_bonus == 0.0 {
             return Ok(0);
         }
         let node = self.nodes[node_index].get();
@@ -5393,7 +5484,16 @@ impl NodeLocalCfrSolver {
                                 for j in 0..n_i {
                                     win_mass += row[j] * ip_reach[j];
                                 }
-                                out[i] = win_scale * win_mass + base_offset * compat;
+                                let mut val = win_scale * win_mass + base_offset * compat;
+                                if tie_bonus != 0.0 {
+                                    let trow = &m.tie_oop[i * n_i..(i + 1) * n_i];
+                                    let mut tie_mass = 0.0f32;
+                                    for j in 0..n_i {
+                                        tie_mass += trow[j] * ip_reach[j];
+                                    }
+                                    val += tie_bonus * tie_mass;
+                                }
+                                out[i] = val;
                             }
                         }
                     }
@@ -5401,6 +5501,11 @@ impl NodeLocalCfrSolver {
                         let win_pay = outcome_scale + net_offset;
                         let mut oop_tot = 0.0f32;
                         let mut oop_card = [0.0f32; 52];
+                        let mut tie_acc = if tie_bonus != 0.0 {
+                            vec![0.0f32; n_i]
+                        } else {
+                            Vec::new()
+                        };
                         for i in 0..n_o {
                             if !m.oop_live[i] {
                                 continue;
@@ -5415,6 +5520,12 @@ impl NodeLocalCfrSolver {
                                 for j in 0..n_i {
                                     out[j] += row[j] * w;
                                 }
+                                if tie_bonus != 0.0 {
+                                    let trow = &m.tie_oop[i * n_i..(i + 1) * n_i];
+                                    for j in 0..n_i {
+                                        tie_acc[j] += trow[j] * w;
+                                    }
+                                }
                             }
                         }
                         if oop_tot > 0.0 {
@@ -5428,7 +5539,11 @@ impl NodeLocalCfrSolver {
                                     .map_or(0.0, |i| oop_reach[i]);
                                 let compat =
                                     (oop_tot - oop_card[c1] - oop_card[c2] + same).max(0.0);
-                                out[j] = win_pay * compat - win_scale * out[j];
+                                let mut val = win_pay * compat - win_scale * out[j];
+                                if tie_bonus != 0.0 {
+                                    val += tie_bonus * tie_acc[j];
+                                }
+                                out[j] = val;
                             }
                         }
                     }
@@ -5437,7 +5552,7 @@ impl NodeLocalCfrSolver {
             }
         }
         let cache_indices = &node.terminal_cache_indices;
-        if self.terminal_side_cache_enabled {
+        if self.terminal_side_cache_enabled && tie_bonus == 0.0 {
             scratch.terminal_counts.resize(out.len(), 0.0);
             scratch.terminal_counts.fill(0.0);
             for cache_index in cache_indices {
@@ -5531,6 +5646,7 @@ impl NodeLocalCfrSolver {
                             &self.oop_same_ip_combo_indices,
                             outcome_scale,
                             net_offset,
+                            tie_bonus,
                             out,
                         );
                     }
@@ -5542,6 +5658,7 @@ impl NodeLocalCfrSolver {
                             &self.ip_same_oop_combo_indices,
                             outcome_scale,
                             net_offset,
+                            tie_bonus,
                             out,
                         );
                     }
@@ -5558,6 +5675,7 @@ impl NodeLocalCfrSolver {
                                 &self.oop_same_ip_combo_indices,
                                 outcome_scale,
                                 net_offset,
+                                tie_bonus,
                                 out,
                             );
                         }
@@ -5569,6 +5687,7 @@ impl NodeLocalCfrSolver {
                                 &self.ip_same_oop_combo_indices,
                                 outcome_scale,
                                 net_offset,
+                                tie_bonus,
                                 out,
                             );
                         }
@@ -6251,6 +6370,7 @@ fn reach_on_targets_into(targets: &[PreparedComboTarget], reach: &[f32], out: &m
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn terminal_side_range_targets_sorted_accumulate(
     opponent_targets_sorted: &[PreparedComboTarget],
     opponent_reach: &[f32],
@@ -6258,6 +6378,7 @@ fn terminal_side_range_targets_sorted_accumulate(
     same_combo_indices: &[Option<usize>],
     outcome_scale: f32,
     net_offset: f32,
+    tie_bonus: f32,
     out: &mut [f32],
 ) {
     let mut total_sum = 0.0f32;
@@ -6321,12 +6442,15 @@ fn terminal_side_range_targets_sorted_accumulate(
                 non_blocked_target_reach(own_target, equal_sum, &equal_card_sums) + same_reach;
             let total =
                 non_blocked_target_reach(own_target, total_sum, &total_card_sums) + same_reach;
-            out[own_index] += outcome_scale * (2.0 * less + equal - total) + net_offset * total;
+            out[own_index] += outcome_scale * (2.0 * less + equal - total)
+                + net_offset * total
+                + tie_bonus * equal;
             own_cursor += 1;
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn terminal_side_river_targets_sorted_accumulate(
     opponent_targets_sorted: &[PreparedRiverTarget],
     opponent_reach: &[f32],
@@ -6334,6 +6458,7 @@ fn terminal_side_river_targets_sorted_accumulate(
     same_combo_indices: &[Option<usize>],
     outcome_scale: f32,
     net_offset: f32,
+    tie_bonus: f32,
     out: &mut [f32],
 ) {
     let mut total_sum = 0.0f32;
@@ -6397,7 +6522,9 @@ fn terminal_side_river_targets_sorted_accumulate(
                 + same_reach;
             let total = non_blocked_river_target_reach(own_target, total_sum, &total_card_sums)
                 + same_reach;
-            out[own_index] += outcome_scale * (2.0 * less + equal - total) + net_offset * total;
+            out[own_index] += outcome_scale * (2.0 * less + equal - total)
+                + net_offset * total
+                + tie_bonus * equal;
             own_cursor += 1;
         }
     }
@@ -6844,6 +6971,7 @@ mod tests {
             &oop_same_ip,
             123.0,
             -17.0,
+            0.0,
             &mut generic_oop,
         );
         let mut fast_oop = vec![0.0; oop_combos.len()];
@@ -6854,6 +6982,7 @@ mod tests {
             &oop_same_ip,
             123.0,
             -17.0,
+            0.0,
             &mut fast_oop,
         );
 
@@ -6865,6 +6994,7 @@ mod tests {
             &ip_same_oop,
             77.0,
             23.0,
+            0.0,
             &mut generic_ip,
         );
         let mut fast_ip = vec![0.0; ip_combos.len()];
@@ -6875,6 +7005,7 @@ mod tests {
             &ip_same_oop,
             77.0,
             23.0,
+            0.0,
             &mut fast_ip,
         );
 
@@ -6915,6 +7046,7 @@ mod tests {
             &oop_same_ip,
             100.0,
             -12.0,
+            0.0,
             &mut fast_oop,
         );
         let brute_oop = brute_force_terminal_side_values(
@@ -6938,6 +7070,7 @@ mod tests {
             &ip_same_oop,
             80.0,
             9.0,
+            0.0,
             &mut fast_ip,
         );
         let brute_ip = brute_force_terminal_side_values(
@@ -8847,6 +8980,317 @@ mod tests {
                 chk_freq,
                 ref_chk
             );
+        }
+    }
+
+    #[test]
+    fn icm_exact_chipev_equivalence_bubble_factor_and_flop_allin_tie_parity() {
+        use crate::{ActionAbstraction, BetSizeSpec, ChanceExpansion, PublicState, RaisePolicy};
+        use std::str::FromStr;
+
+        // 1. 2-player winner-take-all ICM must match exact ChipEV identically!
+        let board = Board::from_str("Kd8c3s2h5d").unwrap();
+        let oop = RangeSpec::from_str("AA,KK,QQ,JJ,TT,AKs,AQs,KQs,87s,76s,65s").unwrap();
+        let ip = RangeSpec::from_str("AA,KK,QQ,JJ,TT,99,AKs,AQs,KJs,QJs,76s,54s").unwrap();
+        let state = PublicState {
+            street: Street::River,
+            board: board.clone(),
+            pot: 1_000,
+            oop_stack: 2_500,
+            ip_stack: 4_500,
+            oop_street_commit: 0,
+            ip_street_commit: 0,
+            last_raise_size: 100,
+            raises_this_street: 0,
+            checks_this_street: 0,
+            can_donk: true,
+            player: Player::Oop,
+        };
+        let st = crate::StreetTemplate {
+            first_bet_sizes: vec![BetSizeSpec::PotFraction(0.75), BetSizeSpec::AllIn],
+            donk_bet_sizes: vec![BetSizeSpec::PotFraction(0.75), BetSizeSpec::AllIn],
+        };
+        let abs = ActionAbstraction {
+            min_bet: 1,
+            flop: st.clone(),
+            turn: st.clone(),
+            river: st,
+            raise: RaisePolicy {
+                raise_multiplier: 2.5,
+                raise_sizes: vec![],
+                max_raises_per_street: 0,
+                shove_spr_threshold: 0.0,
+                shove_commit_fraction: 1.0,
+                add_all_in_threshold: 0.0,
+                force_all_in_threshold: 0.0,
+                merging_threshold: 0.0,
+            },
+        };
+        let template = TreeTemplate {
+            action_abstraction: abs,
+            chance_expansion: ChanceExpansion::Isomorphic,
+        };
+        let (tree, _) = TreeBuilder::new(template.clone())
+            .unwrap()
+            .build_from_state_with_forced_path(
+                state,
+                oop.clone(),
+                ip.clone(),
+                crate::DepthLimit::None,
+                &[],
+                None,
+            )
+            .unwrap();
+        let cfg = RealCfrConfig {
+            iterations: 400,
+            variant: RealCfrVariant::DcfrPlus { alpha: 1.5, gamma: 3.5 },
+            average_strategy: RealCfrAverageStrategy::ReachWeighted,
+        };
+
+        let mut s_cev = NodeLocalCfrSolver::new(tree.clone(), oop.clone(), ip.clone()).unwrap();
+        s_cev.run_with_progress(cfg, |_| {}).unwrap();
+        let exp_cev = s_cev.exploitability(1).unwrap();
+
+        let icm_hu = IcmConfig::new(1_000, 2_500, 4_500, vec![], vec![1.0]).unwrap();
+        let mut s_hu_icm = NodeLocalCfrSolver::new(tree.clone(), oop.clone(), ip.clone())
+            .unwrap()
+            .with_icm(icm_hu)
+            .unwrap();
+        s_hu_icm.run_with_progress(cfg, |_| {}).unwrap();
+        let exp_hu_icm = s_hu_icm.exploitability(1).unwrap();
+        assert!(
+            (exp_cev.profile_oop_value - exp_hu_icm.profile_oop_value).abs() < 1e-2
+                && (exp_cev.profile_ip_value - exp_hu_icm.profile_ip_value).abs() < 1e-2,
+            "2-player WTA ICM must equal ChipEV: cev=({:.3},{:.3}) icm=({:.3},{:.3})",
+            exp_cev.profile_oop_value,
+            exp_cev.profile_ip_value,
+            exp_hu_icm.profile_oop_value,
+            exp_hu_icm.profile_ip_value
+        );
+
+        // 2. 3-player Bubble ICM: OOP is medium stack (2500 behind + 500 in pot = 3000),
+        //    IP is chip leader (4500 behind + 500 in pot = 5000), short stack = 2000, payouts [65%, 35%].
+        //    Under high Bubble Factor (BF_oop ~ 1.93), OOP must fold MORE facing IP's all-in shove
+        //    and overall ICM exploitability must converge cleanly!
+        let icm_bub = IcmConfig::new(1_000, 2_500, 4_500, vec![2_000.0], vec![0.65, 0.35]).unwrap();
+        let mut s_bub = NodeLocalCfrSolver::new(tree, oop.clone(), ip.clone())
+            .unwrap()
+            .with_icm(icm_bub)
+            .unwrap();
+        s_bub.run_with_progress(cfg, |_| {}).unwrap();
+        let exp_bub = s_bub.exploitability(1).unwrap();
+        assert!(
+            exp_bub.exploitability_chips < 5.0,
+            "Bubble ICM River did not converge: exp={:.4}",
+            exp_bub.exploitability_chips
+        );
+        // Find OOP facing IP's all-in after OOP checks: Check -> AllIn -> OOP response
+        let oop_chk_child = s_cev.nodes[0].get().children[0];
+        let ip_actions = s_cev.actions_at_node(oop_chk_child);
+        let allin_act_i = ip_actions
+            .iter()
+            .position(|a| matches!(a, ActionKind::AllIn { .. }))
+            .expect("IP must have AllIn action");
+        let oop_vs_jam_nid = s_cev.nodes[oop_chk_child].get().children[allin_act_i];
+        let fold_freq = |solver: &NodeLocalCfrSolver| -> f64 {
+            let st = solver.strategy_at_node(oop_vs_jam_nid).unwrap();
+            let acts = solver.actions_at_node(oop_vs_jam_nid);
+            let fi = acts.iter().position(|a| matches!(a, ActionKind::Fold)).unwrap();
+            let (oop_r, _) = solver.profile_reach_at_node(oop_vs_jam_nid).unwrap();
+            let mut fm = 0.0f64;
+            let mut tm = 0.0f64;
+            for c in 0..st.combos {
+                let w = oop_r[c] as f64;
+                tm += w;
+                fm += w * st.action_major[fi * st.combos + c] as f64;
+            }
+            fm / tm.max(1e-12)
+        };
+        let fold_cev = fold_freq(&s_cev);
+        let fold_bub = fold_freq(&s_bub);
+        let ip_jam_freq = |solver: &NodeLocalCfrSolver| -> f64 {
+            let st = solver.strategy_at_node(oop_chk_child).unwrap();
+            let (_, ip_r) = solver.profile_reach_at_node(oop_chk_child).unwrap();
+            let mut jm = 0.0f64;
+            let mut tm = 0.0f64;
+            for c in 0..st.combos {
+                let w = ip_r[c] as f64;
+                tm += w;
+                jm += w * st.action_major[allin_act_i * st.combos + c] as f64;
+            }
+            jm / tm.max(1e-12)
+        };
+        let jam_cev = ip_jam_freq(&s_cev);
+        let jam_bub = ip_jam_freq(&s_bub);
+        assert!(
+            fold_bub > fold_cev,
+            "Bubble ICM equilibrium must show tighter medium-stack call vs chip-leader shove: fold(cev={fold_cev:.3}, bub={fold_bub:.3}) ip_jam(cev={jam_cev:.3}, bub={jam_bub:.3})"
+        );
+
+        // Exact analytical Bubble-Factor calling threshold check:
+        // OOP (2500 behind) faces an already-committed 2500 shove into pot=1000 (calling 2500 to win 3500):
+        //   ChipEV required equity = 2500 / 6000 = 41.67%
+        //   Bubble ICM [5000, 3000, 2000] payouts=[0.65, 0.35]:
+        //     Required equity ~58% -> a 50% equity coinflip calls 100% in ChipEV and folds 100% in Bubble ICM!
+        let cf_board = Board::from_str("2c3d7h9sJd").unwrap();
+        // KK vs {AA (0% equity), QQ (100% equity)} -> exact 50.00% showdown equity, ZERO ties!
+        let cf_oop = RangeSpec::from_str("KK").unwrap();
+        let cf_ip = RangeSpec::from_str("AA,QQ").unwrap();
+        let cf_state = PublicState {
+            street: Street::River,
+            board: cf_board,
+            pot: 3_500, // 1000 initial pot + IP's 2500 shove
+            oop_stack: 2_500,
+            ip_stack: 2_000, // IP had 4500, shoved 2500 -> 2000 left behind
+            oop_street_commit: 0,
+            ip_street_commit: 2_500,
+            last_raise_size: 2_500,
+            raises_this_street: 1,
+            checks_this_street: 1,
+            can_donk: false,
+            player: Player::Oop,
+        };
+        let (cf_tree, _) = TreeBuilder::new(template.clone())
+            .unwrap()
+            .build_from_state_with_forced_path(
+                cf_state,
+                cf_oop.clone(),
+                cf_ip.clone(),
+                crate::DepthLimit::None,
+                &[],
+                None,
+            )
+            .unwrap();
+        let mut cf_cev = NodeLocalCfrSolver::new(cf_tree.clone(), cf_oop.clone(), cf_ip.clone()).unwrap();
+        cf_cev.run_with_progress(cfg, |_| {}).unwrap();
+        let icm_cf = IcmConfig::new(3_500, 2_500, 2_000, vec![2_000.0], vec![0.65, 0.35]).unwrap();
+        let mut cf_bub = NodeLocalCfrSolver::new(cf_tree, cf_oop, cf_ip)
+            .unwrap()
+            .with_icm(icm_cf)
+            .unwrap();
+        cf_bub.run_with_progress(cfg, |_| {}).unwrap();
+        let cf_acts = cf_cev.actions_at_node(0);
+        let cf_fi = cf_acts.iter().position(|a| matches!(a, ActionKind::Fold)).unwrap();
+        let cf_fold_cev = cf_cev.strategy_at_node(0).unwrap().action_major[cf_fi * cf_cev.oop_combos().len()];
+        let cf_fold_bub = cf_bub.strategy_at_node(0).unwrap().action_major[cf_fi * cf_bub.oop_combos().len()];
+        assert!(
+            cf_fold_cev < 0.01 && cf_fold_bub > 0.99,
+            "50%-equity call on 3-max Bubble must CALL 100% in ChipEV and FOLD 100% in ICM! cev_fold={cf_fold_cev:.4} bub_fold={cf_fold_bub:.4}"
+        );
+
+        // 3. Flop All-In `FlopAllInMatrix` exact tie_bonus parity vs 1,176-runout reference under Bubble ICM!
+        let f_board = Board::from_str("As8d4c").unwrap();
+        let f_oop = RangeSpec::from_str("AA,KK,QQ,AKs,QJs,87s").unwrap();
+        let f_ip = RangeSpec::from_str("AA,KK,QQ,AKs,KQs,76s").unwrap();
+        let f_state = PublicState {
+            street: Street::Flop,
+            board: f_board.clone(),
+            pot: 1_000,
+            oop_stack: 2_000,
+            ip_stack: 0,
+            oop_street_commit: 0,
+            ip_street_commit: 2_000,
+            last_raise_size: 2_000,
+            raises_this_street: 1,
+            checks_this_street: 1,
+            can_donk: false,
+            player: Player::Oop,
+        };
+        let (f_tree, _) = TreeBuilder::new(template)
+            .unwrap()
+            .build_from_state_with_forced_path(
+                f_state,
+                f_oop.clone(),
+                f_ip.clone(),
+                crate::DepthLimit::BeforeChance(Street::Flop),
+                &[],
+                None,
+            )
+            .unwrap();
+        // Root stacks: OOP has 2000 behind, IP has 0 behind (already jammed 2000 into pot=1000 -> total 3000 in play)
+        let icm_f = IcmConfig::new(1_000, 2_000, 0, vec![1_500.0], vec![0.65, 0.35]).unwrap();
+        let s_fast = NodeLocalCfrSolver::new_with_leaf_evaluator(
+            f_tree.clone(),
+            f_oop.clone(),
+            f_ip.clone(),
+            None,
+        )
+        .unwrap()
+        .with_icm(icm_f.clone())
+        .unwrap();
+        let allin_nid = s_fast
+            .nodes
+            .iter()
+            .position(|c| {
+                matches!(
+                    c.get().kind,
+                    NodeLocalKind::Terminal {
+                        reason: TerminalReason::AllIn,
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        let mut s_ref = NodeLocalCfrSolver::new_with_leaf_evaluator(f_tree, f_oop, f_ip, None)
+            .unwrap()
+            .with_icm(icm_f)
+            .unwrap();
+        s_ref.flop_allin_matrix = None;
+        let runouts = terminal_boards(&f_board).unwrap();
+        let mut idxs = Vec::with_capacity(runouts.len());
+        for rb in &runouts {
+            let key = unordered_board_key(rb);
+            let idx = if let Some(&i) = s_ref.terminal_cache_index_by_key.get(&key) {
+                i
+            } else {
+                let prepared = PreparedTerminalBoard::cached(rb).unwrap();
+                let mut oop_targets_sorted = prepared_combo_targets(&prepared, &s_ref.oop_combos);
+                let mut ip_targets_sorted = prepared_combo_targets(&prepared, &s_ref.ip_combos);
+                sort_combo_targets_by_strength(&prepared, &mut oop_targets_sorted);
+                sort_combo_targets_by_strength(&prepared, &mut ip_targets_sorted);
+                let i = s_ref.terminal_cache.len();
+                s_ref.terminal_cache_index_by_key.insert(key, i);
+                s_ref.terminal_cache.push(NodeLocalTerminalCache {
+                    prepared,
+                    oop_targets: Vec::new(),
+                    ip_targets: Vec::new(),
+                    oop_targets_sorted,
+                    ip_targets_sorted,
+                    oop_river_targets_sorted: Vec::new(),
+                    ip_river_targets_sorted: Vec::new(),
+                    oop_board_targets_sorted: Vec::new(),
+                    ip_board_targets_sorted: Vec::new(),
+                });
+                i
+            };
+            idxs.push(idx);
+        }
+        s_ref.nodes[allin_nid].get_mut().terminal_cache_indices = idxs;
+        let oop_r: Vec<f32> = s_fast.oop_combos.iter().map(|c| c.weight).collect();
+        let ip_r: Vec<f32> = s_fast.ip_combos.iter().map(|c| c.weight).collect();
+        let pot = s_fast.nodes[allin_nid].get().pot;
+        let mut sc_f = NodeLocalScratch::new(&s_fast);
+        let mut sc_r = NodeLocalScratch::new(&s_ref);
+        for player in [Player::Oop, Player::Ip] {
+            let len = match player {
+                Player::Oop => s_fast.oop_combos.len(),
+                Player::Ip => s_fast.ip_combos.len(),
+            };
+            let mut out_f = vec![0.0f32; len];
+            let mut out_r = vec![0.0f32; len];
+            s_fast
+                .showdown_side_into(allin_nid, pot, player, &oop_r, &ip_r, &mut out_f, &mut sc_f)
+                .unwrap();
+            s_ref
+                .showdown_side_into(allin_nid, pot, player, &oop_r, &ip_r, &mut out_r, &mut sc_r)
+                .unwrap();
+            for (&a, &b) in out_f.iter().zip(&out_r) {
+                let rel_err = (a - b).abs() / b.abs().max(pot as f32);
+                assert!(
+                    rel_err < 1e-4,
+                    "ICM flop_allin_matrix tie_bonus mismatch ({player:?}): fast={a} ref={b} rel={rel_err:.2e}"
+                );
+            }
         }
     }
 }

@@ -1,6 +1,7 @@
 pub mod cards;
 pub mod cfr_config;
 pub mod full_game;
+pub mod icm;
 pub mod isomorphism;
 pub mod node_cfr;
 pub mod plan;
@@ -17,6 +18,7 @@ pub use full_game::{
     HuPostflopBoundaryGroup, HuPreflopActionTemplate, HuPreflopPlan, RepresentativePostflopPlan,
     plan_hu_full_game,
 };
+pub use icm::{IcmConfig, malmuth_harville_equities};
 pub use isomorphism::{
     ChanceClass, ChanceClassMember, ComboSwap, FutureBoardIsomorphismReport,
     FutureBoardIsomorphismSurvey, NextCardIsomorphism, SuitPermutation, TerminalBoardClass,
