@@ -1078,6 +1078,12 @@ impl NodeLocalCfrSolver {
                     .into(),
             );
         }
+        if self.safe_gadget.is_some() {
+            return Err(
+                "cannot combine non-zero-sum tournament ICM with zero-sum safe subgame gadgets (Bounded/Maxmargin); use street-anchored solving instead"
+                    .into(),
+            );
+        }
         self.icm = Some(icm);
         Ok(())
     }
@@ -1111,6 +1117,12 @@ impl NodeLocalCfrSolver {
         constraint: SafeSubgameConstraint,
         min_enter_prob: f32,
     ) -> Result<(), String> {
+        if self.icm.is_some() {
+            return Err(
+                "safe subgame gadgets (Bounded/Maxmargin) assume zero-sum duality and cannot be combined with non-zero-sum tournament ICM; use street-anchored solving instead"
+                    .into(),
+            );
+        }
         let expected_len = match constraint.constrained_player {
             Player::Oop => self.oop_combos.len(),
             Player::Ip => self.ip_combos.len(),
@@ -1143,6 +1155,12 @@ impl NodeLocalCfrSolver {
         &mut self,
         constraint: SafeSubgameConstraint,
     ) -> Result<(), String> {
+        if self.icm.is_some() {
+            return Err(
+                "safe subgame gadgets (Bounded/Maxmargin) assume zero-sum duality and cannot be combined with non-zero-sum tournament ICM; use street-anchored solving instead"
+                    .into(),
+            );
+        }
         let (vil_combos, hero_combos, same_indices) = match constraint.constrained_player {
             Player::Oop => (
                 &self.oop_combos,
@@ -9292,5 +9310,64 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn icm_rejects_zero_sum_safe_subgame_gadgets_both_orders() {
+        use crate::PublicState;
+        let board = Board::from_str("AsKd7c4h2s").unwrap();
+        let oop = RangeSpec::from_str("AA,KK").unwrap();
+        let ip = RangeSpec::from_str("QQ,JJ").unwrap();
+        let state = PublicState {
+            street: Street::River,
+            board,
+            pot: 400,
+            oop_stack: 1600,
+            ip_stack: 1600,
+            oop_street_commit: 0,
+            ip_street_commit: 0,
+            last_raise_size: 100,
+            raises_this_street: 0,
+            checks_this_street: 0,
+            can_donk: true,
+            player: Player::Oop,
+        };
+        let tree = TreeBuilder::new(TreeTemplate {
+            action_abstraction: crate::ActionAbstraction::postflop_solver_basic(),
+            chance_expansion: crate::ChanceExpansion::Isomorphic,
+        })
+        .unwrap()
+        .build_from_state(state, oop.clone(), ip.clone(), crate::DepthLimit::None)
+        .unwrap();
+        let icm = IcmConfig::new(400, 1600, 1600, vec![300.0], vec![0.65, 0.35]).unwrap();
+
+        // Order 1: ICM first -> Maxmargin & Bounded must error
+        let mut s1 = NodeLocalCfrSolver::new(tree.clone(), oop.clone(), ip.clone()).unwrap();
+        s1.set_icm(icm.clone()).unwrap();
+        let alt = vec![0.0f32; s1.oop_combos().len()];
+        assert!(s1
+            .set_maxmargin_safe_subgame_constraint(SafeSubgameConstraint {
+                constrained_player: Player::Oop,
+                alt_values: alt.clone(),
+            })
+            .is_err());
+        assert!(s1
+            .set_bounded_safe_subgame_constraint(
+                SafeSubgameConstraint {
+                    constrained_player: Player::Oop,
+                    alt_values: alt.clone(),
+                },
+                0.5,
+            )
+            .is_err());
+
+        // Order 2: Maxmargin first -> set_icm must error
+        let mut s2 = NodeLocalCfrSolver::new(tree, oop, ip).unwrap();
+        s2.set_maxmargin_safe_subgame_constraint(SafeSubgameConstraint {
+            constrained_player: Player::Oop,
+            alt_values: alt,
+        })
+        .unwrap();
+        assert!(s2.set_icm(icm).is_err());
     }
 }
