@@ -234,16 +234,17 @@ def parse_first_bet(s: str) -> tuple[int | None, str]:
     return int(s[1:i]), s[i:]
 
 
-def _build_exact_1326_orthonormal_preflop_basis() -> dict[tuple[int, int, int], tuple[float, float]]:
-    """Build an analytically zero-mean, unit-variance, mutually orthogonal 2-feature basis
-    (linear + orthogonalized quadratic HUNL preflop hand strength) over all 1,326 uniform deals.
+def _build_exact_1326_orthonormal_preflop_basis() -> dict[tuple[int, int, int], tuple[float, ...]]:
+    """Build an analytically zero-mean, unit-variance, mutually orthogonal 6-feature basis
+    over all 1,326 uniform 2-card deals via exact weighted Gram-Schmidt:
+      [strength, strength^2, strength^3, is_pair, is_suited, premium_pair_JJ_plus]
 
     Exact population identities over all 1,326 unordered 2-card hands:
-      E[z1] == 0, E[z2] == 0, E[z1^2] == 1, E[z2^2] == 1, E[z1 * z2] == 0.
+      E[z_a] == 0, E[z_a * z_b] == delta_{ab} for all a, b in 0..6.
     """
-    raw: dict[tuple[int, int, int], tuple[float, float]] = {}
-    s_sum = 0.0
-    tot_w = 0.0
+    keys: list[tuple[int, int, int]] = []
+    weights: list[float] = []
+    raw_cols: list[list[float]] = [[] for _ in range(6)]
     for hi in range(13):
         for lo in range(hi + 1):
             for suited in ([0] if hi == lo else [0, 1]):
@@ -254,33 +255,49 @@ def _build_exact_1326_orthonormal_preflop_basis() -> dict[tuple[int, int, int], 
                     gap = hi - lo
                     conn = max(0.0, 4.0 - gap) * 0.012
                     val = 0.30 + 0.24 * (hi / 12.0) + 0.14 * (lo / 12.0) + 0.045 * suited + conn
-                raw[(hi, lo, suited)] = (val, w)
-                s_sum += w * val
-                tot_w += w
-    mu1 = s_sum / tot_w
-    var1 = sum(w * (v - mu1) ** 2 for v, w in raw.values()) / tot_w
-    sd1 = math.sqrt(var1)
-    # Gram-Schmidt orthogonalize z1^2 against {1, z1}
-    z1_map = {k: (v - mu1) / sd1 for k, (v, _) in raw.items()}
-    c0 = sum(w * (z1_map[k] ** 2) for k, (_, w) in raw.items()) / tot_w
-    c1 = sum(w * (z1_map[k] ** 3) for k, (_, w) in raw.items()) / tot_w
-    u2_map = {k: (z1_map[k] ** 2) - c0 - c1 * z1_map[k] for k in raw}
-    var2 = sum(w * (u2_map[k] ** 2) for k, (_, w) in raw.items()) / tot_w
-    sd2 = math.sqrt(var2)
-    basis = {k: (z1_map[k], u2_map[k] / sd2) for k in raw}
-    # Assert exact zero-mean and orthonormality over all 1,326 uniform deals
-    m1 = sum(w * basis[k][0] for k, (_, w) in raw.items()) / tot_w
-    m2 = sum(w * basis[k][1] for k, (_, w) in raw.items()) / tot_w
-    cov12 = sum(w * basis[k][0] * basis[k][1] for k, (_, w) in raw.items()) / tot_w
-    assert abs(m1) < 1e-12 and abs(m2) < 1e-12 and abs(cov12) < 1e-12
-    return basis
+                keys.append((hi, lo, suited))
+                weights.append(w)
+                raw_cols[0].append(val)
+                raw_cols[1].append(val * val)
+                raw_cols[2].append(val * val * val)
+                raw_cols[3].append(1.0 if hi == lo else 0.0)
+                raw_cols[4].append(1.0 if suited else 0.0)
+                raw_cols[5].append(1.0 if (hi == lo and hi >= 9) else 0.0)  # JJ, QQ, KK, AA
+
+    tot_w = sum(weights)
+    assert abs(tot_w - 1326.0) < 1e-9
+    ortho: list[list[float]] = []
+    for col in raw_cols:
+        # Subtract exact mean (project out constant vector 1)
+        mu = sum(w * x for w, x in zip(weights, col)) / tot_w
+        u = [x - mu for x in col]
+        # Modified Gram-Schmidt against all previous orthonormal vectors
+        for prev in ortho:
+            dot = sum(w * a * b for w, a, b in zip(weights, u, prev)) / tot_w
+            u = [a - dot * b for a, b in zip(u, prev)]
+        var = sum(w * a * a for w, a in zip(weights, u)) / tot_w
+        sd = math.sqrt(var)
+        ortho.append([a / sd for a in u])
+
+    # Verify exact zero-mean and identity Gram matrix over all 1,326 deals
+    k_dim = len(ortho)
+    for a in range(k_dim):
+        ma = sum(w * x for w, x in zip(weights, ortho[a])) / tot_w
+        assert abs(ma) < 1e-11, f"basis mean[{a}]={ma}"
+        for b in range(k_dim):
+            gab = sum(w * x * y for w, x, y in zip(weights, ortho[a], ortho[b])) / tot_w
+            target = 1.0 if a == b else 0.0
+            assert abs(gab - target) < 1e-11, f"basis gram[{a},{b}]={gab}"
+
+    return {keys[i]: tuple(ortho[a][i] for a in range(k_dim)) for i in range(len(keys))}
 
 
 _PREFLOP_BASIS_1326 = _build_exact_1326_orthonormal_preflop_basis()
+_PREFLOP_BASIS_DIM = len(next(iter(_PREFLOP_BASIS_1326.values())))
 
 
-def hand_deal_features_zero_mean(hole_cards: list[str]) -> tuple[float, float]:
-    """Return exact orthonormal zero-mean preflop deal features `(z1, z2)` for Hero's 2 cards."""
+def hand_deal_features_zero_mean(hole_cards: list[str]) -> tuple[float, ...]:
+    """Return exact orthonormal zero-mean preflop deal features for Hero's 2 cards."""
     r1, s1 = parse_card(hole_cards[0])
     r2, s2 = parse_card(hole_cards[1])
     hi, lo = (r1, r2) if r1 >= r2 else (r2, r1)
@@ -313,17 +330,15 @@ def compute_unbiased_aivat(rows: list[dict[str, Any]], ev_vals: list[float], k_f
     )
     for r in rows:
         if r.get("hole_cards") and len(r["hole_cards"]) == 2:
-            z1, z2 = hand_deal_features_zero_mean(r["hole_cards"])
+            row_f = list(hand_deal_features_zero_mean(r["hole_cards"]))
         else:
-            z1, z2 = 0.0, 0.0
-        row_f = [z1, z2]
+            row_f = [0.0] * _PREFLOP_BASIS_DIM
         if has_all_bot_cards:
-            bz1, bz2 = hand_deal_features_zero_mean(r["bot_hole_cards"])
-            row_f.extend([bz1, bz2])
+            row_f.extend(hand_deal_features_zero_mean(r["bot_hole_cards"]))
         if has_action_cv:
             row_f.append(float(r.get("action_cv", 0.0)))
         feats.append(row_f)
-    n_orthonormal = 4 if has_all_bot_cards else 2
+    n_orthonormal = (2 * _PREFLOP_BASIS_DIM) if has_all_bot_cards else _PREFLOP_BASIS_DIM
     d = len(feats[0])
     aivat = list(ev_vals)
     # Fit separately per position (pos=0 BB, pos=1 SB) using K-fold cross-fitting

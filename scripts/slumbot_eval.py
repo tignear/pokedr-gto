@@ -26,7 +26,7 @@ from typing import Any
 SLUMBOT_BASE = "https://slumbot.com"
 
 
-def post_json(url: str, payload: dict[str, Any], timeout: float = 30.0, retries: int = 6) -> dict[str, Any]:
+def post_json(url: str, payload: dict[str, Any], timeout: float = 30.0, retries: int = 12) -> dict[str, Any]:
     body = json.dumps(payload).encode("utf-8")
     last_err: Exception | None = None
     for attempt in range(retries):
@@ -45,7 +45,7 @@ def post_json(url: str, payload: dict[str, Any], timeout: float = 30.0, retries:
                 return json.loads(raw)
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
             last_err = exc
-            time.sleep(min(2.0 ** attempt * 0.5, 10.0))
+            time.sleep(min(2.0 ** attempt * 0.5, 30.0))
     raise RuntimeError(f"Slumbot request failed after {retries} retries ({url}): {last_err}")
 
 
@@ -284,6 +284,7 @@ def main() -> int:
                             "street": st,
                             "ms": round(wall_ms, 2),
                             "iters": decision.get("iterations", 0),
+                            "dist": decision.get("distribution"),
                         }
                     )
                     act_resp = post_json(
