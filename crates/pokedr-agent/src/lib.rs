@@ -2,9 +2,11 @@ pub mod agent;
 pub mod belief;
 pub mod dataset;
 pub mod equity_features;
+pub mod fgs;
 pub mod flop_sizing;
 pub mod icm_preflop;
 pub mod lbr;
+pub mod mtt_preflop;
 pub mod preflop;
 pub mod preflop_solver;
 pub mod preflop_vnet;
@@ -37,9 +39,14 @@ pub use flop_sizing::{
     default_flop_basin, extract_flop_sizing_features, flop_hero_basin_bets,
     flop_villain_thick_bets, generate_flop_sizing_dataset,
 };
+pub use fgs::{fgs_equities, tournament_equities};
 pub use icm_preflop::{
     IcmDecisionNode, IcmPreflopSolution, IcmPreflopSpot, settle_side_pots, solve_icm_push_fold,
     solve_icm_push_fold_with_table,
+};
+pub use mtt_preflop::{
+    MttDecisionSummary, MttPreflopAction, MttPreflopSolution, MttPreflopSpot, MttReachedFlopLeaf,
+    postflop_order_index, solve_mtt_preflop,
 };
 pub use preflop::{
     HandClass169, PreflopDecision, preflop_strategy, preflop_strategy_with_blueprint,

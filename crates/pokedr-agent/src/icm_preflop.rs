@@ -331,14 +331,14 @@ fn precompute_3way_icm_outcomes(
 }
 
 /// Precomputed sorted board for `O(m)` 3-way showdown rank-ordering evaluation.
-struct SortedShowdownBoard {
+pub(crate) struct SortedShowdownBoard {
     /// Combos grouped into ascending strength tiers: `(class169, tier_idx)` sorted by `tier_idx`.
     /// Each tier slice `[tier_starts[t]..tier_starts[t+1]]` holds combos of identical 7-card rank.
     classes: Vec<u8>,
     tier_starts: Vec<usize>,
 }
 
-fn precompute_3way_boards(num_boards: usize, seed: u64) -> Vec<SortedShowdownBoard> {
+pub(crate) fn precompute_3way_boards(num_boards: usize, seed: u64) -> Vec<SortedShowdownBoard> {
     let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut next_u64 = || {
         state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -399,7 +399,7 @@ fn precompute_3way_boards(num_boards: usize, seed: u64) -> Vec<SortedShowdownBoa
 ///   their private hand class `c` (so total CFV = `reach_other_product * u_cond`),
 /// - `u_bystander[0..N]`: expected ICM utility for every folded/idle bystander (independent of
 ///   bystander's private hand class!).
-fn eval_3way_showdown_icm(
+pub(crate) fn eval_3way_showdown_icm(
     boards: &[SortedShowdownBoard],
     n0: &[f32; NUM_CLASSES_169],
     n1: &[f32; NUM_CLASSES_169],

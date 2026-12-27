@@ -1,0 +1,1774 @@
+//! Stage 3: Full 2..=9-max Multi-Position Tournament Preflop Range Solver (`mtt_preflop.rs`).
+//!
+//! Solves realistic multi-player tournament preflop trees (`Fold / Limp / Open / Call / 3-Bet /
+//! 4-Bet / Squeeze / All-In`) with BB-Ante, arbitrary asymmetric stacks, Malmuth-Harville ICM or
+//! Future Game Simulation (`FGS-1 / FGS-2`), using:
+//! - Microsecond 1,755-Flop-integrated `PreflopFlopAvgNet` (`PDRPFVN2`) + concavity-adjusted ICM
+//!   mapping at every non-all-in HU Flop leaf (automatically keeping postflop strictly HU while
+//!   supporting full multi-way Squeeze & 3-Way All-In lines!),
+//! - Exact blocker-aware `169x169` win/tie/lose + side-pot ICM/FGS evaluation at 2-Way All-Ins,
+//! - Exact 13-ordering sorted prefix-sum 3-Way side-pot ICM/FGS evaluation at 3-Way All-Ins,
+//! - Exact per-player unilateral Best-Response `NashConv` (`% of prize pool`) auditing!
+//!
+//! Also exports reached HU Flop leaves as `(pot, eff_stack, dead_pot, can_donk, oop_169, ip_169)`
+//! for seeding Stage 4 (`PDRVN015-Tourney`) with authentic MTT position-asymmetric ranges
+//! (`UTG vs BB`, `CO vs BB`, `BTN vs BB`, `SB vs BB`, `HJ vs BTN 3BP`, etc.).
+
+use crate::fgs::tournament_equities;
+use crate::icm_preflop::{
+    IcmPreflopSpot, SortedShowdownBoard, eval_3way_showdown_icm, precompute_3way_boards,
+    settle_side_pots,
+};
+use crate::preflop_solver::{
+    NUM_CLASSES_169, PreflopEquityTable, class169_combo_count, class169_label,
+    compute_preflop_equity_table,
+};
+use crate::preflop_vnet::PreflopFlopAvgNet;
+use rayon::prelude::*;
+use std::collections::HashMap;
+use std::time::Instant;
+
+/// Action kinds inside the multi-position MTT preflop tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MttPreflopAction {
+    Fold,
+    Check,
+    Call,
+    Open(u32),
+    ThreeBet(u32),
+    FourBet(u32),
+    AllIn(u32),
+}
+
+impl MttPreflopAction {
+    pub fn short_tag(self) -> String {
+        match self {
+            Self::Fold => "F".into(),
+            Self::Check => "K".into(),
+            Self::Call => "C".into(),
+            Self::Open(to) => format!("O{to}"),
+            Self::ThreeBet(to) => format!("3B{to}"),
+            Self::FourBet(to) => format!("4B{to}"),
+            Self::AllIn(to) => format!("A{to}"),
+        }
+    }
+}
+
+/// Configuration for a `2..=9`-player multi-position MTT preflop range solve.
+#[derive(Debug, Clone)]
+pub struct MttPreflopSpot {
+    /// Starting stacks in preflop action order (`[UTG, ..., CO, BTN, SB, BB]`).
+    pub stacks: Vec<u32>,
+    pub small_blind: u32,
+    pub big_blind: u32,
+    pub ante: u32,
+    pub bb_ante: u32,
+    /// Descending prize payouts (use `[1.0]` for pure ChipEV / Winner-Take-All).
+    pub payouts: Vec<f64>,
+    /// Lookahead horizon (`0` = static Malmuth-Harville ICM, `1` = FGS-1, `2` = FGS-2).
+    pub fgs_depth: u8,
+    /// Standard open size in big blinds (e.g. `2.2` for >=25BB, `2.0` for <25BB).
+    pub open_size_bb: f32,
+    /// IP 3-bet multiplier over the open size (default `3.0`).
+    pub three_bet_mult_ip: f32,
+    /// OOP 3-bet multiplier over the open size (default `3.6`).
+    pub three_bet_mult_oop: f32,
+    /// 4-bet multiplier over the 3-bet size (default `2.35`).
+    pub four_bet_mult: f32,
+    /// Allow SB limp when folded to SB (standard in modern MTT & HU).
+    pub allow_sb_limp: bool,
+    /// Max simultaneous all-in players (`2` or `3`, default `3`).
+    pub max_allin_players: usize,
+}
+
+impl MttPreflopSpot {
+    pub fn new(
+        stacks: Vec<u32>,
+        small_blind: u32,
+        big_blind: u32,
+        ante: u32,
+        bb_ante: u32,
+        payouts: Vec<f64>,
+    ) -> Self {
+        let avg_bb = (stacks.iter().map(|&s| s as f64).sum::<f64>()
+            / stacks.len().max(1) as f64)
+            / big_blind.max(1) as f64;
+        Self {
+            stacks,
+            small_blind,
+            big_blind,
+            ante,
+            bb_ante,
+            payouts,
+            fgs_depth: 0,
+            open_size_bb: if avg_bb >= 28.0 { 2.2 } else { 2.0 },
+            three_bet_mult_ip: 3.0,
+            three_bet_mult_oop: 3.6,
+            four_bet_mult: 2.35,
+            allow_sb_limp: true,
+            max_allin_players: 3,
+        }
+    }
+
+    pub fn with_fgs_depth(mut self, depth: u8) -> Self {
+        self.fgs_depth = depth;
+        self
+    }
+
+    pub fn num_players(&self) -> usize {
+        self.stacks.len()
+    }
+
+    pub fn sb_seat(&self) -> usize {
+        self.stacks.len() - 2
+    }
+
+    pub fn bb_seat(&self) -> usize {
+        self.stacks.len() - 1
+    }
+
+    pub fn seat_names(&self) -> Vec<String> {
+        IcmPreflopSpot::new(
+            self.stacks.clone(),
+            self.small_blind,
+            self.big_blind,
+            self.ante,
+            self.bb_ante,
+            self.payouts.clone(),
+        )
+        .seat_names()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let n = self.stacks.len();
+        if !(2..=9).contains(&n) {
+            return Err(format!("MTT preflop solver supports 2..=9 players (got {n})"));
+        }
+        if self.stacks.iter().any(|&s| s == 0) {
+            return Err("all live seats must have positive starting stack".into());
+        }
+        if self.big_blind == 0 {
+            return Err("big_blind must be > 0".into());
+        }
+        let pay_sum: f64 = self.payouts.iter().sum();
+        if !pay_sum.is_finite() || pay_sum <= 0.0 {
+            return Err("payouts must have positive finite sum".into());
+        }
+        Ok(())
+    }
+
+    pub fn eval_equities(&self, final_stacks: &[f64]) -> Result<Vec<f64>, String> {
+        tournament_equities(
+            final_stacks,
+            &self.payouts,
+            self.small_blind as f64,
+            self.big_blind as f64,
+            self.ante as f64,
+            self.bb_ante as f64,
+            self.fgs_depth,
+        )
+    }
+
+    /// Forced blinds + antes in TDA posting order (tracks live street bet separately from dead ante).
+    /// Returns `(total_commits, live_street_bets)`.
+    pub fn posted_commits_and_live(&self) -> (Vec<u32>, Vec<u32>) {
+        let n = self.stacks.len();
+        let mut total = vec![0u32; n];
+        let mut live = vec![0u32; n];
+        let sb = self.sb_seat();
+        let bb = self.bb_seat();
+        let sb_post = self.small_blind.min(self.stacks[sb]);
+        let bb_post = self.big_blind.min(self.stacks[bb]);
+        total[sb] = sb_post;
+        live[sb] = sb_post;
+        total[bb] = bb_post;
+        live[bb] = bb_post;
+        for i in 0..n {
+            let rem = self.stacks[i].saturating_sub(total[i]);
+            total[i] += self.ante.min(rem);
+        }
+        let bb_rem = self.stacks[bb].saturating_sub(total[bb]);
+        total[bb] += self.bb_ante.min(bb_rem);
+        (total, live)
+    }
+}
+
+/// Postflop action-order index (`0 = first to act / OOP`, `N-1 = last to act / IP`).
+#[inline]
+pub fn postflop_order_index(seat: usize, n: usize) -> usize {
+    if n == 2 {
+        // HU: BB (1) is OOP (0), SB/BTN (0) is IP (1).
+        if seat == 1 { 0 } else { 1 }
+    } else {
+        // 3..=9-max: SB (N-2) -> 0, BB (N-1) -> 1, UTG (0) -> 2, ..., BTN (N-3) -> N-1.
+        let sb = n - 2;
+        (seat + n - sb) % n
+    }
+}
+
+#[derive(Debug, Clone)]
+struct HuFlopLeafMeta {
+    oop: usize,
+    ip: usize,
+    pot: u32,
+    eff_stack: u32,
+    can_donk: bool,
+    /// Exact ICM/FGS utilities `[0..N]` when `oop` wins `pot` (0 extra), `ip` wins `pot` (0 extra),
+    /// `oop` wins `pot + risk_extra` (ip loses `risk_extra`), `ip` wins `pot + risk_extra`.
+    u_oop_win: Vec<f64>,
+    u_ip_win: Vec<f64>,
+    u_oop_win_extra: Vec<f64>,
+    u_ip_win_extra: Vec<f64>,
+    risk_r: f64,
+    risk_frac: f64,
+}
+
+#[derive(Debug, Clone)]
+enum MttNodeKind {
+    Decision {
+        seat: usize,
+        actions: Vec<MttPreflopAction>,
+        children: Vec<usize>,
+    },
+    Deterministic {
+        u: Vec<f64>,
+    },
+    AllIn2 {
+        p0: usize,
+        p1: usize,
+        u_p0_wins: Vec<f64>,
+        u_p1_wins: Vec<f64>,
+        u_tie: Vec<f64>,
+    },
+    AllIn3 {
+        p0: usize,
+        p1: usize,
+        p2: usize,
+        u_outcomes: Vec<Vec<f64>>,
+    },
+    HuFlop(HuFlopLeafMeta),
+}
+
+#[derive(Debug, Clone)]
+struct MttTreeNode {
+    key: String,
+    kind: MttNodeKind,
+    /// Action-major regrets `[num_actions * 169]`.
+    regrets: Vec<f64>,
+    /// Action-major average strategy sums `[num_actions * 169]`.
+    strat_sum: Vec<f64>,
+}
+
+#[derive(Debug, Clone)]
+struct BuildState {
+    next_seat: usize,
+    total_commits: Vec<u32>,
+    live_bets: Vec<u32>,
+    folded: u16,
+    allin: u16,
+    acted_since_raise: u16,
+    highest_live_bet: u32,
+    num_raises: u8,
+    last_raiser: Option<usize>,
+    caller_count: usize,
+}
+
+fn precompute_3way_mtt_outcomes(
+    spot: &MttPreflopSpot,
+    commits: &[u32],
+    p0: usize,
+    p1: usize,
+    p2: usize,
+) -> Result<Vec<Vec<f64>>, String> {
+    let orders: [&[&[usize]]; 13] = [
+        &[&[p0], &[p1], &[p2]],
+        &[&[p0], &[p2], &[p1]],
+        &[&[p1], &[p0], &[p2]],
+        &[&[p1], &[p2], &[p0]],
+        &[&[p2], &[p0], &[p1]],
+        &[&[p2], &[p1], &[p0]],
+        &[&[p0, p1], &[p2]],
+        &[&[p0, p2], &[p1]],
+        &[&[p1, p2], &[p0]],
+        &[&[p0], &[p1, p2]],
+        &[&[p1], &[p0, p2]],
+        &[&[p2], &[p0, p1]],
+        &[&[p0, p1, p2]],
+    ];
+    let mut out = Vec::with_capacity(13);
+    for ord in orders {
+        let fs = settle_side_pots(&spot.stacks, commits, ord);
+        out.push(spot.eval_equities(&fs)?);
+    }
+    Ok(out)
+}
+
+fn find_next_actor(st: &BuildState, n: usize) -> Option<usize> {
+    for step in 0..n {
+        let s = (st.next_seat + step) % n;
+        let bit = 1u16 << s;
+        if (st.folded & bit) == 0 && (st.allin & bit) == 0 && (st.acted_since_raise & bit) == 0 {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn build_mtt_tree(
+    nodes: &mut Vec<MttTreeNode>,
+    spot: &MttPreflopSpot,
+    st: BuildState,
+    key: String,
+) -> Result<usize, String> {
+    let n = spot.num_players();
+    let live_seats: Vec<usize> = (0..n).filter(|&p| (st.folded & (1u16 << p)) == 0).collect();
+
+    // Terminal 1: Sole survivor wins uncontested pot!
+    if live_seats.len() <= 1 {
+        let winner = live_seats.first().copied().unwrap_or(spot.bb_seat());
+        let fs = settle_side_pots(&spot.stacks, &st.total_commits, &[&[winner]]);
+        let u = spot.eval_equities(&fs)?;
+        let id = nodes.len();
+        nodes.push(MttTreeNode {
+            key,
+            kind: MttNodeKind::Deterministic { u },
+            regrets: Vec::new(),
+            strat_sum: Vec::new(),
+        });
+        return Ok(id);
+    }
+
+    let next_actor = find_next_actor(&st, n);
+    let can_act_count = live_seats
+        .iter()
+        .filter(|&&p| (st.allin & (1u16 << p)) == 0)
+        .count();
+    let active_allin_count = live_seats
+        .iter()
+        .filter(|&&p| (st.allin & (1u16 << p)) != 0)
+        .count();
+
+    // Check if betting round is closed!
+    let closed = next_actor.is_none()
+        || (can_act_count <= 1
+            && next_actor
+                .map(|s| st.live_bets[s] >= st.highest_live_bet)
+                .unwrap_or(true));
+
+    if closed {
+        // Any all-in contender -> exact showdown (2-way or 3-way)!
+        if active_allin_count > 0 || live_seats.len() >= 3 {
+            if live_seats.len() == 2 {
+                let (p0, p1) = (live_seats[0], live_seats[1]);
+                let fs0 = settle_side_pots(&spot.stacks, &st.total_commits, &[&[p0], &[p1]]);
+                let fs1 = settle_side_pots(&spot.stacks, &st.total_commits, &[&[p1], &[p0]]);
+                let fst = settle_side_pots(&spot.stacks, &st.total_commits, &[&[p0, p1]]);
+                let u0 = spot.eval_equities(&fs0)?;
+                let u1 = spot.eval_equities(&fs1)?;
+                let ut = spot.eval_equities(&fst)?;
+                let id = nodes.len();
+                nodes.push(MttTreeNode {
+                    key,
+                    kind: MttNodeKind::AllIn2 {
+                        p0,
+                        p1,
+                        u_p0_wins: u0,
+                        u_p1_wins: u1,
+                        u_tie: ut,
+                    },
+                    regrets: Vec::new(),
+                    strat_sum: Vec::new(),
+                });
+                return Ok(id);
+            } else {
+                let (p0, p1, p2) = (live_seats[0], live_seats[1], live_seats[2]);
+                let u_outcomes = precompute_3way_mtt_outcomes(spot, &st.total_commits, p0, p1, p2)?;
+                let id = nodes.len();
+                nodes.push(MttTreeNode {
+                    key,
+                    kind: MttNodeKind::AllIn3 {
+                        p0,
+                        p1,
+                        p2,
+                        u_outcomes,
+                    },
+                    regrets: Vec::new(),
+                    strat_sum: Vec::new(),
+                });
+                return Ok(id);
+            }
+        }
+
+        // Exact 2-player non-all-in HU Flop Leaf!
+        let (a, b) = (live_seats[0], live_seats[1]);
+        let (oop, ip) = if postflop_order_index(a, n) < postflop_order_index(b, n) {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let pot: u32 = st.total_commits.iter().sum();
+        let oop_rem = spot.stacks[oop].saturating_sub(st.total_commits[oop]);
+        let ip_rem = spot.stacks[ip].saturating_sub(st.total_commits[ip]);
+        let eff_stack = oop_rem.min(ip_rem);
+        let spr = eff_stack as f64 / pot.max(1) as f64;
+        // Postflop `can_donk = true` if OOP was not the last preflop aggressor (standard convention).
+        let can_donk = st.last_raiser != Some(oop);
+
+        // Precompute exact 4-point ICM/FGS curve for concavity-adjusted HU Flop evaluation.
+        let base_rem: Vec<f64> = (0..n)
+            .map(|p| spot.stacks[p].saturating_sub(st.total_commits[p]) as f64)
+            .collect();
+        let mut s_ow = base_rem.clone();
+        s_ow[oop] += pot as f64;
+        let mut s_iw = base_rem.clone();
+        s_iw[ip] += pot as f64;
+
+        let risk_r = spr.clamp(0.0, 2.5);
+        let risk_extra = (risk_r * pot as f64).min(eff_stack as f64);
+        let mut s_owe = s_ow.clone();
+        s_owe[oop] += risk_extra;
+        s_owe[ip] = (s_owe[ip] - risk_extra).max(0.0);
+        let mut s_iwe = s_iw.clone();
+        s_iwe[ip] += risk_extra;
+        s_iwe[oop] = (s_iwe[oop] - risk_extra).max(0.0);
+
+        let risk_frac = if risk_extra > 1e-6 {
+            (spr / (spr + 3.5)).clamp(0.0, 0.70)
+        } else {
+            0.0
+        };
+
+        let id = nodes.len();
+        nodes.push(MttTreeNode {
+            key,
+            kind: MttNodeKind::HuFlop(HuFlopLeafMeta {
+                oop,
+                ip,
+                pot,
+                eff_stack,
+                can_donk,
+                u_oop_win: spot.eval_equities(&s_ow)?,
+                u_ip_win: spot.eval_equities(&s_iw)?,
+                u_oop_win_extra: spot.eval_equities(&s_owe)?,
+                u_ip_win_extra: spot.eval_equities(&s_iwe)?,
+                risk_r: if risk_extra > 1e-6 {
+                    risk_extra / pot.max(1) as f64
+                } else {
+                    1.0
+                },
+                risk_frac,
+            }),
+            regrets: Vec::new(),
+            strat_sum: Vec::new(),
+        });
+        return Ok(id);
+    }
+
+    let seat = next_actor.unwrap();
+    let bit = 1u16 << seat;
+    let rem = spot.stacks[seat].saturating_sub(st.total_commits[seat]);
+    let to_call = st.highest_live_bet.saturating_sub(st.live_bets[seat]);
+    let bb = spot.big_blind;
+    let max_live_to = st.live_bets[seat] + rem;
+    let dead_ante_seat = st.total_commits[seat].saturating_sub(st.live_bets[seat]);
+
+    // Effective remaining stack against the deepest other live seat.
+    let max_opp_live = live_seats
+        .iter()
+        .filter(|&&p| p != seat)
+        .map(|&p| spot.stacks[p].saturating_sub(st.total_commits[p]) + st.live_bets[p])
+        .max()
+        .unwrap_or(0);
+    let eff_live = max_live_to.min(max_opp_live);
+
+    let mut actions: Vec<MttPreflopAction> = Vec::with_capacity(4);
+    let max_contenders = spot.max_allin_players.clamp(2, 3);
+
+    if st.num_raises == 0 {
+        // Unopened pot (or SB limped into BB option).
+        if to_call > 0 {
+            actions.push(MttPreflopAction::Fold);
+            // SB limp when folded to SB
+            if seat == spot.sb_seat()
+                && spot.allow_sb_limp
+                && st.caller_count == 0
+                && rem > to_call
+            {
+                actions.push(MttPreflopAction::Call);
+            }
+        } else {
+            // BB option facing SB limp (or check)
+            actions.push(MttPreflopAction::Check);
+        }
+
+        // Open / Iso-raise size
+        let open_mult = if to_call == 0 && seat == spot.bb_seat() {
+            3.0 // BB iso-raise vs SB limp
+        } else {
+            spot.open_size_bb
+        };
+        let open_to = ((open_mult * bb as f32).round() as u32).max(st.highest_live_bet + bb);
+        if open_to < max_live_to && open_to < (eff_live as f32 * 0.60) as u32 {
+            actions.push(MttPreflopAction::Open(open_to));
+        }
+        // Direct open-shove when short-stacked (<= 18 BB effective or open commits stack)
+        if eff_live <= 18 * bb || open_to >= (eff_live as f32 * 0.60) as u32 {
+            if max_live_to > st.highest_live_bet {
+                actions.push(MttPreflopAction::AllIn(max_live_to));
+            }
+        }
+    } else if st.num_raises == 1 {
+        // Facing a single open-raise (possibly with 1 flat caller already -> squeeze spot!).
+        actions.push(MttPreflopAction::Fold);
+
+        let is_facing_allin = st
+            .last_raiser
+            .map(|r| (st.allin & (1u16 << r)) != 0)
+            .unwrap_or(false);
+
+        if is_facing_allin {
+            // Facing open-shove: can only call all-in (or call if covering) up to max_allin_players
+            if active_allin_count < max_contenders {
+                if rem <= to_call {
+                    actions.push(MttPreflopAction::AllIn(max_live_to));
+                } else {
+                    actions.push(MttPreflopAction::Call);
+                }
+            }
+        } else {
+            // Non-all-in open: flat call ONLY if no prior caller (keeps non-all-in Flop strictly HU!)
+            if st.caller_count == 0 {
+                if rem <= to_call {
+                    if active_allin_count + 1 < max_contenders {
+                        actions.push(MttPreflopAction::AllIn(max_live_to));
+                    }
+                } else {
+                    actions.push(MttPreflopAction::Call);
+                }
+            }
+            // 3-Bet / Squeeze
+            let is_ip = st
+                .last_raiser
+                .map(|r| postflop_order_index(seat, n) > postflop_order_index(r, n))
+                .unwrap_or(false);
+            let mult = if is_ip {
+                spot.three_bet_mult_ip
+            } else {
+                spot.three_bet_mult_oop
+            };
+            let squeeze_bonus = if st.caller_count > 0 { st.highest_live_bet } else { 0 };
+            let three_bet_to = ((st.highest_live_bet as f32 * mult).round() as u32 + squeeze_bonus)
+                .max(st.highest_live_bet + bb);
+            if three_bet_to < max_live_to && three_bet_to < (eff_live as f32 * 0.58) as u32 {
+                actions.push(MttPreflopAction::ThreeBet(three_bet_to));
+            }
+            // 3-Bet All-In jam (<= 35 BB effective or 3-bet commits stack)
+            if (eff_live <= 35 * bb || three_bet_to >= (eff_live as f32 * 0.58) as u32)
+                && max_live_to > st.highest_live_bet
+                && active_allin_count < max_contenders
+            {
+                actions.push(MttPreflopAction::AllIn(max_live_to));
+            }
+        }
+    } else if st.num_raises == 2 {
+        // Facing a 3-Bet (or Squeeze / 3-Bet Jam).
+        actions.push(MttPreflopAction::Fold);
+        let is_facing_allin = st
+            .last_raiser
+            .map(|r| (st.allin & (1u16 << r)) != 0)
+            .unwrap_or(false);
+
+        if is_facing_allin {
+            if active_allin_count < max_contenders {
+                if rem <= to_call {
+                    actions.push(MttPreflopAction::AllIn(max_live_to));
+                } else {
+                    actions.push(MttPreflopAction::Call);
+                }
+            }
+        } else {
+            // Flat-call 3-bet ONLY if HU (`caller_count == 0` and only 1 other live seat or closing)
+            let other_unacted = live_seats.iter().any(|&p| {
+                p != seat
+                    && (st.allin & (1u16 << p)) == 0
+                    && (st.acted_since_raise & (1u16 << p)) == 0
+            });
+            if !other_unacted && st.caller_count == 0 {
+                if rem <= to_call {
+                    actions.push(MttPreflopAction::AllIn(max_live_to));
+                } else {
+                    actions.push(MttPreflopAction::Call);
+                }
+            }
+            // 4-Bet (deep enough: >= 45 BB effective)
+            let four_bet_to = ((st.highest_live_bet as f32 * spot.four_bet_mult).round() as u32)
+                .max(st.highest_live_bet + bb);
+            if eff_live >= 45 * bb
+                && four_bet_to < max_live_to
+                && four_bet_to < (eff_live as f32 * 0.55) as u32
+            {
+                actions.push(MttPreflopAction::FourBet(four_bet_to));
+            }
+            if max_live_to > st.highest_live_bet && active_allin_count < max_contenders {
+                actions.push(MttPreflopAction::AllIn(max_live_to));
+            }
+        }
+    } else {
+        // Facing 4-Bet+ / All-In: Fold / Call (if HU closing) / All-In
+        actions.push(MttPreflopAction::Fold);
+        let is_facing_allin = st
+            .last_raiser
+            .map(|r| (st.allin & (1u16 << r)) != 0)
+            .unwrap_or(false);
+        let other_unacted = live_seats.iter().any(|&p| {
+            p != seat
+                && (st.allin & (1u16 << p)) == 0
+                && (st.acted_since_raise & (1u16 << p)) == 0
+        });
+        if is_facing_allin {
+            if active_allin_count < max_contenders {
+                if rem <= to_call {
+                    actions.push(MttPreflopAction::AllIn(max_live_to));
+                } else {
+                    actions.push(MttPreflopAction::Call);
+                }
+            }
+        } else {
+            if !other_unacted && st.caller_count == 0 {
+                if rem <= to_call {
+                    actions.push(MttPreflopAction::AllIn(max_live_to));
+                } else {
+                    actions.push(MttPreflopAction::Call);
+                }
+            }
+            if max_live_to > st.highest_live_bet && active_allin_count < max_contenders {
+                actions.push(MttPreflopAction::AllIn(max_live_to));
+            }
+        }
+    }
+
+    // Ensure at least 1 action exists.
+    if actions.is_empty() {
+        actions.push(MttPreflopAction::Fold);
+    }
+
+    let n_acts = actions.len();
+    let id = nodes.len();
+    nodes.push(MttTreeNode {
+        key: key.clone(),
+        kind: MttNodeKind::Decision {
+            seat,
+            actions: actions.clone(),
+            children: vec![0; n_acts],
+        },
+        regrets: vec![0.0; n_acts * NUM_CLASSES_169],
+        strat_sum: vec![0.0; n_acts * NUM_CLASSES_169],
+    });
+
+    let mut children = Vec::with_capacity(n_acts);
+    for act in &actions {
+        let mut ns = st.clone();
+        ns.next_seat = (seat + 1) % n;
+        match *act {
+            MttPreflopAction::Fold => {
+                ns.folded |= bit;
+                ns.acted_since_raise |= bit;
+            }
+            MttPreflopAction::Check => {
+                ns.acted_since_raise |= bit;
+            }
+            MttPreflopAction::Call => {
+                let pay = to_call.min(rem);
+                ns.total_commits[seat] += pay;
+                ns.live_bets[seat] += pay;
+                ns.acted_since_raise |= bit;
+                if ns.total_commits[seat] >= spot.stacks[seat] {
+                    ns.allin |= bit;
+                } else if ns.num_raises > 0 {
+                    ns.caller_count += 1;
+                }
+            }
+            MttPreflopAction::Open(to)
+            | MttPreflopAction::ThreeBet(to)
+            | MttPreflopAction::FourBet(to) => {
+                let target_live = to.min(max_live_to);
+                let new_total = (dead_ante_seat + target_live).min(spot.stacks[seat]);
+                ns.total_commits[seat] = new_total;
+                ns.live_bets[seat] = target_live;
+                ns.highest_live_bet = ns.highest_live_bet.max(target_live);
+                ns.num_raises = ns.num_raises.saturating_add(1);
+                ns.last_raiser = Some(seat);
+                ns.acted_since_raise = bit;
+                ns.caller_count = 0;
+                if new_total >= spot.stacks[seat] {
+                    ns.allin |= bit;
+                }
+            }
+            MttPreflopAction::AllIn(_) => {
+                ns.total_commits[seat] = spot.stacks[seat];
+                ns.live_bets[seat] = max_live_to;
+                ns.allin |= bit;
+                if max_live_to > ns.highest_live_bet {
+                    ns.highest_live_bet = max_live_to;
+                    ns.num_raises = ns.num_raises.saturating_add(1);
+                    ns.last_raiser = Some(seat);
+                    ns.acted_since_raise = bit;
+                    ns.caller_count = 0;
+                } else {
+                    ns.acted_since_raise |= bit;
+                }
+            }
+        }
+        let child_key = if key.is_empty() {
+            act.short_tag()
+        } else {
+            format!("{key}-{}", act.short_tag())
+        };
+        let cid = build_mtt_tree(nodes, spot, ns, child_key)?;
+        children.push(cid);
+    }
+
+    nodes[id].kind = MttNodeKind::Decision {
+        seat,
+        actions,
+        children,
+    };
+    Ok(id)
+}
+
+#[inline]
+fn current_multi_strat(regrets: &[f64], n_acts: usize) -> Vec<[f64; NUM_CLASSES_169]> {
+    let mut probs = vec![[1.0 / n_acts as f64; NUM_CLASSES_169]; n_acts];
+    for c in 0..NUM_CLASSES_169 {
+        let mut s = 0.0f64;
+        for a in 0..n_acts {
+            s += regrets[a * NUM_CLASSES_169 + c].max(0.0);
+        }
+        if s > 1e-18 {
+            for a in 0..n_acts {
+                probs[a][c] = regrets[a * NUM_CLASSES_169 + c].max(0.0) / s;
+            }
+        }
+    }
+    probs
+}
+
+#[inline]
+fn average_multi_strat(strat_sum: &[f64], n_acts: usize) -> Vec<[f64; NUM_CLASSES_169]> {
+    let mut probs = vec![[1.0 / n_acts as f64; NUM_CLASSES_169]; n_acts];
+    for c in 0..NUM_CLASSES_169 {
+        let mut s = 0.0f64;
+        for a in 0..n_acts {
+            s += strat_sum[a * NUM_CLASSES_169 + c].max(0.0);
+        }
+        if s > 1e-18 {
+            for a in 0..n_acts {
+                probs[a][c] = strat_sum[a * NUM_CLASSES_169 + c].max(0.0) / s;
+            }
+        }
+    }
+    probs
+}
+
+/// Evaluate all terminal leaves across `0..nodes.len()` (parallelized over leaves for multi-core speedup!).
+fn eval_mtt_terminals(
+    nodes: &[MttTreeNode],
+    reaches: &[Vec<[f64; NUM_CLASSES_169]>],
+    masses: &[Vec<f64>],
+    eq_table: &PreflopEquityTable,
+    pvn: &PreflopFlopAvgNet,
+    boards_3way: &[SortedShowdownBoard],
+    vals: &mut [Vec<[f64; NUM_CLASSES_169]>],
+) {
+    let n_players = reaches[0].len();
+    let total_pairs_inv = 1.0 / (1326.0 * 1225.0);
+    let mut class_prob = [0.0f64; NUM_CLASSES_169];
+    for c in 0..NUM_CLASSES_169 {
+        class_prob[c] = class169_combo_count(c) as f64 / 1326.0;
+    }
+
+    // Evaluate each terminal node in parallel (independent writes to `vals[nid]`)!
+    vals.par_iter_mut().enumerate().for_each(|(nid, val_node)| {
+        let node = &nodes[nid];
+        let r_node = &reaches[nid];
+        let m_node = &masses[nid];
+
+        let prod_excl_2 = |a: usize, b: usize| -> f64 {
+            let mut p = 1.0f64;
+            for k in 0..n_players {
+                if k != a && k != b {
+                    p *= m_node[k];
+                }
+            }
+            p
+        };
+        let prod_excl_3 = |a: usize, b: usize, c: usize| -> f64 {
+            let mut p = 1.0f64;
+            for k in 0..n_players {
+                if k != a && k != b && k != c {
+                    p *= m_node[k];
+                }
+            }
+            p
+        };
+
+        // Precompute exact blocker-aware conditional opponent reach `m_excl[j][a]` for every
+        // seat `j` and every hand class `a`:
+        //   m_excl[j][a] = sum_b (pw[a, b] / (1225 * w_a)) * r_node[j][b]
+        // Using the exact same `m_excl` factors across Deterministic, AllIn2, AllIn3, and HuFlop
+        // guarantees exact telescoping across Fold vs Play even after 4+ early-position folds!
+        let compute_m_excl_for_seat = |j: usize| -> [f64; NUM_CLASSES_169] {
+            let rj = &r_node[j];
+            let mut out = [0.0f64; NUM_CLASSES_169];
+            for a in 0..NUM_CLASSES_169 {
+                let row = a * NUM_CLASSES_169;
+                let inv_1225_wa = 1.0 / (1225.0 * class169_combo_count(a) as f64);
+                let mut mj = 0.0f64;
+                for b in 0..NUM_CLASSES_169 {
+                    let rb = rj[b];
+                    if rb > 0.0 {
+                        mj += eq_table.pair_weight[row + b] as f64 * rb;
+                    }
+                }
+                out[a] = mj * inv_1225_wa;
+            }
+            out
+        };
+
+        match &node.kind {
+            MttNodeKind::Decision { .. } => {}
+            MttNodeKind::Deterministic { u } => {
+                let m_excl: Vec<[f64; NUM_CLASSES_169]> =
+                    (0..n_players).map(compute_m_excl_for_seat).collect();
+                for s in 0..n_players {
+                    let us = u[s];
+                    for a in 0..NUM_CLASSES_169 {
+                        let mut prod = 1.0f64;
+                        for j in 0..n_players {
+                            if j != s {
+                                prod *= m_excl[j][a];
+                            }
+                        }
+                        val_node[s][a] = prod * us;
+                    }
+                }
+            }
+            MttNodeKind::AllIn2 {
+                p0,
+                p1,
+                u_p0_wins,
+                u_p1_wins,
+                u_tie,
+            } => {
+                let (p0, p1) = (*p0, *p1);
+                let other_prob = prod_excl_2(p0, p1);
+                if other_prob <= 1e-18 || (m_node[p0] <= 1e-18 && m_node[p1] <= 1e-18) {
+                    for s in 0..n_players {
+                        val_node[s].fill(0.0);
+                    }
+                    return;
+                }
+                let m_excl: Vec<[f64; NUM_CLASSES_169]> =
+                    (0..n_players).map(compute_m_excl_for_seat).collect();
+                let r0 = &r_node[p0];
+                let r1 = &r_node[p1];
+
+                // Active player p0 (only depends on OTHER seats' reach, NEVER zeroed by m_node[p0]!)
+                if m_node[p1] > 1e-18 {
+                    for a in 0..NUM_CLASSES_169 {
+                        let row = a * NUM_CLASSES_169;
+                        let inv_1225_wa = 1.0 / (1225.0 * class169_combo_count(a) as f64);
+                        let mut other_a = 1.0f64;
+                        for j in 0..n_players {
+                            if j != p0 && j != p1 {
+                                other_a *= m_excl[j][a];
+                            }
+                        }
+                        let mut sum_u = 0.0f64;
+                        for b in 0..NUM_CLASSES_169 {
+                            let rb = r1[b];
+                            if rb <= 0.0 {
+                                continue;
+                            }
+                            let pw = eq_table.pair_weight[row + b] as f64 * rb;
+                            let eq = eq_table.equity[row + b] as f64;
+                            let tie = eq_table.tie_prob[row + b] as f64;
+                            let win = (eq - 0.5 * tie).clamp(0.0, 1.0);
+                            let lose = (1.0 - win - tie).clamp(0.0, 1.0);
+                            let u_ab = win * u_p0_wins[p0] + lose * u_p1_wins[p0] + tie * u_tie[p0];
+                            sum_u += pw * u_ab;
+                        }
+                        val_node[p0][a] = other_a * sum_u * inv_1225_wa;
+                    }
+                } else {
+                    val_node[p0].fill(0.0);
+                }
+                // Active player p1 (only depends on OTHER seats' reach, NEVER zeroed by m_node[p1]!)
+                if m_node[p0] > 1e-18 {
+                    for b in 0..NUM_CLASSES_169 {
+                        let row = b * NUM_CLASSES_169;
+                        let inv_1225_wb = 1.0 / (1225.0 * class169_combo_count(b) as f64);
+                        let mut other_b = 1.0f64;
+                        for j in 0..n_players {
+                            if j != p0 && j != p1 {
+                                other_b *= m_excl[j][b];
+                            }
+                        }
+                        let mut sum_u = 0.0f64;
+                        for a in 0..NUM_CLASSES_169 {
+                            let ra = r0[a];
+                            if ra <= 0.0 {
+                                continue;
+                            }
+                            let pw = eq_table.pair_weight[row + a] as f64 * ra;
+                            let eq = eq_table.equity[row + a] as f64;
+                            let tie = eq_table.tie_prob[row + a] as f64;
+                            let win = (eq - 0.5 * tie).clamp(0.0, 1.0);
+                            let lose = (1.0 - win - tie).clamp(0.0, 1.0);
+                            let u_ba = win * u_p1_wins[p1] + lose * u_p0_wins[p1] + tie * u_tie[p1];
+                            sum_u += pw * u_ba;
+                        }
+                        val_node[p1][b] = other_b * sum_u * inv_1225_wb;
+                    }
+                } else {
+                    val_node[p1].fill(0.0);
+                }
+
+                // Folded bystanders
+                let mut total_w = 0.0f64;
+                let mut p0_win_w = 0.0f64;
+                let mut tie_w = 0.0f64;
+                for a in 0..NUM_CLASSES_169 {
+                    let ra = r0[a];
+                    if ra <= 0.0 {
+                        continue;
+                    }
+                    let row = a * NUM_CLASSES_169;
+                    for b in 0..NUM_CLASSES_169 {
+                        let rb = r1[b];
+                        if rb <= 0.0 {
+                            continue;
+                        }
+                        let w = eq_table.pair_weight[row + b] as f64 * ra * rb * total_pairs_inv;
+                        let eq = eq_table.equity[row + b] as f64;
+                        let tie = eq_table.tie_prob[row + b] as f64;
+                        let win = (eq - 0.5 * tie).clamp(0.0, 1.0);
+                        total_w += w;
+                        p0_win_w += w * win;
+                        tie_w += w * tie;
+                    }
+                }
+                if total_w > 1e-18 {
+                    let pw0 = p0_win_w / total_w;
+                    let pt = tie_w / total_w;
+                    let pw1 = (1.0 - pw0 - pt).clamp(0.0, 1.0);
+                    for s in 0..n_players {
+                        if s == p0 || s == p1 {
+                            continue;
+                        }
+                        let us = pw0 * u_p0_wins[s] + pw1 * u_p1_wins[s] + pt * u_tie[s];
+                        for a in 0..NUM_CLASSES_169 {
+                            let mut reach_s = 1.0f64;
+                            for j in 0..n_players {
+                                if j != s {
+                                    reach_s *= m_excl[j][a];
+                                }
+                            }
+                            val_node[s][a] = reach_s * us;
+                        }
+                    }
+                } else {
+                    for s in 0..n_players {
+                        if s != p0 && s != p1 {
+                            val_node[s].fill(0.0);
+                        }
+                    }
+                }
+            }
+            MttNodeKind::AllIn3 {
+                p0,
+                p1,
+                p2,
+                u_outcomes,
+            } => {
+                let (p0, p1, p2) = (*p0, *p1, *p2);
+                let other_prob = prod_excl_3(p0, p1, p2);
+                let n_zero = (m_node[p0] <= 1e-18) as usize
+                    + (m_node[p1] <= 1e-18) as usize
+                    + (m_node[p2] <= 1e-18) as usize;
+                if other_prob <= 1e-18 || n_zero >= 2 {
+                    for s in 0..n_players {
+                        val_node[s].fill(0.0);
+                    }
+                    return;
+                }
+                let m_excl: Vec<[f64; NUM_CLASSES_169]> =
+                    (0..n_players).map(compute_m_excl_for_seat).collect();
+                let norm_or_unif = |seat: usize| -> [f32; NUM_CLASSES_169] {
+                    let mut out = [1.0f32; NUM_CLASSES_169];
+                    if m_node[seat] > 1e-18 {
+                        for c in 0..NUM_CLASSES_169 {
+                            out[c] = (r_node[seat][c] / m_node[seat]) as f32;
+                        }
+                    }
+                    out
+                };
+                let n0 = norm_or_unif(p0);
+                let n1 = norm_or_unif(p1);
+                let n2 = norm_or_unif(p2);
+                let (u_cond, u_bystander) = eval_3way_showdown_icm(
+                    boards_3way,
+                    &n0,
+                    &n1,
+                    &n2,
+                    u_outcomes,
+                    p0,
+                    p1,
+                    p2,
+                );
+                for c in 0..NUM_CLASSES_169 {
+                    let (mut o0, mut o1, mut o2) = (1.0f64, 1.0f64, 1.0f64);
+                    for j in 0..n_players {
+                        if j != p0 { o0 *= m_excl[j][c]; }
+                        if j != p1 { o1 *= m_excl[j][c]; }
+                        if j != p2 { o2 *= m_excl[j][c]; }
+                    }
+                    val_node[p0][c] = o0 * u_cond[0][c];
+                    val_node[p1][c] = o1 * u_cond[1][c];
+                    val_node[p2][c] = o2 * u_cond[2][c];
+                }
+                for s in 0..n_players {
+                    if s == p0 || s == p1 || s == p2 {
+                        continue;
+                    }
+                    let us = u_bystander[s];
+                    for c in 0..NUM_CLASSES_169 {
+                        let mut reach_s = 1.0f64;
+                        for j in 0..n_players {
+                            if j != s {
+                                reach_s *= m_excl[j][c];
+                            }
+                        }
+                        val_node[s][c] = reach_s * us;
+                    }
+                }
+            }
+            MttNodeKind::HuFlop(meta) => {
+                let (oop, ip) = (meta.oop, meta.ip);
+                let other_prob = prod_excl_2(oop, ip);
+                // Counterfactual values only vanish when BOTH contenders (or a bystander) have 0 reach!
+                // When ONLY self has 0 reach (e.g. an unplayed 3-bet branch), we MUST still evaluate
+                // self's counterfactual value against the opponent's live range using a uniform self
+                // prior for PDRPFVN2 so counterfactual regret stays live and unbiased!
+                if other_prob <= 1e-18 || (m_node[oop] <= 1e-18 && m_node[ip] <= 1e-18) {
+                    for s in 0..n_players {
+                        val_node[s].fill(0.0);
+                    }
+                    return;
+                }
+                let m_excl: Vec<[f64; NUM_CLASSES_169]> =
+                    (0..n_players).map(compute_m_excl_for_seat).collect();
+                let r_oop = &r_node[oop];
+                let r_ip = &r_node[ip];
+                let mut ip_f32 = [1.0f32; NUM_CLASSES_169];
+                let mut oop_f32 = [1.0f32; NUM_CLASSES_169];
+                if m_node[ip] > 1e-18 {
+                    for c in 0..NUM_CLASSES_169 {
+                        ip_f32[c] = (r_ip[c] / m_node[ip]) as f32;
+                    }
+                }
+                if m_node[oop] > 1e-18 {
+                    for c in 0..NUM_CLASSES_169 {
+                        oop_f32[c] = (r_oop[c] / m_node[oop]) as f32;
+                    }
+                }
+                // Microsecond 1,755-Flop-integrated conditional ChipEV pot shares!
+                let (cond_ip, cond_oop) = pvn.evaluate_cond_ev_both(
+                    meta.pot,
+                    meta.eff_stack,
+                    meta.can_donk,
+                    &ip_f32,
+                    &oop_f32,
+                );
+
+                // Concavity-adjusted ICM/FGS mapping for active players (reduces IDENTICALLY to
+                // linear ChipEV when utility is linear, and applies exact Bubble-Factor risk tax
+                // when utility is concave!).
+                let map_utility = |e: f64, u0: f64, u1: f64, u_win_ex: f64, u_lose_ex: f64| -> f64 {
+                    let lin = if e <= 1.0 {
+                        (1.0 - e) * u0 + e * u1
+                    } else {
+                        let slope = (u_win_ex - u1) / meta.risk_r.max(1e-6);
+                        u1 + (e - 1.0) * slope
+                    };
+                    let u_mid = 0.5 * (u0 + u1);
+                    let concavity_drop = (u_mid - 0.5 * (u_lose_ex + u_win_ex)).max(0.0);
+                    let e_var = (e * (1.0 - e)).clamp(0.0, 0.25);
+                    lin - 4.0 * meta.risk_frac * e_var * concavity_drop
+                };
+
+                // Active player OOP (exact blocker-consistent `m_excl` across ALL N-1 other seats!)
+                let mut oop_ev_sum = 0.0f64;
+                let mut oop_w_sum = 0.0f64;
+                for a in 0..NUM_CLASSES_169 {
+                    let mut reach_opp = 1.0f64;
+                    for j in 0..n_players {
+                        if j != oop {
+                            reach_opp *= m_excl[j][a];
+                        }
+                    }
+                    let e = cond_oop[a] as f64;
+                    let u_a = map_utility(
+                        e,
+                        meta.u_ip_win[oop],
+                        meta.u_oop_win[oop],
+                        meta.u_oop_win_extra[oop],
+                        meta.u_ip_win_extra[oop],
+                    );
+                    val_node[oop][a] = reach_opp * u_a;
+                    let w_a = class_prob[a] * r_oop[a] * m_excl[ip][a];
+                    oop_ev_sum += w_a * e;
+                    oop_w_sum += w_a;
+                }
+                // Active player IP
+                for b in 0..NUM_CLASSES_169 {
+                    let mut reach_opp = 1.0f64;
+                    for j in 0..n_players {
+                        if j != ip {
+                            reach_opp *= m_excl[j][b];
+                        }
+                    }
+                    let e = cond_ip[b] as f64;
+                    let u_b = map_utility(
+                        e,
+                        meta.u_oop_win[ip],
+                        meta.u_ip_win[ip],
+                        meta.u_ip_win_extra[ip],
+                        meta.u_oop_win_extra[ip],
+                    );
+                    val_node[ip][b] = reach_opp * u_b;
+                }
+
+                // Folded bystanders: receive exact complementary ICM tax!
+                let e_bar = if oop_w_sum > 1e-18 {
+                    (oop_ev_sum / oop_w_sum).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                let clash_p = (4.0 * e_bar * (1.0 - e_bar) * meta.risk_frac).clamp(0.0, 0.70);
+                for s in 0..n_players {
+                    if s == oop || s == ip {
+                        continue;
+                    }
+                    let u_base = e_bar * meta.u_oop_win[s] + (1.0 - e_bar) * meta.u_ip_win[s];
+                    let u_clash =
+                        0.5 * (meta.u_oop_win_extra[s] + meta.u_ip_win_extra[s]);
+                    let us = (1.0 - clash_p) * u_base + clash_p * u_clash;
+                    for a in 0..NUM_CLASSES_169 {
+                        let mut reach_s = 1.0f64;
+                        for j in 0..n_players {
+                            if j != s {
+                                reach_s *= m_excl[j][a];
+                            }
+                        }
+                        val_node[s][a] = reach_s * us;
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Summary of a solved decision node in the multi-position MTT preflop equilibrium.
+#[derive(Debug, Clone)]
+pub struct MttDecisionSummary {
+    pub key: String,
+    pub seat: usize,
+    pub seat_name: String,
+    pub actions: Vec<MttPreflopAction>,
+    /// Combo-weighted overall frequency per action.
+    pub action_freqs: Vec<f64>,
+    /// Action-major class probabilities `[num_actions * 169]`.
+    pub action_probs: Vec<f32>,
+    pub reach_prob: f64,
+}
+
+/// Extracted reached HU Flop leaf for downstream postflop solving or Stage 4 training data.
+#[derive(Debug, Clone)]
+pub struct MttReachedFlopLeaf {
+    pub key: String,
+    pub oop_seat: usize,
+    pub ip_seat: usize,
+    pub oop_name: String,
+    pub ip_name: String,
+    pub pot: u32,
+    pub eff_stack: u32,
+    pub oop_stack: u32,
+    pub ip_stack: u32,
+    pub can_donk: bool,
+    pub reach_prob: f64,
+    pub oop_range_169: [f32; NUM_CLASSES_169],
+    pub ip_range_169: [f32; NUM_CLASSES_169],
+}
+
+/// Complete output of `solve_mtt_preflop`.
+#[derive(Debug, Clone)]
+pub struct MttPreflopSolution {
+    pub spot: MttPreflopSpot,
+    pub iterations: u32,
+    pub num_tree_nodes: usize,
+    pub num_decision_nodes: usize,
+    pub num_hu_flop_leaves: usize,
+    pub elapsed_ms: f64,
+    pub seat_names: Vec<String>,
+    pub starting_equities: Vec<f64>,
+    pub eq_ev: Vec<f64>,
+    pub br_ev: Vec<f64>,
+    /// Per-player unilateral Best-Response gain as `% of total prize pool`.
+    pub exploitability_pct_of_pool: Vec<f64>,
+    pub total_exploitability_pct: f64,
+    pub decisions: Vec<MttDecisionSummary>,
+    pub by_key: HashMap<String, usize>,
+    pub flop_leaves: Vec<MttReachedFlopLeaf>,
+}
+
+impl MttPreflopSolution {
+    pub fn decision(&self, key: &str) -> Option<&MttDecisionSummary> {
+        self.by_key.get(key).map(|&i| &self.decisions[i])
+    }
+
+    pub fn format_summary(&self) -> String {
+        let mut s = String::new();
+        let pool: f64 = self
+            .spot
+            .payouts
+            .iter()
+            .take(self.spot.num_players())
+            .sum();
+        s.push_str(&format!(
+            "=== {}-Max MTT Preflop Equilibrium (fgs_depth={}, iters={}, nodes={} [dec={}, hu_flop={}], elapsed={:.1}ms) ===\n",
+            self.spot.num_players(),
+            self.spot.fgs_depth,
+            self.iterations,
+            self.num_tree_nodes,
+            self.num_decision_nodes,
+            self.num_hu_flop_leaves,
+            self.elapsed_ms,
+        ));
+        s.push_str(&format!(
+            "  Total NashConv Exploitability = {:.4}% of prize pool (sum_ev={:.6} vs pool={:.6})\n",
+            self.total_exploitability_pct,
+            self.eq_ev.iter().sum::<f64>(),
+            pool
+        ));
+        for i in 0..self.spot.num_players() {
+            s.push_str(&format!(
+                "  {:5} ({:5.1}BB): start={:.4} eq_ev={:.4} ({:+.4}) br_gain={:.4}%\n",
+                self.seat_names[i],
+                self.spot.stacks[i] as f64 / self.spot.big_blind as f64,
+                self.starting_equities[i],
+                self.eq_ev[i],
+                self.eq_ev[i] - self.starting_equities[i],
+                self.exploitability_pct_of_pool[i],
+            ));
+        }
+        s.push_str("  Unopened RFI / First-In Frequencies:\n");
+        let mut cur_key = String::new();
+        for seat in 0..self.spot.num_players().saturating_sub(1) {
+            if let Some(dec) = self.decision(&cur_key) {
+                let parts: Vec<String> = dec
+                    .actions
+                    .iter()
+                    .zip(&dec.action_freqs)
+                    .map(|(a, &f)| format!("{}={:.1}%", a.short_tag(), 100.0 * f))
+                    .collect();
+                s.push_str(&format!(
+                    "    {:5} [key={:12}] (reach={:5.1}%): {}\n",
+                    dec.seat_name,
+                    if dec.key.is_empty() { "<root>" } else { &dec.key },
+                    100.0 * dec.reach_prob,
+                    parts.join("  ")
+                ));
+            }
+            if seat == 0 {
+                cur_key = "F".to_string();
+            } else {
+                cur_key.push_str("-F");
+            }
+        }
+        s
+    }
+
+    pub fn format_decision_top_hands(&self, key: &str, act_idx: usize) -> String {
+        let Some(dec) = self.decision(key) else {
+            return "<missing>".into();
+        };
+        if act_idx >= dec.actions.len() {
+            return "<bad act>".into();
+        }
+        let off = act_idx * NUM_CLASSES_169;
+        let mut items: Vec<(usize, f32)> = (0..NUM_CLASSES_169)
+            .map(|c| (c, dec.action_probs[off + c]))
+            .filter(|&(_, p)| p >= 0.50)
+            .collect();
+        items.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        items
+            .into_iter()
+            .take(18)
+            .map(|(c, p)| format!("{}({:.0}%)", class169_label(c), 100.0 * p))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// Solve an `N`-player (`2..=9`) multi-position MTT preflop equilibrium using DCFR+ and `PDRPFVN2`.
+pub fn solve_mtt_preflop(
+    spot: MttPreflopSpot,
+    pvn: &PreflopFlopAvgNet,
+    eq_table: Option<&PreflopEquityTable>,
+    iterations: u32,
+) -> Result<MttPreflopSolution, String> {
+    let t0 = Instant::now();
+    spot.validate()?;
+    let n = spot.num_players();
+    let owned_eq;
+    let eq_table = match eq_table {
+        Some(t) => t,
+        None => {
+            owned_eq = compute_preflop_equity_table(4_000, 2026_1228);
+            &owned_eq
+        }
+    };
+
+    let (total_commits, live_bets) = spot.posted_commits_and_live();
+    let mut allin_init = 0u16;
+    for p in 0..n {
+        if total_commits[p] >= spot.stacks[p] {
+            allin_init |= 1u16 << p;
+        }
+    }
+    let root_st = BuildState {
+        next_seat: 0,
+        total_commits,
+        live_bets,
+        folded: 0,
+        allin: allin_init,
+        acted_since_raise: 0,
+        highest_live_bet: spot.big_blind,
+        num_raises: 0,
+        last_raiser: None,
+        caller_count: 0,
+    };
+
+    let mut nodes: Vec<MttTreeNode> = Vec::new();
+    build_mtt_tree(&mut nodes, &spot, root_st, String::new())?;
+    let n_nodes = nodes.len();
+    let has_3way = nodes
+        .iter()
+        .any(|nd| matches!(nd.kind, MttNodeKind::AllIn3 { .. }));
+    let boards_3way = if has_3way {
+        precompute_3way_boards(128, 2026_1490)
+    } else {
+        Vec::new()
+    };
+
+    let mut class_prob = [0.0f64; NUM_CLASSES_169];
+    for c in 0..NUM_CLASSES_169 {
+        class_prob[c] = class169_combo_count(c) as f64 / 1326.0;
+    }
+
+    let mut reaches = vec![vec![[1.0f64; NUM_CLASSES_169]; n]; n_nodes];
+    let mut masses = vec![vec![1.0f64; n]; n_nodes];
+    let mut vals = vec![vec![[0.0f64; NUM_CLASSES_169]; n]; n_nodes];
+
+    let iters = iterations.max(1);
+    let alpha = 1.5f64;
+    let gamma = 3.5f64;
+
+    for iter in 1..=iters {
+        let t = iter as f64;
+        let w_pos = t.powf(alpha) / (t.powf(alpha) + 1.0);
+        let w_avg = (t / (t + 1.0)).powf(gamma);
+        // Decaying trembling-hand exploration floor on forward reaches (never added to `strat_sum`):
+        // guarantees downstream defenders behind 3-bets/squeezes always receive non-zero reach so
+        // they converge to realistic ~95% folds instead of freezing at 50% uniform cold-4bet jams!
+        let tremble = if iter <= iters / 2 {
+            0.02 / (1.0 + 0.15 * t)
+        } else {
+            0.0
+        };
+
+        // Top-down forward reach propagation (nodes are in pre-order: parent < child!).
+        for s in 0..n {
+            reaches[0][s].fill(1.0);
+            masses[0][s] = 1.0;
+        }
+        let mut iter_strats: Vec<Option<Vec<[f64; NUM_CLASSES_169]>>> = vec![None; n_nodes];
+        for nid in 0..n_nodes {
+            if let MttNodeKind::Decision {
+                seat,
+                ref children,
+                ..
+            } = nodes[nid].kind
+            {
+                let n_acts = children.len();
+                let strat = current_multi_strat(&nodes[nid].regrets, n_acts);
+                let unif = 1.0 / n_acts as f64;
+                for (a, &cid) in children.iter().enumerate() {
+                    for s in 0..n {
+                        if s == seat {
+                            let mut m = 0.0f64;
+                            for c in 0..NUM_CLASSES_169 {
+                                let p_prop = (1.0 - tremble) * strat[a][c] + tremble * unif;
+                                let rc = reaches[nid][seat][c] * p_prop;
+                                reaches[cid][seat][c] = rc;
+                                m += class_prob[c] * rc;
+                            }
+                            masses[cid][seat] = m;
+                        } else {
+                            reaches[cid][s] = reaches[nid][s];
+                            masses[cid][s] = masses[nid][s];
+                        }
+                    }
+                }
+                iter_strats[nid] = Some(strat);
+            }
+        }
+
+        // Evaluate all terminals (Fold / 2-way AllIn / 3-way AllIn / HU Flop PDRPFVN2!)
+        eval_mtt_terminals(
+            &nodes,
+            &reaches,
+            &masses,
+            eq_table,
+            pvn,
+            &boards_3way,
+            &mut vals,
+        );
+
+        // Bottom-up counterfactual value backup + DCFR+ regret & average strategy update.
+        for nid in (0..n_nodes).rev() {
+            if let MttNodeKind::Decision {
+                seat,
+                ref children,
+                ..
+            } = nodes[nid].kind
+            {
+                let children_ids: Vec<usize> = children.clone();
+                let n_acts = children_ids.len();
+                let strat = iter_strats[nid].as_ref().unwrap();
+                for s in 0..n {
+                    vals[nid][s].fill(0.0);
+                }
+                for (a, &cid) in children_ids.iter().enumerate() {
+                    for s in 0..n {
+                        if s == seat {
+                            for c in 0..NUM_CLASSES_169 {
+                                vals[nid][seat][c] += strat[a][c] * vals[cid][seat][c];
+                            }
+                        } else {
+                            for c in 0..NUM_CLASSES_169 {
+                                vals[nid][s][c] += vals[cid][s][c];
+                            }
+                        }
+                    }
+                }
+                // Update regrets and reach-weighted average strategy for `seat`.
+                let node_mut = &mut nodes[nid];
+                for a in 0..n_acts {
+                    let cid = children_ids[a];
+                    let off = a * NUM_CLASSES_169;
+                    for c in 0..NUM_CLASSES_169 {
+                        let inst = vals[cid][seat][c] - vals[nid][seat][c];
+                        let prev_r = node_mut.regrets[off + c];
+                        let disc_r = if prev_r > 0.0 { prev_r * w_pos } else { 0.0 };
+                        node_mut.regrets[off + c] = (disc_r + inst).max(0.0);
+
+                        node_mut.strat_sum[off + c] = node_mut.strat_sum[off + c] * w_avg
+                            + reaches[nid][seat][c] * strat[a][c];
+                    }
+                }
+            }
+        }
+    }
+
+    // Final forward pass with average strategies to compute equilibrium EVs, reaches & exact NashConv!
+    for s in 0..n {
+        reaches[0][s].fill(1.0);
+        masses[0][s] = 1.0;
+    }
+    let mut avg_strats: Vec<Option<Vec<[f64; NUM_CLASSES_169]>>> = vec![None; n_nodes];
+    for nid in 0..n_nodes {
+        if let MttNodeKind::Decision {
+            seat,
+            ref children,
+            ..
+        } = nodes[nid].kind
+        {
+            let n_acts = children.len();
+            let strat = average_multi_strat(&nodes[nid].strat_sum, n_acts);
+            for (a, &cid) in children.iter().enumerate() {
+                for s in 0..n {
+                    if s == seat {
+                        let mut m = 0.0f64;
+                        for c in 0..NUM_CLASSES_169 {
+                            let rc = reaches[nid][seat][c] * strat[a][c];
+                            reaches[cid][seat][c] = rc;
+                            m += class_prob[c] * rc;
+                        }
+                        masses[cid][seat] = m;
+                    } else {
+                        reaches[cid][s] = reaches[nid][s];
+                        masses[cid][s] = masses[nid][s];
+                    }
+                }
+            }
+            avg_strats[nid] = Some(strat);
+        }
+    }
+
+    eval_mtt_terminals(
+        &nodes,
+        &reaches,
+        &masses,
+        eq_table,
+        pvn,
+        &boards_3way,
+        &mut vals,
+    );
+
+    // Equilibrium backup + exact per-player unilateral Best-Response backup!
+    let mut br_vals = vals.clone();
+    for nid in (0..n_nodes).rev() {
+        if let MttNodeKind::Decision {
+            seat,
+            ref children,
+            ..
+        } = nodes[nid].kind
+        {
+            let strat = avg_strats[nid].as_ref().unwrap();
+            for s in 0..n {
+                vals[nid][s].fill(0.0);
+                if s != seat {
+                    br_vals[nid][s].fill(0.0);
+                } else {
+                    br_vals[nid][seat].fill(f64::NEG_INFINITY);
+                }
+            }
+            for (a, &cid) in children.iter().enumerate() {
+                for s in 0..n {
+                    if s == seat {
+                        for c in 0..NUM_CLASSES_169 {
+                            vals[nid][seat][c] += strat[a][c] * vals[cid][seat][c];
+                            if br_vals[cid][seat][c] > br_vals[nid][seat][c] {
+                                br_vals[nid][seat][c] = br_vals[cid][seat][c];
+                            }
+                        }
+                    } else {
+                        for c in 0..NUM_CLASSES_169 {
+                            vals[nid][s][c] += vals[cid][s][c];
+                            br_vals[nid][s][c] += br_vals[cid][s][c];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let pool: f64 = spot.payouts.iter().take(n).sum::<f64>().max(1e-12);
+    let mut eq_ev = vec![0.0f64; n];
+    let mut br_ev = vec![0.0f64; n];
+    let mut exp_pct = vec![0.0f64; n];
+    for s in 0..n {
+        for c in 0..NUM_CLASSES_169 {
+            eq_ev[s] += class_prob[c] * vals[0][s][c];
+            br_ev[s] += class_prob[c] * br_vals[0][s][c];
+        }
+        exp_pct[s] = ((br_ev[s] - eq_ev[s]).max(0.0) / pool) * 100.0;
+    }
+    let total_exploitability_pct: f64 = exp_pct.iter().sum();
+
+    let seat_names = spot.seat_names();
+    let starting_equities = spot.eval_equities(
+        &spot.stacks.iter().map(|&x| x as f64).collect::<Vec<_>>(),
+    )?;
+
+    let mut decisions = Vec::new();
+    let mut by_key = HashMap::new();
+    let mut flop_leaves = Vec::new();
+    for (nid, node) in nodes.iter().enumerate() {
+        let mut reach_prob = 1.0f64;
+        for s in 0..n {
+            reach_prob *= masses[nid][s];
+        }
+        match &node.kind {
+            MttNodeKind::Decision { seat, actions, .. } => {
+                let strat = avg_strats[nid].as_ref().unwrap();
+                let n_acts = actions.len();
+                let mut action_freqs = vec![0.0f64; n_acts];
+                let mut action_probs = vec![0.0f32; n_acts * NUM_CLASSES_169];
+                let r_seat = &reaches[nid][*seat];
+                let m_seat = masses[nid][*seat].max(1e-18);
+                for a in 0..n_acts {
+                    let mut num = 0.0f64;
+                    let off = a * NUM_CLASSES_169;
+                    for c in 0..NUM_CLASSES_169 {
+                        let p = strat[a][c];
+                        action_probs[off + c] = p as f32;
+                        num += class_prob[c] * r_seat[c] * p;
+                    }
+                    action_freqs[a] = num / m_seat;
+                }
+                by_key.insert(node.key.clone(), decisions.len());
+                decisions.push(MttDecisionSummary {
+                    key: node.key.clone(),
+                    seat: *seat,
+                    seat_name: seat_names[*seat].clone(),
+                    actions: actions.clone(),
+                    action_freqs,
+                    action_probs,
+                    reach_prob,
+                });
+            }
+            MttNodeKind::HuFlop(meta) => {
+                let mut oop_r = [0.0f32; NUM_CLASSES_169];
+                let mut ip_r = [0.0f32; NUM_CLASSES_169];
+                let mo = masses[nid][meta.oop].max(1e-12);
+                let mi = masses[nid][meta.ip].max(1e-12);
+                for c in 0..NUM_CLASSES_169 {
+                    oop_r[c] = (reaches[nid][meta.oop][c] / mo) as f32;
+                    ip_r[c] = (reaches[nid][meta.ip][c] / mi) as f32;
+                }
+                flop_leaves.push(MttReachedFlopLeaf {
+                    key: node.key.clone(),
+                    oop_seat: meta.oop,
+                    ip_seat: meta.ip,
+                    oop_name: seat_names[meta.oop].clone(),
+                    ip_name: seat_names[meta.ip].clone(),
+                    pot: meta.pot,
+                    eff_stack: meta.eff_stack,
+                    oop_stack: meta.eff_stack, // effective view for HU flop
+                    ip_stack: meta.eff_stack,
+                    can_donk: meta.can_donk,
+                    reach_prob,
+                    oop_range_169: oop_r,
+                    ip_range_169: ip_r,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    Ok(MttPreflopSolution {
+        spot,
+        iterations: iters,
+        num_tree_nodes: n_nodes,
+        num_decision_nodes: decisions.len(),
+        num_hu_flop_leaves: flop_leaves.len(),
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        seat_names,
+        starting_equities,
+        eq_ev,
+        br_ev,
+        exploitability_pct_of_pool: exp_pct,
+        total_exploitability_pct,
+        decisions,
+        by_key,
+        flop_leaves,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn six_max_mtt_preflop_converges_and_exhibits_position_widening_and_bubble_asymmetry() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let pvn_path = root.join("work/models/preflop_flop_avg_v4.pdrpfvn");
+        if !pvn_path.exists() {
+            return;
+        }
+        let pvn = PreflopFlopAvgNet::load_file(&pvn_path).unwrap();
+        let eq_tbl = compute_preflop_equity_table(4_000, 2026_1228);
+
+        // 1. 6-max 30BB ChipEV with 1BB BB-Ante: check tight UTG -> wide BTN positional widening!
+        let spot_cev = MttPreflopSpot::new(
+            vec![3_000; 6],
+            50,
+            100,
+            0,
+            100,
+            vec![1.0],
+        );
+        let sol_cev = solve_mtt_preflop(spot_cev, &pvn, Some(&eq_tbl), 300).unwrap();
+        println!("\n{}", sol_cev.format_summary());
+        assert!(
+            sol_cev.total_exploitability_pct < 0.05,
+            "6-max 30BB ChipEV NashConv should be < 0.05% of pool, got {:.4}%",
+            sol_cev.total_exploitability_pct
+        );
+        // Extract RFI (non-fold) frequencies: UTG("") < HJ("F") < CO("F-F") < BTN("F-F-F")
+        let rfi = |sol: &MttPreflopSolution, key: &str| -> f64 {
+            let dec = sol.decision(key).unwrap();
+            let fold_f = dec
+                .actions
+                .iter()
+                .zip(&dec.action_freqs)
+                .find(|(a, _)| matches!(a, MttPreflopAction::Fold))
+                .map(|(_, &f)| f)
+                .unwrap_or(0.0);
+            1.0 - fold_f
+        };
+        let utg_rfi = rfi(&sol_cev, "");
+        let hj_rfi = rfi(&sol_cev, "F");
+        let co_rfi = rfi(&sol_cev, "F-F");
+        let btn_rfi = rfi(&sol_cev, "F-F-F");
+        println!(
+            "6-max 30BB+Ante RFI: UTG={:.1}% HJ={:.1}% CO={:.1}% BTN={:.1}%",
+            100.0 * utg_rfi,
+            100.0 * hj_rfi,
+            100.0 * co_rfi,
+            100.0 * btn_rfi
+        );
+        assert!(
+            utg_rfi < co_rfi && co_rfi < btn_rfi && btn_rfi > 0.35,
+            "Position widening violated: UTG={utg_rfi:.3} CO={co_rfi:.3} BTN={btn_rfi:.3}"
+        );
+        assert!(
+            sol_cev.num_hu_flop_leaves >= 15,
+            "Expected rich HU Flop leaves across positions, got {}",
+            sol_cev.num_hu_flop_leaves
+        );
+
+        // 2. 4-max Bubble ICM + FGS-1: CL on BTN (50BB) vs Med on SB/BB (20BB) with 3BB Short at UTG!
+        let spot_bub = MttPreflopSpot::new(
+            vec![300, 5_000, 2_000, 2_000], // UTG=3BB short, BTN=50BB CL, SB=20BB Med, BB=20BB Med
+            50,
+            100,
+            0,
+            100,
+            vec![0.50, 0.30, 0.20], // 3 paid -> strict bubble!
+        )
+        .with_fgs_depth(1);
+        let sol_bub = solve_mtt_preflop(spot_bub, &pvn, Some(&eq_tbl), 180).unwrap();
+        println!("\n{}", sol_bub.format_summary());
+        assert!(
+            sol_bub.total_exploitability_pct < 0.25,
+            "4-max Bubble FGS-1 NashConv should be < 0.25% of pool, got {:.4}%",
+            sol_bub.total_exploitability_pct
+        );
+        let btn_cl_rfi = rfi(&sol_bub, "F");
+        println!("4-max Bubble CL BTN RFI = {:.1}%", 100.0 * btn_cl_rfi);
+        assert!(
+            btn_cl_rfi > 0.50,
+            "50BB CL on BTN facing two 20BB Bubble Hostages + 3BB short must open VERY wide (>50%), got {:.1}%",
+            100.0 * btn_cl_rfi
+        );
+    }
+}

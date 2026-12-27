@@ -3408,6 +3408,64 @@ pub fn run_solve_icm_preflop(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn run_solve_mtt_preflop(
+    stacks_csv: &str,
+    payouts_csv: &str,
+    preflop_vnet_path: &std::path::Path,
+    sb: u32,
+    bb: u32,
+    ante: u32,
+    bb_ante: u32,
+    fgs_depth: u8,
+    iterations: u32,
+    min_reach: f64,
+) -> Result<(), String> {
+    let stacks: Vec<u32> = stacks_csv
+        .split(',')
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| {
+            s.trim()
+                .parse::<u32>()
+                .map_err(|e| format!("invalid stack {:?}: {e}", s.trim()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let payouts: Vec<f64> = payouts_csv
+        .split(',')
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| {
+            s.trim()
+                .parse::<f64>()
+                .map_err(|e| format!("invalid payout {:?}: {e}", s.trim()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let pvn = pokedr_agent::PreflopFlopAvgNet::load_file(preflop_vnet_path)?;
+    let spot = pokedr_agent::MttPreflopSpot::new(stacks, sb, bb, ante, bb_ante, payouts)
+        .with_fgs_depth(fgs_depth);
+    let sol = pokedr_agent::solve_mtt_preflop(spot, &pvn, None, iterations)?;
+    print!("{}", sol.format_summary());
+    println!("\nKey Post-Open / Defense Nodes (reach >= {:.1}%):", min_reach * 100.0);
+    for dec in &sol.decisions {
+        if dec.reach_prob < min_reach || dec.key.is_empty() {
+            continue;
+        }
+        let parts: Vec<String> = dec
+            .actions
+            .iter()
+            .zip(&dec.action_freqs)
+            .map(|(a, &f)| format!("{}={:.1}%", a.short_tag(), 100.0 * f))
+            .collect();
+        println!(
+            "  [{:<18}] {:<5} reach={:>5.1}% | {}",
+            dec.key,
+            dec.seat_name,
+            dec.reach_prob * 100.0,
+            parts.join("  ")
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod aivat_tests {
     use super::*;

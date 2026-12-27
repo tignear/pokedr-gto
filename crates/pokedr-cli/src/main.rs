@@ -470,6 +470,29 @@ enum Command {
         #[arg(long, default_value_t = 0.01, help = "Only display decision nodes with equilibrium reach >= min_reach")]
         min_reach: f64,
     },
+    #[command(about = "Solve an N-player (2..=9) multi-position MTT preflop equilibrium (Open/Call/3B/4B/Squeeze/AllIn + ICM/FGS + PDRPFVN2)")]
+    SolveMttPreflop {
+        #[arg(long, help = "Comma-separated starting stacks in action order [UTG.., BTN, SB, BB] (e.g., 3000,3000,3000,3000,3000,3000)")]
+        stacks: String,
+        #[arg(long, help = "Comma-separated descending tournament prize payouts (e.g., 1.0 for ChipEV, or 0.50,0.30,0.20)")]
+        payouts: String,
+        #[arg(long, default_value = "work/models/preflop_flop_avg_v4.pdrpfvn", help = "PreflopFlopAvgNet (.pdrpfvn) for HU Flop leaves")]
+        preflop_vnet: PathBuf,
+        #[arg(long, default_value_t = 50, help = "Small blind in chips")]
+        sb: u32,
+        #[arg(long, default_value_t = 100, help = "Big blind in chips")]
+        bb: u32,
+        #[arg(long, default_value_t = 0, help = "Per-player dead ante in chips")]
+        ante: u32,
+        #[arg(long, default_value_t = 100, help = "Dead BB ante in chips (TDA order, e.g., 100 = 1 BB)")]
+        bb_ante: u32,
+        #[arg(long, default_value_t = 0, help = "FGS lookahead depth (0=static MH ICM, 1=FGS-1, 2=FGS-2)")]
+        fgs_depth: u8,
+        #[arg(long, default_value_t = 250, help = "DCFR+ iterations")]
+        iterations: u32,
+        #[arg(long, default_value_t = 0.02, help = "Only display extra decision nodes with equilibrium reach >= min_reach")]
+        min_reach: f64,
+    },
     #[command(about = "Generate exact 1,755-Flop-integrated preflop training samples (.pdrpfds) for PreflopFlopAvgNet")]
     GenPreflopAvgDataset {
         #[arg(long, help = "Flop-Root ValueNet (.pdrvn, tag=30)")]
@@ -1139,6 +1162,31 @@ fn main() -> Result<(), String> {
                 boards,
                 max_allin,
                 seed,
+                min_reach,
+            )?;
+        }
+        Command::SolveMttPreflop {
+            stacks,
+            payouts,
+            preflop_vnet,
+            sb,
+            bb,
+            ante,
+            bb_ante,
+            fgs_depth,
+            iterations,
+            min_reach,
+        } => {
+            agent_cli::run_solve_mtt_preflop(
+                &stacks,
+                &payouts,
+                &preflop_vnet,
+                sb,
+                bb,
+                ante,
+                bb_ante,
+                fgs_depth,
+                iterations,
                 min_reach,
             )?;
         }
