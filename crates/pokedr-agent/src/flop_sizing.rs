@@ -187,6 +187,7 @@ pub fn extract_flop_sizing_features(
             oop_stack: eff_stack,
             ip_stack: eff_stack,
             can_donk,
+            rake: pokedr_core::RakeConfig::NONE,
             update_player: Player::Oop,
             oop_combos,
             ip_combos,

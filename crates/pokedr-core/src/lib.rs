@@ -28,7 +28,7 @@ pub use node_cfr::{
     BetEnvelopeGradient, DownstreamRaiseSensitivity, FlopChanceNodeCfv, LeafEvalContext,
     LeafValueEvaluator, NodeLocalCfrSolver, NodeLocalCfrSummary, NodeLocalSolutionNode,
     NodeLocalSolutionNodeKind, NodeLocalSolutionSnapshot, NodeLocalStrategyEv,
-    NodeLocalStrategySnapshot, SafeSubgameConstraint, StackScalingSobolevGradient,
+    NodeLocalStrategySnapshot, RakeConfig, SafeSubgameConstraint, StackScalingSobolevGradient,
 };
 pub use plan::{CfrStorageConfig, CfrWorkPlan, StreetWorkPlan, TerminalWorkPlan, plan_cfr_work};
 pub use range::{ComboWeight, RangeSpec};

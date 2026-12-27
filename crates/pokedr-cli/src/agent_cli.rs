@@ -29,6 +29,12 @@ struct StdioRequest {
     action: String,
     #[serde(default)]
     hand_id: Option<String>,
+    #[serde(default)]
+    starting_stack: Option<u32>,
+    #[serde(default)]
+    rake_rate: Option<f32>,
+    #[serde(default)]
+    rake_cap: Option<f32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -346,8 +352,11 @@ pub fn run_agent_stdio(
     flop_vnet: Option<PathBuf>,
     safe_turn_vnet: Option<PathBuf>,
     safe_river_vnet: Option<PathBuf>,
+    stack: u32,
+    rake_rate: f32,
+    rake_cap: f32,
 ) -> Result<(), String> {
-    let cfg = build_agent_config(
+    let mut cfg = build_agent_config(
         mode,
         preflop_bp.as_ref(),
         preflop_vnet.as_ref(),
@@ -356,6 +365,13 @@ pub fn run_agent_stdio(
         safe_turn_vnet.as_ref(),
         safe_river_vnet.as_ref(),
     )?;
+    if stack < 200 {
+        return Err(format!("invalid --stack {stack} (must be >= 200 chips)"));
+    }
+    cfg.starting_stack = stack;
+    cfg.rake = pokedr_core::RakeConfig::new(rake_rate, rake_cap)?;
+    let default_stack = cfg.starting_stack;
+    let default_rake = cfg.rake;
     let mut agent = HunlAgent::with_config(cfg, seed);
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -367,7 +383,7 @@ pub fn run_agent_stdio(
         if trimmed.is_empty() {
             continue;
         }
-        let response_json = match handle_stdio_line(&mut agent, trimmed) {
+        let response_json = match handle_stdio_line(&mut agent, trimmed, default_stack, default_rake) {
             Ok(resp) => serde_json::to_string(&resp)
                 .map_err(|e| format!("failed to serialize response: {e}"))?,
             Err(err) => serde_json::to_string(&StdioError { error: err })
@@ -379,9 +395,26 @@ pub fn run_agent_stdio(
     Ok(())
 }
 
-fn handle_stdio_line(agent: &mut HunlAgent, line: &str) -> Result<StdioResponse, String> {
+fn handle_stdio_line(
+    agent: &mut HunlAgent,
+    line: &str,
+    default_stack: u32,
+    default_rake: pokedr_core::RakeConfig,
+) -> Result<StdioResponse, String> {
     let req: StdioRequest =
         serde_json::from_str(line).map_err(|e| format!("invalid JSON request: {e}"))?;
+    let target_stack = req.starting_stack.unwrap_or(default_stack);
+    if target_stack < 200 {
+        return Err(format!("invalid starting_stack {target_stack} (must be >= 200)"));
+    }
+    let target_rake = match (req.rake_rate, req.rake_cap) {
+        (Some(r), Some(c)) => pokedr_core::RakeConfig::new(r, c)?,
+        (Some(r), None) => pokedr_core::RakeConfig::new(r, default_rake.cap)?,
+        (None, Some(c)) => pokedr_core::RakeConfig::new(default_rake.rate, c)?,
+        (None, None) => default_rake,
+    };
+    agent.config.starting_stack = target_stack;
+    agent.config.rake = target_rake;
     let c1 = Card::from_str(&req.hole_cards[0])?;
     let c2 = Card::from_str(&req.hole_cards[1])?;
     let board: Vec<Card> = req
@@ -2933,6 +2966,7 @@ pub fn run_bench_vnet(
                 oop_stack: rec.eff,
                 ip_stack: rec.eff,
                 can_donk: rec.can_donk,
+                rake: pokedr_core::RakeConfig::NONE,
                 update_player: Player::Oop,
                 oop_combos: &rec.oop_combos,
                 ip_combos: &rec.ip_combos,

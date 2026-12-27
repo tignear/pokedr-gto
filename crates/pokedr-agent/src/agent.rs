@@ -316,7 +316,11 @@ impl HunlAgent {
     ) -> Result<(HunlState, Option<SolvedSubgameRoot>), String> {
         let hero_seat = hero_opt.map(|(s, _)| s);
         let hero_hand = hero_opt.map(|(_, h)| h);
-        let mut state = HunlState::new_slumbot_hand();
+        let mut state = HunlState::new_hand(
+            crate::state::HUNL_SMALL_BLIND,
+            crate::state::HUNL_BIG_BLIND,
+            self.config.starting_stack,
+        );
         let mut belief = BeliefState::uniform();
         let parsed = parse_slumbot_action_string(action_str)?;
         let mut prefix = String::new();
@@ -897,7 +901,11 @@ impl HunlAgent {
     ) -> Result<(HunlState, BeliefState), String> {
         let hero_seat = hero_opt.map(|(s, _)| s);
         let hero_hand = hero_opt.map(|(_, h)| h);
-        let mut state = HunlState::new_slumbot_hand();
+        let mut state = HunlState::new_hand(
+            crate::state::HUNL_SMALL_BLIND,
+            crate::state::HUNL_BIG_BLIND,
+            self.config.starting_stack,
+        );
         let mut belief = BeliefState::uniform();
         let parsed = parse_slumbot_action_string(action_str)?;
         let mut prefix = String::new();

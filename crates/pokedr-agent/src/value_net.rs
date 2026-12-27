@@ -6031,6 +6031,12 @@ impl ValueNetLeafEvaluator {
         mut out_ip: Option<&mut [f32]>,
         allow_iso: bool,
     ) -> Result<(), String> {
+        if ctx.rake.is_raked() {
+            return Err(format!(
+                "ValueNetLeafEvaluator does not support non-zero rake (rate={}, cap={}); use exact DepthLimit::None or a rake-conditioned ValueNet",
+                ctx.rake.rate, ctx.rake.cap
+            ));
+        }
         if let Some(o) = out_oop.as_deref_mut() {
             o.fill(0.0);
         }
@@ -7697,6 +7703,12 @@ impl ValueNetLeafEvaluator {
         &self,
         ctx: &LeafEvalContext<'_>,
     ) -> Result<(f32, f32, f32, f32, bool), String> {
+        if ctx.rake.is_raked() {
+            return Err(format!(
+                "evaluate_leaf_with_spr_deriv does not support non-zero rake (rate={}, cap={})",
+                ctx.rake.rate, ctx.rake.cap
+            ));
+        }
         let ValueNetBackend::EquityGridDominanceV5(model) = &self.backend else {
             return Err("evaluate_leaf_with_spr_deriv requires a PDRVN011 SmoothSprSobolevNet".to_string());
         };
@@ -11683,6 +11695,7 @@ mod tests {
                 oop_stack: 19100,
                 ip_stack: 19100,
                 can_donk: false,
+                rake: pokedr_core::RakeConfig::NONE,
                 update_player: Player::Oop,
                 oop_combos: &oop_combos,
                 ip_combos: &ip_combos,
@@ -11761,6 +11774,7 @@ mod tests {
                 oop_stack: 19100,
                 ip_stack: 19100,
                 can_donk: false,
+                rake: pokedr_core::RakeConfig::NONE,
                 update_player: Player::Oop,
                 oop_combos: &oop_combos,
                 ip_combos: &ip_combos,
@@ -11887,6 +11901,7 @@ mod tests {
                 oop_stack: 19100,
                 ip_stack: 19100,
                 can_donk: false,
+                rake: pokedr_core::RakeConfig::NONE,
                 update_player: Player::Oop,
                 oop_combos: &oop_combos,
                 ip_combos: &ip_combos,
@@ -12103,6 +12118,7 @@ mod tests {
             oop_stack: 0,
             ip_stack: 0,
             can_donk: true,
+            rake: pokedr_core::RakeConfig::NONE,
             update_player: Player::Oop,
             oop_combos: oop.combos(),
             ip_combos: ip.combos(),
@@ -12601,6 +12617,7 @@ mod tests {
             oop_stack: 0,
             ip_stack: 0,
             can_donk: true,
+            rake: pokedr_core::RakeConfig::NONE,
             update_player: Player::Oop,
             oop_combos: oop.combos(),
             ip_combos: ip.combos(),
@@ -12707,6 +12724,7 @@ mod tests {
             oop_stack: 0,
             ip_stack: 0,
             can_donk: true,
+            rake: pokedr_core::RakeConfig::NONE,
             update_player: Player::Oop,
             oop_combos: oop.combos(),
             ip_combos: ip.combos(),
@@ -12960,6 +12978,7 @@ mod tests {
                 oop_stack: eff_stack,
                 ip_stack: eff_stack,
                 can_donk,
+                rake: pokedr_core::RakeConfig::NONE,
                 update_player: Player::Oop,
                 oop_combos: &oop_combos,
                 ip_combos: &ip_combos,

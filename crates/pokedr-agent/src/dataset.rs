@@ -696,6 +696,7 @@ fn solve_single_sample(cfg: &DatasetGenConfig, sample_idx: usize) -> Result<Data
                     oop_stack: eff_stack,
                     ip_stack: eff_stack,
                     can_donk,
+                    rake: pokedr_core::RakeConfig::NONE,
                     update_player: Player::Oop,
                     oop_combos: &oop_combos,
                     ip_combos: &ip_combos,

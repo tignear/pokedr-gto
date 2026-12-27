@@ -248,6 +248,12 @@ enum Command {
         safe_turn_vnet: Option<PathBuf>,
         #[arg(long, help = "Optional River-Root ValueNet (.pdrvn, tag=5) for Turn->River Safe Re-Solving")]
         safe_river_vnet: Option<PathBuf>,
+        #[arg(long, default_value_t = 20_000, help = "Starting effective stack in chips (20000 = 200 BB)")]
+        stack: u32,
+        #[arg(long, default_value_t = 0.0, help = "Cash-game rake fraction in [0.0, 1.0) (e.g., 0.05 for 5%)")]
+        rake_rate: f32,
+        #[arg(long, default_value_t = 0.0, help = "Cash-game rake cap in chips (e.g., 300 = 3 BB; 0 disables rake)")]
+        rake_cap: f32,
     },
     #[command(about = "Run a local duplicate HUNL 200BB match arena with BB/100, All-In EV, and 95% CI")]
     Arena {
@@ -866,6 +872,9 @@ fn main() -> Result<(), String> {
             flop_vnet,
             safe_turn_vnet,
             safe_river_vnet,
+            stack,
+            rake_rate,
+            rake_cap,
         } => {
             agent_cli::run_agent_stdio(
                 &mode,
@@ -876,6 +885,9 @@ fn main() -> Result<(), String> {
                 flop_vnet,
                 safe_turn_vnet,
                 safe_river_vnet,
+                stack,
+                rake_rate,
+                rake_cap,
             )?;
         }
         Command::Arena {

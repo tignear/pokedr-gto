@@ -14,6 +14,98 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+/// Exact cash-game rake specification for `NodeLocalCfrSolver`.
+///
+/// At any terminal node with awarded pot `P` (in chips), the house removes
+/// `R(P) = min(P * rate, cap)` (or `0` on preflop folds when `no_flop_no_drop` is true):
+/// - Fold winner receives `(P - R) - own_commit`, folder receives `-own_commit`.
+/// - Showdown/All-In payoff for outcome `s ∈ {-1, 0, +1}` is strictly linear in `s`:
+///   `payoff(s) = ((P - R) / 2) * s + ((P - R) / 2 - own_commit)`,
+///   preserving exact conservation `V_OOP + V_IP = root_pot - E[R]` at zero extra showdown passes.
+/// - When `rate == 0.0` or `cap == 0.0` (`RakeConfig::NONE`), payoffs are bit-identical to
+///   exact zero-sum poker.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RakeConfig {
+    /// Fractional rake removed from the awarded pot (e.g., `0.05` for 5%), in `[0.0, 1.0)`.
+    pub rate: f32,
+    /// Maximum rake in chips (same units as `pot`; e.g., `300.0` = 3 BB when `BB=100`).
+    /// Use `f32::INFINITY` for uncapped rake, or `0.0` for zero rake.
+    pub cap: f32,
+    /// Standard "No Flop, No Drop": if `true`, preflop folds (`board.is_empty()`) incur zero rake.
+    pub no_flop_no_drop: bool,
+}
+
+impl RakeConfig {
+    pub const NONE: Self = Self {
+        rate: 0.0,
+        cap: 0.0,
+        no_flop_no_drop: true,
+    };
+
+    pub fn new(rate: f32, cap: f32) -> Result<Self, String> {
+        let cfg = Self {
+            rate,
+            cap,
+            no_flop_no_drop: true,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn with_no_flop_no_drop(mut self, enabled: bool) -> Self {
+        self.no_flop_no_drop = enabled;
+        self
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.rate.is_finite() || self.rate < 0.0 || self.rate >= 1.0 {
+            return Err(format!(
+                "invalid rake rate {} (expected finite value in [0.0, 1.0))",
+                self.rate
+            ));
+        }
+        if self.cap.is_nan() || self.cap < 0.0 {
+            return Err(format!(
+                "invalid rake cap {} (expected non-negative value or +inf)",
+                self.cap
+            ));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn is_raked(&self) -> bool {
+        self.rate > 0.0 && self.cap > 0.0
+    }
+
+    #[inline]
+    pub fn rake_for_pot(&self, pot: u32, is_preflop_fold: bool) -> f32 {
+        if !self.is_raked() || (self.no_flop_no_drop && is_preflop_fold) {
+            return 0.0;
+        }
+        ((pot as f64) * (self.rate as f64)).min(self.cap as f64) as f32
+    }
+
+    /// Right-derivative `dR/dP` at total pot `pot` (`rate` while uncapped, `0.0` once capped or disabled).
+    #[inline]
+    pub fn marginal_rate_for_pot(&self, pot: u32, is_preflop_fold: bool) -> f32 {
+        if !self.is_raked() || (self.no_flop_no_drop && is_preflop_fold) {
+            return 0.0;
+        }
+        if (pot as f64) * (self.rate as f64) < (self.cap as f64) {
+            self.rate
+        } else {
+            0.0
+        }
+    }
+}
+
+impl Default for RakeConfig {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct LeafEvalContext<'a> {
     pub board: &'a Board,
@@ -25,6 +117,7 @@ pub struct LeafEvalContext<'a> {
     /// Whether OOP has donk-bet legality at this continuation boundary (true iff OOP called an IP
     /// bet/raise on the closing street, false after check-check or IP calling an OOP bet/raise).
     pub can_donk: bool,
+    pub rake: RakeConfig,
     pub update_player: Player,
     pub oop_combos: &'a [ComboWeight],
     pub ip_combos: &'a [ComboWeight],
@@ -508,6 +601,7 @@ pub struct NodeLocalCfrSolver {
     leaf_evaluator: Option<Arc<dyn LeafValueEvaluator>>,
     simultaneous_leaf_updates: bool,
     safe_gadget: Option<SafeGadgetState>,
+    rake: RakeConfig,
 }
 
 #[derive(Debug, Default)]
@@ -923,10 +1017,31 @@ impl NodeLocalCfrSolver {
             leaf_evaluator,
             simultaneous_leaf_updates: true,
             safe_gadget: None,
+            rake: RakeConfig::NONE,
         };
         let board = solver.tree.spot.board.clone();
         solver.collect_node(0, &board)?;
         Ok(solver)
+    }
+
+    pub fn set_rake(&mut self, rake: RakeConfig) -> Result<(), String> {
+        rake.validate()?;
+        if self.completed_iterations > 0 {
+            return Err(
+                "cannot change rake after CFR iterations have already been executed".into(),
+            );
+        }
+        self.rake = rake;
+        Ok(())
+    }
+
+    pub fn with_rake(mut self, rake: RakeConfig) -> Result<Self, String> {
+        self.set_rake(rake)?;
+        Ok(self)
+    }
+
+    pub fn rake(&self) -> RakeConfig {
+        self.rake
     }
 
     pub fn set_simultaneous_leaf_updates(&mut self, enabled: bool) {
@@ -1732,6 +1847,7 @@ impl NodeLocalCfrSolver {
                                         oop_stack: node.oop_stack,
                                         ip_stack: node.ip_stack,
                                         can_donk: node.can_donk,
+                                        rake: self.rake,
                                         update_player: Player::Oop,
                                         oop_combos: &self.oop_combos,
                                         ip_combos: &self.ip_combos,
@@ -1797,6 +1913,7 @@ impl NodeLocalCfrSolver {
                                 oop_stack: node.oop_stack,
                                 ip_stack: node.ip_stack,
                                 can_donk: node.can_donk,
+                                rake: self.rake,
                                 update_player: Player::Oop,
                                 oop_combos: &self.oop_combos,
                                 ip_combos: &self.ip_combos,
@@ -2885,11 +3002,12 @@ impl NodeLocalCfrSolver {
                     out.fill(0.0);
                     return Ok(0);
                 }
+                let mr = self.rake.marginal_rate_for_pot(node.pot, false);
                 self.showdown_side_linear_into(
                     node_index,
                     Player::Oop,
-                    1.0,
-                    0.0,
+                    1.0 - mr,
+                    -mr,
                     oop_reach,
                     ip_reach,
                     out,
@@ -3229,9 +3347,15 @@ impl NodeLocalCfrSolver {
                 folding_player,
             } => match reason {
                 TerminalReason::Fold => {
+                    let is_preflop_fold = node.board.cards().is_empty();
+                    let contested_pot = node
+                        .pot
+                        .saturating_sub(node.oop_total_commit.abs_diff(node.ip_total_commit));
+                    let mr = self.rake.marginal_rate_for_pot(contested_pot, is_preflop_fold);
+                    // Uncalled chips are returned rake-free; contested pot is `P_0 + 2 * c_folder`.
                     let payoff = match folding_player {
                         Player::Oop => -dot_c_o,
-                        Player::Ip => dot_c_i,
+                        Player::Ip => (1.0 - 2.0 * mr) * dot_c_i,
                     };
                     self.fold_side_payoff_into(
                         node,
@@ -3244,8 +3368,10 @@ impl NodeLocalCfrSolver {
                     Ok(0)
                 }
                 TerminalReason::Showdown | TerminalReason::AllIn => {
-                    let outcome_scale = 0.5 * (dot_c_o + dot_c_i);
-                    let net_offset = 0.5 * (dot_c_i - dot_c_o);
+                    let mr = self.rake.marginal_rate_for_pot(node.pot, false);
+                    let dot_p_eff = (1.0 - mr) * (dot_c_o + dot_c_i);
+                    let outcome_scale = 0.5 * dot_p_eff;
+                    let net_offset = 0.5 * dot_p_eff - dot_c_o;
                     self.showdown_side_linear_into(
                         node_index,
                         Player::Oop,
@@ -5015,6 +5141,7 @@ impl NodeLocalCfrSolver {
                         oop_stack: node.oop_stack,
                         ip_stack: node.ip_stack,
                         can_donk: node.can_donk,
+                        rake: self.rake,
                         update_player,
                         oop_combos: &self.oop_combos,
                         ip_combos: &self.ip_combos,
@@ -5134,10 +5261,14 @@ impl NodeLocalCfrSolver {
             Player::Oop => node.oop_total_commit,
             Player::Ip => node.ip_total_commit,
         } as f32;
+        let is_preflop_fold = node.board.cards().is_empty();
+        // Uncalled chips are returned rake-free; only the contested (matched) pot is raked.
+        let contested_pot = pot.saturating_sub(node.oop_total_commit.abs_diff(node.ip_total_commit));
+        let eff_pot = pot as f32 - self.rake.rake_for_pot(contested_pot, is_preflop_fold);
         let payoff = if folding_player == update_player {
             -update_commit
         } else {
-            pot as f32 - update_commit
+            eff_pot - update_commit
         };
         self.fold_side_payoff_into(node, update_player, payoff, oop_reach, ip_reach, out);
     }
@@ -5190,13 +5321,13 @@ impl NodeLocalCfrSolver {
         scratch: &mut NodeLocalScratch,
     ) -> Result<usize, String> {
         let node = self.nodes[node_index].get();
-        let pot_f = pot as f32;
+        let eff_pot = pot as f32 - self.rake.rake_for_pot(pot, false);
         let own_commit = match update_player {
             Player::Oop => node.oop_total_commit,
             Player::Ip => node.ip_total_commit,
         } as f32;
-        let outcome_scale = pot_f * 0.5;
-        let net_offset = pot_f * 0.5 - own_commit;
+        let outcome_scale = eff_pot * 0.5;
+        let net_offset = eff_pot * 0.5 - own_commit;
         self.showdown_side_linear_into(
             node_index,
             update_player,
@@ -8131,5 +8262,591 @@ mod tests {
             max_l1 < 0.08,
             "low-reach node exhibited last-iterate oscillation between iter 128 and 129: max_l1={max_l1:.4}"
         );
+    }
+
+    #[test]
+    fn rake_config_validation_and_pot_formula() {
+        assert!(!RakeConfig::NONE.is_raked());
+        assert_eq!(RakeConfig::NONE.rake_for_pot(10_000, false), 0.0);
+        assert_eq!(RakeConfig::NONE.marginal_rate_for_pot(10_000, false), 0.0);
+
+        assert!(RakeConfig::new(-0.01, 100.0).is_err());
+        assert!(RakeConfig::new(1.0, 100.0).is_err());
+        assert!(RakeConfig::new(f32::NAN, 100.0).is_err());
+        assert!(RakeConfig::new(0.05, -1.0).is_err());
+        assert!(RakeConfig::new(0.05, f32::NAN).is_err());
+
+        let r = RakeConfig::new(0.05, 300.0).unwrap();
+        assert!(r.is_raked());
+        // No flop, no drop on preflop folds
+        assert_eq!(r.rake_for_pot(1_000, true), 0.0);
+        assert_eq!(r.marginal_rate_for_pot(1_000, true), 0.0);
+        // Uncapped postflop pot (< 6000)
+        assert!((r.rake_for_pot(2_000, false) - 100.0).abs() < 1e-5);
+        assert!((r.marginal_rate_for_pot(2_000, false) - 0.05).abs() < 1e-7);
+        // Capped postflop pot (>= 6000)
+        assert!((r.rake_for_pot(6_000, false) - 300.0).abs() < 1e-5);
+        assert_eq!(r.marginal_rate_for_pot(6_000, false), 0.0);
+        assert!((r.rake_for_pot(20_000, false) - 300.0).abs() < 1e-5);
+        assert_eq!(r.marginal_rate_for_pot(20_000, false), 0.0);
+
+        let r_all = r.with_no_flop_no_drop(false);
+        assert!((r_all.rake_for_pot(1_000, true) - 50.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn raked_river_turn_and_flop_allin_exact_conservation_and_convergence() {
+        use crate::PublicState;
+        use std::str::FromStr;
+
+        // 1. River exact raked Nash equilibrium (5% rake, 300 chip cap; pot=1000, stack=3000)
+        let board = Board::from_str("Kd8c3s2h5d").unwrap();
+        let oop = RangeSpec::from_str("AA,KK,QQ,JJ,TT,AKs,AQs,KQs,87s,76s,65s").unwrap();
+        let ip = RangeSpec::from_str("AA,KK,QQ,JJ,TT,99,AKs,AQs,KJs,QJs,76s,54s").unwrap();
+        let state = PublicState {
+            street: Street::River,
+            board: board.clone(),
+            pot: 1_000,
+            oop_stack: 3_000,
+            ip_stack: 3_000,
+            oop_street_commit: 0,
+            ip_street_commit: 0,
+            last_raise_size: 100,
+            raises_this_street: 0,
+            checks_this_street: 0,
+            can_donk: true,
+            player: Player::Oop,
+        };
+        let template = TreeTemplate::conservative_default();
+        let (tree, _) = TreeBuilder::new(template.clone())
+            .unwrap()
+            .build_from_state_with_forced_path(
+                state.clone(),
+                oop.clone(),
+                ip.clone(),
+                crate::DepthLimit::None,
+                &[],
+                None,
+            )
+            .unwrap();
+
+        let cfg = RealCfrConfig {
+            iterations: 400,
+            variant: RealCfrVariant::DcfrPlus { alpha: 1.5, gamma: 3.5 },
+            average_strategy: RealCfrAverageStrategy::ReachWeighted,
+        };
+
+        // Zero-rake reference
+        let mut s_zero = NodeLocalCfrSolver::new(tree.clone(), oop.clone(), ip.clone()).unwrap();
+        s_zero.run_with_progress(cfg, |_| {}).unwrap();
+        let exp_zero = s_zero.exploitability(1).unwrap();
+        assert!(
+            ((exp_zero.profile_oop_value + exp_zero.profile_ip_value) - 1_000.0).abs() < 1e-2,
+            "zero-rake sum should equal pot=1000: got {}",
+            exp_zero.profile_oop_value + exp_zero.profile_ip_value
+        );
+
+        // Raked 5% cap=300: total EV must be strictly in [pot - cap, pot - rate*pot] = [700, 950]
+        // and exploitability must converge cleanly (< 0.5% pot).
+        let rake = RakeConfig::new(0.05, 300.0).unwrap();
+        let mut s_rake = NodeLocalCfrSolver::new(tree.clone(), oop.clone(), ip.clone())
+            .unwrap()
+            .with_rake(rake)
+            .unwrap();
+        s_rake.run_with_progress(cfg, |_| {}).unwrap();
+        let exp_rake = s_rake.exploitability(1).unwrap();
+        let sum_rake = exp_rake.profile_oop_value + exp_rake.profile_ip_value;
+        assert!(
+            sum_rake >= 700.0 - 1e-2 && sum_rake <= 950.0 + 1e-2,
+            "raked River EV sum {sum_rake:.3} out of exact bounds [700, 950]"
+        );
+        assert!(
+            exp_rake.exploitability_chips < 5.0,
+            "raked River exploitability did not converge: {:.4} chips",
+            exp_rake.exploitability_chips
+        );
+        // Setting rake after running must error.
+        assert!(s_rake.set_rake(RakeConfig::NONE).is_err());
+
+        // Constant capped rake (cap=120 <= 0.05 * 2500 -> every terminal pot >= 1000 with rate=0.20 has exact rake=120!)
+        // When rake == cap at EVERY terminal, V_OOP + V_IP must equal EXACTLY pot - cap = 880.0!
+        let rake_const = RakeConfig::new(0.20, 120.0).unwrap();
+        let mut s_const = NodeLocalCfrSolver::new(tree, oop.clone(), ip.clone())
+            .unwrap()
+            .with_rake(rake_const)
+            .unwrap();
+        s_const.run_with_progress(cfg, |_| {}).unwrap();
+        let exp_const = s_const.exploitability(1).unwrap();
+        let sum_const = exp_const.profile_oop_value + exp_const.profile_ip_value;
+        assert!(
+            (sum_const - 880.0).abs() < 1e-2,
+            "always-capped rake EV sum must equal exact pot-cap=880.0, got {sum_const:.4}"
+        );
+        assert!(exp_const.exploitability_chips < 5.0);
+
+        // 2. Flop All-In matrix exact parity vs 1,176-runout reference under non-zero rake!
+        let f_board = Board::from_str("As8d4c").unwrap();
+        let f_oop = RangeSpec::from_str("AA,KK,QQ,AKs,QJs,87s").unwrap();
+        let f_ip = RangeSpec::from_str("KK,QQ,JJ,AQs,KQs,76s").unwrap();
+        let f_state = PublicState {
+            street: Street::Flop,
+            board: f_board.clone(),
+            pot: 1_000,
+            oop_stack: 2_000,
+            ip_stack: 0,
+            oop_street_commit: 0,
+            ip_street_commit: 2_000,
+            last_raise_size: 2_000,
+            raises_this_street: 1,
+            checks_this_street: 1,
+            can_donk: false,
+            player: Player::Oop,
+        };
+        let (f_tree, _) = TreeBuilder::new(template)
+            .unwrap()
+            .build_from_state_with_forced_path(
+                f_state,
+                f_oop.clone(),
+                f_ip.clone(),
+                crate::DepthLimit::BeforeChance(Street::Flop),
+                &[],
+                None,
+            )
+            .unwrap();
+        let rake_f = RakeConfig::new(0.05, 180.0).unwrap();
+        let s_fast = NodeLocalCfrSolver::new_with_leaf_evaluator(
+            f_tree.clone(),
+            f_oop.clone(),
+            f_ip.clone(),
+            None,
+        )
+        .unwrap()
+        .with_rake(rake_f)
+        .unwrap();
+        assert!(s_fast.flop_allin_matrix.is_some());
+        let allin_nid = s_fast
+            .nodes
+            .iter()
+            .position(|c| {
+                matches!(
+                    c.get().kind,
+                    NodeLocalKind::Terminal {
+                        reason: TerminalReason::AllIn,
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        let mut s_ref =
+            NodeLocalCfrSolver::new_with_leaf_evaluator(f_tree, f_oop, f_ip, None)
+                .unwrap()
+                .with_rake(rake_f)
+                .unwrap();
+        s_ref.flop_allin_matrix = None;
+        let runouts = terminal_boards(&f_board).unwrap();
+        let mut idxs = Vec::with_capacity(runouts.len());
+        for rb in &runouts {
+            let key = unordered_board_key(rb);
+            let idx = if let Some(&i) = s_ref.terminal_cache_index_by_key.get(&key) {
+                i
+            } else {
+                let prepared = PreparedTerminalBoard::cached(rb).unwrap();
+                let mut oop_targets_sorted = prepared_combo_targets(&prepared, &s_ref.oop_combos);
+                let mut ip_targets_sorted = prepared_combo_targets(&prepared, &s_ref.ip_combos);
+                sort_combo_targets_by_strength(&prepared, &mut oop_targets_sorted);
+                sort_combo_targets_by_strength(&prepared, &mut ip_targets_sorted);
+                let i = s_ref.terminal_cache.len();
+                s_ref.terminal_cache_index_by_key.insert(key, i);
+                s_ref.terminal_cache.push(NodeLocalTerminalCache {
+                    prepared,
+                    oop_targets: Vec::new(),
+                    ip_targets: Vec::new(),
+                    oop_targets_sorted,
+                    ip_targets_sorted,
+                    oop_river_targets_sorted: Vec::new(),
+                    ip_river_targets_sorted: Vec::new(),
+                    oop_board_targets_sorted: Vec::new(),
+                    ip_board_targets_sorted: Vec::new(),
+                });
+                i
+            };
+            idxs.push(idx);
+        }
+        s_ref.nodes[allin_nid].get_mut().terminal_cache_indices = idxs;
+        let oop_r: Vec<f32> = s_fast.oop_combos.iter().map(|c| c.weight).collect();
+        let ip_r: Vec<f32> = s_fast.ip_combos.iter().map(|c| c.weight).collect();
+        let pot = s_fast.nodes[allin_nid].get().pot;
+        let mut sc_f = NodeLocalScratch::new(&s_fast);
+        let mut sc_r = NodeLocalScratch::new(&s_ref);
+        for player in [Player::Oop, Player::Ip] {
+            let len = match player {
+                Player::Oop => s_fast.oop_combos.len(),
+                Player::Ip => s_fast.ip_combos.len(),
+            };
+            let mut out_f = vec![0.0f32; len];
+            let mut out_r = vec![0.0f32; len];
+            s_fast
+                .showdown_side_into(allin_nid, pot, player, &oop_r, &ip_r, &mut out_f, &mut sc_f)
+                .unwrap();
+            s_ref
+                .showdown_side_into(allin_nid, pot, player, &oop_r, &ip_r, &mut out_r, &mut sc_r)
+                .unwrap();
+            for (&a, &b) in out_f.iter().zip(&out_r) {
+                let rel_err = (a - b).abs() / b.abs().max(pot as f32);
+                assert!(
+                    rel_err < 1e-5,
+                    "raked flop_allin_matrix mismatch ({player:?}): fast={a} ref={b} rel_err={rel_err:.2e}"
+                );
+            }
+        }
+        // Check exact conservation: E[V_OOP] + E[V_IP] == pot - rake(allin_pot) - commits
+        let mut out_o = vec![0.0f32; s_fast.oop_combos.len()];
+        let mut out_i = vec![0.0f32; s_fast.ip_combos.len()];
+        s_fast
+            .showdown_side_into(allin_nid, pot, Player::Oop, &oop_r, &ip_r, &mut out_o, &mut sc_f)
+            .unwrap();
+        s_fast
+            .showdown_side_into(allin_nid, pot, Player::Ip, &oop_r, &ip_r, &mut out_i, &mut sc_f)
+            .unwrap();
+        let z = s_fast.legal_joint_weight(&oop_r, &ip_r) as f64;
+        let ev_o: f64 = out_o.iter().zip(&oop_r).map(|(&v, &r)| v as f64 * r as f64).sum::<f64>() / z;
+        let ev_i: f64 = out_i.iter().zip(&ip_r).map(|(&v, &r)| v as f64 * r as f64).sum::<f64>() / z;
+        let expected_net = (pot as f64 - rake_f.rake_for_pot(pot, false) as f64)
+            - s_fast.nodes[allin_nid].get().oop_total_commit as f64
+            - s_fast.nodes[allin_nid].get().ip_total_commit as f64;
+        assert!(
+            (ev_o + ev_i - expected_net).abs() < 1e-2,
+            "raked Flop AllIn conservation failed: ev_o={ev_o:.4} + ev_i={ev_i:.4} != {expected_net:.4}"
+        );
+
+        // 3. Exact 48-River Turn->River raked equilibrium (5% rake, cap=300; pot=1800, stack=3600)
+        let t_board = Board::from_str("Kd8c3s2h").unwrap();
+        let t_oop = RangeSpec::from_str("AA,KK,QQ,AKs,QJs,87s").unwrap();
+        let t_ip = RangeSpec::from_str("KK,QQ,JJ,AQs,KQs,76s").unwrap();
+        let t_state = PublicState {
+            street: Street::Turn,
+            board: t_board,
+            pot: 1_800,
+            oop_stack: 3_600,
+            ip_stack: 3_600,
+            oop_street_commit: 0,
+            ip_street_commit: 0,
+            last_raise_size: 100,
+            raises_this_street: 0,
+            checks_this_street: 0,
+            can_donk: true,
+            player: Player::Oop,
+        };
+        let (t_tree, _) = TreeBuilder::new(TreeTemplate::conservative_default())
+            .unwrap()
+            .build_from_state_with_forced_path(
+                t_state,
+                t_oop.clone(),
+                t_ip.clone(),
+                crate::DepthLimit::None,
+                &[],
+                None,
+            )
+            .unwrap();
+        let mut s_turn = NodeLocalCfrSolver::new(t_tree, t_oop, t_ip)
+            .unwrap()
+            .with_rake(RakeConfig::new(0.05, 300.0).unwrap())
+            .unwrap();
+        s_turn
+            .run_with_progress(
+                RealCfrConfig {
+                    iterations: 160,
+                    variant: RealCfrVariant::DcfrPlus { alpha: 1.5, gamma: 3.5 },
+                    average_strategy: RealCfrAverageStrategy::ReachWeighted,
+                },
+                |_| {},
+            )
+            .unwrap();
+        let exp_t = s_turn.exploitability(1).unwrap();
+        let sum_t = exp_t.profile_oop_value + exp_t.profile_ip_value;
+        assert!(
+            sum_t >= 1_500.0 - 1.0 && sum_t <= 1_710.0 + 1.0,
+            "raked Turn->River EV sum {sum_t:.3} out of exact bounds [1500, 1710]"
+        );
+        assert!(
+            exp_t.exploitability_chips < 10.0,
+            "raked Turn->River exploitability did not converge: {:.4} chips",
+            exp_t.exploitability_chips
+        );
+    }
+
+    #[test]
+    fn raked_capped_stack_sobolev_derivative_matches_central_fd() {
+        use crate::{ActionAbstraction, BetSizeSpec, ChanceExpansion, PublicState};
+        use std::str::FromStr;
+
+        // Capped rake (`rate=0.05, cap=100`, pot=1000, stack=1500 -> all-in pot=4000 -> rake=100 constant!).
+        // Because rake is constant across all terminals >= 2000 and at all-in (4000), the exact
+        // Envelope Theorem applies verbatim to stack-scaling perturbations.
+        let board = Board::from_str("Kd8c3s2h5d").unwrap();
+        let oop = RangeSpec::from_str("AA,KK,QQ,JJ,AKs,87s,76s").unwrap();
+        let ip = RangeSpec::from_str("AA,KK,QQ,TT,99,AQs,65s").unwrap();
+        let rake = RakeConfig::new(0.20, 100.0).unwrap(); // 20% capped at 100 -> always capped for pot >= 500
+        let solve_ev = |stack: u32| -> (f64, StackScalingSobolevGradient) {
+            let state = PublicState {
+                street: Street::River,
+                board: board.clone(),
+                pot: 1_000,
+                oop_stack: stack,
+                ip_stack: stack,
+                oop_street_commit: 0,
+                ip_street_commit: 0,
+                last_raise_size: 100,
+                raises_this_street: 0,
+                checks_this_street: 0,
+                can_donk: true,
+                player: Player::Oop,
+            };
+            let mut abs = ActionAbstraction::conservative_default();
+            abs.river.first_bet_sizes = vec![BetSizeSpec::AllIn];
+            abs.river.donk_bet_sizes = vec![BetSizeSpec::AllIn];
+            let template = TreeTemplate {
+                action_abstraction: abs,
+                chance_expansion: ChanceExpansion::Isomorphic,
+            };
+            let (tree, _) = TreeBuilder::new(template)
+                .unwrap()
+                .build_from_state_with_forced_path(
+                    state,
+                    oop.clone(),
+                    ip.clone(),
+                    crate::DepthLimit::None,
+                    &[],
+                    None,
+                )
+                .unwrap();
+            let mut solver = NodeLocalCfrSolver::new(tree, oop.clone(), ip.clone())
+                .unwrap()
+                .with_rake(rake)
+                .unwrap();
+            solver
+                .run_with_progress(
+                    RealCfrConfig {
+                        iterations: 600,
+                        variant: RealCfrVariant::DcfrPlus { alpha: 1.5, gamma: 3.5 },
+                        average_strategy: RealCfrAverageStrategy::ReachWeighted,
+                    },
+                    |_| {},
+                )
+                .unwrap();
+            let exp = solver.exploitability(1).unwrap();
+            let g = solver.stack_scaling_sobolev_gradient().unwrap();
+            (exp.profile_oop_value as f64 / 1_000.0, g)
+        };
+        let (_, g0) = solve_ev(1_500);
+        let (vp, _) = solve_ev(1_550);
+        let (vm, _) = solve_ev(1_450);
+        let fd = (vp - vm) / 0.10; // d(EV/pot)/d(SPR) with ΔSPR = 100/1000 = 0.10
+        assert!(
+            (g0.d_oop_ev_dspr - fd).abs() < 0.005,
+            "raked capped Sobolev dV/dSPR mismatch: analytic={:.5} fd={:.5}",
+            g0.d_oop_ev_dspr,
+            fd
+        );
+    }
+
+    #[test]
+    fn raked_exact_oracle_parity_against_b_inary() {
+        use crate::{ActionAbstraction, BetSizeSpec, ChanceExpansion, PublicState, RaisePolicy};
+        use std::str::FromStr;
+
+        // Exact third-party `b-inary/postflop-solver` reference values on identical trees
+        // (`no raises`, `add_allin_threshold = 0`, `force_allin_threshold = 0`, `merging_threshold = 0`):
+        //   1. River zero-rake (pot=1000, stack=2000, bets=50%/100%/a):
+        //      OOP=535.772, IP=464.228, Check=34.98%
+        //   2. River 5% cap=150 (pot=1000, stack=2000, bets=50%/100%/a):
+        //      OOP=495.586, IP=426.491, Rake=77.923, Check=31.81%
+        //   3. River 10% uncapped (pot=1000, stack=2000, bets=50%/100%/a):
+        //      OOP=453.812, IP=389.302, Rake=156.886, Check=38.54%
+        //   4. Turn 48-river 5% cap=300 (pot=1800, stack=3600, bets=75%/a):
+        //      OOP=1242.702, IP=431.485, Rake=125.813, Check=84.19%
+        let make_abs = |bets: Vec<BetSizeSpec>| -> ActionAbstraction {
+            let st = crate::StreetTemplate {
+                first_bet_sizes: bets.clone(),
+                donk_bet_sizes: bets,
+            };
+            ActionAbstraction {
+                min_bet: 1,
+                flop: st.clone(),
+                turn: st.clone(),
+                river: st,
+                raise: RaisePolicy {
+                    raise_multiplier: 2.5,
+                    raise_sizes: vec![],
+                    max_raises_per_street: 0,
+                    shove_spr_threshold: 0.0,
+                    shove_commit_fraction: 1.0,
+                    add_all_in_threshold: 0.0,
+                    force_all_in_threshold: 0.0,
+                    merging_threshold: 0.0,
+                },
+            }
+        };
+
+        let cases: &[(&str, Street, &str, u32, u32, RakeConfig, &str, &str, Vec<BetSizeSpec>, f32, f32, f32)] = &[
+            (
+                "riv_zero",
+                Street::River,
+                "Kd8c3s2h5d",
+                1_000,
+                2_000,
+                RakeConfig::NONE,
+                "AA,KK,QQ,JJ,TT,AKs,AQs,KQs,87s,76s,65s",
+                "AA,KK,QQ,JJ,TT,99,AKs,AQs,KJs,QJs,76s,54s",
+                vec![BetSizeSpec::PotFraction(0.5), BetSizeSpec::PotFraction(1.0), BetSizeSpec::AllIn],
+                535.772,
+                464.228,
+                0.3498,
+            ),
+            (
+                "riv_r5_cap150",
+                Street::River,
+                "Kd8c3s2h5d",
+                1_000,
+                2_000,
+                RakeConfig::new(0.05, 150.0).unwrap(),
+                "AA,KK,QQ,JJ,TT,AKs,AQs,KQs,87s,76s,65s",
+                "AA,KK,QQ,JJ,TT,99,AKs,AQs,KJs,QJs,76s,54s",
+                vec![BetSizeSpec::PotFraction(0.5), BetSizeSpec::PotFraction(1.0), BetSizeSpec::AllIn],
+                495.586,
+                426.491,
+                0.3181,
+            ),
+            (
+                "riv_r10_uncap",
+                Street::River,
+                "Kd8c3s2h5d",
+                1_000,
+                2_000,
+                RakeConfig::new(0.10, f32::INFINITY).unwrap(),
+                "AA,KK,QQ,JJ,TT,AKs,AQs,KQs,87s,76s,65s",
+                "AA,KK,QQ,JJ,TT,99,AKs,AQs,KJs,QJs,76s,54s",
+                vec![BetSizeSpec::PotFraction(0.5), BetSizeSpec::PotFraction(1.0), BetSizeSpec::AllIn],
+                453.812,
+                389.302,
+                0.3854,
+            ),
+            (
+                "turn_r5_cap300",
+                Street::Turn,
+                "Kd8c3s2h",
+                1_800,
+                3_600,
+                RakeConfig::new(0.05, 300.0).unwrap(),
+                "AA,KK,QQ,AKs,QJs,87s",
+                "KK,QQ,JJ,AQs,KQs,76s",
+                vec![BetSizeSpec::PotFraction(0.75), BetSizeSpec::AllIn],
+                1242.702,
+                431.485,
+                0.8419,
+            ),
+        ];
+
+        for (label, street, board_s, pot, stack, rake, oop_s, ip_s, bets, ref_o, ref_i, ref_chk) in cases {
+            let board = Board::from_str(board_s).unwrap();
+            let oop = RangeSpec::from_str(oop_s).unwrap();
+            let ip = RangeSpec::from_str(ip_s).unwrap();
+            let state = PublicState {
+                street: *street,
+                board,
+                pot: *pot,
+                oop_stack: *stack,
+                ip_stack: *stack,
+                oop_street_commit: 0,
+                ip_street_commit: 0,
+                last_raise_size: 100,
+                raises_this_street: 0,
+                checks_this_street: 0,
+                can_donk: true,
+                player: Player::Oop,
+            };
+            let template = TreeTemplate {
+                action_abstraction: make_abs(bets.clone()),
+                chance_expansion: ChanceExpansion::Isomorphic,
+            };
+            let (tree, _) = TreeBuilder::new(template)
+                .unwrap()
+                .build_from_state_with_forced_path(
+                    state,
+                    oop.clone(),
+                    ip.clone(),
+                    crate::DepthLimit::None,
+                    &[],
+                    None,
+                )
+                .unwrap();
+            let mut solver = NodeLocalCfrSolver::new(tree, oop, ip)
+                .unwrap()
+                .with_rake(*rake)
+                .unwrap();
+            solver
+                .run_with_progress(
+                    RealCfrConfig {
+                        iterations: 600,
+                        variant: RealCfrVariant::DcfrPlus { alpha: 1.5, gamma: 3.5 },
+                        average_strategy: RealCfrAverageStrategy::ReachWeighted,
+                    },
+                    |_| {},
+                )
+                .unwrap();
+            let exp = solver.exploitability(1).unwrap();
+            let strat = solver.strategy_at_node(0).unwrap();
+            let actions = solver.actions_at_node(0);
+            let chk_idx = actions
+                .iter()
+                .position(|a| matches!(a, ActionKind::Check))
+                .expect("root must have Check");
+            let mut chk_mass = 0.0f64;
+            let mut tot_mass = 0.0f64;
+            for (c_i, cw) in solver.oop_combos().iter().enumerate() {
+                let mut compat = 0.0f64;
+                for icw in solver.ip_combos() {
+                    if cw.first != icw.first
+                        && cw.first != icw.second
+                        && cw.second != icw.first
+                        && cw.second != icw.second
+                    {
+                        compat += icw.weight as f64;
+                    }
+                }
+                let w = cw.weight as f64 * compat;
+                tot_mass += w;
+                chk_mass += w * strat.action_major[chk_idx * strat.combos + c_i] as f64;
+            }
+            let chk_freq = (chk_mass / tot_mass) as f32;
+            let err_o = (exp.profile_oop_value - *ref_o).abs();
+            let err_i = (exp.profile_ip_value - *ref_i).abs();
+            let err_c = (chk_freq - *ref_chk).abs();
+            println!(
+                "{label:15}: OOP={:8.3} (ref {:8.3}, err={err_o:.3}) | IP={:8.3} (ref {:8.3}, err={err_i:.3}) | Chk={:.4} (ref {:.4}) | exp={:.4}",
+                exp.profile_oop_value,
+                ref_o,
+                exp.profile_ip_value,
+                ref_i,
+                chk_freq,
+                ref_chk,
+                exp.exploitability_chips
+            );
+            assert!(
+                err_o < 0.8 && err_i < 0.8,
+                "{label}: EV mismatch vs b-inary! got OOP={:.3} IP={:.3} (ref {:.3}, {:.3}), exp={:.3}",
+                exp.profile_oop_value,
+                exp.profile_ip_value,
+                ref_o,
+                ref_i,
+                exp.exploitability_chips
+            );
+            assert!(
+                err_c < 0.03,
+                "{label}: Check freq mismatch vs b-inary! got {:.4} ref {:.4}",
+                chk_freq,
+                ref_chk
+            );
+        }
     }
 }

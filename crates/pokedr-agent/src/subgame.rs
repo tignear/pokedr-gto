@@ -82,6 +82,13 @@ pub struct SubgameConfig {
     /// MAE) so minor neural overestimation noise never spuriously causes Villain to drop out of
     /// the subgame while large exploitation gaps remain blocked by the Gadget Game.
     pub safe_resolving_margin: f32,
+    /// Starting effective stack per player in chips (`20_000` = 200 BB when `BB = 100`).
+    pub starting_stack: u32,
+    /// Cash-game rake specification (`RakeConfig::NONE` for zero-rake games).
+    /// Applied automatically to all exact (`DepthLimit::None`) postflop solvers (River, 48-River
+    /// Turn→River, and exact short-SPR Flop→River); depth-limited zero-rake neural leaves stay
+    /// guarded until a rake-conditioned ValueNet is loaded.
+    pub rake: pokedr_core::RakeConfig,
 }
 
 impl SubgameConfig {
@@ -113,6 +120,8 @@ impl SubgameConfig {
                 turn_root_safe_evaluator: None,
                 river_root_safe_evaluator: None,
                 safe_resolving_margin: 0.008,
+                starting_stack: crate::state::HUNL_DEFAULT_STACK,
+                rake: pokedr_core::RakeConfig::NONE,
             },
             AgentMode::Match => Self {
                 mode,
@@ -142,6 +151,8 @@ impl SubgameConfig {
                 turn_root_safe_evaluator: None,
                 river_root_safe_evaluator: None,
                 safe_resolving_margin: 0.008,
+                starting_stack: crate::state::HUNL_DEFAULT_STACK,
+                rake: pokedr_core::RakeConfig::NONE,
             },
         }
     }
@@ -1041,6 +1052,9 @@ fn solve_postflop_subgame_inner(
 
     let mut solver =
         NodeLocalCfrSolver::new_with_leaf_evaluator(tree, oop_range, ip_range, leaf_eval.clone())?;
+    if leaf_eval.is_none() && config.rake.is_raked() {
+        solver.set_rake(config.rake)?;
+    }
     if leaf_eval.is_some()
         && matches!(
             depth_limit,
@@ -1597,6 +1611,9 @@ pub fn solve_street_anchored_subgame_with_safe_alt_and_deadline(
 
     let mut solver =
         NodeLocalCfrSolver::new_with_leaf_evaluator(tree, oop_range, ip_range, leaf_eval.clone())?;
+    if leaf_eval.is_none() && config.rake.is_raked() {
+        solver.set_rake(config.rake)?;
+    }
     // Brown & Sandholm (NIPS-17) / DeepStack / ReBeL Exact Per-Card Safe Continual Re-Solving:
     // At a Turn or River street boundary on Hero's actual decision street, evaluate Villain's exact
     // per-chance-card continuation CFV `v_alt(board, pot, eff, ranges)` using the trained root
@@ -1678,6 +1695,7 @@ pub fn solve_street_anchored_subgame_with_safe_alt_and_deadline(
                     oop_stack: street_start_state.bb_stack,
                     ip_stack: street_start_state.sb_stack,
                     can_donk: street_start_state.can_donk,
+                    rake: config.rake,
                     update_player: villain_player,
                     oop_combos: solver.oop_combos(),
                     ip_combos: solver.ip_combos(),

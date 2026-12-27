@@ -255,6 +255,7 @@ fn gate4b1_full_audit() {
             oop_stack: eff_u,
             ip_stack: eff_u,
             can_donk: s.can_donk,
+            rake: pokedr_core::RakeConfig::NONE,
             update_player: Player::Oop,
             oop_combos: &oop_combos,
             ip_combos: &ip_combos,

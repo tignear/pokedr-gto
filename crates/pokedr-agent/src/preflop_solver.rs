@@ -1406,6 +1406,7 @@ impl FlopVnetTerminalCache {
                         oop_stack: eff_stack,
                         ip_stack: eff_stack,
                         can_donk,
+                        rake: pokedr_core::RakeConfig::NONE,
                         update_player: Player::Oop,
                         oop_combos: &self.combos_1326,
                         ip_combos: &self.combos_1326,
@@ -4028,7 +4029,7 @@ mod tests {
             let i_r: Vec<f32> = i_combos.iter().map(|c| c.weight).collect();
             let ctx = LeafEvalContext {
                 board, pot, oop_total_commit: 0, ip_total_commit: 0,
-                oop_stack: eff, ip_stack: eff, can_donk, update_player: Player::Oop,
+                oop_stack: eff, ip_stack: eff, can_donk, rake: pokedr_core::RakeConfig::NONE, update_player: Player::Oop,
                 oop_combos: o_combos, ip_combos: i_combos, oop_reach: &o_r, ip_reach: &i_r,
             };
             let mut obuf = vec![0.0f32; o_combos.len()];
