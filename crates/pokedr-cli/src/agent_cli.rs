@@ -32,9 +32,21 @@ struct StdioRequest {
     #[serde(default)]
     starting_stack: Option<u32>,
     #[serde(default)]
+    bb_starting_stack: Option<u32>,
+    #[serde(default)]
+    sb_ante: Option<u32>,
+    #[serde(default)]
+    bb_ante: Option<u32>,
+    #[serde(default)]
+    dead_pot: Option<u32>,
+    #[serde(default)]
     rake_rate: Option<f32>,
     #[serde(default)]
     rake_cap: Option<f32>,
+    #[serde(default)]
+    icm_other_stacks: Option<Vec<f64>>,
+    #[serde(default)]
+    icm_payouts: Option<Vec<f64>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -353,6 +365,10 @@ pub fn run_agent_stdio(
     safe_turn_vnet: Option<PathBuf>,
     safe_river_vnet: Option<PathBuf>,
     stack: u32,
+    bb_stack: Option<u32>,
+    sb_ante: u32,
+    bb_ante: u32,
+    dead_pot: u32,
     rake_rate: f32,
     rake_cap: f32,
 ) -> Result<(), String> {
@@ -368,10 +384,25 @@ pub fn run_agent_stdio(
     if stack < 200 {
         return Err(format!("invalid --stack {stack} (must be >= 200 chips)"));
     }
+    if let Some(bs) = bb_stack {
+        if bs < 200 {
+            return Err(format!("invalid --bb-stack {bs} (must be >= 200 chips)"));
+        }
+    }
     cfg.starting_stack = stack;
+    cfg.bb_starting_stack = bb_stack;
+    cfg.sb_ante = sb_ante;
+    cfg.bb_ante = bb_ante;
+    cfg.dead_pot = dead_pot;
     cfg.rake = pokedr_core::RakeConfig::new(rake_rate, rake_cap)?;
-    let default_stack = cfg.starting_stack;
-    let default_rake = cfg.rake;
+    let default_cfg = (
+        cfg.starting_stack,
+        cfg.bb_starting_stack,
+        cfg.sb_ante,
+        cfg.bb_ante,
+        cfg.dead_pot,
+        cfg.rake,
+    );
     let mut agent = HunlAgent::with_config(cfg, seed);
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -383,7 +414,7 @@ pub fn run_agent_stdio(
         if trimmed.is_empty() {
             continue;
         }
-        let response_json = match handle_stdio_line(&mut agent, trimmed, default_stack, default_rake) {
+        let response_json = match handle_stdio_line(&mut agent, trimmed, default_cfg) {
             Ok(resp) => serde_json::to_string(&resp)
                 .map_err(|e| format!("failed to serialize response: {e}"))?,
             Err(err) => serde_json::to_string(&StdioError { error: err })
@@ -398,14 +429,21 @@ pub fn run_agent_stdio(
 fn handle_stdio_line(
     agent: &mut HunlAgent,
     line: &str,
-    default_stack: u32,
-    default_rake: pokedr_core::RakeConfig,
+    default_cfg: (u32, Option<u32>, u32, u32, u32, pokedr_core::RakeConfig),
 ) -> Result<StdioResponse, String> {
+    let (default_stack, default_bb_stack, default_sb_ante, default_bb_ante, default_dead_pot, default_rake) =
+        default_cfg;
     let req: StdioRequest =
         serde_json::from_str(line).map_err(|e| format!("invalid JSON request: {e}"))?;
     let target_stack = req.starting_stack.unwrap_or(default_stack);
     if target_stack < 200 {
         return Err(format!("invalid starting_stack {target_stack} (must be >= 200)"));
+    }
+    let target_bb_stack = req.bb_starting_stack.or(default_bb_stack);
+    if let Some(bs) = target_bb_stack {
+        if bs < 200 {
+            return Err(format!("invalid bb_starting_stack {bs} (must be >= 200)"));
+        }
     }
     let target_rake = match (req.rake_rate, req.rake_cap) {
         (Some(r), Some(c)) => pokedr_core::RakeConfig::new(r, c)?,
@@ -413,8 +451,25 @@ fn handle_stdio_line(
         (None, Some(c)) => pokedr_core::RakeConfig::new(default_rake.rate, c)?,
         (None, None) => default_rake,
     };
+    let target_icm = match (req.icm_other_stacks, req.icm_payouts) {
+        (Some(other_stacks), Some(payouts)) => {
+            Some(pokedr_agent::TournamentIcmSpec { other_stacks, payouts })
+        }
+        (None, None) => None,
+        _ => {
+            return Err(
+                "icm_other_stacks and icm_payouts must either both be provided or both be omitted"
+                    .to_string(),
+            );
+        }
+    };
     agent.config.starting_stack = target_stack;
+    agent.config.bb_starting_stack = target_bb_stack;
+    agent.config.sb_ante = req.sb_ante.unwrap_or(default_sb_ante);
+    agent.config.bb_ante = req.bb_ante.unwrap_or(default_bb_ante);
+    agent.config.dead_pot = req.dead_pot.unwrap_or(default_dead_pot);
     agent.config.rake = target_rake;
+    agent.config.icm = target_icm;
     let c1 = Card::from_str(&req.hole_cards[0])?;
     let c2 = Card::from_str(&req.hole_cards[1])?;
     let board: Vec<Card> = req
@@ -3035,6 +3090,7 @@ pub fn run_bench_vnet(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_solve_preflop_gto(
     flop_root_vnet: Option<PathBuf>,
     preflop_vnet: Option<PathBuf>,
@@ -3042,18 +3098,36 @@ pub fn run_solve_preflop_gto(
     iterations: u32,
     flop_batch: usize,
     log_interval: u32,
+    stack: u32,
+    sb_ante: u32,
+    bb_ante: u32,
+    dead_pot: u32,
 ) -> Result<(), String> {
     if iterations == 0 {
         return Err("solve-preflop-gto requires --iterations > 0".to_string());
     }
+    let root_state = HunlState::new_hand_with_antes(
+        pokedr_agent::HUNL_SMALL_BLIND,
+        pokedr_agent::HUNL_BIG_BLIND,
+        stack,
+        stack,
+        sb_ante,
+        bb_ante,
+        dead_pot,
+    );
     let (bp, pvn_opt) = if let Some(pvn_path) = preflop_vnet {
         let pvn = pokedr_agent::PreflopFlopAvgNet::load_file(&pvn_path)?;
         println!(
-            "=== Solving 200BB Preflop GTO Blueprint (PDRPF002 w/ exact node CFVs) via PreflopFlopAvgNet ===\n  preflop_vnet={} iters={iterations} out={}",
+            "=== Solving {:.1}BB (sb_ante={}, bb_ante={}, dead_pot={}) Preflop GTO Blueprint via PreflopFlopAvgNet ===\n  preflop_vnet={} iters={iterations} out={}",
+            stack as f64 / 100.0,
+            sb_ante,
+            bb_ante,
+            dead_pot,
             pvn_path.display(),
             out_path.display()
         );
-        let bp = pokedr_agent::solve_preflop_blueprint_with_flop_avg_net(
+        let bp = pokedr_agent::solve_preflop_blueprint_for_root_with_flop_avg_net(
+            root_state,
             iterations,
             &pvn,
             log_interval,

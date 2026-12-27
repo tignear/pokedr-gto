@@ -4,7 +4,7 @@ use crate::belief::{
 use crate::preflop::{PreflopDecision, preflop_strategy_with_blueprint};
 use crate::preflop_solver::{
     NUM_CLASSES_169, SolvedPreflopOfftreeNode, class169_from_cards,
-    replay_preflop_with_realtime_solver,
+    replay_preflop_with_realtime_solver_for_root,
 };
 use crate::state::{HandOutcome, HandStreet, HunlAction, HunlState, Seat, parse_slumbot_action_string};
 use crate::subgame::{
@@ -208,7 +208,8 @@ impl HunlAgent {
                 if self.preflop_offtree_cache.len() > 512 {
                     self.preflop_offtree_cache.clear();
                 }
-                let trace = replay_preflop_with_realtime_solver(
+                let trace = replay_preflop_with_realtime_solver_for_root(
+                    self.config.initial_hand_state(),
                     preflop_prefix,
                     self.config.preflop_blueprint.as_deref(),
                     pvn.as_ref(),
@@ -316,11 +317,7 @@ impl HunlAgent {
     ) -> Result<(HunlState, Option<SolvedSubgameRoot>), String> {
         let hero_seat = hero_opt.map(|(s, _)| s);
         let hero_hand = hero_opt.map(|(_, h)| h);
-        let mut state = HunlState::new_hand(
-            crate::state::HUNL_SMALL_BLIND,
-            crate::state::HUNL_BIG_BLIND,
-            self.config.starting_stack,
-        );
+        let mut state = self.config.initial_hand_state();
         let mut belief = BeliefState::uniform();
         let parsed = parse_slumbot_action_string(action_str)?;
         let mut prefix = String::new();
@@ -352,7 +349,8 @@ impl HunlAgent {
                     if self.preflop_offtree_cache.len() > 512 {
                         self.preflop_offtree_cache.clear();
                     }
-                    let trace = replay_preflop_with_realtime_solver(
+                    let trace = replay_preflop_with_realtime_solver_for_root(
+                        self.config.initial_hand_state(),
                         &pf_str,
                         self.config.preflop_blueprint.as_deref(),
                         pvn.as_ref(),
@@ -901,11 +899,7 @@ impl HunlAgent {
     ) -> Result<(HunlState, BeliefState), String> {
         let hero_seat = hero_opt.map(|(s, _)| s);
         let hero_hand = hero_opt.map(|(_, h)| h);
-        let mut state = HunlState::new_hand(
-            crate::state::HUNL_SMALL_BLIND,
-            crate::state::HUNL_BIG_BLIND,
-            self.config.starting_stack,
-        );
+        let mut state = self.config.initial_hand_state();
         let mut belief = BeliefState::uniform();
         let parsed = parse_slumbot_action_string(action_str)?;
         let mut prefix = String::new();
@@ -1071,7 +1065,8 @@ impl HunlAgent {
                 if self.preflop_offtree_cache.len() > 512 {
                     self.preflop_offtree_cache.clear();
                 }
-                let trace = replay_preflop_with_realtime_solver(
+                let trace = replay_preflop_with_realtime_solver_for_root(
+                    self.config.initial_hand_state(),
                     preflop_prefix,
                     self.config.preflop_blueprint.as_deref(),
                     pvn.as_ref(),
@@ -1938,5 +1933,108 @@ mod tests {
                 "truncated cold Turn replay must NEVER emit TurnRiverBridge"
             );
         }
+    }
+
+    #[test]
+    fn tournament_bb_ante_and_icm_end_to_end_and_guard() {
+        // 1. 20BB + 1BB BB-Ante real-time preflop solve uses 19BB effective jam (NOT 200BB!).
+        let eq = crate::preflop_solver::compute_preflop_equity_table(64, 7);
+        let pvn = std::sync::Arc::new(crate::preflop_vnet::PreflopFlopAvgNet::neutral_test_model(&eq));
+        let mut cfg = SubgameConfig::for_mode(AgentMode::FastEval);
+        cfg.starting_stack = 2_000;
+        cfg.bb_ante = 100;
+        cfg.preflop_vnet = Some(pvn);
+        let mut agent = HunlAgent::with_config(cfg, 11);
+        let dec = agent
+            .act_slumbot(
+                1,
+                (Card::from_str("As").unwrap(), Card::from_str("Ah").unwrap()),
+                &[],
+                "",
+                Some("mtt_20bb_pf"),
+            )
+            .unwrap();
+        assert_eq!(dec.street, HandStreet::Preflop);
+        let max_bet = dec
+            .distribution
+            .iter()
+            .filter_map(|(a, _)| match *a {
+                HunlAction::BetTo(v) => Some(v),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        assert_eq!(
+            max_bet, 1900,
+            "20BB + 1BB BB-Ante SB open tree must cap all-in at 19BB (1900), got {max_bet} in {:?}",
+            dec.distribution
+        );
+
+        // 2. Exact River ICM runs cleanly through HunlAgent (no neural leaves on River).
+        let board = vec![
+            Card::from_str("Kd").unwrap(),
+            Card::from_str("8c").unwrap(),
+            Card::from_str("3s").unwrap(),
+            Card::from_str("2h").unwrap(),
+            Card::from_str("5d").unwrap(),
+        ];
+        let mut icm_cfg = SubgameConfig::for_mode(AgentMode::FastEval);
+        icm_cfg.starting_stack = 3_000;
+        icm_cfg.bb_starting_stack = Some(2_000);
+        icm_cfg.bb_ante = 100;
+        icm_cfg.river_iterations = 64;
+        icm_cfg.icm = Some(crate::subgame::TournamentIcmSpec {
+            other_stacks: vec![5_000.0],
+            payouts: vec![0.65, 0.35],
+        });
+        let mut icm_agent = HunlAgent::with_config(icm_cfg, 13);
+        let riv_dec = icm_agent
+            .act_slumbot(
+                0,
+                (Card::from_str("Ks").unwrap(), Card::from_str("Qh").unwrap()),
+                &board,
+                "b200c/kk/kk/kb600",
+                Some("mtt_icm_riv"),
+            )
+            .unwrap();
+        assert_eq!(riv_dec.street, HandStreet::River);
+        assert!(!riv_dec.distribution.is_empty());
+
+        // 3. Safety guard: zero-sum neural Flop leaf evaluator MUST error under ICM!
+        #[derive(Debug)]
+        struct DummyLeafEval;
+        impl pokedr_core::LeafValueEvaluator for DummyLeafEval {
+            fn evaluate_leaf(
+                &self,
+                ctx: &pokedr_core::LeafEvalContext<'_>,
+                out: &mut [f32],
+            ) -> Result<(), String> {
+                let _ = ctx;
+                out.fill(0.0);
+                Ok(())
+            }
+        }
+        let mut guard_cfg = SubgameConfig::for_mode(AgentMode::FastEval);
+        guard_cfg.starting_stack = 3_000;
+        guard_cfg.flop_depth_limit = pokedr_core::DepthLimit::BeforeChance(pokedr_core::Street::Flop);
+        guard_cfg.flop_leaf_evaluator = Some(std::sync::Arc::new(DummyLeafEval));
+        guard_cfg.icm = Some(crate::subgame::TournamentIcmSpec {
+            other_stacks: vec![5_000.0],
+            payouts: vec![0.65, 0.35],
+        });
+        let mut guard_agent = HunlAgent::with_config(guard_cfg, 17);
+        let err = guard_agent
+            .act_slumbot(
+                0,
+                (Card::from_str("Ks").unwrap(), Card::from_str("Qh").unwrap()),
+                &board[..3],
+                "b200c/",
+                Some("mtt_icm_flop_guard"),
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("ICM"),
+            "expected explicit ICM safety guard error for zero-sum ValueNet, got: {err}"
+        );
     }
 }

@@ -45,6 +45,15 @@ pub enum AgentMode {
     Match,
 }
 
+/// Tournament Malmuth-Harville ICM table context attached to a 2-player subgame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TournamentIcmSpec {
+    /// Stacks of all other live (folded/idle) players at the table (in chips).
+    pub other_stacks: Vec<f64>,
+    /// Descending prize payouts (e.g. `[0.65, 0.35]` or `[500.0, 300.0, 200.0]`).
+    pub payouts: Vec<f64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct SubgameConfig {
     pub mode: AgentMode,
@@ -82,16 +91,41 @@ pub struct SubgameConfig {
     /// MAE) so minor neural overestimation noise never spuriously causes Villain to drop out of
     /// the subgame while large exploitation gaps remain blocked by the Gadget Game.
     pub safe_resolving_margin: f32,
-    /// Starting effective stack per player in chips (`20_000` = 200 BB when `BB = 100`).
+    /// Starting stack for SB (and BB when `bb_starting_stack` is `None`) in chips (`20_000` = 200 BB).
     pub starting_stack: u32,
+    /// Optional asymmetric BB starting stack in chips (defaults to `starting_stack`).
+    pub bb_starting_stack: Option<u32>,
+    /// Dead SB ante posted into the pot before action (`0` for cash / BB-ante-only tournaments).
+    pub sb_ante: u32,
+    /// Dead BB ante posted into the pot before action (`100` = 1 BB standard MTT BB-Ante).
+    pub bb_ante: u32,
+    /// Additional dead chips in the pot from folded multi-way players (`0` for pure HU).
+    pub dead_pot: u32,
     /// Cash-game rake specification (`RakeConfig::NONE` for zero-rake games).
     /// Applied automatically to all exact (`DepthLimit::None`) postflop solvers (River, 48-River
     /// Turn→River, and exact short-SPR Flop→River); depth-limited zero-rake neural leaves stay
     /// guarded until a rake-conditioned ValueNet is loaded.
     pub rake: pokedr_core::RakeConfig,
+    /// Optional tournament Malmuth-Harville ICM context for exact non-zero-sum postflop solving.
+    /// Zero-sum neural leaf evaluators and zero-sum `Maxmargin` safe re-solving are explicitly
+    /// guarded when ICM is active.
+    pub icm: Option<TournamentIcmSpec>,
 }
 
 impl SubgameConfig {
+    /// Construct the root [`HunlState`] for this configuration's stack, blinds, antes, and dead pot.
+    pub fn initial_hand_state(&self) -> HunlState {
+        HunlState::new_hand_with_antes(
+            crate::state::HUNL_SMALL_BLIND,
+            crate::state::HUNL_BIG_BLIND,
+            self.starting_stack,
+            self.bb_starting_stack.unwrap_or(self.starting_stack),
+            self.sb_ante,
+            self.bb_ante,
+            self.dead_pot,
+        )
+    }
+
     pub fn for_mode(mode: AgentMode) -> Self {
         match mode {
             AgentMode::FastEval => Self {
@@ -121,7 +155,12 @@ impl SubgameConfig {
                 river_root_safe_evaluator: None,
                 safe_resolving_margin: 0.008,
                 starting_stack: crate::state::HUNL_DEFAULT_STACK,
+                bb_starting_stack: None,
+                sb_ante: 0,
+                bb_ante: 0,
+                dead_pot: 0,
                 rake: pokedr_core::RakeConfig::NONE,
+                icm: None,
             },
             AgentMode::Match => Self {
                 mode,
@@ -152,7 +191,12 @@ impl SubgameConfig {
                 river_root_safe_evaluator: None,
                 safe_resolving_margin: 0.008,
                 starting_stack: crate::state::HUNL_DEFAULT_STACK,
+                bb_starting_stack: None,
+                sb_ante: 0,
+                bb_ante: 0,
+                dead_pot: 0,
                 rake: pokedr_core::RakeConfig::NONE,
+                icm: None,
             },
         }
     }
@@ -1038,6 +1082,8 @@ fn solve_postflop_subgame_inner(
         action_abstraction: abstraction,
         chance_expansion: ChanceExpansion::Isomorphic,
     };
+    let (root_pot, root_oop_stack, root_ip_stack) =
+        (pub_state.pot, pub_state.oop_stack, pub_state.ip_stack);
     let (tree, _) = TreeBuilder::new(template)
         .map_err(|e| format!("TreeBuilder::new failed: {e:?}"))?
         .build_from_state_with_forced_path(
@@ -1052,7 +1098,22 @@ fn solve_postflop_subgame_inner(
 
     let mut solver =
         NodeLocalCfrSolver::new_with_leaf_evaluator(tree, oop_range, ip_range, leaf_eval.clone())?;
-    if leaf_eval.is_none() && config.rake.is_raked() {
+    if let Some(ref icm_spec) = config.icm {
+        if leaf_eval.is_some() {
+            return Err(
+                "cannot evaluate depth-limited neural leaves under ICM with a zero-sum ChipEV ValueNet; use DepthLimit::None (exact River/Turn) or load an ICM-conditioned ValueNet"
+                    .to_string(),
+            );
+        }
+        let icm_cfg = pokedr_core::IcmConfig::new(
+            root_pot,
+            root_oop_stack,
+            root_ip_stack,
+            icm_spec.other_stacks.clone(),
+            icm_spec.payouts.clone(),
+        )?;
+        solver.set_icm(icm_cfg)?;
+    } else if leaf_eval.is_none() && config.rake.is_raked() {
         solver.set_rake(config.rake)?;
     }
     if leaf_eval.is_some()
@@ -1598,6 +1659,8 @@ pub fn solve_street_anchored_subgame_with_safe_alt_and_deadline(
             }
         }
     }
+    let (root_pot, root_oop_stack, root_ip_stack) =
+        (pub_state.pot, pub_state.oop_stack, pub_state.ip_stack);
     let (tree, path_nodes) = tb
         .build_from_state_with_forced_path(
             pub_state,
@@ -1611,7 +1674,22 @@ pub fn solve_street_anchored_subgame_with_safe_alt_and_deadline(
 
     let mut solver =
         NodeLocalCfrSolver::new_with_leaf_evaluator(tree, oop_range, ip_range, leaf_eval.clone())?;
-    if leaf_eval.is_none() && config.rake.is_raked() {
+    if let Some(ref icm_spec) = config.icm {
+        if leaf_eval.is_some() {
+            return Err(
+                "cannot evaluate depth-limited neural leaves under ICM with a zero-sum ChipEV ValueNet; use DepthLimit::None (exact River/Turn) or load an ICM-conditioned ValueNet"
+                    .to_string(),
+            );
+        }
+        let icm_cfg = pokedr_core::IcmConfig::new(
+            root_pot,
+            root_oop_stack,
+            root_ip_stack,
+            icm_spec.other_stacks.clone(),
+            icm_spec.payouts.clone(),
+        )?;
+        solver.set_icm(icm_cfg)?;
+    } else if leaf_eval.is_none() && config.rake.is_raked() {
         solver.set_rake(config.rake)?;
     }
     // Brown & Sandholm (NIPS-17) / DeepStack / ReBeL Exact Per-Card Safe Continual Re-Solving:
@@ -1619,8 +1697,9 @@ pub fn solve_street_anchored_subgame_with_safe_alt_and_deadline(
     // per-chance-card continuation CFV `v_alt(board, pot, eff, ranges)` using the trained root
     // ValueNet (~0.2ms) and attach it directly as the Gadget Game SafeSubgameConstraint (matching
     // `enter_vals` native scale, minus `safe_resolving_margin` pot-fraction slack for neural noise!).
+    // Disabled on non-zero-sum ICM spots (Maxmargin gadget relies on zero-sum u_H = -u_V).
     let mut safe_gadget_active = false;
-    if use_safe_resolving && config.enable_safe_resolving {
+    if use_safe_resolving && config.enable_safe_resolving && config.icm.is_none() {
         if let Some((constrained_player, alt_cond_1326, min_enter)) = parent_safe_alt_1326 {
             if alt_cond_1326.len() == crate::belief::NUM_PRIVATE_COMBOS {
                 SAFE_GADGET_ELIGIBLE.fetch_add(1, Ordering::Relaxed);

@@ -248,8 +248,16 @@ enum Command {
         safe_turn_vnet: Option<PathBuf>,
         #[arg(long, help = "Optional River-Root ValueNet (.pdrvn, tag=5) for Turn->River Safe Re-Solving")]
         safe_river_vnet: Option<PathBuf>,
-        #[arg(long, default_value_t = 20_000, help = "Starting effective stack in chips (20000 = 200 BB)")]
+        #[arg(long, default_value_t = 20_000, help = "Starting SB (and default BB) stack in chips (20000 = 200 BB)")]
         stack: u32,
+        #[arg(long, help = "Optional asymmetric BB starting stack in chips (defaults to --stack)")]
+        bb_stack: Option<u32>,
+        #[arg(long, default_value_t = 0, help = "Dead SB ante in chips (default 0)")]
+        sb_ante: u32,
+        #[arg(long, default_value_t = 0, help = "Dead BB ante in chips (e.g. 100 = 1 BB MTT BB-Ante)")]
+        bb_ante: u32,
+        #[arg(long, default_value_t = 0, help = "Additional dead chips in pot from folded players (default 0)")]
+        dead_pot: u32,
         #[arg(long, default_value_t = 0.0, help = "Cash-game rake fraction in [0.0, 1.0) (e.g., 0.05 for 5%)")]
         rake_rate: f32,
         #[arg(long, default_value_t = 0.0, help = "Cash-game rake cap in chips (e.g., 300 = 3 BB; 0 disables rake)")]
@@ -428,6 +436,14 @@ enum Command {
         flop_batch: usize,
         #[arg(long, default_value_t = 20)]
         log_interval: u32,
+        #[arg(long, default_value_t = 20_000, help = "Starting effective stack in chips (20000 = 200 BB, 2000 = 20 BB)")]
+        stack: u32,
+        #[arg(long, default_value_t = 0, help = "SB dead ante in chips")]
+        sb_ante: u32,
+        #[arg(long, default_value_t = 0, help = "BB dead ante in chips (100 = 1 BB tournament BB-ante)")]
+        bb_ante: u32,
+        #[arg(long, default_value_t = 0, help = "Extra dead pot chips (e.g., folded blinds/antes)")]
+        dead_pot: u32,
     },
     #[command(about = "Generate exact 1,755-Flop-integrated preflop training samples (.pdrpfds) for PreflopFlopAvgNet")]
     GenPreflopAvgDataset {
@@ -873,6 +889,10 @@ fn main() -> Result<(), String> {
             safe_turn_vnet,
             safe_river_vnet,
             stack,
+            bb_stack,
+            sb_ante,
+            bb_ante,
+            dead_pot,
             rake_rate,
             rake_cap,
         } => {
@@ -886,6 +906,10 @@ fn main() -> Result<(), String> {
                 safe_turn_vnet,
                 safe_river_vnet,
                 stack,
+                bb_stack,
+                sb_ante,
+                bb_ante,
+                dead_pot,
                 rake_rate,
                 rake_cap,
             )?;
@@ -1048,6 +1072,10 @@ fn main() -> Result<(), String> {
             iterations,
             flop_batch,
             log_interval,
+            stack,
+            sb_ante,
+            bb_ante,
+            dead_pot,
         } => {
             agent_cli::run_solve_preflop_gto(
                 flop_root_vnet,
@@ -1056,6 +1084,10 @@ fn main() -> Result<(), String> {
                 iterations,
                 flop_batch,
                 log_interval,
+                stack,
+                sb_ante,
+                bb_ante,
+                dead_pot,
             )?;
         }
         Command::GenPreflopAvgDataset {

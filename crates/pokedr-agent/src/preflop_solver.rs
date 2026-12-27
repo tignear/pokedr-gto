@@ -2682,11 +2682,14 @@ fn build_dynamic_preflop_subtree(
     let actor = state.to_act;
     let opp = actor.other();
     let opp_commit = state.street_commit(opp);
-    let max_to = state.max_street_commit(actor);
+    let max_to = state
+        .max_street_commit(actor)
+        .min(state.max_street_commit(opp));
     let min_raise = state.min_bet_or_raise_to();
     let to_call = state.to_call();
 
     let mut actions = Vec::new();
+    let eff_live = state.sb_stack.min(state.bb_stack) + state.street_commit(actor).min(opp_commit);
     if to_call == 0 {
         actions.push(HunlAction::Check);
         if state.stack(opp) > 0 && state.stack(actor) > 0 && depth < 5 {
@@ -2695,6 +2698,9 @@ fn build_dynamic_preflop_subtree(
                 if r > state.street_commit(actor) {
                     push_unique(&mut actions, HunlAction::BetTo(r));
                 }
+            }
+            if eff_live <= 25 * state.big_blind && max_to > state.street_commit(actor) {
+                push_unique(&mut actions, HunlAction::BetTo(max_to));
             }
         }
     } else {
@@ -2712,6 +2718,18 @@ fn build_dynamic_preflop_subtree(
                 }
             };
             match state.raises_this_street {
+                0 => {
+                    // SB first-in open (adaptive for short stacks <= 25BB: add open-shove!)
+                    for &open_to in &[200u32, 250] {
+                        let r = open_to.max(min_raise).min(max_to);
+                        if r > opp_commit {
+                            push_unique(&mut actions, HunlAction::BetTo(r));
+                        }
+                    }
+                    if eff_live <= 25 * state.big_blind && max_to > opp_commit {
+                        push_unique(&mut actions, HunlAction::BetTo(max_to));
+                    }
+                }
                 1 => {
                     // Facing any open (e.g. 2.5bb, 3.5bb, 5bb): dual counter-raise 3.0x & 4.0x
                     if actor == Seat::Bb {
@@ -2719,6 +2737,9 @@ fn build_dynamic_preflop_subtree(
                         push_raise(&mut actions, 4.0);
                     } else {
                         push_raise(&mut actions, 3.0);
+                    }
+                    if eff_live <= 25 * state.big_blind && max_to > opp_commit {
+                        push_unique(&mut actions, HunlAction::BetTo(max_to));
                     }
                 }
                 2 => {
@@ -3461,11 +3482,38 @@ pub fn replay_preflop_with_realtime_solver(
     cache: &mut HashMap<String, SolvedPreflopOfftreeNode>,
     hero_seat: Option<Seat>,
 ) -> Result<PreflopRealtimeTrace, String> {
-    let mut state = HunlState::new_slumbot_hand();
+    replay_preflop_with_realtime_solver_for_root(
+        HunlState::new_slumbot_hand(),
+        preflop_action_str,
+        blueprint,
+        preflop_vnet,
+        cache,
+        hero_seat,
+    )
+}
+
+/// Stack- and ante-aware version of [`replay_preflop_with_realtime_solver`] for arbitrary
+/// tournament/cash root geometries (`5BB–200BB`, asymmetric stacks, SB/BB antes, dead pots).
+pub fn replay_preflop_with_realtime_solver_for_root(
+    root_state: HunlState,
+    preflop_action_str: &str,
+    blueprint: Option<&PreflopBlueprint>,
+    preflop_vnet: &crate::preflop_vnet::PreflopFlopAvgNet,
+    cache: &mut HashMap<String, SolvedPreflopOfftreeNode>,
+    hero_seat: Option<Seat>,
+) -> Result<PreflopRealtimeTrace, String> {
+    let is_default_200bb =
+        root_state.sb_stack == 19_950 && root_state.bb_stack == 19_900 && root_state.pot == 150;
+    let root_tag = format!(
+        "{}:{}:{}",
+        root_state.sb_stack, root_state.bb_stack, root_state.pot
+    );
+    let effective_bp = blueprint.filter(|bp| bp.stack == root_state.initial_stack);
+    let mut state = root_state;
     let mut sb_reach = [1.0f32; NUM_CLASSES_169];
     let mut bb_reach = [1.0f32; NUM_CLASSES_169];
     let mut prefix = String::new();
-    let mut on_exact_bp_path = blueprint.is_some();
+    let mut on_exact_bp_path = effective_bp.is_some();
     // Active solved off-tree subtree + current relative key inside that subtree (`""` = root).
     // Preserves parent-consistent child strategies and BR-CFVs across chained preflop actions!
     let mut active_subtree: Option<(SolvedPreflopOfftreeNode, String)> = None;
@@ -3493,7 +3541,7 @@ pub fn replay_preflop_with_realtime_solver(
 
         // 1. Exact in-tree blueprint action (0.001 ms!)
         let bp_exact_probs = if on_exact_bp_path {
-            blueprint.and_then(|bp| {
+            effective_bp.and_then(|bp| {
                 bp.nodes.get(&prefix).and_then(|(acts, probs)| {
                     acts.iter().position(|&a| a == act).map(|a_idx| {
                         let mut p = [0.0f32; NUM_CLASSES_169];
@@ -3511,7 +3559,7 @@ pub fn replay_preflop_with_realtime_solver(
             // when our blueprint splits AA 15% b600 / 85% b800!), blend with total nearby raise
             // probability so we NEVER discount Villain's AA/KK/AK by 5x relative to 76s/K9s!
             if !is_hero {
-                if let (Some(bp), HunlAction::BetTo(target)) = (blueprint, act) {
+                if let (Some(bp), HunlAction::BetTo(target)) = (effective_bp, act) {
                     let jam_to = state.max_street_commit(actor);
                     if target < jam_to {
                         if let Some((acts, probs)) = bp.nodes.get(&prefix) {
@@ -3623,7 +3671,11 @@ pub fn replay_preflop_with_realtime_solver(
             Some(Seat::Bb) => 'B',
             None => 'N',
         };
-        let cache_key = format!("{seat_tag}:{next_prefix}");
+        let cache_key = if is_default_200bb {
+            format!("{seat_tag}:{next_prefix}")
+        } else {
+            format!("{root_tag}:{seat_tag}:{next_prefix}")
+        };
         let solved = if let Some(hit) = cache.get(&cache_key) {
             hit.clone()
         } else {
@@ -3643,7 +3695,8 @@ pub fn replay_preflop_with_realtime_solver(
         // Astra R4 Q3.4 fix: DECOUPLE Villain's postflop belief observation likelihood from
         // the Safe Gadget's virtual `villain_enter_probs`! Use calibrated blueprint/size likelihood
         // with proportional tempering (`temper * mean_p`) so preflop-folded trash does NOT flood 3BPs!
-        let obs_like = estimate_villain_offtree_preflop_likelihood_169(&state, &prefix, act, blueprint);
+        let obs_like =
+            estimate_villain_offtree_preflop_likelihood_169(&state, &prefix, act, effective_bp);
         let target = match actor {
             Seat::Sb => &mut sb_reach,
             Seat::Bb => &mut bb_reach,
@@ -3675,7 +3728,7 @@ pub fn replay_preflop_with_realtime_solver(
         && state.street == crate::state::HandStreet::Preflop
     {
         if on_exact_bp_path {
-            if let Some((acts, probs)) = blueprint.and_then(|bp| bp.nodes.get(&prefix)) {
+            if let Some((acts, probs)) = effective_bp.and_then(|bp| bp.nodes.get(&prefix)) {
                 Some((state.to_act, acts.clone(), probs.clone()))
             } else {
                 None
@@ -4299,6 +4352,173 @@ mod tests {
             }
             let n = probes.len() as f64;
             println!("  --> Mean|DiffBB|: SB={:.3} BB, BB={:.3} BB | Max|DiffBB|={:.3} BB", sum_abs_sb/n, sum_abs_bb/n, max_diff_bb);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn audit_tournament_20bb_extrapolation() {
+        use crate::dataset::load_leaf_evaluator;
+        use crate::preflop_vnet::PreflopFlopAvgNet;
+        use crate::subgame::{AgentMode, postflop_abstraction_for_spot};
+        use pokedr_core::{
+            ChanceExpansion, DepthLimit, NodeLocalCfrSolver, PublicState, RangeSpec,
+            RealCfrAverageStrategy, RealCfrConfig, RealCfrVariant, Street, TreeBuilder, TreeTemplate,
+        };
+        use std::path::Path;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let pvn = PreflopFlopAvgNet::load_file(root.join("work/models/preflop_flop_avg_v4.pdrpfvn")).unwrap();
+        let fr_v14 = load_leaf_evaluator(root.join("work/models/flop_root_v14_c64_r2.pdrvn")).unwrap();
+        let fe_v14 = load_leaf_evaluator(root.join("work/models/flop_end_v14_champ_c48_r2.pdrvn")).unwrap();
+
+        // Solve 20BB + 1BB BB-Ante tournament preflop with existing PDRPFVN2 v4
+        let root_state = HunlState::new_hand_with_antes(50, 100, 2_000, 2_000, 0, 100, 0);
+        let bp = solve_preflop_blueprint_for_root_with_flop_avg_net(root_state.clone(), 3000, &pvn, 1000).unwrap();
+        println!(
+            "\n=== 20BB + 1BB BB-Ante Solved: nodes={} br_gap={:.4} bb/100 ===",
+            bp.nodes.len(),
+            bp.exploitability_bb100
+        );
+        let by_label = |lbl: &str| -> usize {
+            (0..NUM_CLASSES_169).find(|&c| class169_label(c) == lbl).unwrap()
+        };
+        // Print root SB strategy
+        if let Some((acts, probs)) = bp.nodes.get("") {
+            println!("  Root SB actions: {acts:?}");
+            for &h in &["AA", "KK", "QQ", "88", "55", "22", "AKs", "A5s", "A2o", "K9s", "K5o", "Q8s", "76s", "72o"] {
+                let c = by_label(h);
+                let s: Vec<String> = acts.iter().enumerate().map(|(ai, a)| format!("{}={:.0}%", a.to_slumbot_incr(), 100.0 * probs[ai * 169 + c])).collect();
+                println!("    {h:4}: {}", s.join(" "));
+            }
+        }
+
+        // Propagate solved 20BB reaches to Flop leaves
+        let mut nodes = Vec::new();
+        build_preflop_tree(&mut nodes, &root_state, String::new());
+        let mut sb_r = vec![[0.0f32; 169]; nodes.len()];
+        let mut bb_r = vec![[0.0f32; 169]; nodes.len()];
+        sb_r[0] = [1.0; 169];
+        bb_r[0] = [1.0; 169];
+        let mut stack = vec![0usize];
+        while let Some(nid) = stack.pop() {
+            if let PfNodeKind::Decision { actor, ref children, .. } = nodes[nid].kind {
+                let (_, ref probs) = bp.nodes[&nodes[nid].key];
+                for (a, &ch) in children.iter().enumerate() {
+                    let off = a * 169;
+                    for c in 0..169 {
+                        match actor {
+                            Seat::Sb => { sb_r[ch][c] = sb_r[nid][c] * probs[off + c]; bb_r[ch][c] = bb_r[nid][c]; }
+                            Seat::Bb => { sb_r[ch][c] = sb_r[nid][c]; bb_r[ch][c] = bb_r[nid][c] * probs[off + c]; }
+                        }
+                    }
+                    stack.push(ch);
+                }
+            }
+        }
+
+        // Check 1: PDRPFVN2 v4 vs direct 1,755-Flop Flop-Root V14 on 20BB wide-range Flop leaves
+        let cache = FlopVnetTerminalCache::new();
+        let all_1755: Vec<usize> = (0..cache.flops.len()).collect();
+        let eq_tbl = pvn.equity_table();
+        let probes = ["AA", "KK", "QQ", "88", "55", "22", "AKs", "A5s", "K9s", "76s", "A2o"];
+        let canon_flops = canonical_1755_flops();
+        let probe_flops: Vec<usize> = (0..12).map(|k| (k * 137 + 19) % canon_flops.len()).collect();
+        let all_1326 = all_1326_combos();
+
+        for target_key in ["ck", "b200c", "b200b600c"] {
+            let Some(nid) = nodes.iter().position(|n| n.key == target_key) else {
+                println!("  [skip missing key {target_key}]");
+                continue;
+            };
+            let PfNodeKind::Showdown { pot, sb_commit, bb_commit, eff_stack, is_all_in: false, can_donk } = nodes[nid].kind else {
+                continue;
+            };
+            let sr = &sb_r[nid];
+            let br = &bb_r[nid];
+            let (p_sb, p_bb) = pvn.evaluate_cfv_both(pot, sb_commit, bb_commit, eff_stack, can_donk, sr, br);
+            let (d_sb, d_bb) = cache.eval_flop_terminal_both(fr_v14.as_ref(), pot, sb_commit, bb_commit, eff_stack, can_donk, sr, br, &all_1755).unwrap();
+            let (mut s_abs_sb, mut s_abs_bb, mut max_p) = (0.0f64, 0.0f64, 0.0f64);
+            for &h in &probes {
+                let c = by_label(h);
+                let (mut sm, mut bm) = (0.0f64, 0.0f64);
+                for j in 0..169 {
+                    let pw = eq_tbl.pair_weight[c * 169 + j] as f64;
+                    sm += pw * br[j] as f64;
+                    bm += pw * sr[j] as f64;
+                }
+                let ds = (p_sb[c] - d_sb[c]) as f64 / (pot as f64 * sm.max(1e-9));
+                let db = (p_bb[c] - d_bb[c]) as f64 / (pot as f64 * bm.max(1e-9));
+                s_abs_sb += ds.abs();
+                s_abs_bb += db.abs();
+                max_p = max_p.max(ds.abs()).max(db.abs());
+            }
+            println!(
+                "\n[20BB Leaf {target_key}] pot={pot} eff={eff_stack} SPR={:.2} cd={can_donk} | PDRPFVN2 vs 1755-Flop V14: Mean|Err| SB={:.4}p BB={:.4}p Max={:.4}p",
+                eff_stack as f64 / pot as f64,
+                s_abs_sb / probes.len() as f64,
+                s_abs_bb / probes.len() as f64,
+                max_p
+            );
+
+            // Check 2: Flop-Root V14 vs exact solver (DepthLimit::None if SPR<1.5 else V14-End 96-iter) on 12 unseen flops!
+            let spr = eff_stack as f32 / pot as f32;
+            let exact_full = spr < 1.50;
+            let (mut sum_bi, mut sum_bo, mut sum_ai, mut sum_ao, mut cnt) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0usize);
+            for &fi in &probe_flops {
+                let (ref board, _) = canon_flops[fi];
+                let mut oop_cw = Vec::new();
+                let mut ip_cw = Vec::new();
+                for &(c1, c2) in &all_1326 {
+                    if board.contains(c1) || board.contains(c2) { continue; }
+                    let cl = class169_from_cards(c1, c2);
+                    if br[cl] > 1e-3 { oop_cw.push(ComboWeight { first: c1, second: c2, weight: br[cl] }); }
+                    if sr[cl] > 1e-3 { ip_cw.push(ComboWeight { first: c1, second: c2, weight: sr[cl] }); }
+                }
+                let oop_rs = RangeSpec::new(oop_cw).unwrap();
+                let ip_rs = RangeSpec::new(ip_cw).unwrap();
+                let abs = postflop_abstraction_for_spot(Street::Flop, AgentMode::Match, spr);
+                let pst = PublicState {
+                    street: Street::Flop, board: board.clone(), pot, oop_stack: eff_stack, ip_stack: eff_stack,
+                    oop_street_commit: 0, ip_street_commit: 0, last_raise_size: 100, raises_this_street: 0,
+                    checks_this_street: 0, can_donk, player: Player::Oop,
+                };
+                let dl = if exact_full { DepthLimit::None } else { DepthLimit::BeforeChance(Street::Flop) };
+                let leaf = if exact_full { None } else { Some(fe_v14.clone()) };
+                let tree = TreeBuilder::new(TreeTemplate { action_abstraction: abs, chance_expansion: ChanceExpansion::Isomorphic }).unwrap()
+                    .build_from_state(pst, oop_rs.clone(), ip_rs.clone(), dl).unwrap();
+                let mut solver = NodeLocalCfrSolver::new_with_leaf_evaluator(tree, oop_rs.clone(), ip_rs.clone(), leaf).unwrap();
+                solver.run_with_progress(RealCfrConfig { iterations: if exact_full { 64 } else { 96 }, variant: RealCfrVariant::DcfrPlus { alpha: 1.5, gamma: 3.5 }, average_strategy: RealCfrAverageStrategy::ReachWeighted }, |_| {}).unwrap();
+                let (gt_o, gt_i) = solver.root_cfv().unwrap();
+                let o_r: Vec<f32> = solver.oop_combos().iter().map(|c| c.weight).collect();
+                let i_r: Vec<f32> = solver.ip_combos().iter().map(|c| c.weight).collect();
+                let ctx = LeafEvalContext {
+                    board, pot, oop_total_commit: 0, ip_total_commit: 0,
+                    oop_stack: eff_stack, ip_stack: eff_stack, can_donk,
+                    rake: pokedr_core::RakeConfig::NONE, update_player: Player::Oop,
+                    oop_combos: solver.oop_combos(), ip_combos: solver.ip_combos(),
+                    oop_reach: &o_r, ip_reach: &i_r,
+                };
+                let mut nn_o = vec![0.0f32; o_r.len()];
+                let mut nn_i = vec![0.0f32; i_r.len()];
+                fr_v14.evaluate_leaf_both(&ctx, &mut nn_o, &mut nn_i).unwrap();
+                let z = solver.legal_joint_weight(&o_r, &i_r) as f64;
+                let ev_gt_o: f64 = gt_o.iter().zip(&o_r).map(|(&v, &r)| v as f64 * r as f64).sum::<f64>() / (z * pot as f64);
+                let ev_nn_o: f64 = nn_o.iter().zip(&o_r).map(|(&v, &r)| v as f64 * r as f64).sum::<f64>() / (z * pot as f64);
+                let ev_gt_i: f64 = gt_i.iter().zip(&i_r).map(|(&v, &r)| v as f64 * r as f64).sum::<f64>() / (z * pot as f64);
+                let ev_nn_i: f64 = nn_i.iter().zip(&i_r).map(|(&v, &r)| v as f64 * r as f64).sum::<f64>() / (z * pot as f64);
+                sum_bo += ev_nn_o - ev_gt_o;
+                sum_bi += ev_nn_i - ev_gt_i;
+                sum_ao += (ev_nn_o - ev_gt_o).abs();
+                sum_ai += (ev_nn_i - ev_gt_i).abs();
+                cnt += 1;
+            }
+            println!(
+                "  Flop-Root V14 vs {} (12 unseen flops): OOP_EV_Bias={:+.4}p (MAE={:.4}p) | IP_EV_Bias={:+.4}p (MAE={:.4}p)",
+                if exact_full { "Exact 49x48" } else { "V14-End" },
+                sum_bo / cnt as f64, sum_ao / cnt as f64,
+                sum_bi / cnt as f64, sum_ai / cnt as f64
+            );
         }
     }
 }

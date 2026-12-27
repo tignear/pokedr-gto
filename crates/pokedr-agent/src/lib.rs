@@ -44,6 +44,7 @@ pub use preflop_solver::{
     PreflopEquityTable, PreflopRealtimeTrace, SolvedPreflopOfftreeNode, canonical_1755_flops,
     class169_combo_count, class169_from_cards, class169_from_index, class169_index, class169_label,
     compute_preflop_equity_table, default_preflop_blueprint, replay_preflop_with_realtime_solver,
+    replay_preflop_with_realtime_solver_for_root,
     solve_preflop_blueprint, solve_preflop_blueprint_for_root_with_flop_avg_net,
     solve_preflop_blueprint_with_flop_avg_net, solve_preflop_blueprint_with_flop_vnet,
     solve_preflop_safe_offtree_subgame,
@@ -60,6 +61,7 @@ pub use state::{
 };
 pub use subgame::{
     AgentMode, SolvedPathStep, SolvedStreetTree, SolvedSubgameRoot, SubgameConfig,
+    TournamentIcmSpec,
     postflop_abstraction_for_spot, solve_postflop_subgame, solve_postflop_subgame_diagnostic,
     solve_postflop_subgame_with_constraint, solve_street_anchored_subgame,
 };
