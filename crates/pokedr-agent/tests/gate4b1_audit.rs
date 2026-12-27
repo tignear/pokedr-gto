@@ -267,17 +267,32 @@ fn gate4b1_full_audit() {
         let mut o11 = vec![0.0f32; oop_combos.len()];
         let mut i11 = vec![0.0f32; ip_combos.len()];
 
-        let t0 = Instant::now();
+        // Warm exact-equity thread-local cache BEFORE timing so latency measures pure NN inference!
         eval10.evaluate_leaf_both(&ctx, &mut o10, &mut i10).expect("eval10");
-        let dt10 = t0.elapsed().as_secs_f64() * 1e6;
-
-        let t1 = Instant::now();
         eval11.evaluate_leaf_both(&ctx, &mut o11, &mut i11).expect("eval11");
-        let dt11 = t1.elapsed().as_secs_f64() * 1e6;
 
         if si >= 5 && si < 55 {
-            lat10_us.push(dt10);
-            lat11_us.push(dt11);
+            let mut sum10 = 0.0f64;
+            let mut sum11 = 0.0f64;
+            for rep in 0..4 {
+                if rep % 2 == 0 {
+                    let t0 = Instant::now();
+                    eval10.evaluate_leaf_both(&ctx, &mut o10, &mut i10).expect("eval10");
+                    sum10 += t0.elapsed().as_secs_f64() * 1e6;
+                    let t1 = Instant::now();
+                    eval11.evaluate_leaf_both(&ctx, &mut o11, &mut i11).expect("eval11");
+                    sum11 += t1.elapsed().as_secs_f64() * 1e6;
+                } else {
+                    let t1 = Instant::now();
+                    eval11.evaluate_leaf_both(&ctx, &mut o11, &mut i11).expect("eval11");
+                    sum11 += t1.elapsed().as_secs_f64() * 1e6;
+                    let t0 = Instant::now();
+                    eval10.evaluate_leaf_both(&ctx, &mut o10, &mut i10).expect("eval10");
+                    sum10 += t0.elapsed().as_secs_f64() * 1e6;
+                }
+            }
+            lat10_us.push(sum10 / 4.0);
+            lat11_us.push(sum11 / 4.0);
         }
 
         // Check s = 0 exact boundary on first 20 samples

@@ -26,6 +26,7 @@ pub const PDRVN8_MAGIC: &[u8; 8] = b"PDRVN008";
 pub const PDRVN9_MAGIC: &[u8; 8] = b"PDRVN009";
 pub const PDRVN10_MAGIC: &[u8; 8] = b"PDRVN010";
 pub const PDRVN11_MAGIC: &[u8; 8] = b"PDRVN011";
+pub const PDRVN12_MAGIC: &[u8; 8] = b"PDRVN012";
 pub const PDRVNQ_MAGIC: &[u8; 8] = b"PDRVNQ01";
 
 /// Compact storage codec for `.pdrvn` and `.pdrpfvn` ValueNet artifacts.
@@ -2498,6 +2499,22 @@ impl Dual {
 }
 
 #[derive(Debug, Clone)]
+pub struct SmoothComboNlWeights {
+    pub hidden: usize,
+    pub c_proj: LinearWeights,
+    pub s_weight: Vec<f32>,   // [hidden, M] row-major
+    pub out_weight: Vec<f32>, // [hidden]
+}
+
+#[derive(Debug, Clone)]
+pub struct SprStratModWeights {
+    pub num_modes: usize,
+    pub mix_weight: Vec<f32>, // [num_modes, M] row-major
+    pub oop_delta: LinearWeights,
+    pub ip_delta: LinearWeights,
+}
+
+#[derive(Debug, Clone)]
 pub struct DiffGameHeadWeights {
     pub is_legal_raise: bool,
     pub exact_xr_posterior: bool,
@@ -2509,6 +2526,7 @@ pub struct DiffGameHeadWeights {
     pub ip_strat: LinearWeights,
     pub call_temp: f32,
     pub game_scale: f32,
+    pub spr_strat_mod: Option<SprStratModWeights>,
 }
 
 #[derive(Debug, Clone)]
@@ -2630,6 +2648,7 @@ pub struct EquityGridDominanceModel {
     pub dec_blocks: Vec<AdaLNResBlockWeights>,
     pub out_norm: LayerNormWeights,
     pub out_proj: LinearWeights,
+    pub combo_nl: Option<SmoothComboNlWeights>,
     pub diff_game: Option<DiffGameHeadWeights>,
 }
 
@@ -2662,31 +2681,35 @@ fn write_adaln_block_coded<W: Write>(
 
 impl EquityGridDominanceModel {
     pub fn read_after_magic<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned_coded(r, false, false, false, false, false, false, WeightCodec::F32)
+        Self::read_after_magic_versioned_coded(r, false, false, false, false, false, false, false, WeightCodec::F32)
     }
 
     pub fn read_after_magic_v6<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned_coded(r, true, false, false, false, false, false, WeightCodec::F32)
+        Self::read_after_magic_versioned_coded(r, true, false, false, false, false, false, false, WeightCodec::F32)
     }
 
     pub fn read_after_magic_v7<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned_coded(r, true, true, false, false, false, false, WeightCodec::F32)
+        Self::read_after_magic_versioned_coded(r, true, true, false, false, false, false, false, WeightCodec::F32)
     }
 
     pub fn read_after_magic_v8<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned_coded(r, true, true, true, false, false, false, WeightCodec::F32)
+        Self::read_after_magic_versioned_coded(r, true, true, true, false, false, false, false, WeightCodec::F32)
     }
 
     pub fn read_after_magic_v9<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned_coded(r, true, true, true, true, false, false, WeightCodec::F32)
+        Self::read_after_magic_versioned_coded(r, true, true, true, true, false, false, false, WeightCodec::F32)
     }
 
     pub fn read_after_magic_v10<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned_coded(r, true, true, true, true, true, false, WeightCodec::F32)
+        Self::read_after_magic_versioned_coded(r, true, true, true, true, true, false, false, WeightCodec::F32)
     }
 
     pub fn read_after_magic_v11<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, WeightCodec::F32)
+        Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, false, WeightCodec::F32)
+    }
+
+    pub fn read_after_magic_v12<R: Read>(r: &mut R) -> Result<Self, String> {
+        Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, true, WeightCodec::F32)
     }
 
     pub fn read_quantized_after_magic<R: Read>(r: &mut R) -> Result<Self, String> {
@@ -2696,19 +2719,21 @@ impl EquityGridDominanceModel {
         let codec = WeightCodec::from_u8(hdr[0])?;
         let inner = &hdr[1..9];
         if inner == PDRVN5_MAGIC {
-            Self::read_after_magic_versioned_coded(r, false, false, false, false, false, false, codec)
+            Self::read_after_magic_versioned_coded(r, false, false, false, false, false, false, false, codec)
         } else if inner == PDRVN6_MAGIC {
-            Self::read_after_magic_versioned_coded(r, true, false, false, false, false, false, codec)
+            Self::read_after_magic_versioned_coded(r, true, false, false, false, false, false, false, codec)
         } else if inner == PDRVN7_MAGIC {
-            Self::read_after_magic_versioned_coded(r, true, true, false, false, false, false, codec)
+            Self::read_after_magic_versioned_coded(r, true, true, false, false, false, false, false, codec)
         } else if inner == PDRVN8_MAGIC {
-            Self::read_after_magic_versioned_coded(r, true, true, true, false, false, false, codec)
+            Self::read_after_magic_versioned_coded(r, true, true, true, false, false, false, false, codec)
         } else if inner == PDRVN9_MAGIC {
-            Self::read_after_magic_versioned_coded(r, true, true, true, true, false, false, codec)
+            Self::read_after_magic_versioned_coded(r, true, true, true, true, false, false, false, codec)
         } else if inner == PDRVN10_MAGIC {
-            Self::read_after_magic_versioned_coded(r, true, true, true, true, true, false, codec)
+            Self::read_after_magic_versioned_coded(r, true, true, true, true, true, false, false, codec)
         } else if inner == PDRVN11_MAGIC {
-            Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, codec)
+            Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, false, codec)
+        } else if inner == PDRVN12_MAGIC {
+            Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, true, codec)
         } else {
             Err(format!("unsupported inner magic inside PDRVNQ01: {inner:?}"))
         }
@@ -2731,6 +2756,7 @@ impl EquityGridDominanceModel {
             is_legal_raise,
             exact_xr_posterior,
             false,
+            false,
             WeightCodec::F32,
         )
     }
@@ -2744,6 +2770,7 @@ impl EquityGridDominanceModel {
         is_legal_raise: bool,
         exact_xr_posterior: bool,
         is_smooth_spr: bool,
+        is_enhanced_smooth: bool,
         codec: WeightCodec,
     ) -> Result<Self, String> {
         let global_in = read_u32(r)? as usize;
@@ -2905,6 +2932,41 @@ impl EquityGridDominanceModel {
                 ip_strat,
                 call_temp,
                 game_scale,
+                spr_strat_mod: None,
+            })
+        } else {
+            None
+        };
+        let mut diff_game = diff_game;
+        let combo_nl = if is_enhanced_smooth {
+            let m_cnt = spr_basis_raw.len();
+            let nl_h = read_u32(r)? as usize;
+            if nl_h == 0 || nl_h > 64 {
+                return Err(format!("invalid pdrvn12 combo_nl_h={nl_h}"));
+            }
+            let c_proj = read_linear_coded(r, combo_h, nl_h, codec)?;
+            let s_weight = read_f32_vec(r, nl_h * m_cnt)?;
+            let out_weight = read_f32_vec(r, nl_h)?;
+            let strat_modes = read_u32(r)? as usize;
+            if strat_modes == 0 || strat_modes > 16 {
+                return Err(format!("invalid pdrvn12 strat_modes={strat_modes}"));
+            }
+            let mix_weight = read_f32_vec(r, strat_modes * m_cnt)?;
+            let oop_delta = read_linear_coded(r, combo_h, 13 * strat_modes, codec)?;
+            let ip_delta = read_linear_coded(r, combo_h, 13 * strat_modes, codec)?;
+            if let Some(gh) = diff_game.as_mut() {
+                gh.spr_strat_mod = Some(SprStratModWeights {
+                    num_modes: strat_modes,
+                    mix_weight,
+                    oop_delta,
+                    ip_delta,
+                });
+            }
+            Some(SmoothComboNlWeights {
+                hidden: nl_h,
+                c_proj,
+                s_weight,
+                out_weight,
             })
         } else {
             None
@@ -2939,13 +3001,18 @@ impl EquityGridDominanceModel {
             dec_blocks,
             out_norm,
             out_proj,
+            combo_nl,
             diff_game,
         })
     }
 
     pub fn inner_magic(&self) -> &'static [u8; 8] {
         if self.is_smooth_spr {
-            PDRVN11_MAGIC
+            if self.combo_nl.is_some() {
+                PDRVN12_MAGIC
+            } else {
+                PDRVN11_MAGIC
+            }
         } else if let Some(gh) = &self.diff_game {
             if gh.exact_xr_posterior {
                 PDRVN10_MAGIC
@@ -3059,6 +3126,21 @@ impl EquityGridDominanceModel {
             write_linear_coded(w, &gh.oop_strat, codec)?;
             write_linear_coded(w, &gh.ip_strat, codec)?;
             write_f32_slice(w, &[gh.call_temp, gh.game_scale])?;
+        }
+        if let Some(nl) = &self.combo_nl {
+            write_u32(w, nl.hidden as u32)?;
+            write_linear_coded(w, &nl.c_proj, codec)?;
+            write_f32_slice(w, &nl.s_weight)?;
+            write_f32_slice(w, &nl.out_weight)?;
+            let sm = self
+                .diff_game
+                .as_ref()
+                .and_then(|g| g.spr_strat_mod.as_ref())
+                .ok_or_else(|| "PDRVN012 missing spr_strat_mod".to_string())?;
+            write_u32(w, sm.num_modes as u32)?;
+            write_f32_slice(w, &sm.mix_weight)?;
+            write_linear_coded(w, &sm.oop_delta, codec)?;
+            write_linear_coded(w, &sm.ip_delta, codec)?;
         }
         Ok(())
     }
@@ -5047,6 +5129,24 @@ impl EquityGridDominanceModel {
         state.resize(ch, [0.0f32; B]);
         buf1.resize(ch, [0.0f32; B]);
 
+        // Precompute leaf-level SPR shift for optional PDRVN012 nonlinear Dual-SiLU combo head
+        let mut nl_us = [0.0f32; 64];
+        let mut nl_dus = [0.0f32; 64];
+        if let Some(nl) = &self.combo_nl {
+            for h in 0..nl.hidden {
+                let row = &nl.s_weight[h * m_cnt..(h + 1) * m_cnt];
+                let mut vs = 0.0f32;
+                let mut dvs = 0.0f32;
+                for m in 0..m_cnt {
+                    vs += row[m] * phi[m];
+                    dvs += row[m] * dphi_dw[m];
+                }
+                nl_us[h] = vs;
+                nl_dus[h] = dvs;
+            }
+        }
+        let want_d = out_dpreds.is_some();
+
         let mut start = 0usize;
         while start < n {
             let count = (n - start).min(B);
@@ -5078,11 +5178,54 @@ impl EquityGridDominanceModel {
                     }
                 }
             }
+            let mut nl_val = [0.0f32; B];
+            let mut nl_der = [0.0f32; B];
+            if let Some(nl) = &self.combo_nl {
+                let nh = nl.hidden;
+                let phi0 = phi[0];
+                let dphi0 = dphi_dw[0];
+                for h in 0..nh {
+                    let wh = &nl.c_proj.weight[h * ch..(h + 1) * ch];
+                    let mut zh = [nl.c_proj.bias[h] + nl_us[h]; B];
+                    for j in 0..ch {
+                        let wj = wh[j];
+                        let xj = &buf1[j];
+                        for b in 0..B {
+                            zh[b] += wj * xj[b];
+                        }
+                    }
+                    let ow = nl.out_weight[h];
+                    let du = nl_dus[h];
+                    if want_d {
+                        for b in 0..count {
+                            let z = zh[b];
+                            let sig = 1.0 / (1.0 + (-z).exp());
+                            let a = z * sig;
+                            let da = sig * (1.0 + z * (1.0 - sig)) * du;
+                            nl_val[b] += ow * a;
+                            nl_der[b] += ow * da;
+                        }
+                    } else {
+                        for b in 0..count {
+                            let z = zh[b];
+                            let sig = 1.0 / (1.0 + (-z).exp());
+                            nl_val[b] += ow * (z * sig);
+                        }
+                    }
+                }
+                for b in 0..count {
+                    let rv = nl_val[b];
+                    nl_val[b] = phi0 * rv;
+                    if want_d {
+                        nl_der[b] = dphi0 * rv + phi0 * nl_der[b];
+                    }
+                }
+            }
             for b in 0..count {
                 let k = start + b;
                 let eqv = eq_side[k];
-                let mut v_acc = eqv;
-                let mut dv_acc = 0.0f32;
+                let mut v_acc = eqv + nl_val[b];
+                let mut dv_acc = nl_der[b];
                 let t_row = &t_side[k * m_cnt..(k + 1) * m_cnt];
                 for m in 0..m_cnt {
                     let base = t_row[m] + eqv * alpha[m][b] + beta[m][b];
@@ -5138,11 +5281,61 @@ impl EquityGridDominanceModel {
         let vi = &mut vi_buf[..nb * r_dim];
         let mut lo = [[0.0f32; 13]; 64];
         let mut li = [[0.0f32; 13]; 64];
+        let mut dlo_dw = [[0.0f32; 13]; 64];
+        let mut dli_dw = [[0.0f32; 13]; 64];
         for b in 0..nb {
             linear_forward(&gh.skew_u, &curve_o[b * ch..(b + 1) * ch], &mut uo[b * r_dim..(b + 1) * r_dim]);
             linear_forward(&gh.skew_v, &curve_i[b * ch..(b + 1) * ch], &mut vi[b * r_dim..(b + 1) * r_dim]);
             linear_forward(&gh.oop_strat, &curve_o[b * ch..(b + 1) * ch], &mut lo[b]);
             linear_forward(&gh.ip_strat, &curve_i[b * ch..(b + 1) * ch], &mut li[b]);
+        }
+        // Optional PDRVN012 SPR-modulated strategy logits: lo += sum_r psi_r(s) * oop_delta_r(co)
+        if let Some(sm) = &gh.spr_strat_mod {
+            let m_cnt = self.spr_basis_raw.len();
+            let rm = sm.num_modes;
+            let mut phi = [0.0f32; 16];
+            let mut dphi_dw = [0.0f32; 16];
+            for m in 0..m_cnt {
+                let raw = self.spr_basis_raw[m];
+                let c_pos = (if raw > 20.0 { raw } else { raw.exp().ln_1p() }) + 1e-3;
+                let sc = s + c_pos;
+                phi[m] = s / sc;
+                dphi_dw[m] = (1.0 + s) * c_pos / (sc * sc);
+            }
+            let mut psi_v = [0.0f32; 16];
+            let mut psi_d = [0.0f32; 16];
+            for r in 0..rm {
+                let row = &sm.mix_weight[r * m_cnt..(r + 1) * m_cnt];
+                let mut vv = 0.0f32;
+                let mut vd = 0.0f32;
+                for m in 0..m_cnt {
+                    vv += row[m] * phi[m];
+                    vd += row[m] * dphi_dw[m];
+                }
+                psi_v[r] = vv;
+                psi_d[r] = vd;
+            }
+            let mut tmp_o = [0.0f32; 13 * 16];
+            let mut tmp_i = [0.0f32; 13 * 16];
+            let out_len = 13 * rm;
+            for b in 0..nb {
+                linear_forward(&sm.oop_delta, &curve_o[b * ch..(b + 1) * ch], &mut tmp_o[..out_len]);
+                linear_forward(&sm.ip_delta, &curve_i[b * ch..(b + 1) * ch], &mut tmp_i[..out_len]);
+                for r in 0..rm {
+                    let pv = psi_v[r];
+                    let pd = psi_d[r];
+                    let ro = &tmp_o[r * 13..(r + 1) * 13];
+                    let ri = &tmp_i[r * 13..(r + 1) * 13];
+                    for j in 0..13 {
+                        lo[b][j] += pv * ro[j];
+                        li[b][j] += pv * ri[j];
+                        if want_deriv {
+                            dlo_dw[b][j] += pd * ro[j];
+                            dli_dw[b][j] += pd * ri[j];
+                        }
+                    }
+                }
+            }
         }
         let mut eq_centers = [0.0f32; 64];
         let inv_bem1 = 1.0 / (be - 1) as f32;
@@ -5366,11 +5559,26 @@ impl EquityGridDominanceModel {
             let mut pi_o_bets = [[Dual::c(0.0); 3]; 64];
             let mut pi_i_bets = [[Dual::c(0.0); 3]; 64];
             for b in 0..nb {
+                // Exact Dual Softmax for SPR-modulated logits: dp_k = p_k * (dx_k - sum_j p_j dx_j)
+                let mut dot_o = 0.0f32;
+                let mut dot_i = 0.0f32;
+                for j in 0..4 {
+                    dot_o += pi_o_raw[b][j] * dlo_dw[b][j];
+                    dot_i += pi_i_raw[b][j] * dli_dw[b][j];
+                }
                 let mut so = Dual::c(0.0);
                 let mut si = Dual::c(0.0);
                 for a in 0..3 {
-                    let po = m_d[a].scale(pi_o_raw[b][a + 1]);
-                    let pi = m_d[a].scale(pi_i_raw[b][a + 1]);
+                    let po_raw = Dual::new(
+                        pi_o_raw[b][a + 1],
+                        pi_o_raw[b][a + 1] * (dlo_dw[b][a + 1] - dot_o),
+                    );
+                    let pi_raw = Dual::new(
+                        pi_i_raw[b][a + 1],
+                        pi_i_raw[b][a + 1] * (dli_dw[b][a + 1] - dot_i),
+                    );
+                    let po = po_raw.mul(m_d[a]);
+                    let pi = pi_raw.mul(m_d[a]);
                     pi_o_bets[b][a] = po;
                     pi_i_bets[b][a] = pi;
                     so = so.add(po);
@@ -5413,8 +5621,13 @@ impl EquityGridDominanceModel {
                     }
                     let eq_i_b = num.div(den);
                     let ev_c = mult_b.mul(eq_i_b).sub(ba);
-                    let c_tot = ev_c.scale(beta_call).add(Dual::c(li[l][4 + a])).sigmoid();
-                    let rho = mra.scale(sigmoid(li[l][7 + a] - 1.5));
+                    let c_tot = ev_c
+                        .scale(beta_call)
+                        .add(Dual::new(li[l][4 + a], dli_dw[l][4 + a]))
+                        .sigmoid();
+                    let rho = Dual::new(li[l][7 + a] - 1.5, dli_dw[l][7 + a])
+                        .sigmoid()
+                        .mul(mra);
                     p_raise_i[l] = c_tot.mul(rho);
                     p_call_i[l] = c_tot.sub(p_raise_i[l]);
                     p_fold_i[l] = Dual::c(1.0).sub(c_tot);
@@ -5429,7 +5642,10 @@ impl EquityGridDominanceModel {
                     }
                     let eq_o_r = num.div(den);
                     let ev_r = mult_r.mul(eq_o_r).sub(dr);
-                    co_vs_r[k] = ev_r.scale(beta_call).add(Dual::c(lo[k][10 + a])).sigmoid();
+                    co_vs_r[k] = ev_r
+                        .scale(beta_call)
+                        .add(Dual::new(lo[k][10 + a], dlo_dw[k][10 + a]))
+                        .sigmoid();
                 }
                 for k in 0..nb {
                     let mut num = Dual::c(0.0);
@@ -5441,8 +5657,13 @@ impl EquityGridDominanceModel {
                     }
                     let eq_o_s = num.div(den);
                     let ev_c = mult_b.mul(eq_o_s).sub(ba);
-                    let c_tot = ev_c.scale(beta_call).add(Dual::c(lo[k][4 + a])).sigmoid();
-                    let rho = mra.scale(sigmoid(lo[k][7 + a] - 1.5));
+                    let c_tot = ev_c
+                        .scale(beta_call)
+                        .add(Dual::new(lo[k][4 + a], dlo_dw[k][4 + a]))
+                        .sigmoid();
+                    let rho = Dual::new(lo[k][7 + a] - 1.5, dlo_dw[k][7 + a])
+                        .sigmoid()
+                        .mul(mra);
                     p_xr_o[k] = c_tot.mul(rho);
                     p_call_o[k] = c_tot.sub(p_xr_o[k]);
                 }
@@ -5456,7 +5677,10 @@ impl EquityGridDominanceModel {
                     }
                     let eq_i_xr = num.div(den);
                     let ev_r = mult_r.mul(eq_i_xr).sub(dr);
-                    ci_vs_xr[l] = ev_r.scale(beta_call).add(Dual::c(li[l][10 + a])).sigmoid();
+                    ci_vs_xr[l] = ev_r
+                        .scale(beta_call)
+                        .add(Dual::new(li[l][10 + a], dli_dw[l][10 + a]))
+                        .sigmoid();
                 }
                 for k in 0..nb {
                     let p_ob = pi_o_bets[k][a];
@@ -5634,6 +5858,9 @@ impl ValueNetLeafEvaluator {
             Ok(Self::new_v5(model))
         } else if &magic == PDRVN11_MAGIC {
             let model = EquityGridDominanceModel::read_after_magic_v11(&mut reader)?;
+            Ok(Self::new_v5(model))
+        } else if &magic == PDRVN12_MAGIC {
+            let model = EquityGridDominanceModel::read_after_magic_v12(&mut reader)?;
             Ok(Self::new_v5(model))
         } else if &magic == PDRVNQ_MAGIC {
             let model = EquityGridDominanceModel::read_quantized_after_magic(&mut reader)?;
@@ -10894,6 +11121,7 @@ mod tests {
             dec_blocks: vec![adaln(4, 8)],
             out_norm: ln(4),
             out_proj: lin(4, 2, vec![0.5; 8]),
+            combo_nl: None,
             diff_game: None,
         };
         let mut buf = Vec::new();
@@ -11332,6 +11560,7 @@ mod tests {
             ip_strat: lin(&mut st, ch, 13, 0.35),
             call_temp: 1.2,
             game_scale: 0.2,
+            spr_strat_mod: None,
         };
         EquityGridDominanceModel {
             global_in: EQV2_GLOBAL_DIM + 1,
@@ -11366,6 +11595,7 @@ mod tests {
             dec_blocks: vec![adaln(&mut st, ch, ctx)],
             out_norm: ln(ch),
             out_proj,
+            combo_nl: None,
             diff_game: Some(diff_game),
         }
     }
@@ -11649,6 +11879,207 @@ mod tests {
         }
         println!(
             "PDRVN011 PyTorch <-> Rust Parity PASS (max_v_err={max_v_err:.6}, max_d_err={max_d_err:.6}, fast==dual < 1e-6, s=0 < 1e-6)!"
+        );
+    }
+
+    #[test]
+    fn pdrvn12_matches_pytorch_reference_and_quant_roundtrip() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../work/pdrvn12_parity_test.pdrvn");
+        if !path.exists() {
+            return;
+        }
+        let mut f = BufReader::new(File::open(&path).unwrap());
+        let mut magic = [0u8; 8];
+        f.read_exact(&mut magic).unwrap();
+        assert_eq!(&magic, PDRVN12_MAGIC);
+        let model = EquityGridDominanceModel::read_after_magic_v12(&mut f).unwrap();
+        assert!(
+            model.is_smooth_spr
+                && model.spr_basis_raw.len() == 8
+                && model.combo_nl.is_some()
+                && model.diff_game.as_ref().and_then(|g| g.spr_strat_mod.as_ref()).is_some()
+        );
+
+        // Verify F32 + BF16 + INT8 round-trip serialization
+        let mut buf_f32 = Vec::new();
+        model.write_to(&mut buf_f32).unwrap();
+        assert_eq!(&buf_f32[..8], PDRVN12_MAGIC);
+        let model = EquityGridDominanceModel::read_after_magic_v12(&mut &buf_f32[8..]).unwrap();
+        for codec in [WeightCodec::Bf16, WeightCodec::Int8PerRow] {
+            let mut buf_q = Vec::new();
+            model.write_quantized_to(&mut buf_q, codec).unwrap();
+            assert_eq!(&buf_q[..8], PDRVNQ_MAGIC);
+            let rt_q = EquityGridDominanceModel::read_quantized_after_magic(&mut &buf_q[8..]).unwrap();
+            assert!(rt_q.combo_nl.is_some() && rt_q.spr_basis_raw.len() == 8);
+        }
+
+        let all = crate::belief::all_1326_combos();
+        let o_idx = [0usize, 10, 50, 100];
+        let i_idx = [0usize, 20, 51, 200];
+        let o_rw = [0.15f32, 0.25, 0.35, 0.25];
+        let i_rw = [0.30f32, 0.20, 0.10, 0.40];
+        let o_ww = [0.1176471f32, 0.245098, 0.3431373, 0.2941177];
+        let i_ww = [0.0f32, 0.0980392, 0.1176471, 0.7843137];
+        let o_eq = [0.12f32, 0.43, 0.71, 0.94];
+        let i_eq = [0.88f32, 0.55, 0.31, 0.09];
+        let o_std = [0.05f32, 0.18, 0.35, 0.11];
+        let i_std = [0.38f32, 0.24, 0.08, 0.29];
+
+        let mut g_in = [0.0f32; EQV2_GLOBAL_DIM + 1];
+        for i in 0..EQV2_GLOBAL_DIM {
+            g_in[i] = -0.5 + (i as f32) / ((EQV2_GLOBAL_DIM - 1) as f32);
+        }
+        g_in[47] = 0.0;
+        g_in[48] = 0.0;
+        g_in[52] = 1.0;
+
+        let mut oop_combos = Vec::new();
+        let mut ip_combos = Vec::new();
+        let mut oop_pos = Vec::new();
+        let mut ip_pos = Vec::new();
+        let mut oop_feats = [[0.0f32; EQV2_COMBO_DIM]; 4];
+        let mut ip_feats = [[0.0f32; EQV2_COMBO_DIM]; 4];
+        let mut oop_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+        let mut ip_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+        for (k, &idx) in o_idx.iter().enumerate() {
+            let (c1, c2) = all[idx];
+            oop_combos.push(ComboWeight { first: c1, second: c2, weight: o_rw[k] });
+            oop_pos.push((k, idx));
+            oop_norm[idx] = o_rw[k];
+            for j in 0..EQV2_COMBO_DIM {
+                oop_feats[k][j] = 0.1 * (k as f32 + 1.0) + 0.75 * (j as f32) / ((EQV2_COMBO_DIM - 1) as f32);
+            }
+            oop_feats[k][3] = o_std[k];
+            oop_feats[k][13] = 0.0;
+            oop_feats[k][14] = 0.0;
+        }
+        for (k, &idx) in i_idx.iter().enumerate() {
+            let (c1, c2) = all[idx];
+            ip_combos.push(ComboWeight { first: c1, second: c2, weight: i_rw[k] });
+            ip_pos.push((k, idx));
+            ip_norm[idx] = i_rw[k];
+            for j in 0..EQV2_COMBO_DIM {
+                ip_feats[k][j] = 0.15 * (k as f32 + 1.0) + 0.75 * (j as f32) / ((EQV2_COMBO_DIM - 1) as f32);
+            }
+            ip_feats[k][3] = i_std[k];
+            ip_feats[k][13] = 0.0;
+            ip_feats[k][14] = 0.0;
+        }
+
+        let (mut gs, mut gb1, mut gb2, mut gctx, mut gemb) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        model.forward_global_ctx_into(&g_in, &mut gs, &mut gb1, &mut gb2, &mut gctx, &mut gemb);
+        let mut ctx_silu = gctx.clone();
+        silu_inplace(&mut ctx_silu);
+
+        let mut g5 = V5Scratch::default();
+        let m_cnt = model.spr_basis_raw.len();
+        g5.t_oop.resize(4 * m_cnt, 0.0);
+        g5.t_ip.resize(4 * m_cnt, 0.0);
+        EquityGridDominanceModel::compute_blocker_spectrum_into(
+            &oop_combos, &oop_pos, &ip_combos, &ip_pos, &ip_norm, &i_eq, &mut g5.ip_slot, &mut g5.spec_oop,
+        );
+        EquityGridDominanceModel::compute_blocker_spectrum_into(
+            &ip_combos, &ip_pos, &oop_combos, &oop_pos, &oop_norm, &o_eq, &mut g5.oop_slot, &mut g5.spec_ip,
+        );
+        let vol_o: Vec<f32> = o_std.iter().map(|&s| ((s - 0.10) / 0.22).clamp(0.0, 1.0)).collect();
+        let vol_i: Vec<f32> = i_std.iter().map(|&s| ((s - 0.10) / 0.22).clamp(0.0, 1.0)).collect();
+        model.compute_legal_bin_pair_mass_into(
+            &oop_combos, &oop_pos, &oop_norm, &o_eq, &vol_o,
+            &ip_combos, &ip_pos, &ip_norm, &i_eq, &vol_i,
+            &mut g5.ip_slot, &mut g5.jn, &mut g5.jn_row, &mut g5.jn_col,
+        );
+        let (mut cs, mut cb1, mut cb2) = (Vec::new(), Vec::new(), Vec::new());
+        model.forward_round1_adaln_into(&gemb, &ctx_silu, &oop_feats, Some(&g5.spec_oop), &mut g5.c_oop, &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2);
+        model.forward_round1_adaln_into(&gemb, &ctx_silu, &ip_feats, Some(&g5.spec_ip), &mut g5.c_ip, &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2);
+
+        for r in 0..model.num_rounds {
+            model.forward_split_blocker_into(
+                &model.blockers[r], &oop_combos, &oop_pos, &ip_combos, &ip_pos, &ip_norm, &g5.c_ip,
+                &mut g5.ip_slot, &mut g5.card_emb, &mut g5.card_mass, &mut g5.blk_oop,
+                &mut g5.state2, &mut g5.buf2_1, &mut cb2,
+            );
+            model.forward_split_blocker_into(
+                &model.blockers[r], &ip_combos, &ip_pos, &oop_combos, &oop_pos, &oop_norm, &g5.c_oop,
+                &mut g5.oop_slot, &mut g5.card_emb, &mut g5.card_mass, &mut g5.blk_ip,
+                &mut g5.state2, &mut g5.buf2_1, &mut cb2,
+            );
+            model.forward_dominance_block_with_legal_pair_into(
+                &model.dom_blocks[r], &g5.c_oop, &g5.c_ip, &o_eq, &i_eq, Some(&vol_o), Some(&vol_i), &o_ww, &i_ww,
+                Some((&g5.jn, &g5.jn_row, &g5.jn_col)),
+                &mut g5.dom_oop, &mut g5.dom_ip, &mut g5.bin_mass, &mut g5.bin_mass_o, &mut g5.bin_mass_i,
+                &mut g5.bin_emb, &mut g5.t_oop, &mut g5.t_ip,
+                &mut g5.tokens, &mut g5.tok_cn, &mut g5.tok_cv, &mut g5.tok_q, &mut g5.tok_k,
+                &mut g5.tok_v, &mut g5.tok_o, &mut cs, &mut cb1, &mut cb2,
+                &mut g5.state2, &mut g5.buf2_1, &mut g5.ffn_buf,
+            );
+            model.forward_adaln_dec_inplace(
+                &model.dec_blocks[r], &ctx_silu, &mut g5.c_oop, &g5.blk_oop, &g5.dom_oop, 4,
+                &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2,
+            );
+            model.forward_adaln_dec_inplace(
+                &model.dec_blocks[r], &ctx_silu, &mut g5.c_ip, &g5.blk_ip, &g5.dom_ip, 4,
+                &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2,
+            );
+        }
+
+        let spr_v = (2.0f32).exp_m1();
+        let mut po = [0.0f32; 4];
+        let mut pi = [0.0f32; 4];
+        let mut dpo = [0.0f32; 4];
+        let mut dpi = [0.0f32; 4];
+        model.forward_smooth_eqr_head_into(&g5.c_oop, &o_eq, &g5.t_oop, spr_v, &mut po, Some(&mut dpo), &mut cs, &mut cb1);
+        model.forward_smooth_eqr_head_into(&g5.c_ip, &i_eq, &g5.t_ip, spr_v, &mut pi, Some(&mut dpi), &mut cs, &mut cb1);
+        model.forward_smooth_legal_raise_game_into(
+            model.diff_game.as_ref().unwrap(),
+            &g5.tokens, &g5.jn, &g5.jn_row, &g5.jn_col,
+            &o_eq, &i_eq, &vol_o, &vol_i, spr_v,
+            &mut po, &mut pi, Some(&mut dpo), Some(&mut dpi),
+        );
+        let mut po_fast = [0.0f32; 4];
+        let mut pi_fast = [0.0f32; 4];
+        model.forward_smooth_eqr_head_into(&g5.c_oop, &o_eq, &g5.t_oop, spr_v, &mut po_fast, None, &mut cs, &mut cb1);
+        model.forward_smooth_eqr_head_into(&g5.c_ip, &i_eq, &g5.t_ip, spr_v, &mut pi_fast, None, &mut cs, &mut cb1);
+        model.forward_smooth_legal_raise_game_into(
+            model.diff_game.as_ref().unwrap(),
+            &g5.tokens, &g5.jn, &g5.jn_row, &g5.jn_col,
+            &o_eq, &i_eq, &vol_o, &vol_i, spr_v,
+            &mut po_fast, &mut pi_fast, None, None,
+        );
+
+        let ref_o = [6.5336142f32, 5.5726099, 6.6564236, 4.6672421];
+        let ref_i = [3.4858475f32, 3.3397272, 2.8133199, 3.2958353];
+        let ref_do = [1.0878184f32, 1.3756677, 1.8005729, 1.7041065];
+        let ref_di = [1.123297f32, 1.3515176, 0.9668602, 0.4602086];
+        let mut max_v_err = 0.0f32;
+        let mut max_d_err = 0.0f32;
+        for k in 0..4 {
+            assert!((po[k] - po_fast[k]).abs() < 1e-5, "fast vs dual OOP[{k}] mismatch");
+            assert!((pi[k] - pi_fast[k]).abs() < 1e-5, "fast vs dual IP[{k}] mismatch");
+            max_v_err = max_v_err.max((po[k] - ref_o[k]).abs()).max((pi[k] - ref_i[k]).abs());
+            max_d_err = max_d_err.max((dpo[k] - ref_do[k]).abs()).max((dpi[k] - ref_di[k]).abs());
+            assert!((po[k] - ref_o[k]).abs() < 1.5e-2, "PDRVN012 OOP pred[{k}]: rust={} pt={}", po[k], ref_o[k]);
+            assert!((pi[k] - ref_i[k]).abs() < 1.5e-2, "PDRVN012 IP pred[{k}]: rust={} pt={}", pi[k], ref_i[k]);
+            assert!((dpo[k] - ref_do[k]).abs() < 1.5e-2, "PDRVN012 OOP d/dw[{k}]: rust={} pt={}", dpo[k], ref_do[k]);
+            assert!((dpi[k] - ref_di[k]).abs() < 1.5e-2, "PDRVN012 IP d/dw[{k}]: rust={} pt={}", dpi[k], ref_di[k]);
+        }
+        // Exact SPR = 0 boundary invariance check
+        let mut po0 = [0.0f32; 4];
+        let mut pi0 = [0.0f32; 4];
+        model.forward_smooth_eqr_head_into(&g5.c_oop, &o_eq, &g5.t_oop, 0.0, &mut po0, None, &mut cs, &mut cb1);
+        model.forward_smooth_eqr_head_into(&g5.c_ip, &i_eq, &g5.t_ip, 0.0, &mut pi0, None, &mut cs, &mut cb1);
+        model.forward_smooth_legal_raise_game_into(
+            model.diff_game.as_ref().unwrap(),
+            &g5.tokens, &g5.jn, &g5.jn_row, &g5.jn_col,
+            &o_eq, &i_eq, &vol_o, &vol_i, 0.0,
+            &mut po0, &mut pi0, None, None,
+        );
+        for k in 0..4 {
+            assert!((po0[k] - o_eq[k]).abs() < 1e-6);
+            assert!((pi0[k] - i_eq[k]).abs() < 1e-6);
+        }
+        println!(
+            "PDRVN012 PyTorch <-> Rust Parity PASS (max_v_err={max_v_err:.6}, max_d_err={max_d_err:.6}, fast==dual < 1e-5, s=0 < 1e-6)!"
         );
     }
 }

@@ -884,7 +884,6 @@ pub fn solve_exact_flop_end_sobolev(
     abs.river = pokedr_core::StreetTemplate {
         first_bet_sizes: vec![
             pokedr_core::BetSizeSpec::PotFraction(0.75),
-            pokedr_core::BetSizeSpec::PotFraction(2.00),
             pokedr_core::BetSizeSpec::AllIn,
         ],
         donk_bet_sizes: vec![pokedr_core::BetSizeSpec::PotFraction(0.75)],
@@ -1067,12 +1066,13 @@ pub fn generate_cfv_dataset(
             if log_interval > 0 && (done % log_interval == 0 || done == cfg.num_samples) {
                 let elapsed = started.elapsed().as_secs_f64();
                 println!(
-                    "dataset street={:?} samples={done}/{} rate={:.1}/s elapsed_s={:.1}",
+                    "dataset street={:?} samples={done}/{} rate={:.2}/s elapsed_s={:.1}",
                     cfg.street,
                     cfg.num_samples,
                     done as f64 / elapsed.max(1e-3),
                     elapsed
                 );
+                let _ = std::io::stdout().flush();
             }
             Ok::<_, String>(sample)
         })

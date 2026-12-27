@@ -39,7 +39,8 @@ def main() -> int:
         "--arch",
         choices=[
             "v3", "v4", "v5", "v5_r2", "v5_inv", "v5_inv_r2",
-            "v7", "v7_r2", "v8", "v8_r2", "v9", "v9_r2", "v10", "v10_r2", "v11", "v11_r2",
+            "v7", "v7_r2", "v8", "v8_r2", "v9", "v9_r2", "v10", "v10_r2",
+            "v11", "v11_r2", "v12", "v12_r2",
         ],
         required=True,
     )
@@ -69,8 +70,9 @@ def main() -> int:
     parser.add_argument("--proj-zs", action="store_true")
     parser.add_argument("--with-can-donk", action="store_true", help="Include 53rd global feature can_donk (from .pdrds pad[0])")
     parser.add_argument("--huber-delta", type=float, default=0.05)
-    parser.add_argument("--sobolev-weight", type=float, default=0.25, help="Sobolev Huber loss weight on scalar dV_O/d[ln(1+s)] for v11/v11_r2")
+    parser.add_argument("--sobolev-weight", type=float, default=0.25, help="Sobolev Huber loss weight on scalar dV_O/d[ln(1+s)] for v11/v12")
     parser.add_argument("--sobolev-huber-delta", type=float, default=0.05)
+    parser.add_argument("--sobolev-spr-boost", type=float, default=0.0, help="Multiply Sobolev weight by (1 + boost * log1p(spr)) to balance deep-SPR small slopes")
     parser.add_argument("--ema-decay", type=float, default=0.995)
     parser.add_argument("--compile", action="store_true")
     parser.add_argument("--seed", type=int, default=20265001)
@@ -122,8 +124,9 @@ def main() -> int:
             num_heads=args.num_heads,
             street_tag=street_tag,
         ).to(device)
-    elif args.arch in ("v11", "v11_r2"):
-        rounds = 2 if args.arch == "v11_r2" else 1
+    elif args.arch in ("v11", "v11_r2", "v12", "v12_r2"):
+        rounds = 2 if args.arch in ("v11_r2", "v12_r2") else 1
+        enh = args.arch in ("v12", "v12_r2")
         model = SmoothSprSobolevNet(
             global_h=args.global_h,
             global_blocks=args.global_blocks,
@@ -134,6 +137,7 @@ def main() -> int:
             num_rounds=rounds,
             street_tag=street_tag,
             global_in=53 if args.with_can_donk else 52,
+            enhanced_head=enh,
         ).to(device)
     elif args.arch in ("v9", "v9_r2", "v10", "v10_r2"):
         rounds = 2 if args.arch in ("v9_r2", "v10_r2") else 1
@@ -212,7 +216,7 @@ def main() -> int:
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
 
-    is_v11 = args.arch in ("v11", "v11_r2")
+    is_v11 = args.arch in ("v11", "v11_r2", "v12", "v12_r2")
 
     def forward_net(net, g_in, f_oop, f_ip, eq_oop, eq_ip, oop_r, ip_r, m_ip, m_oop):
         if args.arch == "v3":
@@ -320,6 +324,8 @@ def main() -> int:
                             dV_pred, sob_tgt, reduction="none", delta=args.sobolev_huber_delta
                         )
                         sob_w = sw * sob_valid.to(sw.dtype)
+                        if args.sobolev_spr_boost > 0.0:
+                            sob_w = sob_w * (1.0 + args.sobolev_spr_boost * torch.log1p(spr_val.squeeze(1).float()))
                         sob_scale = sob_valid.sum().to(sw.dtype).clamp_max(8.0) / 8.0
                         sob_loss = (sob_err * sob_w).sum() / sob_w.sum().clamp_min(1e-8)
                         loss = loss + args.sobolev_weight * sob_scale * sob_loss

@@ -47,9 +47,15 @@ from model_v8 import GAME_BET_FRACS, GAME_SKEW_RANK
 from model_v9 import compute_legal_bin_pair_mass_gpu, safe_conditional_mean
 
 PDRVN11_MAGIC = b"PDRVN011"
+PDRVN12_MAGIC = b"PDRVN012"
 SMOOTH_SPR_BASIS = 5
 SMOOTH_SPR_INIT_SCALES = (0.35, 1.0, 2.5, 6.0, 15.0)
+SMOOTH_SPR_BASIS_V12 = 8
+SMOOTH_SPR_INIT_SCALES_V12 = (0.20, 0.50, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0)
 SMOOTH_TRANSFER_RANK_PER_BASIS = 4
+SMOOTH_TRANSFER_RANK_PER_BASIS_V12 = 3
+SMOOTH_COMBO_NL_H_V12 = 24
+SMOOTH_STRAT_MODES_V12 = 4
 GAME_RAISE_EXTRA = 1.5  # 2.5 * b - b = 1.5 * b
 
 
@@ -181,7 +187,7 @@ def project_box_zs_with_deriv(
     delta_diff = (
         (wf_o * po).sum(dim=1) + (wf_i * pi).sum(dim=1) + max_cond.squeeze(1) * upper_mass - pm
     ) / denom_f
-    delta_use = torch.where(clipped, delta_diff.unsqueeze(1), delta)
+    delta_use = torch.where(clipped.unsqueeze(1), delta_diff.unsqueeze(1), delta)
 
     po_proj = torch.where(
         free_o > 0.5,
@@ -211,13 +217,26 @@ def project_box_zs_with_deriv(
 
 
 class SmoothLegalRaiseGameHead(nn.Module):
-    """C^inf Smooth Extensive-Form Raise Game Head with 1-Pass Dual-Number `d/d[ln(1+s)]`."""
+    """C^inf Smooth Extensive-Form Raise Game Head with 1-Pass Dual-Number `d/d[ln(1+s)]`.
 
-    def __init__(self, dim: int, num_eq_bins: int = 16) -> None:
+    When `strat_modes > 0` (`PDRVN012`), strategy logits are smoothly modulated by `phi(s)` via
+    `R_s` learned SPR modes (`psi = spr_strat_mix(phi)`), allowing short-SPR jam vs deep-SPR
+    polar strategies with full 1-pass dual-number derivatives and exact `s=0` invariance!
+    """
+
+    def __init__(
+        self,
+        dim: int,
+        num_eq_bins: int = 16,
+        num_spr_basis: int = SMOOTH_SPR_BASIS,
+        strat_modes: int = 0,
+    ) -> None:
         super().__init__()
         self.dim = dim
         self.num_eq_bins = num_eq_bins
         self.num_bins = num_eq_bins * 2
+        self.num_spr_basis = num_spr_basis
+        self.strat_modes = strat_modes
         self.skew_u = nn.Linear(dim, GAME_SKEW_RANK)
         self.skew_v = nn.Linear(dim, GAME_SKEW_RANK)
         nn.init.zeros_(self.skew_u.weight)
@@ -226,11 +245,24 @@ class SmoothLegalRaiseGameHead(nn.Module):
         self.ip_strat = nn.Linear(dim, 13)
         self.call_temp = nn.Parameter(torch.tensor([1.5], dtype=torch.float32))
         self.game_scale = nn.Parameter(torch.tensor([-0.8], dtype=torch.float32))
+        if strat_modes > 0:
+            self.spr_strat_mix = nn.Linear(num_spr_basis, strat_modes, bias=False)
+            self.oop_strat_delta = nn.Linear(dim, 13 * strat_modes)
+            self.ip_strat_delta = nn.Linear(dim, 13 * strat_modes)
+            nn.init.zeros_(self.oop_strat_delta.weight)
+            nn.init.zeros_(self.oop_strat_delta.bias)
+            nn.init.zeros_(self.ip_strat_delta.weight)
+            nn.init.zeros_(self.ip_strat_delta.bias)
+        else:
+            self.spr_strat_mix = None
+            self.oop_strat_delta = None
+            self.ip_strat_delta = None
 
         eq_centers = torch.linspace(0.0, 1.0, num_eq_bins, dtype=torch.float32)
         eq_32 = torch.cat([eq_centers, eq_centers], dim=0)
         self.register_buffer("_eq_diff", eq_32.unsqueeze(1) - eq_32.unsqueeze(0), persistent=False)
 
+    @torch.compiler.disable
     def forward_with_deriv(
         self,
         curve_o: torch.Tensor,  # [B, 32, D]
@@ -239,6 +271,8 @@ class SmoothLegalRaiseGameHead(nn.Module):
         Jn_row: torch.Tensor,   # [B, 32]
         Jn_col: torch.Tensor,   # [B, 32]
         spr_val: torch.Tensor,  # [B, 1] >= 0
+        phi: Optional[torch.Tensor] = None,      # [B, M]
+        dphi_dw: Optional[torch.Tensor] = None,  # [B, M]
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return `(g_bin_o, g_bin_i, dg_bin_o_dw, dg_bin_i_dw)` of shape `[B, 32, 1]`."""
         co = curve_o.float()
@@ -246,23 +280,40 @@ class SmoothLegalRaiseGameHead(nn.Module):
         s = spr_val.float().clamp_min(0.0)   # [B, 1]
         ds_dw = 1.0 + s                      # ds/d[ln(1+s)] = 1 + s
 
-        # 1. SPR-independent showdown win matrix W[k, l] and raw strategy logits
+        # 1. SPR-independent showdown win matrix W[k, l] and (optionally SPR-modulated) strategy logits
         uo = self.skew_u(co)
         vi = self.skew_v(ci)
         skew = torch.matmul(uo, vi.transpose(-2, -1)) * (1.0 / math.sqrt(GAME_SKEW_RANK))
         W = torch.sigmoid(6.0 * self._eq_diff.unsqueeze(0) + skew)  # [B, 32, 32]
         W_ip = 1.0 - W
 
-        lo = self.oop_strat(co)  # [B, 32, 13]
-        li = self.ip_strat(ci)   # [B, 32, 13]
-        pi_o_raw = F.softmax(lo[..., :4], dim=-1)
-        pi_i_raw = F.softmax(li[..., :4], dim=-1)
-        bias_call_o = lo[..., 4:7]
-        bias_call_i = li[..., 4:7]
-        raise_log_o = lo[..., 7:10]
-        raise_log_i = li[..., 7:10]
-        bias_vs_r_o = lo[..., 10:13]
-        bias_vs_r_i = li[..., 10:13]
+        lo_v = self.oop_strat(co)  # [B, 32, 13]
+        li_v = self.ip_strat(ci)   # [B, 32, 13]
+        if self.strat_modes > 0 and self.spr_strat_mix is not None and phi is not None and dphi_dw is not None:
+            psi_v = self.spr_strat_mix(phi.float())      # [B, R_s]
+            psi_d = self.spr_strat_mix(dphi_dw.float())  # [B, R_s]
+            assert self.oop_strat_delta is not None and self.ip_strat_delta is not None
+            bsz, nb, _ = co.shape
+            dlo_m = self.oop_strat_delta(co).view(bsz, nb, self.strat_modes, 13)
+            dli_m = self.ip_strat_delta(ci).view(bsz, nb, self.strat_modes, 13)
+            lo_v = lo_v + torch.einsum("br,bkrj->bkj", psi_v, dlo_m)
+            li_v = li_v + torch.einsum("br,bkrj->bkj", psi_v, dli_m)
+            lo_d = torch.einsum("br,bkrj->bkj", psi_d, dlo_m)
+            li_d = torch.einsum("br,bkrj->bkj", psi_d, dli_m)
+        else:
+            lo_d = torch.zeros_like(lo_v)
+            li_d = torch.zeros_like(li_v)
+
+        pi_o_v = F.softmax(lo_v[..., :4], dim=-1)
+        pi_o_d = pi_o_v * (lo_d[..., :4] - (pi_o_v * lo_d[..., :4]).sum(dim=-1, keepdim=True))
+        pi_i_v = F.softmax(li_v[..., :4], dim=-1)
+        pi_i_d = pi_i_v * (li_d[..., :4] - (pi_i_v * li_d[..., :4]).sum(dim=-1, keepdim=True))
+        bias_call_o_v, bias_call_o_d = lo_v[..., 4:7], lo_d[..., 4:7]
+        bias_call_i_v, bias_call_i_d = li_v[..., 4:7], li_d[..., 4:7]
+        raise_log_o_v, raise_log_o_d = lo_v[..., 7:10], lo_d[..., 7:10]
+        raise_log_i_v, raise_log_i_d = li_v[..., 7:10], li_d[..., 7:10]
+        bias_vs_r_o_v, bias_vs_r_o_d = lo_v[..., 10:13], lo_d[..., 10:13]
+        bias_vs_r_i_v, bias_vs_r_i_d = li_v[..., 10:13], li_d[..., 10:13]
 
         beta_call = (F.softplus(self.call_temp.float()) + 0.1) * 4.0
         g_scale = F.softplus(self.game_scale.float())
@@ -292,8 +343,8 @@ class SmoothLegalRaiseGameHead(nn.Module):
         m_duals = [_d_div(dd, (dd[0] + 0.02, dd[1])) for dd in d_duals]
         mr_duals = [_d_div(drd, (drd[0] + 0.02, drd[1])) for drd in dr_duals]
 
-        pi_o_bets = [(pi_o_raw[..., a + 1] * m_duals[a][0], pi_o_raw[..., a + 1] * m_duals[a][1]) for a in range(3)]
-        pi_i_bets = [(pi_i_raw[..., a + 1] * m_duals[a][0], pi_i_raw[..., a + 1] * m_duals[a][1]) for a in range(3)]
+        pi_o_bets = [_d_mul((pi_o_v[..., a + 1], pi_o_d[..., a + 1]), m_duals[a]) for a in range(3)]
+        pi_i_bets = [_d_mul((pi_i_v[..., a + 1], pi_i_d[..., a + 1]), m_duals[a]) for a in range(3)]
         pi_o_chk = (
             1.0 - (pi_o_bets[0][0] + pi_o_bets[1][0] + pi_o_bets[2][0]),
             -(pi_o_bets[0][1] + pi_o_bets[1][1] + pi_o_bets[2][1]),
@@ -315,7 +366,6 @@ class SmoothLegalRaiseGameHead(nn.Module):
             ba_v, ba_d = b_duals[a]         # [B, 1]
             ra_v, ra_d = r_duals[a]         # [B, 1]
             dr_v, dr_d = dr_duals[a]        # [B, 1]
-            mra_v, mra_d = mr_duals[a]      # [B, 1]
 
             mb_v, mb_d = 1.0 + 2.0 * ba_v, 2.0 * ba_d
             mr_v, mr_d = 1.0 + 2.0 * ra_v, 2.0 * ra_d
@@ -328,9 +378,12 @@ class SmoothLegalRaiseGameHead(nn.Module):
             eq_i_vs_b = _d_div(num_ob, den_ob)
 
             ev_call_i = _d_sub(_d_mul((mb_v, mb_d), eq_i_vs_b), (ba_v, ba_d))
-            c_tot_i = _d_sigmoid((beta_call * ev_call_i[0] + bias_call_i[..., a], beta_call * ev_call_i[1]))
-            rho_sig_i = torch.sigmoid(raise_log_i[..., a] - 1.5)
-            rho_i = (rho_sig_i * mra_v, rho_sig_i * mra_d)
+            c_tot_i = _d_sigmoid((
+                beta_call * ev_call_i[0] + bias_call_i_v[..., a],
+                beta_call * ev_call_i[1] + bias_call_i_d[..., a],
+            ))
+            rho_sig_i = _d_sigmoid((raise_log_i_v[..., a] - 1.5, raise_log_i_d[..., a]))
+            rho_i = _d_mul(rho_sig_i, mr_duals[a])
             p_raise_i = _d_mul(c_tot_i, rho_i)
             p_call_i = _d_sub(c_tot_i, p_raise_i)
             p_fold_i = (1.0 - c_tot_i[0], -c_tot_i[1])
@@ -341,7 +394,10 @@ class SmoothLegalRaiseGameHead(nn.Module):
             num_ir = ((pir_v * W).sum(dim=2), (pir_d * W).sum(dim=2))
             eq_o_vs_r = _d_div(num_ir, den_ir)
             ev_o_vs_r = _d_sub(_d_mul((mr_v, mr_d), eq_o_vs_r), (dr_v, dr_d))
-            co_vs_r = _d_sigmoid((beta_call * ev_o_vs_r[0] + bias_vs_r_o[..., a], beta_call * ev_o_vs_r[1]))
+            co_vs_r = _d_sigmoid((
+                beta_call * ev_o_vs_r[0] + bias_vs_r_o_v[..., a],
+                beta_call * ev_o_vs_r[1] + bias_vs_r_o_d[..., a],
+            ))
 
             ba3 = (ba_v.unsqueeze(2), ba_d.unsqueeze(2))
             ra3 = (ra_v.unsqueeze(2), ra_d.unsqueeze(2))
@@ -376,9 +432,12 @@ class SmoothLegalRaiseGameHead(nn.Module):
             eq_o_vs_s = _d_div(num_is, den_is)
 
             ev_call_o = _d_sub(_d_mul((mb_v, mb_d), eq_o_vs_s), (ba_v, ba_d))
-            c_tot_o = _d_sigmoid((beta_call * ev_call_o[0] + bias_call_o[..., a], beta_call * ev_call_o[1]))
-            rho_sig_o = torch.sigmoid(raise_log_o[..., a] - 1.5)
-            rho_o = (rho_sig_o * mra_v, rho_sig_o * mra_d)
+            c_tot_o = _d_sigmoid((
+                beta_call * ev_call_o[0] + bias_call_o_v[..., a],
+                beta_call * ev_call_o[1] + bias_call_o_d[..., a],
+            ))
+            rho_sig_o = _d_sigmoid((raise_log_o_v[..., a] - 1.5, raise_log_o_d[..., a]))
+            rho_o = _d_mul(rho_sig_o, mr_duals[a])
             p_xr_o = _d_mul(c_tot_o, rho_o)
             p_call_o = _d_sub(c_tot_o, p_xr_o)
 
@@ -390,7 +449,10 @@ class SmoothLegalRaiseGameHead(nn.Module):
             eq_i_vs_xr = _d_div(num_oxr, den_oxr)
 
             ev_i_vs_xr = _d_sub(_d_mul((mr_v, mr_d), eq_i_vs_xr), (dr_v, dr_d))
-            ci_vs_xr = _d_sigmoid((beta_call * ev_i_vs_xr[0] + bias_vs_r_i[..., a], beta_call * ev_i_vs_xr[1]))
+            ci_vs_xr = _d_sigmoid((
+                beta_call * ev_i_vs_xr[0] + bias_vs_r_i_v[..., a],
+                beta_call * ev_i_vs_xr[1] + bias_vs_r_i_d[..., a],
+            ))
 
             ci3 = (ci_vs_xr[0].unsqueeze(1), ci_vs_xr[1].unsqueeze(1))
             one_m_ci3 = (1.0 - ci3[0], -ci3[1])
@@ -421,7 +483,7 @@ class SmoothLegalRaiseGameHead(nn.Module):
 
 
 class SmoothSprSobolevNet(PolarSpecNet):
-    """`PDRVN011`: SPR-isolated `PolarSpecNet` + M=5 Rational SPR Basis + Smooth Dual-Number Raise Head."""
+    """`PDRVN011`/`PDRVN012`: SPR-isolated `PolarSpecNet` + Rational SPR Basis + Dual-Number Head."""
 
     def __init__(
         self,
@@ -435,6 +497,7 @@ class SmoothSprSobolevNet(PolarSpecNet):
         street_tag: int = 3,
         global_in: int = 52,
         num_spr_basis: int = SMOOTH_SPR_BASIS,
+        enhanced_head: bool = False,
     ) -> None:
         super().__init__(
             global_h=global_h,
@@ -447,11 +510,16 @@ class SmoothSprSobolevNet(PolarSpecNet):
             street_tag=street_tag,
             global_in=global_in,
         )
+        self.enhanced_head = enhanced_head
+        if enhanced_head and num_spr_basis == SMOOTH_SPR_BASIS:
+            num_spr_basis = SMOOTH_SPR_BASIS_V12
         self.num_spr_basis = num_spr_basis
-        self.transfer_rank_per_basis = SMOOTH_TRANSFER_RANK_PER_BASIS
+        self.transfer_rank_per_basis = (
+            SMOOTH_TRANSFER_RANK_PER_BASIS_V12 if enhanced_head else SMOOTH_TRANSFER_RANK_PER_BASIS
+        )
         total_tr = num_spr_basis * self.transfer_rank_per_basis
 
-        # Upgrade each dominance block's transfer projections to M rank-4 groups (`+768 floats/round`)
+        # Upgrade each dominance block's transfer projections to M rank-R_m groups
         for dom in self.dom_blocks:
             dom.transfer_rank = total_tr
             dom.transfer_u = nn.Linear(combo_h, total_tr)
@@ -459,23 +527,42 @@ class SmoothSprSobolevNet(PolarSpecNet):
             nn.init.zeros_(dom.transfer_u.weight)
             nn.init.zeros_(dom.transfer_u.bias)
 
-        # Upgrade shared combo readout to `2 * M` (`alpha[0..M], beta[0..M]`, `+392 floats`!)
+        # Upgrade shared combo readout to `2 * M` (`alpha[0..M], beta[0..M]`)
         self.out_proj = nn.Linear(combo_h, 2 * num_spr_basis)
         nn.init.zeros_(self.out_proj.weight)
         nn.init.zeros_(self.out_proj.bias)
 
-        # Learnable smooth rational SPR basis scales initialized to {0.35, 1.0, 2.5, 6.0, 15.0}
-        init_scales = SMOOTH_SPR_INIT_SCALES[:num_spr_basis]
+        # Learnable smooth rational SPR basis scales
+        init_tuple = SMOOTH_SPR_INIT_SCALES_V12 if enhanced_head else SMOOTH_SPR_INIT_SCALES
+        init_scales = init_tuple[:num_spr_basis]
         if len(init_scales) < num_spr_basis:
             init_scales = tuple(
-                0.35 * ((15.0 / 0.35) ** (m / max(num_spr_basis - 1, 1)))
+                0.20 * ((32.0 / 0.20) ** (m / max(num_spr_basis - 1, 1)))
                 for m in range(num_spr_basis)
             )
         self.spr_basis_raw = nn.Parameter(
             torch.tensor([_inv_softplus(c - 1e-3) for c in init_scales], dtype=torch.float32)
         )
 
-        self.game_head = SmoothLegalRaiseGameHead(combo_h, num_eq_bins=num_eq_bins)
+        # Optional `PDRVN012` enhanced nonlinear Dual-SiLU per-combo SPR head + 4-mode game head
+        self.combo_nl_h = SMOOTH_COMBO_NL_H_V12 if enhanced_head else 0
+        self.strat_modes = SMOOTH_STRAT_MODES_V12 if enhanced_head else 0
+        if self.combo_nl_h > 0:
+            self.combo_nl_c = nn.Linear(combo_h, self.combo_nl_h)
+            self.combo_nl_s = nn.Linear(num_spr_basis, self.combo_nl_h, bias=False)
+            self.combo_nl_out = nn.Linear(self.combo_nl_h, 1, bias=False)
+            nn.init.zeros_(self.combo_nl_out.weight)
+        else:
+            self.combo_nl_c = None
+            self.combo_nl_s = None
+            self.combo_nl_out = None
+
+        self.game_head = SmoothLegalRaiseGameHead(
+            combo_h,
+            num_eq_bins=num_eq_bins,
+            num_spr_basis=num_spr_basis,
+            strat_modes=self.strat_modes,
+        )
 
     def _forward_core(
         self,
@@ -607,7 +694,8 @@ class SmoothSprSobolevNet(PolarSpecNet):
 
         # Head-only FP32 dual-number evaluation (backbone < 3% extra cost, exact analytical d/dw!)
         with torch.autocast(device_type=c_all.device.type, enabled=False):
-            out_2m = self.out_proj(self.out_norm(c_all)).float()  # [B, 2*1326, 2*M]
+            c_norm = self.out_norm(c_all).float()
+            out_2m = self.out_proj(c_norm)  # [B, 2*1326, 2*M]
             alpha_o = out_2m[:, :NUM_COMBOS, :M]
             beta_o = out_2m[:, :NUM_COMBOS, M:]
             alpha_i = out_2m[:, NUM_COMBOS:, :M]
@@ -631,8 +719,29 @@ class SmoothSprSobolevNet(PolarSpecNet):
             dv_eqr_o = (base_o * dphi_dw.unsqueeze(1)).sum(dim=-1)
             dv_eqr_i = (base_i * dphi_dw.unsqueeze(1)).sum(dim=-1)
 
+            # Optional `PDRVN012` nonlinear Dual-SiLU per-combo SPR interaction (`phi_0 * w_out . silu(W_c c + W_s phi)`)
+            if self.combo_nl_h > 0 and self.combo_nl_c is not None:
+                assert self.combo_nl_s is not None and self.combo_nl_out is not None
+                u_c = self.combo_nl_c(c_norm)                     # [B, 2*1326, H_nl]
+                u_s = self.combo_nl_s(phi).unsqueeze(1)           # [B, 1, H_nl]
+                du_s = self.combo_nl_s(dphi_dw).unsqueeze(1)      # [B, 1, H_nl]
+                z_nl = u_c + u_s
+                sig_nl = torch.sigmoid(z_nl)
+                a_nl = z_nl * sig_nl
+                da_nl = (sig_nl * (1.0 + z_nl * (1.0 - sig_nl))) * du_s
+                raw_nl = self.combo_nl_out(a_nl).squeeze(-1)      # [B, 2*1326]
+                draw_nl = self.combo_nl_out(da_nl).squeeze(-1)    # [B, 2*1326]
+                phi0 = phi[:, 0:1]
+                dphi0 = dphi_dw[:, 0:1]
+                nl_v = phi0 * raw_nl
+                nl_d = dphi0 * raw_nl + phi0 * draw_nl
+                v_eqr_o = v_eqr_o + nl_v[:, :NUM_COMBOS]
+                v_eqr_i = v_eqr_i + nl_v[:, NUM_COMBOS:]
+                dv_eqr_o = dv_eqr_o + nl_d[:, :NUM_COMBOS]
+                dv_eqr_i = dv_eqr_i + nl_d[:, NUM_COMBOS:]
+
             g_bo, g_bi, dg_bo, dg_bi = self.game_head.forward_with_deriv(
-                last_curve_o, last_curve_i, Jn, Jn_row, Jn_col, spr_val
+                last_curve_o, last_curve_i, Jn, Jn_row, Jn_col, spr_val, phi=phi, dphi_dw=dphi_dw
             )
             g_o = last_dom._interp_2d(g_bo, eq_o_f, vol_oop.float()).squeeze(-1)
             g_i = last_dom._interp_2d(g_bi, eq_i_f, vol_ip.float()).squeeze(-1)
@@ -667,6 +776,7 @@ class SmoothSprSobolevNet(PolarSpecNet):
             return po, pi, dpo_dw, dpi_dw, spr_val
         return po, pi
 
+    @torch.compiler.disable
     def forward_with_deriv(
         self,
         g_in: torch.Tensor,
@@ -688,11 +798,12 @@ class SmoothSprSobolevNet(PolarSpecNet):
 
     @torch.no_grad()
     def export_pdrvn11(self, path: str | Path) -> None:
-        """Export `PDRVN011` binary format matching Rust `EquityGridDominanceModel::read_after_magic_v11`."""
+        """Export `PDRVN011` or `PDRVN012` binary format matching Rust `EquityGridDominanceModel`."""
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
+        magic = PDRVN12_MAGIC if self.enhanced_head else PDRVN11_MAGIC
         with path.open("wb") as f:
-            f.write(PDRVN11_MAGIC)
+            f.write(magic)
             f.write(
                 struct.pack(
                     "<10I",
@@ -766,3 +877,15 @@ class SmoothSprSobolevNet(PolarSpecNet):
             _write_linear(f, gh.ip_strat)
             _write_tensor_f32(f, gh.call_temp)
             _write_tensor_f32(f, gh.game_scale)
+
+            if self.enhanced_head:
+                assert self.combo_nl_c is not None and self.combo_nl_s is not None and self.combo_nl_out is not None
+                assert gh.spr_strat_mix is not None and gh.oop_strat_delta is not None and gh.ip_strat_delta is not None
+                f.write(struct.pack("<I", self.combo_nl_h))
+                _write_linear(f, self.combo_nl_c)
+                _write_tensor_f32(f, self.combo_nl_s.weight)
+                _write_tensor_f32(f, self.combo_nl_out.weight)
+                f.write(struct.pack("<I", self.strat_modes))
+                _write_tensor_f32(f, gh.spr_strat_mix.weight)
+                _write_linear(f, gh.oop_strat_delta)
+                _write_linear(f, gh.ip_strat_delta)
