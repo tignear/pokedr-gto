@@ -652,6 +652,81 @@ class PreflopFlopAvgNetTorch(nn.Module):
             wr_lin(f, self.out_proj)
             wr_t(f, self.spr_scale.view(1))
 
+    @torch.no_grad()
+    def load_pdrpfvn(self, path: Path) -> None:
+        """Exact inverse of `export_pdrpfvn` for warm-start replay-mixed fine-tuning."""
+        def rd_u32(f) -> int:
+            return struct.unpack("<I", f.read(4))[0]
+        def rd_t(f, t: torch.Tensor) -> None:
+            n = t.numel()
+            raw = f.read(n * 4)
+            if len(raw) != n * 4:
+                raise EOFError(f"Expected {n * 4} bytes, got {len(raw)}")
+            arr = np.frombuffer(raw, dtype="<f4").reshape(t.shape).copy()
+            t.copy_(torch.from_numpy(arr).to(device=t.device, dtype=t.dtype))
+        def rd_lin(f, lin: nn.Linear) -> None:
+            rd_t(f, lin.weight)
+            assert lin.bias is not None
+            rd_t(f, lin.bias)
+        def rd_ln(f, ln: nn.LayerNorm) -> None:
+            rd_t(f, ln.weight)
+            rd_t(f, ln.bias)
+
+        with Path(path).open("rb") as f:
+            magic = f.read(8)
+            expected = PDRPFVN2_MAGIC if self.version >= 2 else PDRPFVN_MAGIC
+            if magic != expected:
+                raise ValueError(f"Bad magic {magic!r} in {path}, expected {expected!r}")
+            hdr = (rd_u32(f), rd_u32(f), rd_u32(f), rd_u32(f), rd_u32(f))
+            exp_hdr = (self.global_h, self.combo_h, self.num_bins, self.num_heads, self.transfer_rank)
+            if hdr != exp_hdr:
+                raise ValueError(f"Header mismatch in {path}: got {hdr}, expected {exp_hdr}")
+            rd_t(f, self.equity_mat)
+            rd_lin(f, self.g_in_proj)
+            rd_ln(f, self.g_in_norm)
+            rd_ln(f, self.g_block.norm1)
+            rd_lin(f, self.g_block.fc1)
+            rd_ln(f, self.g_block.norm2)
+            rd_lin(f, self.g_block.fc2)
+            rd_lin(f, self.g_to_c)
+            rd_lin(f, self.c1_f_proj)
+            rd_t(f, self.class_emb)
+            rd_t(f, self.seat_emb)
+            rd_ln(f, self.c1_in_norm)
+            rd_ln(f, self.c1_block.norm1)
+            rd_lin(f, self.c1_block.fc1)
+            rd_ln(f, self.c1_block.norm2)
+            rd_lin(f, self.c1_block.fc2)
+            rd_lin(f, self.c1_block.ada)
+            rd_ln(f, self.blk_norm)
+            rd_lin(f, self.blk_proj)
+            rd_ln(f, self.pool_norm)
+            rd_lin(f, self.pool_fc1)
+            rd_lin(f, self.pool_fc2)
+            rd_lin(f, self.bin_in_proj)
+            rd_t(f, self.bin_pos)
+            rd_ln(f, self.attn_norm)
+            rd_lin(f, self.q_proj)
+            rd_lin(f, self.k_proj)
+            rd_lin(f, self.v_proj)
+            rd_lin(f, self.o_proj)
+            rd_t(f, self.rel_bias)
+            rd_ln(f, self.ffn_norm)
+            rd_lin(f, self.ffn_fc1)
+            rd_lin(f, self.ffn_fc2)
+            rd_ln(f, self.read_norm)
+            rd_lin(f, self.read_proj)
+            rd_lin(f, self.transfer_u)
+            rd_lin(f, self.transfer_v)
+            rd_ln(f, self.dec_block.norm1)
+            rd_lin(f, self.dec_block.fc1)
+            rd_ln(f, self.dec_block.norm2)
+            rd_lin(f, self.dec_block.fc2)
+            rd_lin(f, self.dec_block.ada)
+            rd_ln(f, self.out_norm)
+            rd_lin(f, self.out_proj)
+            rd_t(f, self.spr_scale.view(1))
+
 
 RECORD_DTYPE_V1 = np.dtype(
     [
@@ -782,6 +857,7 @@ def main() -> int:
     ap.add_argument("--global-h", type=int, default=192)
     ap.add_argument("--combo-h", type=int, default=96)
     ap.add_argument("--own-reach-mask-prob", type=float, default=0.12)
+    ap.add_argument("--init-pdrpfvn", type=Path, default=None, help="Warm-start weights from existing .pdrpfvn")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
@@ -830,6 +906,9 @@ def main() -> int:
         transfer_rank=16,
         version=args.version,
     ).to(device)
+    if args.init_pdrpfvn is not None:
+        model.load_pdrpfvn(args.init_pdrpfvn)
+        print(f"Warm-started PreflopFlopAvgNet(v{args.version}) from {args.init_pdrpfvn}", flush=True)
     ema = copy.deepcopy(model).eval()
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs, eta_min=args.lr * 0.02)
