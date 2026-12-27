@@ -806,6 +806,7 @@ impl PreflopFlopAvgNet {
     pub fn equity_table(&self) -> PreflopEquityTable {
         PreflopEquityTable {
             equity: self.equity_169x169.clone(),
+            tie_prob: Vec::new(),
             pair_weight: preflop_pair_weights_169().to_vec(),
             boards_sampled: 20_000,
         }

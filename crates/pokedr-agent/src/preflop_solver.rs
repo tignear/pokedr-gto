@@ -97,8 +97,23 @@ pub fn class169_label(idx: usize) -> String {
 #[derive(Debug, Clone)]
 pub struct PreflopEquityTable {
     pub equity: Vec<f32>,
+    /// Exact blocker-aware 169x169 showdown tie probability `P(tie | c_a, c_b)` (needed for
+    /// exact concave Malmuth-Harville ICM where `u_tie > 0.5 * (u_win + u_lose)`).
+    pub tie_prob: Vec<f32>,
     pub pair_weight: Vec<f32>,
     pub boards_sampled: usize,
+}
+
+impl PreflopEquityTable {
+    /// Exact tie probability for class pair `(a, b)`, or `0.0` if loaded from a legacy table
+    /// without tie probabilities.
+    #[inline]
+    pub fn tie_prob_at(&self, a: usize, b: usize) -> f32 {
+        self.tie_prob
+            .get(a * NUM_CLASSES_169 + b)
+            .copied()
+            .unwrap_or(0.0)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -155,11 +170,11 @@ pub fn compute_preflop_equity_table(num_boards: usize, seed: u64) -> PreflopEqui
 
     // 2. Parallel Monte Carlo over random 5-card boards using sorted strength sweep + blocker check.
     let n = NUM_CLASSES_169 * NUM_CLASSES_169;
-    let (wins, totals) = (0..num_boards)
+    let (wins, ties, totals) = (0..num_boards)
         .into_par_iter()
         .fold(
-            || (vec![0.0f64; n], vec![0.0f64; n]),
-            |(mut w_acc, mut t_acc), b_idx| {
+            || (vec![0.0f64; n], vec![0.0f64; n], vec![0.0f64; n]),
+            |(mut w_acc, mut tie_acc, mut t_acc), b_idx| {
                 let mut rng = Rng64::new(
                     seed.wrapping_mul(6_364_136_223_846_793_005)
                         .wrapping_add(b_idx as u64 + 1),
@@ -202,34 +217,39 @@ pub fn compute_preflop_equity_table(num_boards: usize, seed: u64) -> PreflopEqui
                             } else {
                                 w_acc[idx_ab] += 0.5;
                                 w_acc[idx_ba] += 0.5;
+                                tie_acc[idx_ab] += 1.0;
+                                tie_acc[idx_ba] += 1.0;
                             }
                         }
                     }
                 }
-                (w_acc, t_acc)
+                (w_acc, tie_acc, t_acc)
             },
         )
         .reduce(
-            || (vec![0.0f64; n], vec![0.0f64; n]),
-            |(mut w1, mut t1), (w2, t2)| {
+            || (vec![0.0f64; n], vec![0.0f64; n], vec![0.0f64; n]),
+            |(mut w1, mut tie1, mut t1), (w2, tie2, t2)| {
                 for i in 0..n {
                     w1[i] += w2[i];
+                    tie1[i] += tie2[i];
                     t1[i] += t2[i];
                 }
-                (w1, t1)
+                (w1, tie1, t1)
             },
         );
 
     let mut equity = vec![0.5f32; n];
+    let mut tie_prob = vec![0.0f32; n];
     for a in 0..NUM_CLASSES_169 {
         for b in 0..NUM_CLASSES_169 {
             let idx = a * NUM_CLASSES_169 + b;
             if totals[idx] > 0.0 {
                 equity[idx] = (wins[idx] / totals[idx]) as f32;
+                tie_prob[idx] = (ties[idx] / totals[idx]) as f32;
             }
         }
     }
-    // Enforce exact antisymmetry eq[a,b] + eq[b,a] == 1.0
+    // Enforce exact antisymmetry eq[a,b] + eq[b,a] == 1.0 and symmetric tie_prob
     for a in 0..NUM_CLASSES_169 {
         equity[a * NUM_CLASSES_169 + a] = 0.5;
         for b in (a + 1)..NUM_CLASSES_169 {
@@ -238,11 +258,15 @@ pub fn compute_preflop_equity_table(num_boards: usize, seed: u64) -> PreflopEqui
             let avg = 0.5 * (equity[ab] + (1.0 - equity[ba]));
             equity[ab] = avg;
             equity[ba] = 1.0 - avg;
+            let tp = 0.5 * (tie_prob[ab] + tie_prob[ba]);
+            tie_prob[ab] = tp;
+            tie_prob[ba] = tp;
         }
     }
 
     PreflopEquityTable {
         equity,
+        tie_prob,
         pair_weight,
         boards_sampled: num_boards,
     }

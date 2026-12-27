@@ -495,4 +495,253 @@ mod tests {
             assert!((is - 1.0).abs() < 1e-3, "ip sum={is}");
         }
     }
+
+    #[test]
+    #[ignore]
+    fn gen_v14u_universal_pbs_file() {
+        use crate::belief::all_1326_combos;
+        use crate::preflop_solver::{
+            PreflopBlueprint, canonical_1755_flops, class169_from_cards,
+            solve_preflop_blueprint_for_root_with_flop_avg_net,
+        };
+        use crate::preflop_vnet::PreflopFlopAvgNet;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let bp_200 =
+            PreflopBlueprint::load_file(root.join("work/models/preflop_200bb_pdrpf3_v4.pdrpf"))
+                .unwrap();
+        let pvn =
+            PreflopFlopAvgNet::load_file(root.join("work/models/preflop_flop_avg_v4.pdrpfvn"))
+                .unwrap();
+
+        // Collect all reachable non-all-in Flop leaves from a (root_state, blueprint) pair.
+        struct LeafRange {
+            pot: u32,
+            eff_stack: u32,
+            can_donk: bool,
+            sb_r: [f32; 169],
+            bb_r: [f32; 169],
+            weight: f32,
+        }
+        fn extract_flop_leaves(
+            root_st: &HunlState,
+            bp: &PreflopBlueprint,
+            tag: &str,
+            out: &mut Vec<LeafRange>,
+        ) {
+            fn dfs(
+                st: &HunlState,
+                key: &str,
+                sb_r: [f32; 169],
+                bb_r: [f32; 169],
+                bp: &PreflopBlueprint,
+                out: &mut Vec<LeafRange>,
+            ) {
+                if st.outcome != HandOutcome::Ongoing {
+                    return;
+                }
+                if st.street != HandStreet::Preflop {
+                    let eff = st.sb_stack.min(st.bb_stack);
+                    if eff >= 100 && st.pot >= 200 {
+                        let sm: f32 = sb_r.iter().sum();
+                        let bm: f32 = bb_r.iter().sum();
+                        if sm > 0.5 && bm > 0.5 {
+                            let spr = eff as f32 / st.pot as f32;
+                            // Weight pot leverage & key wide-range SPR band
+                            let w = if (1.0..=15.0).contains(&spr) { 2.0 } else { 1.0 };
+                            out.push(LeafRange {
+                                pot: st.pot,
+                                eff_stack: eff,
+                                can_donk: st.can_donk,
+                                sb_r,
+                                bb_r,
+                                weight: w,
+                            });
+                        }
+                    }
+                    return;
+                }
+                let Some((acts, probs)) = bp.nodes.get(key) else {
+                    return;
+                };
+                let actor = st.to_act;
+                for (ai, &act) in acts.iter().enumerate() {
+                    let off = ai * 169;
+                    let mut nsb = sb_r;
+                    let mut nbb = bb_r;
+                    let mut mass = 0.0f32;
+                    for c in 0..169 {
+                        let p = probs[off + c];
+                        match actor {
+                            Seat::Sb => {
+                                nsb[c] *= p;
+                                mass += nsb[c];
+                            }
+                            Seat::Bb => {
+                                nbb[c] *= p;
+                                mass += nbb[c];
+                            }
+                        }
+                    }
+                    if mass <= 0.25 {
+                        continue;
+                    }
+                    let mut next = st.clone();
+                    if next.apply_action(act).is_ok() {
+                        let nk = format!("{key}{}", act.to_slumbot_incr());
+                        dfs(&next, &nk, nsb, nbb, bp, out);
+                    }
+                }
+            }
+            let before = out.len();
+            dfs(root_st, "", [1.0; 169], [1.0; 169], bp, out);
+            println!("  extracted {} flop leaves from {tag}", out.len() - before);
+        }
+
+        let mut leaves_200 = Vec::new();
+        extract_flop_leaves(&HunlState::new_slumbot_hand(), &bp_200, "200BB v4", &mut leaves_200);
+
+        let tourney_specs = [
+            ("10BB 0-ante", HunlState::new_hand_with_antes(50, 100, 1_000, 1_000, 0, 0, 0)),
+            ("15BB +1BB ante", HunlState::new_hand_with_antes(50, 100, 1_500, 1_500, 0, 100, 0)),
+            ("20BB 0-ante", HunlState::new_hand_with_antes(50, 100, 2_000, 2_000, 0, 0, 0)),
+            ("20BB +1BB ante", HunlState::new_hand_with_antes(50, 100, 2_000, 2_000, 0, 100, 0)),
+            ("35BB +1BB ante", HunlState::new_hand_with_antes(50, 100, 3_500, 3_500, 0, 100, 0)),
+            ("60BB 0-ante", HunlState::new_hand_with_antes(50, 100, 6_000, 6_000, 0, 0, 0)),
+        ];
+        let mut leaves_mtt = Vec::new();
+        for (name, st) in &tourney_specs {
+            let bp =
+                solve_preflop_blueprint_for_root_with_flop_avg_net(st.clone(), 1200, &pvn, 0)
+                    .unwrap();
+            extract_flop_leaves(st, &bp, name, &mut leaves_mtt);
+        }
+
+        // Partition canonical 1,755 flops into Monotone / Two-Tone / Rainbow for texture-balanced sampling
+        let canon = canonical_1755_flops();
+        let (mut mono, mut twotone, mut rainbow) = (Vec::new(), Vec::new(), Vec::new());
+        for (b, _) in &canon {
+            let cs = b.cards();
+            let s0 = cs[0].suit;
+            let s1 = cs[1].suit;
+            let s2 = cs[2].suit;
+            if s0 == s1 && s1 == s2 {
+                mono.push(b.clone());
+            } else if s0 == s1 || s1 == s2 || s0 == s2 {
+                twotone.push(b.clone());
+            } else {
+                rainbow.push(b.clone());
+            }
+        }
+        println!(
+            "Canonical flops: mono={} twotone={} rainbow={} | leaves_200={} leaves_mtt={}",
+            mono.len(),
+            twotone.len(),
+            rainbow.len(),
+            leaves_200.len(),
+            leaves_mtt.len()
+        );
+
+        let all_1326 = all_1326_combos();
+        let mut rng = Rng64::new(2026_1228_14);
+        let pick_leaf = |pool: &[LeafRange], rng: &mut Rng64| -> usize {
+            let tot: f32 = pool.iter().map(|l| l.weight).sum();
+            let mut r = rng.next_f32() * tot;
+            for (i, l) in pool.iter().enumerate() {
+                r -= l.weight;
+                if r <= 0.0 {
+                    return i;
+                }
+            }
+            pool.len() - 1
+        };
+
+        let n_records = 4000usize;
+        let mut records = Vec::with_capacity(n_records);
+        for i in 0..n_records {
+            // 45% 200BB v4 preflop-range leaves + 55% 10BB-60BB wide tournament leaves
+            let leaf = if (i % 20) < 9 {
+                &leaves_200[pick_leaf(&leaves_200, &mut rng)]
+            } else {
+                &leaves_mtt[pick_leaf(&leaves_mtt, &mut rng)]
+            };
+            // Texture mix: 25% Monotone, 45% Two-Tone, 30% Rainbow!
+            let u_tex = rng.next_f32();
+            let board = if u_tex < 0.25 {
+                &mono[(rng.next_u64() as usize) % mono.len()]
+            } else if u_tex < 0.70 {
+                &twotone[(rng.next_u64() as usize) % twotone.len()]
+            } else {
+                &rainbow[(rng.next_u64() as usize) % rainbow.len()]
+            };
+
+            // Mild class-symmetric perturbation preserving 100% suit isomorphism
+            let mut m_sb = [1.0f32; 169];
+            let mut m_bb = [1.0f32; 169];
+            if rng.next_f32() < 0.65 {
+                for c in 0..169 {
+                    m_sb[c] = (0.65 + 0.70 * rng.next_f32()).max(0.05);
+                    m_bb[c] = (0.65 + 0.70 * rng.next_f32()).max(0.05);
+                }
+            }
+            let b_mask = board
+                .cards()
+                .iter()
+                .fold(0u64, |m, &c| m | (1u64 << c.index()));
+            let mut oop_range = vec![0.0f32; NUM_PRIVATE_COMBOS];
+            let mut ip_range = vec![0.0f32; NUM_PRIVATE_COMBOS];
+            let (mut o_sum, mut i_sum) = (0.0f32, 0.0f32);
+            for (idx, &(c1, c2)) in all_1326.iter().enumerate() {
+                if (((1u64 << c1.index()) | (1u64 << c2.index())) & b_mask) != 0 {
+                    continue;
+                }
+                let cl = class169_from_cards(c1, c2);
+                let wo = leaf.bb_r[cl] * m_bb[cl];
+                let wi = leaf.sb_r[cl] * m_sb[cl];
+                oop_range[idx] = wo;
+                ip_range[idx] = wi;
+                o_sum += wo;
+                i_sum += wi;
+            }
+            if o_sum <= 1e-9 || i_sum <= 1e-9 {
+                continue;
+            }
+            for v in &mut oop_range {
+                *v /= o_sum;
+            }
+            for v in &mut ip_range {
+                *v /= i_sum;
+            }
+            let cs = board.cards();
+            let mut bc = [255u8; 5];
+            bc[0] = cs[0].index() as u8;
+            bc[1] = cs[1].index() as u8;
+            bc[2] = cs[2].index() as u8;
+            // Mild SPR jitter (±15%) around real leaf SPR
+            let spr_j = 0.85 + 0.30 * rng.next_f32();
+            let pot = 1000.0f32;
+            let eff = ((leaf.eff_stack as f32 / leaf.pot.max(1) as f32) * spr_j * pot)
+                .clamp(250.0, 100_000.0);
+            records.push(PbsRecord {
+                board_len: 3,
+                board_cards: bc,
+                can_donk: leaf.can_donk,
+                pot,
+                eff_stack: eff,
+                oop_range,
+                ip_range,
+            });
+        }
+        let out_path = root.join("work/v14u/universal_flop_root.pdrpbs");
+        save_pdrpbs_records(&out_path, 3, &records).unwrap();
+        println!(
+            "Saved {} universal (200BB v4 + 10BB..60BB MTT wide-range) PBS records to {}",
+            records.len(),
+            out_path.display()
+        );
+    }
 }

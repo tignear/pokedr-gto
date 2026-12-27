@@ -445,6 +445,31 @@ enum Command {
         #[arg(long, default_value_t = 0, help = "Extra dead pot chips (e.g., folded blinds/antes)")]
         dead_pot: u32,
     },
+    #[command(about = "Solve an exact N-player (2..=9) Malmuth-Harville ICM Push/Fold Nash Equilibrium")]
+    SolveIcmPreflop {
+        #[arg(long, help = "Comma-separated starting stacks in action order [UTG.., BTN, SB, BB] (e.g., 2500,300,1500)")]
+        stacks: String,
+        #[arg(long, help = "Comma-separated descending tournament prize payouts (e.g., 0.65,0.35 or 50,30,20)")]
+        payouts: String,
+        #[arg(long, default_value_t = 50, help = "Small blind in chips")]
+        sb: u32,
+        #[arg(long, default_value_t = 100, help = "Big blind in chips")]
+        bb: u32,
+        #[arg(long, default_value_t = 0, help = "Per-player dead ante in chips")]
+        ante: u32,
+        #[arg(long, default_value_t = 0, help = "Dead BB ante in chips (TDA order, e.g., 100 = 1 BB)")]
+        bb_ante: u32,
+        #[arg(long, default_value_t = 1000, help = "DCFR+ iterations")]
+        iterations: u32,
+        #[arg(long, default_value_t = 4000, help = "Random 5-card boards for exact 169x169 equity & tie_prob table")]
+        boards: usize,
+        #[arg(long, default_value_t = 3, help = "Max simultaneous all-in contenders (2 or 3)")]
+        max_allin: usize,
+        #[arg(long, default_value_t = 2026, help = "Deterministic RNG seed")]
+        seed: u64,
+        #[arg(long, default_value_t = 0.01, help = "Only display decision nodes with equilibrium reach >= min_reach")]
+        min_reach: f64,
+    },
     #[command(about = "Generate exact 1,755-Flop-integrated preflop training samples (.pdrpfds) for PreflopFlopAvgNet")]
     GenPreflopAvgDataset {
         #[arg(long, help = "Flop-Root ValueNet (.pdrvn, tag=30)")]
@@ -1088,6 +1113,33 @@ fn main() -> Result<(), String> {
                 sb_ante,
                 bb_ante,
                 dead_pot,
+            )?;
+        }
+        Command::SolveIcmPreflop {
+            stacks,
+            payouts,
+            sb,
+            bb,
+            ante,
+            bb_ante,
+            iterations,
+            boards,
+            max_allin,
+            seed,
+            min_reach,
+        } => {
+            agent_cli::run_solve_icm_preflop(
+                &stacks,
+                &payouts,
+                sb,
+                bb,
+                ante,
+                bb_ante,
+                iterations,
+                boards,
+                max_allin,
+                seed,
+                min_reach,
             )?;
         }
         Command::GenPreflopAvgDataset {

@@ -3302,6 +3302,112 @@ pub fn run_gen_flop_sizing_dataset(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn run_solve_icm_preflop(
+    stacks_csv: &str,
+    payouts_csv: &str,
+    sb: u32,
+    bb: u32,
+    ante: u32,
+    bb_ante: u32,
+    iterations: u32,
+    boards: usize,
+    max_allin: usize,
+    seed: u64,
+    min_reach: f64,
+) -> Result<(), String> {
+    let stacks: Vec<u32> = stacks_csv
+        .split(',')
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| {
+            s.trim()
+                .parse::<u32>()
+                .map_err(|e| format!("invalid stack {:?}: {e}", s.trim()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let payouts: Vec<f64> = payouts_csv
+        .split(',')
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| {
+            s.trim()
+                .parse::<f64>()
+                .map_err(|e| format!("invalid payout {:?}: {e}", s.trim()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut spot = pokedr_agent::IcmPreflopSpot::new(stacks, sb, bb, ante, bb_ante, payouts);
+    spot.max_allin_players = max_allin;
+    let sol = pokedr_agent::solve_icm_push_fold(&spot, iterations, boards, seed)?;
+
+    let names = spot.seat_names();
+    println!(
+        "=== Exact Malmuth-Harville ICM Push/Fold Nash ({}-max, iters={}, boards={}, elapsed={:.1} ms) ===",
+        spot.num_players(),
+        sol.iterations,
+        boards,
+        sol.elapsed_ms
+    );
+    println!(
+        "Blinds={sb}/{bb} Ante={ante} BB-Ante={bb_ante} | Payouts={:?} | TotalExploitability={:.4}% of prize pool",
+        spot.payouts, sol.total_exploitability_pct
+    );
+    println!("\nSeat Summary:");
+    for i in 0..spot.num_players() {
+        let s0_pct = 100.0 * sol.starting_icm[i] / sol.total_payout;
+        let eq_pct = 100.0 * sol.equilibrium_icm[i] / sol.total_payout;
+        let diff = eq_pct - s0_pct;
+        println!(
+            "  {:<6} stack={:>6} ({:>5.1} BB) | StartICM={:>6.2}% -> EqICM={:>6.2}% ({:+.3}%) | BR_gap={:.4}%",
+            names[i],
+            spot.stacks[i],
+            spot.stacks[i] as f64 / bb as f64,
+            s0_pct,
+            eq_pct,
+            diff,
+            sol.br_gap_pct[i]
+        );
+    }
+
+    println!("\nPairwise Bubble Factor Matrix BF[row vs col]:");
+    print!("        ");
+    for nm in &names {
+        print!("{:>7}", nm);
+    }
+    println!();
+    for (i, nm) in names.iter().enumerate() {
+        print!("  {:<6}", nm);
+        for j in 0..spot.num_players() {
+            print!("{:>7.2}", sol.bubble_factors[i][j]);
+        }
+        println!();
+    }
+
+    println!("\nEquilibrium Push / Call Ranges (reach >= {:.2}%):", min_reach * 100.0);
+    for nd in &sol.nodes {
+        if nd.reach_prob < min_reach {
+            continue;
+        }
+        let key_lbl = if nd.key.is_empty() { "<root>" } else { &nd.key };
+        let rng_s = sol
+            .range_summary(&nd.key, 0.25)
+            .unwrap_or_default();
+        let preview = if rng_s.len() > 110 {
+            format!("{}...", &rng_s[..110])
+        } else {
+            rng_s
+        };
+        println!(
+            "  [{:<8}] {:<6} reach={:>5.1}% | Push/Call={:>5.1}% | {}",
+            key_lbl,
+            nd.seat_name,
+            nd.reach_prob * 100.0,
+            nd.push_or_call_freq * 100.0,
+            preview
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod aivat_tests {
     use super::*;
