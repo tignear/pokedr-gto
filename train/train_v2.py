@@ -62,7 +62,7 @@ def load_pdrds_and_pdreq_to_gpu(
             raise ValueError(f"mixed street/draw_stats across shards: {(street_tag, has_draw_stats)} vs {(st, draw_st)}")
 
         mm_ds = np.memmap(pdrds_path, dtype=RECORD_DTYPE, mode="r", offset=20, shape=(total,))
-        n_eq_arrs = 6 if draw_st else 2
+        n_eq_arrs = 8 if draw_st == 2 else (6 if draw_st else 2)
         mm_eq = np.memmap(pdreq_path, dtype="<f4", mode="r", offset=24, shape=(total, n_eq_arrs, NUM_COMBOS))
 
         blens = mm_ds["board_len"].astype(np.int64)

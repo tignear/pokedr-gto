@@ -1,8 +1,9 @@
 use pokedr_agent::{
     AgentMode, BeliefState, DatasetGenConfig, HandClass169, HandOutcome, HandStreet, HunlAction,
-    HunlAgent, HunlState, LbrMode, PreflopBlueprint, Seat, SelfPlayConfig, SubgameConfig,
-    all_1326_combos, collect_selfplay_pbs, default_preflop_blueprint, enrich_pdrds_with_equity,
-    evaluate_lbr, generate_cfv_dataset, load_leaf_evaluator_with_tag, load_pdrpbs_records,
+    HunlAgent, HunlState, LbrEstimator, LbrMode, LbrOptions, PreflopBlueprint, Seat,
+    SelfPlayConfig, SubgameConfig, all_1326_combos, collect_selfplay_pbs,
+    default_preflop_blueprint, enrich_pdrds_with_equity, evaluate_lbr_with_options,
+    generate_cfv_dataset, load_leaf_evaluator_with_tag, load_pdrpbs_records,
     postflop_abstraction_for_spot, preflop_strategy_with_blueprint, solve_preflop_blueprint,
 };
 use pokedr_core::terminal_cfv::evaluate_7_cards;
@@ -1948,6 +1949,10 @@ fn print_preflop_audit(
 pub fn run_eval_lbr(
     mode: &str,
     lbr_mode_str: &str,
+    lbr_estimator_str: &str,
+    turn_runouts: usize,
+    river_runouts: usize,
+    fixed_iters: Option<&str>,
     pairs: usize,
     seed: u64,
     log_interval: usize,
@@ -1958,7 +1963,7 @@ pub fn run_eval_lbr(
     safe_turn_vnet: Option<PathBuf>,
     safe_river_vnet: Option<PathBuf>,
 ) -> Result<(), String> {
-    let cfg = build_agent_config(
+    let mut cfg = build_agent_config(
         mode,
         preflop_bp.as_ref(),
         preflop_vnet.as_ref(),
@@ -1967,6 +1972,24 @@ pub fn run_eval_lbr(
         safe_turn_vnet.as_ref(),
         safe_river_vnet.as_ref(),
     )?;
+    if let Some(spec) = fixed_iters {
+        let parts: Vec<u32> = spec
+            .split(',')
+            .filter_map(|s| s.trim().parse::<u32>().ok())
+            .collect();
+        if parts.len() != 3 || parts.iter().any(|&n| n == 0) {
+            return Err(format!(
+                "invalid --fixed-iters {spec:?} (expected 'flop,turn,river' positive ints, e.g. 96,64,768)"
+            ));
+        }
+        cfg.flop_iterations = parts[0];
+        cfg.turn_iterations = parts[1];
+        cfg.river_iterations = parts[2];
+        cfg.flop_budget_ms = 120_000;
+        cfg.turn_budget_ms = 120_000;
+        cfg.river_budget_ms = 120_000;
+        cfg.decision_budget_ms = 360_000;
+    }
     let lbr_mode = match lbr_mode_str.trim().to_ascii_lowercase().as_str() {
         "fcpa" | "all" => LbrMode::Fcpa,
         "postflop" | "postflop-fcpa" => LbrMode::PostflopFcpa,
@@ -1977,28 +2000,44 @@ pub fn run_eval_lbr(
             ));
         }
     };
+    let estimator = match lbr_estimator_str.trim().to_ascii_lowercase().as_str() {
+        "rb" | "rao-blackwell" | "raoblackwell" => LbrEstimator::RaoBlackwell,
+        "mc" | "mc-aiev" | "allin-ev" => LbrEstimator::MonteCarloAllInEv,
+        "mc-raw" | "raw" | "legacy" => LbrEstimator::MonteCarloRaw,
+        other => {
+            return Err(format!(
+                "invalid --lbr-estimator {other:?} (expected rb, mc, or mc-raw)"
+            ));
+        }
+    };
+    let opts = LbrOptions {
+        mode: lbr_mode,
+        estimator,
+        turn_runouts: turn_runouts.max(1),
+        river_runouts: river_runouts.max(1),
+    };
     pokedr_agent::subgame::reset_safe_gadget_stats();
-    let rep = evaluate_lbr(cfg, pairs, seed, lbr_mode, log_interval)?;
+    let rep = evaluate_lbr_with_options(cfg, pairs, seed, opts, log_interval)?;
     let sg = pokedr_agent::subgame::snapshot_safe_gadget_stats();
     let names = ["Preflop", "Flop", "Turn", "River"];
     println!(
-        "\n=== LBR Summary (Lisý & Bowling 2017, mode={lbr_mode:?}, pairs={}, hands={}) ===",
-        rep.pairs, rep.hands
+        "\n=== LBR Summary (Lisý & Bowling 2017, mode={lbr_mode:?}, est={:?}(t={},r={}), pairs={}, hands={}) ===",
+        rep.estimator, rep.turn_runouts, rep.river_runouts, rep.pairs, rep.hands
     );
     println!(
-        "  LBR Winrate (Exploitability Lower Bound): {:+.2} ± {:.2} BB/100 ({:+.1} mBB/hand) | total_chips={:+.0} | elapsed={:.1}s",
+        "  LBR Winrate (Exploitability Lower Bound): {:+.2} ± {:.2} BB/100 ({:+.1} mBB/hand) | total_chips={:+.1} | elapsed={:.1}s",
         rep.lbr_bb_per_100, rep.lbr_ci95_bb_per_100, rep.lbr_mbb_per_hand, rep.lbr_chips, rep.elapsed_s
     );
     for i in 0..4 {
-        let n = rep.street_counts[i];
-        let avg = if n > 0 {
-            rep.street_lbr_chips[i] / n as f64
+        let w = rep.street_weights[i];
+        let avg = if w > 1e-9 {
+            rep.street_lbr_chips[i] / w
         } else {
             0.0
         };
         println!(
-            "  End={:<7}: n={:4} lbr_chips={:+8.0} avg={:+6.1}/hand",
-            names[i], n, rep.street_lbr_chips[i], avg
+            "  End={:<7}: w={:6.1} lbr_chips={:+9.1} avg={:+6.1}/hand",
+            names[i], w, rep.street_lbr_chips[i], avg
         );
     }
     if sg.eligible > 0 || sg.active > 0 || sg.failed > 0 {

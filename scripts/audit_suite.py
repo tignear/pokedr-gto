@@ -278,7 +278,11 @@ def run_gate_4_historic_catastrophes(agent: StdioAgent) -> list[str]:
     print("\n=== [Gate 4/4] Historic Catastrophe & Convergence Floor Gate ===")
     cases = [
         ("p1138b KhQd 5h5d5c", 0, ["Kh", "Qd"], ["5h", "5d", "5c"], "b250b750c/b1125b2813", "b7033", 0.05),
-        ("p211a  5c4c 6hQsQd", 1, ["5c", "4c"], ["6h", "Qs", "Qd"], "b225c/kb338b845", "b2113", 0.05),
+        # Exact 49x48 b-inary GTO on 6hQsQd (b225c/kb338b845): 5c4c is a genuine +EV 57.5% 3-bet bluff
+        # (EV=+4.6, Fold=42.4%), while 5c3c (Fold=99.7%, Raise=0.3%) and 4c3c (Fold=99.9%, Raise=0.1%)
+        # are pure no-BDFD air folds. Guard both 5c3c and 4c3c (< 5%) instead of the legacy 5c4c heuristic.
+        ("p211a  5c3c 6hQsQd", 1, ["5c", "3c"], ["6h", "Qs", "Qd"], "b225c/kb338b845", "b2113", 0.05),
+        ("p211b  4c3c 6hQsQd", 1, ["4c", "3c"], ["6h", "Qs", "Qd"], "b225c/kb338b845", "b2113", 0.05),
         ("p582a  Kh2h 9sJh9c", 1, ["Kh", "2h"], ["9s", "Jh", "9c"], "b250b1000c/kb1500b3750", "b9375", 0.05),
         ("p501b  2c5c Jh4d3d", 0, ["2c", "5c"], ["Jh", "4d", "3d"], "b225c/kb338b845b2113", "b5283", 0.05),
         ("p1395a TcJs 5s4sKs", 1, ["Tc", "Js"], ["5s", "4s", "Ks"], "b200b800b2000c/kb1320b3300", "b8250", 0.05),
@@ -316,7 +320,7 @@ def main() -> int:
     parser.add_argument(
         "--flop-vnet",
         type=Path,
-        default=Path(os.environ.get("POKEDR_FLOP_VNET", "work/models/flop_end_v13_champ_c48_r2.pdrvn")),
+        default=Path(os.environ.get("POKEDR_FLOP_VNET", "work/models/flop_end_v14_champ_c48_r2.pdrvn")),
     )
     parser.add_argument("--safe-river-vnet", type=Path, default=Path("work/models/river_v6_r2_100k_c48.pdrvn"))
     parser.add_argument(

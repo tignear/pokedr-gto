@@ -277,10 +277,11 @@ class PolarSpecNet(nn.Module):
         num_rounds: int = 1,
         street_tag: int = 3,
         global_in: int = EQV2_GLOBAL_DIM,
+        combo_in: int = EQV2_COMBO_DIM,
     ) -> None:
         super().__init__()
         self.global_in = global_in
-        self.combo_in = EQV2_COMBO_DIM
+        self.combo_in = combo_in
         self.global_h = global_h
         self.context_dim = context_dim
         self.combo_h = combo_h
@@ -299,7 +300,7 @@ class PolarSpecNet(nn.Module):
 
         # 2. Combo input + Exact 52x8 Blocker-Spectrum fusion + Round-1 AdaLN ResBlock
         self.c1_g_proj = nn.Linear(context_dim, combo_h)
-        self.c1_f_proj = nn.Linear(EQV2_COMBO_DIM, combo_h)
+        self.c1_f_proj = nn.Linear(combo_in, combo_h)
         self.c1_spec_proj = nn.Linear(SPEC_FEAT_DIM, combo_h, bias=False)
         self.c1_in_norm = nn.LayerNorm(combo_h, eps=1e-5)
         self.c1_block = AdaLNResBlock(combo_h, context_dim)

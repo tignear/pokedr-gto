@@ -876,6 +876,8 @@ fn cached_turn_rivers(board: &Board) -> Result<TurnPreparedRivers, String> {
 pub const PDREQ_MAGIC: &[u8; 8] = b"PDREQ001";
 pub const EQV2_GLOBAL_DIM: usize = 52;
 pub const EQV2_COMBO_DIM: usize = 16;
+pub const EQV2_GLOBAL_DIM_V14: usize = 57;
+pub const EQV2_COMBO_DIM_V14: usize = 24;
 
 /// Exact analytical showdown equity and future-runout draw potential per 1326 combo.
 #[derive(Debug, Clone)]
@@ -886,6 +888,10 @@ pub struct ExactEquityFeatures {
     pub std_ip: [f32; NUM_PRIVATE_COMBOS],
     pub nut_oop: [f32; NUM_PRIVATE_COMBOS],
     pub nut_ip: [f32; NUM_PRIVATE_COMBOS],
+    /// Exact average 6-card Turn equity (on 3-card Flop) or identical to `eq_*` on Turn/River.
+    /// `delta_draw = eq_7 - eq_6` cleanly exposes frontdoor FDs, BDFDs, and vulnerable made hands!
+    pub eq6_oop: [f32; NUM_PRIVATE_COMBOS],
+    pub eq6_ip: [f32; NUM_PRIVATE_COMBOS],
 }
 
 impl Default for ExactEquityFeatures {
@@ -897,8 +903,198 @@ impl Default for ExactEquityFeatures {
             std_ip: [0.0; NUM_PRIVATE_COMBOS],
             nut_oop: [0.0; NUM_PRIVATE_COMBOS],
             nut_ip: [0.0; NUM_PRIVATE_COMBOS],
+            eq6_oop: [0.0; NUM_PRIVATE_COMBOS],
+            eq6_ip: [0.0; NUM_PRIVATE_COMBOS],
         }
     }
+}
+
+/// Cached 100% S_4 suit-invariant analytical Flop draw & blocker geometry (`0.00 us`/leaf!).
+#[derive(Debug, Clone)]
+pub struct FlopDrawTable {
+    pub is_twotone: f32,
+    pub is_monotone: f32,
+    pub is_paired: f32,
+    pub fd_front_flag: [f32; NUM_PRIVATE_COMBOS],
+    pub fd_front_rank: [f32; NUM_PRIVATE_COMBOS],
+    pub bdfd_rank: [f32; NUM_PRIVATE_COMBOS],
+    pub flush_blk_rank: [f32; NUM_PRIVATE_COMBOS],
+    pub omega_fd: [f32; NUM_PRIVATE_COMBOS],
+    pub str_outs_norm: [f32; NUM_PRIVATE_COMBOS],
+    pub bdsd_norm: [f32; NUM_PRIVATE_COMBOS],
+}
+
+impl Default for FlopDrawTable {
+    fn default() -> Self {
+        Self {
+            is_twotone: 0.0,
+            is_monotone: 0.0,
+            is_paired: 0.0,
+            fd_front_flag: [0.0; NUM_PRIVATE_COMBOS],
+            fd_front_rank: [0.0; NUM_PRIVATE_COMBOS],
+            bdfd_rank: [0.0; NUM_PRIVATE_COMBOS],
+            flush_blk_rank: [0.0; NUM_PRIVATE_COMBOS],
+            omega_fd: [0.0; NUM_PRIVATE_COMBOS],
+            str_outs_norm: [0.0; NUM_PRIVATE_COMBOS],
+            bdsd_norm: [0.0; NUM_PRIVATE_COMBOS],
+        }
+    }
+}
+
+#[inline]
+fn highest_straight_mask13(m13: u16) -> i32 {
+    let m14 = (m13 << 1) | ((m13 >> 12) & 1);
+    let mut k = 9i32;
+    while k >= 0 {
+        let pat = 0x1Fu16 << (k as u32);
+        if (m14 & pat) == pat {
+            return k;
+        }
+        k -= 1;
+    }
+    -1
+}
+
+impl FlopDrawTable {
+    /// Compute exact 100% S_4 suit-invariant draw/blocker geometry for any board (`len == 3`
+    /// populates all Flop features; `len != 3` returns all zeros).
+    pub fn for_board(board: &Board) -> Self {
+        let mut t = Self::default();
+        let bcards = board.cards();
+        if bcards.len() != 3 {
+            return t;
+        }
+        let mut bc = [0u8; 4];
+        let mut b_m13 = 0u16;
+        let mut brank_cnt = [0u8; 13];
+        for &c in bcards {
+            bc[c.suit.index()] += 1;
+            let r = c.rank.index();
+            b_m13 |= 1u16 << r;
+            brank_cnt[r] += 1;
+        }
+        let max_bc = *bc.iter().max().unwrap_or(&0);
+        let dom_suit = bc.iter().position(|&x| x == max_bc).unwrap_or(0);
+        t.is_twotone = if max_bc == 2 { 1.0 } else { 0.0 };
+        t.is_monotone = if max_bc >= 3 { 1.0 } else { 0.0 };
+        t.is_paired = if brank_cnt.iter().any(|&c| c >= 2) { 1.0 } else { 0.0 };
+
+        let all = all_1326_combos();
+        for (idx, &(c1, c2)) in all.iter().enumerate() {
+            if board.contains(c1) || board.contains(c2) {
+                continue;
+            }
+            let r1 = c1.rank.index();
+            let s1 = c1.suit.index();
+            let r2 = c2.rank.index();
+            let s2 = c2.suit.index();
+            let mut hc = [0u8; 4];
+            hc[s1] += 1;
+            hc[s2] += 1;
+
+            // Frontdoor 4-card flush draw (excludes 5-card made flush)
+            let mut fd_s: Option<usize> = None;
+            for s in 0..4 {
+                if hc[s] >= 1 && bc[s] + hc[s] == 4 {
+                    fd_s = Some(s);
+                    break;
+                }
+            }
+            if let Some(s_star) = fd_s {
+                t.fd_front_flag[idx] = 1.0;
+                let max_r = if s1 == s_star && s2 == s_star {
+                    r1.max(r2)
+                } else if s1 == s_star {
+                    r1
+                } else {
+                    r2
+                };
+                let rk = (max_r + 1) as f32 / 13.0;
+                t.fd_front_rank[idx] = rk;
+                t.omega_fd[idx] = 0.5 + 0.5 * rk;
+            }
+
+            // 2-card backdoor flush draw (`c1.suit == c2.suit && bc[s] == 1`)
+            if s1 == s2 && bc[s1] == 1 {
+                t.bdfd_rank[idx] = 0.35 + 0.65 * (r1.max(r2) as f32 / 12.0);
+            }
+
+            // Single-card frontdoor flush blocker on two-tone board (`max_bc == 2 && hc[dom] == 1`)
+            if max_bc == 2 && hc[dom_suit] == 1 {
+                let r_dom = if s1 == dom_suit { r1 } else { r2 };
+                t.flush_blk_rank[idx] = 0.35 + 0.65 * (r_dom as f32 / 12.0);
+            }
+
+            // Exact 14-bit straight draw outs & backdoor straight draw pairs
+            let h_m13 = b_m13 | (1u16 << r1) | (1u16 << r2);
+            if highest_straight_mask13(h_m13) < 0 {
+                let mut outs = 0u32;
+                for tr in 0..13usize {
+                    let bit = 1u16 << tr;
+                    if (h_m13 & bit) != 0 {
+                        continue;
+                    }
+                    if highest_straight_mask13(h_m13 | bit) > highest_straight_mask13(b_m13 | bit) {
+                        outs += 1;
+                    }
+                }
+                if outs > 0 {
+                    t.str_outs_norm[idx] = (outs as f32 / 2.0).clamp(0.0, 1.5);
+                } else {
+                    let mut bd_pairs = 0u32;
+                    for t1 in 0..13usize {
+                        let b1 = 1u16 << t1;
+                        if (h_m13 & b1) != 0 {
+                            continue;
+                        }
+                        for t2 in (t1 + 1)..13usize {
+                            let b2 = 1u16 << t2;
+                            if (h_m13 & b2) != 0 {
+                                continue;
+                            }
+                            let add = b1 | b2;
+                            if highest_straight_mask13(h_m13 | add)
+                                > highest_straight_mask13(b_m13 | add)
+                            {
+                                bd_pairs += 1;
+                            }
+                        }
+                    }
+                    t.bdsd_norm[idx] = (bd_pairs as f32 / 6.0).clamp(0.0, 1.0);
+                }
+            }
+        }
+        t
+    }
+}
+
+pub fn cached_flop_draw_table(board: &Board) -> Arc<FlopDrawTable> {
+    static ZEROS: OnceLock<Arc<FlopDrawTable>> = OnceLock::new();
+    let bcards = board.cards();
+    if bcards.len() != 3 {
+        return ZEROS.get_or_init(|| Arc::new(FlopDrawTable::default())).clone();
+    }
+    let mut key = [
+        bcards[0].index() as u8,
+        bcards[1].index() as u8,
+        bcards[2].index() as u8,
+    ];
+    key.sort_unstable();
+    static CACHE: OnceLock<RwLock<HashMap<[u8; 3], Arc<FlopDrawTable>>>> = OnceLock::new();
+    let map = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = map.read() {
+        if let Some(hit) = guard.get(&key) {
+            return hit.clone();
+        }
+    }
+    let built = Arc::new(FlopDrawTable::for_board(board));
+    if let Ok(mut guard) = map.write() {
+        if guard.len() > 24_000 {
+            guard.clear();
+        }
+        guard.insert(key, built.clone());
+    }
+    built
 }
 
 macro_rules! sweep_packed_boards_aos_impl {
@@ -1830,6 +2026,8 @@ pub(crate) fn compute_exact_equity_features_for_combos_ex(
     match board.cards().len() {
         5 => {
             compute_river_showdown_equity(board, oop_norm, ip_norm, &mut out.eq_oop, &mut out.eq_ip)?;
+            out.eq6_oop = out.eq_oop;
+            out.eq6_ip = out.eq_ip;
             for i in 0..NUM_PRIVATE_COMBOS {
                 out.nut_oop[i] = if out.eq_oop[i] >= 0.85 { 1.0 } else { 0.0 };
                 out.nut_ip[i] = if out.eq_ip[i] >= 0.85 { 1.0 } else { 0.0 };
@@ -1900,6 +2098,7 @@ pub(crate) fn compute_exact_equity_features_for_combos_ex(
                             let mean = (ao.e * inv).clamp(0.0, 1.0);
                             let var = (ao.e2 * inv - mean * mean).max(0.0);
                             out.eq_oop[idx] = mean;
+                            out.eq6_oop[idx] = mean;
                             out.std_oop[idx] = var.sqrt();
                             out.nut_oop[idx] = (ao.n * inv).clamp(0.0, 1.0);
                         }
@@ -1909,6 +2108,7 @@ pub(crate) fn compute_exact_equity_features_for_combos_ex(
                             let mean = (ai.e * inv).clamp(0.0, 1.0);
                             let var = (ai.e2 * inv - mean * mean).max(0.0);
                             out.eq_ip[idx] = mean;
+                            out.eq6_ip[idx] = mean;
                             out.std_ip[idx] = var.sqrt();
                             out.nut_ip[idx] = (ai.n * inv).clamp(0.0, 1.0);
                         }
@@ -2142,6 +2342,7 @@ pub(crate) fn compute_exact_equity_features_for_combos_ex(
                     let mean = (sum_e_oop[idx] / sum_m_oop[idx]).clamp(0.0, 1.0);
                     let var = (sum_e2_oop[idx] / sum_m_oop[idx] - mean * mean).max(0.0);
                     out.eq_oop[idx] = mean;
+                    out.eq6_oop[idx] = mean;
                     out.std_oop[idx] = var.sqrt();
                     out.nut_oop[idx] = (sum_n_oop[idx] / sum_m_oop[idx]).clamp(0.0, 1.0);
                 }
@@ -2149,6 +2350,7 @@ pub(crate) fn compute_exact_equity_features_for_combos_ex(
                     let mean = (sum_e_ip[idx] / sum_m_ip[idx]).clamp(0.0, 1.0);
                     let var = (sum_e2_ip[idx] / sum_m_ip[idx] - mean * mean).max(0.0);
                     out.eq_ip[idx] = mean;
+                    out.eq6_ip[idx] = mean;
                     out.std_ip[idx] = var.sqrt();
                     out.nut_ip[idx] = (sum_n_ip[idx] / sum_m_ip[idx]).clamp(0.0, 1.0);
                 }
@@ -2344,6 +2546,7 @@ pub(crate) fn compute_exact_equity_features_for_combos_ex(
                             let nut = (on * inv).clamp(0.0, 1.0);
                             for &slot_u16 in members {
                                 let idx = plan.slot_to_idx[slot_u16 as usize] as usize;
+                                out.eq6_oop[idx] = mean;
                                 out.std_oop[idx] = std;
                                 out.nut_oop[idx] = nut;
                             }
@@ -2355,6 +2558,7 @@ pub(crate) fn compute_exact_equity_features_for_combos_ex(
                             let nut = (in_ * inv).clamp(0.0, 1.0);
                             for &slot_u16 in members {
                                 let idx = plan.slot_to_idx[slot_u16 as usize] as usize;
+                                out.eq6_ip[idx] = mean;
                                 out.std_ip[idx] = std;
                                 out.nut_ip[idx] = nut;
                             }
@@ -2405,6 +2609,7 @@ pub(crate) fn compute_exact_equity_features_for_combos_ex(
                         let inv = 1.0 / ao.m;
                         let mean = (ao.e * inv).clamp(0.0, 1.0);
                         let var = (ao.e2 * inv - mean * mean).max(0.0);
+                        out.eq6_oop[idx] = mean;
                         out.std_oop[idx] = var.sqrt();
                         out.nut_oop[idx] = (ao.n * inv).clamp(0.0, 1.0);
                     }
@@ -2413,6 +2618,7 @@ pub(crate) fn compute_exact_equity_features_for_combos_ex(
                         let inv = 1.0 / ai.m;
                         let mean = (ai.e * inv).clamp(0.0, 1.0);
                         let var = (ai.e2 * inv - mean * mean).max(0.0);
+                        out.eq6_ip[idx] = mean;
                         out.std_ip[idx] = var.sqrt();
                         out.nut_ip[idx] = (ai.n * inv).clamp(0.0, 1.0);
                     }
@@ -2434,12 +2640,14 @@ pub struct OpponentRemovalStats {
     pub card_q2: [f32; 52],
     pub card_q3: [f32; 52],
     pub card_top10: [f32; 52],
+    pub card_fd: [f32; 52],
     pub tot_eq: f32,
     pub tot_q0: f32,
     pub tot_q1: f32,
     pub tot_q2: f32,
     pub tot_q3: f32,
     pub tot_top10: f32,
+    pub tot_fd: f32,
     pub tot_nut85: f32,
     pub tot_nut95: f32,
 }
@@ -2450,6 +2658,24 @@ impl OpponentRemovalStats {
         norm: &[f32; NUM_PRIVATE_COMBOS],
         eq: &[f32; NUM_PRIVATE_COMBOS],
     ) -> Self {
+        Self::from_range_opt_draw(combos, norm, eq, None)
+    }
+
+    pub fn from_range_with_draw(
+        combos: &[ComboWeight],
+        norm: &[f32; NUM_PRIVATE_COMBOS],
+        eq: &[f32; NUM_PRIVATE_COMBOS],
+        omega_fd: &[f32; NUM_PRIVATE_COMBOS],
+    ) -> Self {
+        Self::from_range_opt_draw(combos, norm, eq, Some(omega_fd))
+    }
+
+    fn from_range_opt_draw(
+        combos: &[ComboWeight],
+        norm: &[f32; NUM_PRIVATE_COMBOS],
+        eq: &[f32; NUM_PRIVATE_COMBOS],
+        omega_fd: Option<&[f32; NUM_PRIVATE_COMBOS]>,
+    ) -> Self {
         let mut s = Self {
             card_sum: [0.0; 52],
             card_eq: [0.0; 52],
@@ -2458,12 +2684,14 @@ impl OpponentRemovalStats {
             card_q2: [0.0; 52],
             card_q3: [0.0; 52],
             card_top10: [0.0; 52],
+            card_fd: [0.0; 52],
             tot_eq: 0.0,
             tot_q0: 0.0,
             tot_q1: 0.0,
             tot_q2: 0.0,
             tot_q3: 0.0,
             tot_top10: 0.0,
+            tot_fd: 0.0,
             tot_nut85: 0.0,
             tot_nut95: 0.0,
         };
@@ -2484,6 +2712,15 @@ impl OpponentRemovalStats {
             s.card_eq[i1] += we;
             s.card_eq[i2] += we;
             s.tot_eq += we;
+
+            if let Some(ofd) = omega_fd {
+                let wfd = w * ofd[idx];
+                if wfd > 0.0 {
+                    s.card_fd[i1] += wfd;
+                    s.card_fd[i2] += wfd;
+                    s.tot_fd += wfd;
+                }
+            }
 
             if e < 0.25 {
                 s.card_q0[i1] += w;
@@ -2735,6 +2972,65 @@ pub fn encode_eqv2_combo(
     ]
 }
 
+/// Build the 24-dim `PDRVN014` equivariant per-combo feature vector (16 legacy EQV2 dims +
+/// 8 strictly S_4 suit-invariant draw/BDFD/flush-blocker/straight-draw geometry features).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn encode_eqv2_combo_v14(
+    c1: Card,
+    c2: Card,
+    idx: usize,
+    is_ip: bool,
+    spr_feat: f32,
+    own_norm: &[f32; NUM_PRIVATE_COMBOS],
+    opp_norm: &[f32; NUM_PRIVATE_COMBOS],
+    own_eq: &[f32; NUM_PRIVATE_COMBOS],
+    opp_eq: &[f32; NUM_PRIVATE_COMBOS],
+    own_eq6: &[f32; NUM_PRIVATE_COMBOS],
+    own_std: &[f32; NUM_PRIVATE_COMBOS],
+    own_nut: &[f32; NUM_PRIVATE_COMBOS],
+    opp_stats: &OpponentRemovalStats,
+    draw_table: &FlopDrawTable,
+) -> [f32; EQV2_COMBO_DIM_V14] {
+    let base = encode_eqv2_combo(
+        c1, c2, idx, is_ip, spr_feat, own_norm, opp_norm, own_eq, opp_eq, own_std, own_nut,
+        opp_stats,
+    );
+    let i1 = c1.index();
+    let i2 = c2.index();
+    let delta_draw = (own_eq[idx] - own_eq6[idx]).clamp(-0.5, 0.5);
+    let blk_fd_raw = (opp_stats.card_fd[i1] + opp_stats.card_fd[i2]
+        - opp_norm[idx] * draw_table.omega_fd[idx])
+        .max(0.0);
+    let blk_fd_mass = (blk_fd_raw / opp_stats.tot_fd.max(1e-4)).clamp(0.0, 1.0);
+    [
+        base[0],
+        base[1],
+        base[2],
+        base[3],
+        base[4],
+        base[5],
+        base[6],
+        base[7],
+        base[8],
+        base[9],
+        base[10],
+        base[11],
+        base[12],
+        base[13],
+        base[14],
+        base[15],
+        delta_draw,
+        draw_table.fd_front_flag[idx],
+        draw_table.fd_front_rank[idx],
+        draw_table.bdfd_rank[idx],
+        draw_table.flush_blk_rank[idx],
+        blk_fd_mass,
+        draw_table.str_outs_norm[idx],
+        draw_table.bdsd_norm[idx],
+    ]
+}
+
 /// Read an existing `.pdrds` dataset and write a compact `.pdreq` (`PDREQ001`) sidecar
 /// containing exact showdown equity (and Turn draw `std` / `nut_prob` when `street_tag == 4`)
 /// in parallel across all CPU threads.
@@ -2758,12 +3054,13 @@ pub fn enrich_pdrds_with_equity(
         .map_err(|e| format!("read header failed: {e}"))?;
     let street_tag = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
     let total = u64::from_le_bytes(hdr[4..12].try_into().unwrap()) as usize;
-    let has_draw_stats: u32 =
-        if street_tag == 3 || street_tag == 30 || street_tag == 4 || street_tag == 40 {
-            1
-        } else {
-            0
-        };
+    let has_draw_stats: u32 = if street_tag == 3 || street_tag == 30 {
+        2
+    } else if street_tag == 4 || street_tag == 40 {
+        1
+    } else {
+        0
+    };
 
     if let Some(parent) = out_pdreq_path.as_ref().parent() {
         if !parent.as_os_str().is_empty() {
@@ -2790,7 +3087,7 @@ pub fn enrich_pdrds_with_equity(
     let progress = AtomicUsize::new(0);
     let mut done_total = 0usize;
 
-    let mut f32_buf = Vec::with_capacity(NUM_PRIVATE_COMBOS * 4 * 6);
+    let mut f32_buf = Vec::with_capacity(NUM_PRIVATE_COMBOS * 4 * 8);
     while done_total < total {
         let n = (total - done_total).min(chunk_size);
         let slice = &mut raw_chunk[..n * rec_bytes];
@@ -2833,7 +3130,18 @@ pub fn enrich_pdrds_with_equity(
 
         for feat in &results {
             f32_buf.clear();
-            let arrays: Vec<&[f32; NUM_PRIVATE_COMBOS]> = if has_draw_stats != 0 {
+            let arrays: Vec<&[f32; NUM_PRIVATE_COMBOS]> = if has_draw_stats == 2 {
+                vec![
+                    &feat.eq_oop,
+                    &feat.eq_ip,
+                    &feat.std_oop,
+                    &feat.std_ip,
+                    &feat.nut_oop,
+                    &feat.nut_ip,
+                    &feat.eq6_oop,
+                    &feat.eq6_ip,
+                ]
+            } else if has_draw_stats != 0 {
                 vec![
                     &feat.eq_oop,
                     &feat.eq_ip,
@@ -3029,6 +3337,7 @@ mod tests {
             ).unwrap();
 
             let mut max_eq_err = 0.0f32;
+            let mut max_eq6_err = 0.0f32;
             let mut max_nut_err = 0.0f32;
             let mut max_var_err = 0.0f32;
             let mut max_std_err = 0.0f32;
@@ -3036,6 +3345,9 @@ mod tests {
                 max_eq_err = max_eq_err
                     .max((fast.eq_oop[i] - exact.eq_oop[i]).abs())
                     .max((fast.eq_ip[i] - exact.eq_ip[i]).abs());
+                max_eq6_err = max_eq6_err
+                    .max((fast.eq6_oop[i] - exact.eq6_oop[i]).abs())
+                    .max((fast.eq6_ip[i] - exact.eq6_ip[i]).abs());
                 max_nut_err = max_nut_err
                     .max((fast.nut_oop[i] - exact.nut_oop[i]).abs())
                     .max((fast.nut_ip[i] - exact.nut_ip[i]).abs());
@@ -3047,9 +3359,89 @@ mod tests {
                     .max((fast.std_ip[i] - exact.std_ip[i]).abs());
             }
             assert!(
-                max_eq_err < 1e-5 && max_nut_err < 1e-5 && max_var_err < 5e-5 && max_std_err < 5e-4,
-                "{label} ({board_str}): iso fast path diverged! eq={max_eq_err:.2e} nut={max_nut_err:.2e} var={max_var_err:.2e} std={max_std_err:.2e}"
+                max_eq_err < 1e-5
+                    && max_eq6_err < 1e-5
+                    && max_nut_err < 1e-5
+                    && max_var_err < 5e-5
+                    && max_std_err < 5e-4,
+                "{label} ({board_str}): iso fast path diverged! eq={max_eq_err:.2e} eq6={max_eq6_err:.2e} nut={max_nut_err:.2e} var={max_var_err:.2e} std={max_std_err:.2e}"
             );
+        }
+    }
+
+    #[test]
+    fn flop_draw_table_9sqhth_and_exact_s4_invariance() {
+        let board = Board::from_str("9sQhTh").unwrap();
+        let tbl = FlopDrawTable::for_board(&board);
+        assert_eq!(tbl.is_twotone, 1.0);
+        assert_eq!(tbl.is_monotone, 0.0);
+        assert_eq!(tbl.is_paired, 0.0);
+
+        let idx_of = |a: &str, b: &str| {
+            combo_index_1326(Card::from_str(a).unwrap(), Card::from_str(b).unwrap()).unwrap()
+        };
+        // AsQs: top-rank BDFD (spades=1 on board), no frontdoor FD, no heart blocker, no 1-card straight out, has BDSD (K+J, J+8)
+        let asqs = idx_of("As", "Qs");
+        assert_eq!(tbl.fd_front_flag[asqs], 0.0);
+        assert!((tbl.bdfd_rank[asqs] - 1.0).abs() < 1e-6);
+        assert_eq!(tbl.flush_blk_rank[asqs], 0.0);
+        assert_eq!(tbl.str_outs_norm[asqs], 0.0);
+        assert!(tbl.bdsd_norm[asqs] > 0.0);
+        // AcQc: NO BDFD (clubs=0 on board), identical straight/BDSD geometry
+        let acqc = idx_of("Ac", "Qc");
+        assert_eq!(tbl.bdfd_rank[acqc], 0.0);
+        assert_eq!(tbl.str_outs_norm[acqc], 0.0);
+        assert_eq!(tbl.bdsd_norm[acqc], tbl.bdsd_norm[asqs]);
+        // AsKs: top-rank BDFD + 1-card Broadway gutshot (J) -> 0.5
+        let asks = idx_of("As", "Ks");
+        assert!((tbl.bdfd_rank[asks] - 1.0).abs() < 1e-6);
+        assert!((tbl.str_outs_norm[asks] - 0.5).abs() < 1e-6);
+        assert_eq!(tbl.bdsd_norm[asks], 0.0);
+        // AhKh: nut frontdoor heart FD + gutshot (J)
+        let ahkh = idx_of("Ah", "Kh");
+        assert_eq!(tbl.fd_front_flag[ahkh], 1.0);
+        assert!((tbl.fd_front_rank[ahkh] - 1.0).abs() < 1e-6);
+        assert!((tbl.omega_fd[ahkh] - 1.0).abs() < 1e-6);
+        assert_eq!(tbl.bdfd_rank[ahkh], 0.0);
+        assert_eq!(tbl.flush_blk_rank[ahkh], 0.0); // 2 hearts in hand, NOT single-card blocker
+        // AsAh: single-card nut heart flush blocker (Ah)
+        let asah = idx_of("As", "Ah");
+        assert_eq!(tbl.fd_front_flag[asah], 0.0);
+        assert!((tbl.flush_blk_rank[asah] - 1.0).abs() < 1e-6);
+        // 8h7h: OESD (J or 6 -> 2 rank outs) + heart FD
+        let h87 = idx_of("8h", "7h");
+        assert_eq!(tbl.fd_front_flag[h87], 1.0);
+        assert!((tbl.str_outs_norm[h87] - 1.0).abs() < 1e-6);
+        // 5c6c: no straight yet, no 1-card straight out, has BDSD pairs (7+8 -> 9-8-7-6-5, etc.)
+        let c56 = idx_of("5c", "6c");
+        assert_eq!(tbl.str_outs_norm[c56], 0.0);
+        assert!(tbl.bdsd_norm[c56] > 0.0);
+
+        // Exact S_4 suit-permutation invariance across all 24 permutations for 3 textures!
+        let all = all_1326_combos();
+        for b_str in ["9sQhTh", "As8s4s", "Kd8c3s", "7h7d2c"] {
+            let b0 = Board::from_str(b_str).unwrap();
+            let t0 = FlopDrawTable::for_board(&b0);
+            for perm in all_suit_permutations() {
+                let bp = Board::new(b0.cards().iter().map(|&c| perm.apply_card(c)).collect()).unwrap();
+                let tp = FlopDrawTable::for_board(&bp);
+                assert_eq!(t0.is_twotone, tp.is_twotone);
+                assert_eq!(t0.is_monotone, tp.is_monotone);
+                assert_eq!(t0.is_paired, tp.is_paired);
+                for (idx, &(c1, c2)) in all.iter().enumerate() {
+                    if b0.contains(c1) || b0.contains(c2) {
+                        continue;
+                    }
+                    let pidx = combo_index_1326(perm.apply_card(c1), perm.apply_card(c2)).unwrap();
+                    assert_eq!(t0.fd_front_flag[idx], tp.fd_front_flag[pidx]);
+                    assert_eq!(t0.fd_front_rank[idx], tp.fd_front_rank[pidx]);
+                    assert_eq!(t0.bdfd_rank[idx], tp.bdfd_rank[pidx]);
+                    assert_eq!(t0.flush_blk_rank[idx], tp.flush_blk_rank[pidx]);
+                    assert_eq!(t0.omega_fd[idx], tp.omega_fd[pidx]);
+                    assert_eq!(t0.str_outs_norm[idx], tp.str_outs_norm[pidx]);
+                    assert_eq!(t0.bdsd_norm[idx], tp.bdsd_norm[pidx]);
+                }
+            }
         }
     }
 }

@@ -35,6 +35,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from model import NUM_COMBOS, _write_linear, _write_ln
+from model_v2 import EQV2_COMBO_DIM, EQV2_COMBO_DIM_V14, EQV2_GLOBAL_DIM_V14
 from model_v5 import _write_tensor_f32
 from model_v7 import (
     PolarSpecNet,
@@ -49,6 +50,7 @@ from model_v9 import compute_legal_bin_pair_mass_gpu, safe_conditional_mean
 PDRVN11_MAGIC = b"PDRVN011"
 PDRVN12_MAGIC = b"PDRVN012"
 PDRVN13_MAGIC = b"PDRVN013"
+PDRVN14_MAGIC = b"PDRVN014"
 SMOOTH_SPR_BASIS = 5
 SMOOTH_SPR_INIT_SCALES = (0.35, 1.0, 2.5, 6.0, 15.0)
 SMOOTH_SPR_BASIS_V12 = 8
@@ -521,7 +523,15 @@ class SmoothSprSobolevNet(PolarSpecNet):
         num_spr_basis: int = SMOOTH_SPR_BASIS,
         enhanced_head: bool = False,
         full_spr_backbone: bool = False,
+        has_draw_geom: bool = False,
     ) -> None:
+        if has_draw_geom:
+            full_spr_backbone = True
+            enhanced_head = True
+            global_in = EQV2_GLOBAL_DIM_V14
+            combo_in = EQV2_COMBO_DIM_V14
+        else:
+            combo_in = EQV2_COMBO_DIM
         super().__init__(
             global_h=global_h,
             global_blocks=global_blocks,
@@ -532,9 +542,11 @@ class SmoothSprSobolevNet(PolarSpecNet):
             num_rounds=num_rounds,
             street_tag=street_tag,
             global_in=global_in,
+            combo_in=combo_in,
         )
         self.enhanced_head = enhanced_head or full_spr_backbone
         self.full_spr_backbone = full_spr_backbone
+        self.has_draw_geom = has_draw_geom
         if self.enhanced_head and num_spr_basis == SMOOTH_SPR_BASIS:
             num_spr_basis = SMOOTH_SPR_BASIS_V12
         self.num_spr_basis = num_spr_basis
@@ -846,9 +858,13 @@ class SmoothSprSobolevNet(PolarSpecNet):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         magic = (
-            PDRVN13_MAGIC
-            if self.full_spr_backbone
-            else (PDRVN12_MAGIC if self.enhanced_head else PDRVN11_MAGIC)
+            PDRVN14_MAGIC
+            if self.has_draw_geom
+            else (
+                PDRVN13_MAGIC
+                if self.full_spr_backbone
+                else (PDRVN12_MAGIC if self.enhanced_head else PDRVN11_MAGIC)
+            )
         )
         with path.open("wb") as f:
             f.write(magic)
@@ -971,9 +987,13 @@ class SmoothSprSobolevNet(PolarSpecNet):
         with path.open("rb") as f:
             magic = f.read(8)
             valid_magics = (
-                (PDRVN13_MAGIC, PDRVN12_MAGIC)
-                if self.full_spr_backbone
-                else ((PDRVN12_MAGIC,) if self.enhanced_head else (PDRVN11_MAGIC,))
+                (PDRVN14_MAGIC,)
+                if self.has_draw_geom
+                else (
+                    (PDRVN13_MAGIC, PDRVN12_MAGIC)
+                    if self.full_spr_backbone
+                    else ((PDRVN12_MAGIC,) if self.enhanced_head else (PDRVN11_MAGIC,))
+                )
             )
             if magic not in valid_magics:
                 raise ValueError(f"Bad magic {magic!r} in {path}, expected one of {valid_magics!r}")

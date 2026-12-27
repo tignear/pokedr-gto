@@ -21,7 +21,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from model_v2 import compute_eqv2_features_gpu
+from model_v2 import compute_eqv2_features_gpu, compute_eqv2_features_v14_gpu
 from model_v3 import TwoRoundDeepSetValueNet
 from model_v4 import BlockerAttnValueNet
 from model_v5 import EquityGridDominanceNet
@@ -40,7 +40,7 @@ def main() -> int:
         choices=[
             "v3", "v4", "v5", "v5_r2", "v5_inv", "v5_inv_r2",
             "v7", "v7_r2", "v8", "v8_r2", "v9", "v9_r2", "v10", "v10_r2",
-            "v11", "v11_r2", "v12", "v12_r2", "v13", "v13_r2",
+            "v11", "v11_r2", "v12", "v12_r2", "v13", "v13_r2", "v14", "v14_r2",
         ],
         required=True,
     )
@@ -69,6 +69,8 @@ def main() -> int:
     parser.add_argument("--exact-ramp-mult", type=float, default=1.0, help="Target multiplier on exact-shard weights by final epoch")
     parser.add_argument("--proj-zs", action="store_true")
     parser.add_argument("--with-can-donk", action="store_true", help="Include 53rd global feature can_donk (from .pdrds pad[0])")
+    parser.add_argument("--low-reach-mix", action="store_true", help="Use 3-tier (0.60 range + 0.25 sqrt + 0.15 unif) active-combo regression weights")
+    parser.add_argument("--r-own-mask-prob", type=float, default=0.0, help="Train-time dropout probability on f[..., 12] (r_own_log) for active combos")
     parser.add_argument("--huber-delta", type=float, default=0.05)
     parser.add_argument("--sobolev-weight", type=float, default=0.25, help="Sobolev Huber loss weight on scalar dV_O/d[ln(1+s)] for v11/v12")
     parser.add_argument("--sobolev-huber-delta", type=float, default=0.05)
@@ -87,10 +89,15 @@ def main() -> int:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
 
+    is_v14 = args.arch in ("v14", "v14_r2")
+    if is_v14 and not args.with_can_donk:
+        args.with_can_donk = True
+
     street_tag, has_draw_stats, train_t, val_t, shard_val_slices = load_weighted_shards_to_gpu(
         args.dataset, args.equity, args.sample_weights, device, args.val_frac, args.exact_val_frac,
         pot_weight_power=args.pot_weight_power,
         include_can_donk=args.with_can_donk,
+        include_draw_geom=is_v14,
     )
     train_n = train_t[0].shape[0]
     val_n = val_t[0].shape[0]
@@ -125,10 +132,10 @@ def main() -> int:
             num_heads=args.num_heads,
             street_tag=street_tag,
         ).to(device)
-    elif args.arch in ("v11", "v11_r2", "v12", "v12_r2", "v13", "v13_r2"):
-        rounds = 2 if args.arch in ("v11_r2", "v12_r2", "v13_r2") else 1
-        enh = args.arch in ("v12", "v12_r2", "v13", "v13_r2")
-        full_spr = args.arch in ("v13", "v13_r2")
+    elif args.arch in ("v11", "v11_r2", "v12", "v12_r2", "v13", "v13_r2", "v14", "v14_r2"):
+        rounds = 2 if args.arch in ("v11_r2", "v12_r2", "v13_r2", "v14_r2") else 1
+        enh = args.arch in ("v12", "v12_r2", "v13", "v13_r2", "v14", "v14_r2")
+        full_spr = args.arch in ("v13", "v13_r2", "v14", "v14_r2")
         model = SmoothSprSobolevNet(
             global_h=args.global_h,
             global_blocks=args.global_blocks,
@@ -141,6 +148,7 @@ def main() -> int:
             global_in=53 if args.with_can_donk else 52,
             enhanced_head=enh,
             full_spr_backbone=full_spr,
+            has_draw_geom=is_v14,
         ).to(device)
     elif args.arch in ("v9", "v9_r2", "v10", "v10_r2"):
         rounds = 2 if args.arch in ("v9_r2", "v10_r2") else 1
@@ -224,8 +232,8 @@ def main() -> int:
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
 
-    is_v11 = args.arch in ("v11", "v11_r2", "v12", "v12_r2", "v13", "v13_r2")
-    is_v13 = args.arch in ("v13", "v13_r2")
+    is_v11 = args.arch in ("v11", "v11_r2", "v12", "v12_r2", "v13", "v13_r2", "v14", "v14_r2")
+    is_v13 = args.arch in ("v13", "v13_r2", "v14", "v14_r2")
 
     def compute_v13_fd_sobolev(
         net,
@@ -335,7 +343,13 @@ def main() -> int:
             nut_ip = (eq_ip >= 0.85).to(eq_ip.dtype)
         sw = split_t[11].index_select(0, idx)
         sob_y = split_t[12].index_select(0, idx)
-        return meta_b, oop_r, ip_r, oop_y, ip_y, eq_oop, eq_ip, std_oop, std_ip, nut_oop, nut_ip, sw, sob_y
+        if is_v14:
+            eq6_oop = split_t[13].index_select(0, idx)
+            eq6_ip = split_t[14].index_select(0, idx)
+            boards_b = split_t[15].index_select(0, idx)
+        else:
+            eq6_oop = eq6_ip = boards_b = None
+        return meta_b, oop_r, ip_r, oop_y, ip_y, eq_oop, eq_ip, std_oop, std_ip, nut_oop, nut_ip, sw, sob_y, eq6_oop, eq6_ip, boards_b
 
     best_score = float("inf")
     t_start = time.monotonic()
@@ -350,7 +364,7 @@ def main() -> int:
 
         for s in range(0, end, bsz):
             idx = perm[s : s + bsz]
-            meta_b, oop_r, ip_r, oop_y, ip_y, eq_oop, eq_ip, std_oop, std_ip, nut_oop, nut_ip, sw, sob_y = (
+            meta_b, oop_r, ip_r, oop_y, ip_y, eq_oop, eq_ip, std_oop, std_ip, nut_oop, nut_ip, sw, sob_y, eq6_oop, eq6_ip, boards_b = (
                 unpack_batch(train_t, idx)
             )
             if exact_train_mask is not None and epoch >= args.exact_ramp_epoch:
@@ -365,16 +379,30 @@ def main() -> int:
                     meta_b = meta_b.clone()
                     bern = (torch.rand((meta_b.shape[0],), device=device) < 0.44).to(meta_b.dtype)
                     meta_b[:, 5] = torch.where(unobs, bern, meta_b[:, 5])
-            g_in, f_oop, f_ip, m_ip, m_oop, pm = compute_eqv2_features_gpu(
-                meta_b, oop_r, ip_r, eq_oop, eq_ip, std_oop, std_ip, nut_oop, nut_ip, combo_cards
-            )
+            if is_v14:
+                g_in, f_oop, f_ip, m_ip, m_oop, pm = compute_eqv2_features_v14_gpu(
+                    meta_b, boards_b, oop_r, ip_r, eq_oop, eq_ip, eq6_oop, eq6_ip,
+                    std_oop, std_ip, nut_oop, nut_ip, combo_cards,
+                )
+            else:
+                g_in, f_oop, f_ip, m_ip, m_oop, pm = compute_eqv2_features_gpu(
+                    meta_b, oop_r, ip_r, eq_oop, eq_ip, std_oop, std_ip, nut_oop, nut_ip, combo_cards
+                )
+            f_oop_tr, f_ip_tr = f_oop, f_ip
+            if args.r_own_mask_prob > 0.0:
+                f_oop_tr = f_oop.clone()
+                f_ip_tr = f_ip.clone()
+                mo = (oop_r > 0) & (torch.rand_like(oop_r) < args.r_own_mask_prob)
+                mi = (ip_r > 0) & (torch.rand_like(ip_r) < args.r_own_mask_prob)
+                f_oop_tr[..., 12] = torch.where(mo, torch.zeros_like(f_oop_tr[..., 12]), f_oop_tr[..., 12])
+                f_ip_tr[..., 12] = torch.where(mi, torch.zeros_like(f_ip_tr[..., 12]), f_ip_tr[..., 12])
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
                 if is_v11:
                     wo = oop_r * m_ip
                     wi = ip_r * m_oop
                     po_f, pi_f, dpo_dw, dpi_dw, spr_val = train_model(
-                        g_in, f_oop, f_ip, eq_oop, eq_ip, oop_r, ip_r, wo, wi, combo_cards, return_deriv=True
+                        g_in, f_oop_tr, f_ip_tr, eq_oop, eq_ip, oop_r, ip_r, wo, wi, combo_cards, return_deriv=True
                     )
                     if args.proj_zs:
                         po_p, pi_p, dV_pred, raw_zs = project_box_zs_with_deriv(
@@ -383,6 +411,7 @@ def main() -> int:
                         loss_p, m, _ = weighted_eqv2_loss(
                             po_p, pi_p, oop_r, ip_r, oop_y, ip_y, m_ip, m_oop, pm, sw,
                             zero_sum_weight=0.0, huber_delta=args.huber_delta,
+                            low_reach_mix=args.low_reach_mix,
                         )
                         loss = loss_p + 0.05 * (raw_zs ** 2).mean()
                     else:
@@ -390,6 +419,7 @@ def main() -> int:
                         loss, m, _ = weighted_eqv2_loss(
                             po_f, pi_f, oop_r, ip_r, oop_y, ip_y, m_ip, m_oop, pm, sw,
                             zero_sum_weight=0.5, huber_delta=args.huber_delta,
+                            low_reach_mix=args.low_reach_mix,
                         )
                     sob_valid = torch.isfinite(sob_y)
                     if args.sobolev_weight > 0.0 and sob_valid.any():
@@ -467,7 +497,7 @@ def main() -> int:
             for s in range(0, val_n, args.batch_size):
                 e = min(s + args.batch_size, val_n)
                 idx = torch.arange(s, e, device=device)
-                meta_b, oop_r, ip_r, oop_y, ip_y, eq_oop, eq_ip, std_oop, std_ip, nut_oop, nut_ip, sw, sob_y = (
+                meta_b, oop_r, ip_r, oop_y, ip_y, eq_oop, eq_ip, std_oop, std_ip, nut_oop, nut_ip, sw, sob_y, eq6_oop, eq6_ip, boards_b = (
                     unpack_batch(val_t, idx)
                 )
                 if args.with_can_donk and meta_b.shape[1] >= 6:
@@ -475,9 +505,15 @@ def main() -> int:
                     if unobs.any():
                         meta_b = meta_b.clone()
                         meta_b[:, 5] = torch.where(unobs, torch.zeros_like(meta_b[:, 5]), meta_b[:, 5])
-                g_in, f_oop, f_ip, m_ip, m_oop, pm = compute_eqv2_features_gpu(
-                    meta_b, oop_r, ip_r, eq_oop, eq_ip, std_oop, std_ip, nut_oop, nut_ip, combo_cards
-                )
+                if is_v14:
+                    g_in, f_oop, f_ip, m_ip, m_oop, pm = compute_eqv2_features_v14_gpu(
+                        meta_b, boards_b, oop_r, ip_r, eq_oop, eq_ip, eq6_oop, eq6_ip,
+                        std_oop, std_ip, nut_oop, nut_ip, combo_cards,
+                    )
+                else:
+                    g_in, f_oop, f_ip, m_ip, m_oop, pm = compute_eqv2_features_gpu(
+                        meta_b, oop_r, ip_r, eq_oop, eq_ip, std_oop, std_ip, nut_oop, nut_ip, combo_cards
+                    )
                 if is_v11:
                     wo = oop_r * m_ip
                     wi = ip_r * m_oop

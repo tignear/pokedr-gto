@@ -309,6 +309,29 @@ enum Command {
         mode: String,
         #[arg(long, default_value = "postflop", help = "LBR mode: postflop, fcpa, or multisize")]
         lbr_mode: String,
+        #[arg(
+            long,
+            default_value = "rb",
+            help = "Variance-reduction estimator: 'rb' (Rao-Blackwell + exact All-In EV + PPS runouts, default), 'mc' (single hero hand + exact All-In EV), or 'mc-raw' (legacy single-runout MC)"
+        )]
+        lbr_estimator: String,
+        #[arg(
+            long,
+            default_value_t = 4,
+            help = "Number of texture-stratified Systematic PPS Turn runouts per non-All-In Flop in 'rb' mode (1=single, 4=default, >=45=exact all 47)"
+        )]
+        turn_runouts: usize,
+        #[arg(
+            long,
+            default_value_t = 1,
+            help = "Number of texture-stratified Systematic PPS River runouts per non-All-In Turn in 'rb' mode (1=default, >=44=exact all 46)"
+        )]
+        river_runouts: usize,
+        #[arg(
+            long,
+            help = "Optional deterministic fixed iteration triple 'flop,turn,river' (e.g. '96,64,768') lifting wall-clock budgets for zero timing jitter"
+        )]
+        fixed_iters: Option<String>,
         #[arg(long, default_value_t = 30)]
         pairs: usize,
         #[arg(long, default_value_t = 42)]
@@ -916,6 +939,10 @@ fn main() -> Result<(), String> {
         Command::EvalLbr {
             mode,
             lbr_mode,
+            lbr_estimator,
+            turn_runouts,
+            river_runouts,
+            fixed_iters,
             pairs,
             seed,
             log_interval,
@@ -929,6 +956,10 @@ fn main() -> Result<(), String> {
             agent_cli::run_eval_lbr(
                 &mode,
                 &lbr_mode,
+                &lbr_estimator,
+                turn_runouts,
+                river_runouts,
+                fixed_iters.as_deref(),
                 pairs,
                 seed,
                 log_interval,

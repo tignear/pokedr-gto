@@ -1,8 +1,9 @@
 use crate::belief::{NUM_PRIVATE_COMBOS, combo_index_1326};
 use crate::equity_features::{
-    EQV2_COMBO_DIM, EQV2_GLOBAL_DIM, OpponentRemovalStats,
-    compute_exact_equity_features_for_combos, compute_exact_equity_features_for_combos_ex,
-    encode_eqv2_combo, encode_eqv2_global, minimal_suit_generators,
+    EQV2_COMBO_DIM, EQV2_COMBO_DIM_V14, EQV2_GLOBAL_DIM, EQV2_GLOBAL_DIM_V14, OpponentRemovalStats,
+    cached_flop_draw_table, compute_exact_equity_features_for_combos,
+    compute_exact_equity_features_for_combos_ex, encode_eqv2_combo, encode_eqv2_combo_v14,
+    encode_eqv2_global, minimal_suit_generators,
 };
 use pokedr_core::{
     Board, ComboWeight, LeafEvalContext, LeafValueEvaluator, Player, SuitPermutation,
@@ -28,6 +29,7 @@ pub const PDRVN10_MAGIC: &[u8; 8] = b"PDRVN010";
 pub const PDRVN11_MAGIC: &[u8; 8] = b"PDRVN011";
 pub const PDRVN12_MAGIC: &[u8; 8] = b"PDRVN012";
 pub const PDRVN13_MAGIC: &[u8; 8] = b"PDRVN013";
+pub const PDRVN14_MAGIC: &[u8; 8] = b"PDRVN014";
 pub const PDRVNQ_MAGIC: &[u8; 8] = b"PDRVNQ01";
 
 /// Compact storage codec for `.pdrvn` and `.pdrpfvn` ValueNet artifacts.
@@ -570,6 +572,10 @@ struct V5Scratch {
     eq_i: Vec<f32>,
     vol_o: Vec<f32>,
     vol_i: Vec<f32>,
+    m_opp_o: Vec<f32>,
+    m_opp_i: Vec<f32>,
+    oop_feats_v14: Vec<[f32; EQV2_COMBO_DIM_V14]>,
+    ip_feats_v14: Vec<[f32; EQV2_COMBO_DIM_V14]>,
     spec_oop: Vec<[f32; 16]>,
     spec_ip: Vec<[f32; 16]>,
     ctx_silu: Vec<f32>,
@@ -2633,6 +2639,7 @@ pub struct EquityGridDominanceModel {
     pub is_polar: bool,
     pub is_smooth_spr: bool,
     pub full_spr_backbone: bool,
+    pub has_draw_geom: bool,
     pub spr_scale: f32,
     pub spr_basis_raw: Vec<f32>,
     pub street_tag: u32,
@@ -2684,39 +2691,43 @@ fn write_adaln_block_coded<W: Write>(
 
 impl EquityGridDominanceModel {
     pub fn read_after_magic<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned_coded(r, false, false, false, false, false, false, false, false, WeightCodec::F32)
+        Self::read_after_magic_versioned_coded(r, false, false, false, false, false, false, false, false, false, WeightCodec::F32)
     }
 
     pub fn read_after_magic_v6<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned_coded(r, true, false, false, false, false, false, false, false, WeightCodec::F32)
+        Self::read_after_magic_versioned_coded(r, true, false, false, false, false, false, false, false, false, WeightCodec::F32)
     }
 
     pub fn read_after_magic_v7<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned_coded(r, true, true, false, false, false, false, false, false, WeightCodec::F32)
+        Self::read_after_magic_versioned_coded(r, true, true, false, false, false, false, false, false, false, WeightCodec::F32)
     }
 
     pub fn read_after_magic_v8<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned_coded(r, true, true, true, false, false, false, false, false, WeightCodec::F32)
+        Self::read_after_magic_versioned_coded(r, true, true, true, false, false, false, false, false, false, WeightCodec::F32)
     }
 
     pub fn read_after_magic_v9<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned_coded(r, true, true, true, true, false, false, false, false, WeightCodec::F32)
+        Self::read_after_magic_versioned_coded(r, true, true, true, true, false, false, false, false, false, WeightCodec::F32)
     }
 
     pub fn read_after_magic_v10<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned_coded(r, true, true, true, true, true, false, false, false, WeightCodec::F32)
+        Self::read_after_magic_versioned_coded(r, true, true, true, true, true, false, false, false, false, WeightCodec::F32)
     }
 
     pub fn read_after_magic_v11<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, false, false, WeightCodec::F32)
+        Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, false, false, false, WeightCodec::F32)
     }
 
     pub fn read_after_magic_v12<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, true, false, WeightCodec::F32)
+        Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, true, false, false, WeightCodec::F32)
     }
 
     pub fn read_after_magic_v13<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, true, true, WeightCodec::F32)
+        Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, true, true, false, WeightCodec::F32)
+    }
+
+    pub fn read_after_magic_v14<R: Read>(r: &mut R) -> Result<Self, String> {
+        Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, true, true, true, WeightCodec::F32)
     }
 
     pub fn read_quantized_after_magic<R: Read>(r: &mut R) -> Result<Self, String> {
@@ -2726,23 +2737,25 @@ impl EquityGridDominanceModel {
         let codec = WeightCodec::from_u8(hdr[0])?;
         let inner = &hdr[1..9];
         if inner == PDRVN5_MAGIC {
-            Self::read_after_magic_versioned_coded(r, false, false, false, false, false, false, false, false, codec)
+            Self::read_after_magic_versioned_coded(r, false, false, false, false, false, false, false, false, false, codec)
         } else if inner == PDRVN6_MAGIC {
-            Self::read_after_magic_versioned_coded(r, true, false, false, false, false, false, false, false, codec)
+            Self::read_after_magic_versioned_coded(r, true, false, false, false, false, false, false, false, false, codec)
         } else if inner == PDRVN7_MAGIC {
-            Self::read_after_magic_versioned_coded(r, true, true, false, false, false, false, false, false, codec)
+            Self::read_after_magic_versioned_coded(r, true, true, false, false, false, false, false, false, false, codec)
         } else if inner == PDRVN8_MAGIC {
-            Self::read_after_magic_versioned_coded(r, true, true, true, false, false, false, false, false, codec)
+            Self::read_after_magic_versioned_coded(r, true, true, true, false, false, false, false, false, false, codec)
         } else if inner == PDRVN9_MAGIC {
-            Self::read_after_magic_versioned_coded(r, true, true, true, true, false, false, false, false, codec)
+            Self::read_after_magic_versioned_coded(r, true, true, true, true, false, false, false, false, false, codec)
         } else if inner == PDRVN10_MAGIC {
-            Self::read_after_magic_versioned_coded(r, true, true, true, true, true, false, false, false, codec)
+            Self::read_after_magic_versioned_coded(r, true, true, true, true, true, false, false, false, false, codec)
         } else if inner == PDRVN11_MAGIC {
-            Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, false, false, codec)
+            Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, false, false, false, codec)
         } else if inner == PDRVN12_MAGIC {
-            Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, true, false, codec)
+            Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, true, false, false, codec)
         } else if inner == PDRVN13_MAGIC {
-            Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, true, true, codec)
+            Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, true, true, false, codec)
+        } else if inner == PDRVN14_MAGIC {
+            Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, true, true, true, codec)
         } else {
             Err(format!("unsupported inner magic inside PDRVNQ01: {inner:?}"))
         }
@@ -2767,6 +2780,7 @@ impl EquityGridDominanceModel {
             false,
             false,
             false,
+            false,
             WeightCodec::F32,
         )
     }
@@ -2782,6 +2796,7 @@ impl EquityGridDominanceModel {
         is_smooth_spr: bool,
         is_enhanced_smooth: bool,
         full_spr_backbone: bool,
+        has_draw_geom: bool,
         codec: WeightCodec,
     ) -> Result<Self, String> {
         let global_in = read_u32(r)? as usize;
@@ -2807,11 +2822,17 @@ impl EquityGridDominanceModel {
         } else {
             (-1.25, Vec::new())
         };
-        if (global_in != EQV2_GLOBAL_DIM && global_in != EQV2_GLOBAL_DIM + 1)
+        if has_draw_geom {
+            if global_in != EQV2_GLOBAL_DIM_V14 || combo_in != EQV2_COMBO_DIM_V14 {
+                return Err(format!(
+                    "unexpected pdrvn14 dims global_in={global_in} combo_in={combo_in} (expected {EQV2_GLOBAL_DIM_V14}/{EQV2_COMBO_DIM_V14})"
+                ));
+            }
+        } else if (global_in != EQV2_GLOBAL_DIM && global_in != EQV2_GLOBAL_DIM + 1)
             || combo_in != EQV2_COMBO_DIM
         {
             return Err(format!(
-                "unexpected pdrvn5/6/7 dims global_in={global_in} combo_in={combo_in}"
+                "unexpected pdrvn5..13 dims global_in={global_in} combo_in={combo_in}"
             ));
         }
         if num_heads == 0 || combo_h % num_heads != 0 || raw_bins < 2 || num_rounds == 0 {
@@ -2996,6 +3017,7 @@ impl EquityGridDominanceModel {
             is_polar,
             is_smooth_spr,
             full_spr_backbone,
+            has_draw_geom,
             spr_scale,
             spr_basis_raw,
             street_tag,
@@ -3021,7 +3043,9 @@ impl EquityGridDominanceModel {
 
     pub fn inner_magic(&self) -> &'static [u8; 8] {
         if self.is_smooth_spr {
-            if self.full_spr_backbone {
+            if self.has_draw_geom {
+                PDRVN14_MAGIC
+            } else if self.full_spr_backbone {
                 PDRVN13_MAGIC
             } else if self.combo_nl.is_some() {
                 PDRVN12_MAGIC
@@ -3301,6 +3325,42 @@ impl EquityGridDominanceModel {
         buf1: &mut Vec<[f32; 16]>,
         buf2: &mut Vec<[f32; 16]>,
     ) {
+        self.forward_round1_adaln_const_into::<EQV2_COMBO_DIM>(
+            g_emb, ctx_silu, feats, spec_opt, out_emb, ada_mod, state, buf1, buf2,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_round1_adaln_v14_into(
+        &self,
+        g_emb: &[f32],
+        ctx_silu: &[f32],
+        feats: &[[f32; EQV2_COMBO_DIM_V14]],
+        spec_opt: Option<&[[f32; 16]]>,
+        out_emb: &mut Vec<f32>,
+        ada_mod: &mut Vec<f32>,
+        state: &mut Vec<[f32; 16]>,
+        buf1: &mut Vec<[f32; 16]>,
+        buf2: &mut Vec<[f32; 16]>,
+    ) {
+        self.forward_round1_adaln_const_into::<EQV2_COMBO_DIM_V14>(
+            g_emb, ctx_silu, feats, spec_opt, out_emb, ada_mod, state, buf1, buf2,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_round1_adaln_const_into<const D: usize>(
+        &self,
+        g_emb: &[f32],
+        ctx_silu: &[f32],
+        feats: &[[f32; D]],
+        spec_opt: Option<&[[f32; 16]]>,
+        out_emb: &mut Vec<f32>,
+        ada_mod: &mut Vec<f32>,
+        state: &mut Vec<[f32; 16]>,
+        buf1: &mut Vec<[f32; 16]>,
+        buf2: &mut Vec<[f32; 16]>,
+    ) {
         let ch = self.combo_h;
         const B: usize = 16;
         ada_mod.resize(ch * 3, 0.0);
@@ -3313,13 +3373,13 @@ impl EquityGridDominanceModel {
         state.resize(ch, [0.0f32; B]);
         buf1.resize(ch, [0.0f32; B]);
         buf2.resize(ch, [0.0f32; B]);
-        let mut fin = [[0.0f32; B]; EQV2_COMBO_DIM];
+        let mut fin = [[0.0f32; B]; D];
         let mut sin = [[0.0f32; B]; 16];
 
         let mut start = 0usize;
         while start < feats.len() {
             let count = (feats.len() - start).min(B);
-            for k in 0..EQV2_COMBO_DIM {
+            for k in 0..D {
                 for b in 0..count {
                     fin[k][b] = feats[start + b][k];
                 }
@@ -5891,6 +5951,9 @@ impl ValueNetLeafEvaluator {
         } else if &magic == PDRVN13_MAGIC {
             let model = EquityGridDominanceModel::read_after_magic_v13(&mut reader)?;
             Ok(Self::new_v5(model))
+        } else if &magic == PDRVN14_MAGIC {
+            let model = EquityGridDominanceModel::read_after_magic_v14(&mut reader)?;
+            Ok(Self::new_v5(model))
         } else if &magic == PDRVNQ_MAGIC {
             let model = EquityGridDominanceModel::read_quantized_after_magic(&mut reader)?;
             Ok(Self::new_v5(model))
@@ -6842,10 +6905,32 @@ impl ValueNetLeafEvaluator {
                     Some((ctx.oop_combos, ctx.ip_combos)),
                     allow_iso,
                 )?;
-                let oop_stats =
-                    OpponentRemovalStats::from_range(ctx.oop_combos, &oop_norm, &eq_feat.eq_oop);
-                let ip_stats =
-                    OpponentRemovalStats::from_range(ctx.ip_combos, &ip_norm, &eq_feat.eq_ip);
+                let draw_table_opt = if model.has_draw_geom {
+                    Some(cached_flop_draw_table(ctx.board))
+                } else {
+                    None
+                };
+                let (oop_stats, ip_stats) = if let Some(ref dt) = draw_table_opt {
+                    (
+                        OpponentRemovalStats::from_range_with_draw(
+                            ctx.oop_combos,
+                            &oop_norm,
+                            &eq_feat.eq_oop,
+                            &dt.omega_fd,
+                        ),
+                        OpponentRemovalStats::from_range_with_draw(
+                            ctx.ip_combos,
+                            &ip_norm,
+                            &eq_feat.eq_ip,
+                            &dt.omega_fd,
+                        ),
+                    )
+                } else {
+                    (
+                        OpponentRemovalStats::from_range(ctx.oop_combos, &oop_norm, &eq_feat.eq_oop),
+                        OpponentRemovalStats::from_range(ctx.ip_combos, &ip_norm, &eq_feat.eq_ip),
+                    )
+                };
                 let (g_in, pm) = encode_eqv2_global(
                     ctx.board.cards().len(),
                     ctx.pot,
@@ -6896,9 +6981,15 @@ impl ValueNetLeafEvaluator {
                             ..
                         } = &mut *g2;
 
-                        let mut g_in_ext = [0.0f32; EQV2_GLOBAL_DIM + 1];
+                        let mut g_in_ext = [0.0f32; EQV2_GLOBAL_DIM_V14];
                         g_in_ext[..EQV2_GLOBAL_DIM].copy_from_slice(&g_in);
                         g_in_ext[EQV2_GLOBAL_DIM] = if ctx.can_donk { 1.0 } else { 0.0 };
+                        if let Some(ref dt) = draw_table_opt {
+                            g_in_ext[53] = dt.is_twotone;
+                            g_in_ext[54] = dt.is_monotone;
+                            g_in_ext[55] = dt.is_paired;
+                            g_in_ext[56] = (oop_stats.tot_fd - ip_stats.tot_fd).clamp(-1.0, 1.0);
+                        }
                         let combo_spr_feat = if model.is_smooth_spr && !model.full_spr_backbone {
                             g_in_ext[47] = 0.0;
                             g_in_ext[48] = 0.0;
@@ -6920,19 +7011,89 @@ impl ValueNetLeafEvaluator {
 
                         oop_pos.clear();
                         oop_feats.clear();
+                        g5.oop_feats_v14.clear();
                         g5.eq_o.clear();
+                        g5.m_opp_o.clear();
                         ip_pos.clear();
                         ip_feats.clear();
+                        g5.ip_feats_v14.clear();
                         g5.eq_i.clear();
+                        g5.m_opp_i.clear();
                         if let Some(ref plan) = orbit_plan {
                             // Exact zero-approximation suit-orbit deduplication: evaluate per-combo
                             // features, MLP, AdaLN, blocker readout, dominance readout, and EQR head
                             // ONLY on canonical orbit representatives (~1.75x fewer on S_2, ~3.8x on S_3)!
                             oop_pos.extend_from_slice(&plan.oop_rep_pos);
+                            ip_pos.extend_from_slice(&plan.ip_rep_pos);
+                        } else {
+                            for (i, cw) in ctx.oop_combos.iter().enumerate() {
+                                if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
+                                    continue;
+                                }
+                                if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                                    oop_pos.push((i, idx));
+                                }
+                            }
+                            for (j, cw) in ctx.ip_combos.iter().enumerate() {
+                                if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
+                                    continue;
+                                }
+                                if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                                    ip_pos.push((j, idx));
+                                }
+                            }
+                        }
+
+                        if let Some(ref dt) = draw_table_opt {
                             for &(i, idx) in oop_pos.iter() {
                                 let cw = ctx.oop_combos[i];
                                 g5.eq_o.push(eq_feat.eq_oop[idx]);
-                                oop_feats.push(encode_eqv2_combo(
+                                let f = encode_eqv2_combo_v14(
+                                    cw.first,
+                                    cw.second,
+                                    idx,
+                                    false,
+                                    combo_spr_feat,
+                                    &oop_norm,
+                                    &ip_norm,
+                                    &eq_feat.eq_oop,
+                                    &eq_feat.eq_ip,
+                                    &eq_feat.eq6_oop,
+                                    &eq_feat.std_oop,
+                                    &eq_feat.nut_oop,
+                                    &ip_stats,
+                                    dt,
+                                );
+                                g5.m_opp_o.push(f[5]);
+                                g5.oop_feats_v14.push(f);
+                            }
+                            for &(j, idx) in ip_pos.iter() {
+                                let cw = ctx.ip_combos[j];
+                                g5.eq_i.push(eq_feat.eq_ip[idx]);
+                                let f = encode_eqv2_combo_v14(
+                                    cw.first,
+                                    cw.second,
+                                    idx,
+                                    true,
+                                    combo_spr_feat,
+                                    &ip_norm,
+                                    &oop_norm,
+                                    &eq_feat.eq_ip,
+                                    &eq_feat.eq_oop,
+                                    &eq_feat.eq6_ip,
+                                    &eq_feat.std_ip,
+                                    &eq_feat.nut_ip,
+                                    &oop_stats,
+                                    dt,
+                                );
+                                g5.m_opp_i.push(f[5]);
+                                g5.ip_feats_v14.push(f);
+                            }
+                        } else {
+                            for &(i, idx) in oop_pos.iter() {
+                                let cw = ctx.oop_combos[i];
+                                g5.eq_o.push(eq_feat.eq_oop[idx]);
+                                let f = encode_eqv2_combo(
                                     cw.first,
                                     cw.second,
                                     idx,
@@ -6945,13 +7106,14 @@ impl ValueNetLeafEvaluator {
                                     &eq_feat.std_oop,
                                     &eq_feat.nut_oop,
                                     &ip_stats,
-                                ));
+                                );
+                                g5.m_opp_o.push(f[5]);
+                                oop_feats.push(f);
                             }
-                            ip_pos.extend_from_slice(&plan.ip_rep_pos);
                             for &(j, idx) in ip_pos.iter() {
                                 let cw = ctx.ip_combos[j];
                                 g5.eq_i.push(eq_feat.eq_ip[idx]);
-                                ip_feats.push(encode_eqv2_combo(
+                                let f = encode_eqv2_combo(
                                     cw.first,
                                     cw.second,
                                     idx,
@@ -6964,62 +7126,19 @@ impl ValueNetLeafEvaluator {
                                     &eq_feat.std_ip,
                                     &eq_feat.nut_ip,
                                     &oop_stats,
-                                ));
-                            }
-                        } else {
-                            for (i, cw) in ctx.oop_combos.iter().enumerate() {
-                                if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
-                                    continue;
-                                }
-                                if let Some(idx) = combo_index_1326(cw.first, cw.second) {
-                                    oop_pos.push((i, idx));
-                                    g5.eq_o.push(eq_feat.eq_oop[idx]);
-                                    oop_feats.push(encode_eqv2_combo(
-                                        cw.first,
-                                        cw.second,
-                                        idx,
-                                        false,
-                                        combo_spr_feat,
-                                        &oop_norm,
-                                        &ip_norm,
-                                        &eq_feat.eq_oop,
-                                        &eq_feat.eq_ip,
-                                        &eq_feat.std_oop,
-                                        &eq_feat.nut_oop,
-                                        &ip_stats,
-                                    ));
-                                }
-                            }
-                            for (j, cw) in ctx.ip_combos.iter().enumerate() {
-                                if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
-                                    continue;
-                                }
-                                if let Some(idx) = combo_index_1326(cw.first, cw.second) {
-                                    ip_pos.push((j, idx));
-                                    g5.eq_i.push(eq_feat.eq_ip[idx]);
-                                    ip_feats.push(encode_eqv2_combo(
-                                        cw.first,
-                                        cw.second,
-                                        idx,
-                                        true,
-                                        combo_spr_feat,
-                                        &ip_norm,
-                                        &oop_norm,
-                                        &eq_feat.eq_ip,
-                                        &eq_feat.eq_oop,
-                                        &eq_feat.std_ip,
-                                        &eq_feat.nut_ip,
-                                        &oop_stats,
-                                    ));
-                                }
+                                );
+                                g5.m_opp_i.push(f[5]);
+                                ip_feats.push(f);
                             }
                         }
+                        let n_oop = oop_pos.len();
+                        let n_ip = ip_pos.len();
 
                         g5.wo.clear();
                         let mut wo_sum = 0.0f32;
                         for (k, &(_, idx)) in oop_pos.iter().enumerate() {
                             let mult = orbit_plan.as_ref().map_or(1.0, |p| p.oop_rep_mult[k]);
-                            let w = mult * oop_norm[idx] * oop_feats[k][5];
+                            let w = mult * oop_norm[idx] * g5.m_opp_o[k];
                             g5.wo.push(w);
                             wo_sum += w;
                         }
@@ -7031,7 +7150,7 @@ impl ValueNetLeafEvaluator {
                         let mut wi_sum = 0.0f32;
                         for (k, &(_, idx)) in ip_pos.iter().enumerate() {
                             let mult = orbit_plan.as_ref().map_or(1.0, |p| p.ip_rep_mult[k]);
-                            let w = mult * ip_norm[idx] * ip_feats[k][5];
+                            let w = mult * ip_norm[idx] * g5.m_opp_i[k];
                             g5.wi.push(w);
                             wi_sum += w;
                         }
@@ -7076,12 +7195,21 @@ impl ValueNetLeafEvaluator {
                                 &mut g5.spec_ip,
                             );
                             g5.vol_o.clear();
-                            for f in oop_feats.iter() {
-                                g5.vol_o.push(((f[3] - 0.10) / 0.22).clamp(0.0, 1.0));
-                            }
                             g5.vol_i.clear();
-                            for f in ip_feats.iter() {
-                                g5.vol_i.push(((f[3] - 0.10) / 0.22).clamp(0.0, 1.0));
+                            if model.has_draw_geom {
+                                for f in g5.oop_feats_v14.iter() {
+                                    g5.vol_o.push(((f[3] - 0.10) / 0.22).clamp(0.0, 1.0));
+                                }
+                                for f in g5.ip_feats_v14.iter() {
+                                    g5.vol_i.push(((f[3] - 0.10) / 0.22).clamp(0.0, 1.0));
+                                }
+                            } else {
+                                for f in oop_feats.iter() {
+                                    g5.vol_o.push(((f[3] - 0.10) / 0.22).clamp(0.0, 1.0));
+                                }
+                                for f in ip_feats.iter() {
+                                    g5.vol_i.push(((f[3] - 0.10) / 0.22).clamp(0.0, 1.0));
+                                }
                             }
                             (
                                 Some(g5.spec_oop.as_slice()),
@@ -7094,28 +7222,53 @@ impl ValueNetLeafEvaluator {
                         };
 
                         // Round-1 AdaLN combo encoder
-                        model.forward_round1_adaln_into(
-                            g_emb,
-                            &g5.ctx_silu,
-                            oop_feats,
-                            spec_o_opt,
-                            &mut g5.c_oop,
-                            &mut g5.ada_mod,
-                            c_state,
-                            c_buf1,
-                            c_buf2,
-                        );
-                        model.forward_round1_adaln_into(
-                            g_emb,
-                            &g5.ctx_silu,
-                            ip_feats,
-                            spec_i_opt,
-                            &mut g5.c_ip,
-                            &mut g5.ada_mod,
-                            c_state,
-                            c_buf1,
-                            c_buf2,
-                        );
+                        if model.has_draw_geom {
+                            model.forward_round1_adaln_v14_into(
+                                g_emb,
+                                &g5.ctx_silu,
+                                &g5.oop_feats_v14,
+                                spec_o_opt,
+                                &mut g5.c_oop,
+                                &mut g5.ada_mod,
+                                c_state,
+                                c_buf1,
+                                c_buf2,
+                            );
+                            model.forward_round1_adaln_v14_into(
+                                g_emb,
+                                &g5.ctx_silu,
+                                &g5.ip_feats_v14,
+                                spec_i_opt,
+                                &mut g5.c_ip,
+                                &mut g5.ada_mod,
+                                c_state,
+                                c_buf1,
+                                c_buf2,
+                            );
+                        } else {
+                            model.forward_round1_adaln_into(
+                                g_emb,
+                                &g5.ctx_silu,
+                                oop_feats,
+                                spec_o_opt,
+                                &mut g5.c_oop,
+                                &mut g5.ada_mod,
+                                c_state,
+                                c_buf1,
+                                c_buf2,
+                            );
+                            model.forward_round1_adaln_into(
+                                g_emb,
+                                &g5.ctx_silu,
+                                ip_feats,
+                                spec_i_opt,
+                                &mut g5.c_ip,
+                                &mut g5.ada_mod,
+                                c_state,
+                                c_buf1,
+                                c_buf2,
+                            );
+                        }
 
                         // Stacked rounds of (Split-Card Blocker + 32-Bin Equity Dominance + AdaLN Decoder)
                         let t_mult = if model.is_smooth_spr {
@@ -7124,9 +7277,9 @@ impl ValueNetLeafEvaluator {
                             1
                         };
                         g5.t_oop.clear();
-                        g5.t_oop.resize(oop_feats.len() * t_mult, 0.0);
+                        g5.t_oop.resize(n_oop * t_mult, 0.0);
                         g5.t_ip.clear();
-                        g5.t_ip.resize(ip_feats.len() * t_mult, 0.0);
+                        g5.t_ip.resize(n_ip * t_mult, 0.0);
                         let use_legal_pair = model.diff_game.as_ref().is_some_and(|gh| gh.is_legal_raise);
                         if use_legal_pair {
                             model.compute_legal_bin_pair_mass_into_mapped(
@@ -7227,7 +7380,7 @@ impl ValueNetLeafEvaluator {
                                 &mut g5.c_oop,
                                 &g5.blk_oop,
                                 &g5.dom_oop,
-                                oop_feats.len(),
+                                n_oop,
                                 &mut g5.ada_mod,
                                 c_state,
                                 c_buf1,
@@ -7239,7 +7392,7 @@ impl ValueNetLeafEvaluator {
                                 &mut g5.c_ip,
                                 &g5.blk_ip,
                                 &g5.dom_ip,
-                                ip_feats.len(),
+                                n_ip,
                                 &mut g5.ada_mod,
                                 c_state,
                                 c_buf1,
@@ -7247,9 +7400,9 @@ impl ValueNetLeafEvaluator {
                             );
                         }
 
-                        // Dual EQR + Bluff output head (+ optional PDRVN006..011 Transfer + SPR Gate/Basis)
-                        oop_deltas.resize(oop_feats.len(), 0.0);
-                        ip_deltas.resize(ip_feats.len(), 0.0);
+                        // Dual EQR + Bluff output head (+ optional PDRVN006..014 Transfer + SPR Gate/Basis)
+                        oop_deltas.resize(n_oop, 0.0);
+                        ip_deltas.resize(n_ip, 0.0);
                         if model.is_smooth_spr {
                             let spr_v = ((spr_feat * 4.0).clamp(-2.0, 6.0).exp_m1()).max(0.0);
                             model.forward_smooth_eqr_head_into(
@@ -7349,13 +7502,13 @@ impl ValueNetLeafEvaluator {
                             for (r, &(_, idx)) in oop_pos.iter().enumerate() {
                                 let r_h = oop_norm[idx];
                                 if r_h > 0.0 {
-                                    ev_oop += plan.oop_rep_mult[r] * r_h * oop_feats[r][5] * oop_deltas[r];
+                                    ev_oop += plan.oop_rep_mult[r] * r_h * g5.m_opp_o[r] * oop_deltas[r];
                                 }
                             }
                             for (r, &(_, idx)) in ip_pos.iter().enumerate() {
                                 let r_v = ip_norm[idx];
                                 if r_v > 0.0 {
-                                    ev_ip += plan.ip_rep_mult[r] * r_v * ip_feats[r][5] * ip_deltas[r];
+                                    ev_ip += plan.ip_rep_mult[r] * r_v * g5.m_opp_i[r] * ip_deltas[r];
                                 }
                             }
                         } else {
@@ -7364,7 +7517,7 @@ impl ValueNetLeafEvaluator {
                                 pred_oop[i] = p;
                                 let r_h = oop_norm[idx];
                                 if r_h > 0.0 {
-                                    let m_ip = oop_feats[k][5];
+                                    let m_ip = g5.m_opp_o[k];
                                     ev_oop += r_h * m_ip * p;
                                 }
                             }
@@ -7373,7 +7526,7 @@ impl ValueNetLeafEvaluator {
                                 pred_ip[j] = p;
                                 let r_v = ip_norm[idx];
                                 if r_v > 0.0 {
-                                    let m_oop = ip_feats[k][5];
+                                    let m_oop = g5.m_opp_i[k];
                                     ev_ip += r_v * m_oop * p;
                                 }
                             }
@@ -7624,10 +7777,32 @@ impl ValueNetLeafEvaluator {
             &ip_norm,
             Some((ctx.oop_combos, ctx.ip_combos)),
         )?;
-        let oop_stats =
-            OpponentRemovalStats::from_range(ctx.oop_combos, &oop_norm, &eq_feat.eq_oop);
-        let ip_stats =
-            OpponentRemovalStats::from_range(ctx.ip_combos, &ip_norm, &eq_feat.eq_ip);
+        let draw_table_opt = if model.has_draw_geom {
+            Some(cached_flop_draw_table(ctx.board))
+        } else {
+            None
+        };
+        let (oop_stats, ip_stats) = if let Some(ref dt) = draw_table_opt {
+            (
+                OpponentRemovalStats::from_range_with_draw(
+                    ctx.oop_combos,
+                    &oop_norm,
+                    &eq_feat.eq_oop,
+                    &dt.omega_fd,
+                ),
+                OpponentRemovalStats::from_range_with_draw(
+                    ctx.ip_combos,
+                    &ip_norm,
+                    &eq_feat.eq_ip,
+                    &dt.omega_fd,
+                ),
+            )
+        } else {
+            (
+                OpponentRemovalStats::from_range(ctx.oop_combos, &oop_norm, &eq_feat.eq_oop),
+                OpponentRemovalStats::from_range(ctx.ip_combos, &ip_norm, &eq_feat.eq_ip),
+            )
+        };
         let (g_in, total_pair_mass) = encode_eqv2_global(
             ctx.board.cards().len(),
             ctx.pot,
@@ -7644,20 +7819,32 @@ impl ValueNetLeafEvaluator {
             return Ok((0.5, 0.5, 0.0, 0.0, false));
         }
 
-        let mut g_in_ext = [0.0f32; EQV2_GLOBAL_DIM + 1];
+        let mut g_in_ext = [0.0f32; EQV2_GLOBAL_DIM_V14];
         g_in_ext[..EQV2_GLOBAL_DIM].copy_from_slice(&g_in);
         g_in_ext[EQV2_GLOBAL_DIM] = if ctx.can_donk { 1.0 } else { 0.0 };
+        if let Some(ref dt) = draw_table_opt {
+            g_in_ext[53] = dt.is_twotone;
+            g_in_ext[54] = dt.is_monotone;
+            g_in_ext[55] = dt.is_paired;
+            g_in_ext[56] = (oop_stats.tot_fd - ip_stats.tot_fd).clamp(-1.0, 1.0);
+        }
 
-        // PDRVN013 (`full_spr_backbone`): compute exact projected EV at `spr` and full-backbone
+        // PDRVN013/014 (`full_spr_backbone`): compute exact projected EV at `spr` and full-backbone
         // central-FD Sobolev derivative `(V(w + h) - V(w - h)) / (w_hi - w_lo)` reusing exact
         // equity, blocker spectrum, and 32x32 legal-pair mass!
         if model.full_spr_backbone {
             let mut oop_pos = Vec::new();
             let mut oop_base_feats = Vec::new();
+            let mut oop_base_feats_v14 = Vec::new();
             let mut eq_o = Vec::new();
+            let mut m_opp_o = Vec::new();
+            let mut vol_o = Vec::new();
             let mut ip_pos = Vec::new();
             let mut ip_base_feats = Vec::new();
+            let mut ip_base_feats_v14 = Vec::new();
             let mut eq_i = Vec::new();
+            let mut m_opp_i = Vec::new();
+            let mut vol_i = Vec::new();
             for (i, cw) in ctx.oop_combos.iter().enumerate() {
                 if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
                     continue;
@@ -7665,11 +7852,25 @@ impl ValueNetLeafEvaluator {
                 if let Some(idx) = combo_index_1326(cw.first, cw.second) {
                     oop_pos.push((i, idx));
                     eq_o.push(eq_feat.eq_oop[idx]);
-                    oop_base_feats.push(encode_eqv2_combo(
-                        cw.first, cw.second, idx, false, 0.0,
-                        &oop_norm, &ip_norm, &eq_feat.eq_oop, &eq_feat.eq_ip,
-                        &eq_feat.std_oop, &eq_feat.nut_oop, &ip_stats,
-                    ));
+                    if let Some(ref dt) = draw_table_opt {
+                        let f = encode_eqv2_combo_v14(
+                            cw.first, cw.second, idx, false, 0.0,
+                            &oop_norm, &ip_norm, &eq_feat.eq_oop, &eq_feat.eq_ip,
+                            &eq_feat.eq6_oop, &eq_feat.std_oop, &eq_feat.nut_oop, &ip_stats, dt,
+                        );
+                        m_opp_o.push(f[5]);
+                        vol_o.push(((f[3] - 0.10) / 0.22).clamp(0.0, 1.0));
+                        oop_base_feats_v14.push(f);
+                    } else {
+                        let f = encode_eqv2_combo(
+                            cw.first, cw.second, idx, false, 0.0,
+                            &oop_norm, &ip_norm, &eq_feat.eq_oop, &eq_feat.eq_ip,
+                            &eq_feat.std_oop, &eq_feat.nut_oop, &ip_stats,
+                        );
+                        m_opp_o.push(f[5]);
+                        vol_o.push(((f[3] - 0.10) / 0.22).clamp(0.0, 1.0));
+                        oop_base_feats.push(f);
+                    }
                 }
             }
             for (j, cw) in ctx.ip_combos.iter().enumerate() {
@@ -7679,27 +7880,43 @@ impl ValueNetLeafEvaluator {
                 if let Some(idx) = combo_index_1326(cw.first, cw.second) {
                     ip_pos.push((j, idx));
                     eq_i.push(eq_feat.eq_ip[idx]);
-                    ip_base_feats.push(encode_eqv2_combo(
-                        cw.first, cw.second, idx, true, 0.0,
-                        &ip_norm, &oop_norm, &eq_feat.eq_ip, &eq_feat.eq_oop,
-                        &eq_feat.std_ip, &eq_feat.nut_ip, &oop_stats,
-                    ));
+                    if let Some(ref dt) = draw_table_opt {
+                        let f = encode_eqv2_combo_v14(
+                            cw.first, cw.second, idx, true, 0.0,
+                            &ip_norm, &oop_norm, &eq_feat.eq_ip, &eq_feat.eq_oop,
+                            &eq_feat.eq6_ip, &eq_feat.std_ip, &eq_feat.nut_ip, &oop_stats, dt,
+                        );
+                        m_opp_i.push(f[5]);
+                        vol_i.push(((f[3] - 0.10) / 0.22).clamp(0.0, 1.0));
+                        ip_base_feats_v14.push(f);
+                    } else {
+                        let f = encode_eqv2_combo(
+                            cw.first, cw.second, idx, true, 0.0,
+                            &ip_norm, &oop_norm, &eq_feat.eq_ip, &eq_feat.eq_oop,
+                            &eq_feat.std_ip, &eq_feat.nut_ip, &oop_stats,
+                        );
+                        m_opp_i.push(f[5]);
+                        vol_i.push(((f[3] - 0.10) / 0.22).clamp(0.0, 1.0));
+                        ip_base_feats.push(f);
+                    }
                 }
             }
+            let n_oop = oop_pos.len();
+            let n_ip = ip_pos.len();
             let mut g5 = V5Scratch::default();
             let mut wo_sum = 0.0f32;
-            let mut w_o_live = Vec::with_capacity(oop_pos.len());
+            let mut w_o_live = Vec::with_capacity(n_oop);
             for (k, &(_, idx)) in oop_pos.iter().enumerate() {
-                let w = oop_norm[idx] * oop_base_feats[k][5];
+                let w = oop_norm[idx] * m_opp_o[k];
                 w_o_live.push(w as f64);
                 g5.wo.push(w);
                 wo_sum += w;
             }
             for w in &mut g5.wo { *w /= wo_sum.max(1e-8); }
             let mut wi_sum = 0.0f32;
-            let mut w_i_live = Vec::with_capacity(ip_pos.len());
+            let mut w_i_live = Vec::with_capacity(n_ip);
             for (k, &(_, idx)) in ip_pos.iter().enumerate() {
-                let w = ip_norm[idx] * ip_base_feats[k][5];
+                let w = ip_norm[idx] * m_opp_i[k];
                 w_i_live.push(w as f64);
                 g5.wi.push(w);
                 wi_sum += w;
@@ -7711,8 +7928,6 @@ impl ValueNetLeafEvaluator {
             EquityGridDominanceModel::compute_blocker_spectrum_into(
                 ctx.ip_combos, &ip_pos, ctx.oop_combos, &oop_pos, &oop_norm, &eq_o, &mut g5.oop_slot, &mut g5.spec_ip,
             );
-            let vol_o: Vec<f32> = oop_base_feats.iter().map(|f| ((f[3] - 0.10) / 0.22).clamp(0.0, 1.0)).collect();
-            let vol_i: Vec<f32> = ip_base_feats.iter().map(|f| ((f[3] - 0.10) / 0.22).clamp(0.0, 1.0)).collect();
             model.compute_legal_bin_pair_mass_into(
                 ctx.oop_combos, &oop_pos, &oop_norm, &eq_o, &vol_o,
                 ctx.ip_combos, &ip_pos, &ip_norm, &eq_i, &vol_i,
@@ -7722,6 +7937,8 @@ impl ValueNetLeafEvaluator {
             let m_cnt = model.spr_basis_raw.len();
             let mut oop_feats = oop_base_feats;
             let mut ip_feats = ip_base_feats;
+            let mut oop_feats_v14 = oop_base_feats_v14;
+            let mut ip_feats_v14 = ip_base_feats_v14;
             let (mut gs, mut gb1, mut gb2, mut gctx, mut gemb) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
             let (mut cs, mut cb1, mut cb2) = (Vec::new(), Vec::new(), Vec::new());
             let mut eval_at_spr = |s_eval: f32| -> (f64, f64, bool) {
@@ -7729,23 +7946,36 @@ impl ValueNetLeafEvaluator {
                 let wf = s_cl.ln_1p() * 0.25;
                 g_in_ext[47] = wf;
                 g_in_ext[48] = 1.0 / (1.0 + 2.0 * s_cl);
-                for (k, f) in oop_feats.iter_mut().enumerate() {
-                    f[13] = eq_o[k] * wf;
-                    f[14] = f[3] * wf;
-                }
-                for (k, f) in ip_feats.iter_mut().enumerate() {
-                    f[13] = eq_i[k] * wf;
-                    f[14] = f[3] * wf;
-                }
                 model.forward_global_ctx_into(&g_in_ext[..model.global_in], &mut gs, &mut gb1, &mut gb2, &mut gctx, &mut gemb);
                 let mut ctx_silu = gctx.clone();
                 silu_inplace(&mut ctx_silu);
-                model.forward_round1_adaln_into(&gemb, &ctx_silu, &oop_feats, Some(&g5.spec_oop), &mut g5.c_oop, &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2);
-                model.forward_round1_adaln_into(&gemb, &ctx_silu, &ip_feats, Some(&g5.spec_ip), &mut g5.c_ip, &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2);
+                if model.has_draw_geom {
+                    for (k, f) in oop_feats_v14.iter_mut().enumerate() {
+                        f[13] = eq_o[k] * wf;
+                        f[14] = f[3] * wf;
+                    }
+                    for (k, f) in ip_feats_v14.iter_mut().enumerate() {
+                        f[13] = eq_i[k] * wf;
+                        f[14] = f[3] * wf;
+                    }
+                    model.forward_round1_adaln_v14_into(&gemb, &ctx_silu, &oop_feats_v14, Some(&g5.spec_oop), &mut g5.c_oop, &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2);
+                    model.forward_round1_adaln_v14_into(&gemb, &ctx_silu, &ip_feats_v14, Some(&g5.spec_ip), &mut g5.c_ip, &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2);
+                } else {
+                    for (k, f) in oop_feats.iter_mut().enumerate() {
+                        f[13] = eq_o[k] * wf;
+                        f[14] = f[3] * wf;
+                    }
+                    for (k, f) in ip_feats.iter_mut().enumerate() {
+                        f[13] = eq_i[k] * wf;
+                        f[14] = f[3] * wf;
+                    }
+                    model.forward_round1_adaln_into(&gemb, &ctx_silu, &oop_feats, Some(&g5.spec_oop), &mut g5.c_oop, &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2);
+                    model.forward_round1_adaln_into(&gemb, &ctx_silu, &ip_feats, Some(&g5.spec_ip), &mut g5.c_ip, &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2);
+                }
                 g5.t_oop.clear();
-                g5.t_oop.resize(oop_feats.len() * m_cnt, 0.0);
+                g5.t_oop.resize(n_oop * m_cnt, 0.0);
                 g5.t_ip.clear();
-                g5.t_ip.resize(ip_feats.len() * m_cnt, 0.0);
+                g5.t_ip.resize(n_ip * m_cnt, 0.0);
                 for r in 0..model.num_rounds {
                     model.forward_split_blocker_into(
                         &model.blockers[r], ctx.oop_combos, &oop_pos, ctx.ip_combos, &ip_pos, &ip_norm, &g5.c_ip,
@@ -7767,16 +7997,16 @@ impl ValueNetLeafEvaluator {
                         &mut g5.state2, &mut g5.buf2_1, &mut g5.ffn_buf,
                     );
                     model.forward_adaln_dec_inplace(
-                        &model.dec_blocks[r], &ctx_silu, &mut g5.c_oop, &g5.blk_oop, &g5.dom_oop, oop_feats.len(),
+                        &model.dec_blocks[r], &ctx_silu, &mut g5.c_oop, &g5.blk_oop, &g5.dom_oop, n_oop,
                         &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2,
                     );
                     model.forward_adaln_dec_inplace(
-                        &model.dec_blocks[r], &ctx_silu, &mut g5.c_ip, &g5.blk_ip, &g5.dom_ip, ip_feats.len(),
+                        &model.dec_blocks[r], &ctx_silu, &mut g5.c_ip, &g5.blk_ip, &g5.dom_ip, n_ip,
                         &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2,
                     );
                 }
-                let mut po_raw = vec![0.0f32; oop_feats.len()];
-                let mut pi_raw = vec![0.0f32; ip_feats.len()];
+                let mut po_raw = vec![0.0f32; n_oop];
+                let mut pi_raw = vec![0.0f32; n_ip];
                 model.forward_smooth_eqr_head_into(&g5.c_oop, &eq_o, &g5.t_oop, s_cl, &mut po_raw, None, &mut cs, &mut cb1);
                 model.forward_smooth_eqr_head_into(&g5.c_ip, &eq_i, &g5.t_ip, s_cl, &mut pi_raw, None, &mut cs, &mut cb1);
                 if let Some(gh) = &model.diff_game {
@@ -11304,6 +11534,7 @@ mod tests {
             is_polar: false,
             is_smooth_spr: false,
             full_spr_backbone: false,
+            has_draw_geom: false,
             spr_scale: 0.0,
             spr_basis_raw: Vec::new(),
             street_tag: 3,
@@ -11806,6 +12037,7 @@ mod tests {
             is_polar: true,
             is_smooth_spr: true,
             full_spr_backbone: false,
+            has_draw_geom: false,
             spr_scale: -1.25,
             spr_basis_raw: vec![-0.8732, 0.5403, 2.4139, 5.9965, 14.9990],
             street_tag: 3,
@@ -12395,6 +12627,374 @@ mod tests {
                 + out_i.iter().zip(&ip_r).map(|(&v, &r)| v as f64 * r as f64).sum::<f64>();
             let vo_fast = out_o.iter().zip(&oop_r).map(|(&v, &r)| v as f64 * r as f64).sum::<f64>() / z_fast;
             assert!((vo_fast - vo as f64).abs() < 1e-5, "PDRVN013 evaluate_leaf_both vs with_spr_deriv mismatch at spr={spr}: fast={vo_fast} deriv={vo}");
+        }
+    }
+
+    #[test]
+    fn pdrvn14_draw_geom_s0_quant_roundtrip_iso_and_s4_invariance() {
+        use pokedr_core::{Board, RangeSpec};
+        use std::str::FromStr;
+
+        let mut model = make_synthetic_pdrvn11_model();
+        model.global_in = EQV2_GLOBAL_DIM_V14;
+        model.combo_in = EQV2_COMBO_DIM_V14;
+        model.full_spr_backbone = true;
+        model.has_draw_geom = true;
+        let gh = model.global_h;
+        let ch = model.combo_h;
+        model.g_in_proj = LinearWeights::new(
+            EQV2_GLOBAL_DIM_V14,
+            gh,
+            (0..gh * EQV2_GLOBAL_DIM_V14)
+                .map(|i| (((i * 37 + 11) % 29) as f32 - 14.0) * 0.02)
+                .collect(),
+            vec![0.01; gh],
+        );
+        model.c1_f_proj = LinearWeights::new(
+            EQV2_COMBO_DIM_V14,
+            ch,
+            (0..ch * EQV2_COMBO_DIM_V14)
+                .map(|i| (((i * 53 + 7) % 31) as f32 - 15.0) * 0.025)
+                .collect(),
+            vec![-0.01; ch],
+        );
+        if let Some(gh_head) = model.diff_game.as_mut() {
+            gh_head.smooth_min_p4 = true;
+            gh_head.spr_strat_mod = Some(SprStratModWeights {
+                num_modes: 2,
+                mix_weight: vec![0.2; 2 * model.spr_basis_raw.len()],
+                oop_delta: LinearWeights::new(ch, 26, vec![0.05; 26 * ch], vec![0.0; 26]),
+                ip_delta: LinearWeights::new(ch, 26, vec![-0.05; 26 * ch], vec![0.0; 26]),
+            });
+        }
+        model.combo_nl = Some(SmoothComboNlWeights {
+            hidden: 8,
+            c_proj: LinearWeights::new(ch, 8, vec![0.1; 8 * ch], vec![0.0; 8]),
+            s_weight: vec![0.1; 8 * model.spr_basis_raw.len()],
+            out_weight: vec![0.05; 8],
+        });
+        assert_eq!(model.inner_magic(), PDRVN14_MAGIC);
+
+        let mut buf = Vec::new();
+        model.write_to(&mut buf).unwrap();
+        assert_eq!(&buf[..8], PDRVN14_MAGIC);
+        let rt_f32 = EquityGridDominanceModel::read_after_magic_v14(&mut &buf[8..]).unwrap();
+        assert!(rt_f32.has_draw_geom && rt_f32.full_spr_backbone);
+        assert_eq!(rt_f32.global_in, EQV2_GLOBAL_DIM_V14);
+        assert_eq!(rt_f32.combo_in, EQV2_COMBO_DIM_V14);
+
+        for codec in [WeightCodec::Bf16, WeightCodec::Int8PerRow] {
+            let mut bq = Vec::new();
+            model.write_quantized_to(&mut bq, codec).unwrap();
+            let rt_q = EquityGridDominanceModel::read_quantized_after_magic(&mut &bq[8..]).unwrap();
+            assert!(rt_q.has_draw_geom && rt_q.full_spr_backbone);
+        }
+
+        let eval = ValueNetLeafEvaluator::new_v5(rt_f32);
+        let board = Board::from_str("9sQhTh").unwrap();
+        let oop = RangeSpec::from_str("AA,KK,QQ,JJ,TT,AQs,AJs,KTs,QTs,87s,65s").unwrap().without_board_conflicts(&board);
+        let ip = RangeSpec::from_str("AA,KK,QQ,JJ,TT,99,AKs,AQs,KQs,JTs,98s,76s").unwrap().without_board_conflicts(&board);
+        let oop_r: Vec<f32> = oop.combos().iter().map(|c| c.weight).collect();
+        let ip_r: Vec<f32> = ip.combos().iter().map(|c| c.weight).collect();
+
+        // 1. Exact s = 0 boundary & fast-iso == exact-noniso == with_spr_deriv parity!
+        let pot = 4500u32;
+        let ctx0 = LeafEvalContext {
+            board: &board,
+            pot,
+            oop_total_commit: 0,
+            ip_total_commit: 0,
+            oop_stack: 0,
+            ip_stack: 0,
+            can_donk: true,
+            update_player: Player::Oop,
+            oop_combos: oop.combos(),
+            ip_combos: ip.combos(),
+            oop_reach: &oop_r,
+            ip_reach: &ip_r,
+        };
+        let (v0_o, v0_i, _, _, _) = eval.evaluate_leaf_with_spr_deriv(&ctx0).unwrap();
+        assert!((v0_o + v0_i - 1.0).abs() < 1e-6);
+
+        let ctx_3bp = LeafEvalContext { oop_stack: 17750, ip_stack: 17750, ..ctx0 };
+        let mut iso_o = vec![0.0f32; oop.combos().len()];
+        let mut iso_i = vec![0.0f32; ip.combos().len()];
+        let mut ref_o = vec![0.0f32; oop.combos().len()];
+        let mut ref_i = vec![0.0f32; ip.combos().len()];
+        eval.evaluate_leaf_inner_ex(&ctx_3bp, Some(&mut iso_o), Some(&mut iso_i), true).unwrap();
+        eval.evaluate_leaf_inner_ex(&ctx_3bp, Some(&mut ref_o), Some(&mut ref_i), false).unwrap();
+        let scale_o = 1.0 / (ip_r.iter().sum::<f32>() * pot as f32).max(1.0);
+        let scale_i = 1.0 / (oop_r.iter().sum::<f32>() * pot as f32).max(1.0);
+        let mut max_iso_diff = 0.0f32;
+        for (&a, &b) in iso_o.iter().zip(&ref_o) {
+            max_iso_diff = max_iso_diff.max((a - b).abs() * scale_o);
+        }
+        for (&a, &b) in iso_i.iter().zip(&ref_i) {
+            max_iso_diff = max_iso_diff.max((a - b).abs() * scale_i);
+        }
+        assert!(max_iso_diff < 1e-5, "PDRVN014 iso vs non-iso mismatch (pot): {max_iso_diff:.2e}");
+
+        let (vo, vi, dvo_dw, dvi_dw, _) = eval.evaluate_leaf_with_spr_deriv(&ctx_3bp).unwrap();
+        assert!((vo + vi - 1.0).abs() < 1e-5);
+        assert!((dvo_dw + dvi_dw).abs() < 1e-5);
+        let z_fast: f64 = iso_o.iter().zip(&oop_r).map(|(&v, &r)| v as f64 * r as f64).sum::<f64>()
+            + iso_i.iter().zip(&ip_r).map(|(&v, &r)| v as f64 * r as f64).sum::<f64>();
+        let vo_fast = iso_o.iter().zip(&oop_r).map(|(&v, &r)| v as f64 * r as f64).sum::<f64>() / z_fast;
+        assert!((vo_fast - vo as f64).abs() < 1e-5, "PDRVN014 fast vs deriv EV mismatch: {vo_fast} vs {vo}");
+
+        // 2. Exact S_4 suit-permutation equivariance across all 24 suit permutations!
+        for perm in all_suit_permutations() {
+            let p_board = Board::new(board.cards().iter().map(|&c| perm.apply_card(c)).collect()).unwrap();
+            let p_oop: Vec<ComboWeight> = oop.combos().iter().map(|cw| {
+                let mut a = perm.apply_card(cw.first);
+                let mut b = perm.apply_card(cw.second);
+                if a.index() > b.index() { std::mem::swap(&mut a, &mut b); }
+                ComboWeight { first: a, second: b, weight: cw.weight }
+            }).collect();
+            let p_ip: Vec<ComboWeight> = ip.combos().iter().map(|cw| {
+                let mut a = perm.apply_card(cw.first);
+                let mut b = perm.apply_card(cw.second);
+                if a.index() > b.index() { std::mem::swap(&mut a, &mut b); }
+                ComboWeight { first: a, second: b, weight: cw.weight }
+            }).collect();
+            let p_ctx = LeafEvalContext {
+                board: &p_board,
+                oop_combos: &p_oop,
+                ip_combos: &p_ip,
+                ..ctx_3bp
+            };
+            let mut po = vec![0.0f32; p_oop.len()];
+            let mut pi = vec![0.0f32; p_ip.len()];
+            eval.evaluate_leaf_both(&p_ctx, &mut po, &mut pi).unwrap();
+            let mut max_s4 = 0.0f32;
+            for (&a, &b) in iso_o.iter().zip(&po) {
+                max_s4 = max_s4.max((a - b).abs() * scale_o);
+            }
+            for (&a, &b) in iso_i.iter().zip(&pi) {
+                max_s4 = max_s4.max((a - b).abs() * scale_i);
+            }
+            assert!(max_s4 < 1e-5, "PDRVN014 S_4 suit equivariance violated (pot): max_diff={max_s4:.2e}");
+        }
+    }
+
+    #[test]
+    fn pdrvn14_end_to_end_matches_pytorch_reference() {
+        let model_path = Path::new("/tmp/pdrvn14_e2e_parity.pdrvn");
+        let case_path = Path::new("/tmp/pdrvn14_e2e_parity.bin");
+        if !model_path.exists() || !case_path.exists() {
+            return;
+        }
+        let eval = ValueNetLeafEvaluator::load_file(model_path).unwrap();
+        let ValueNetBackend::EquityGridDominanceV5(ref model) = eval.backend else {
+            panic!("expected V5/V14 backend");
+        };
+        assert!(model.has_draw_geom && model.full_spr_backbone);
+
+        let mut f = BufReader::new(File::open(case_path).unwrap());
+        let n_cases = read_u32(&mut f).unwrap() as usize;
+        let deck = pokedr_core::Card::deck();
+        let all = crate::belief::all_1326_combos();
+        for ci in 0..n_cases {
+            let mut hdr = [0u8; 8];
+            f.read_exact(&mut hdr).unwrap();
+            let blen = hdr[0] as usize;
+            let cards: Vec<pokedr_core::Card> = (0..blen).map(|k| deck[hdr[1 + k] as usize]).collect();
+            let board = Board::new(cards).unwrap();
+            let can_donk = hdr[6] != 0;
+            let pot = read_u32(&mut f).unwrap();
+            let eff_stack = read_u32(&mut f).unwrap();
+            let oop_norm_v = read_f32_vec(&mut f, NUM_PRIVATE_COMBOS).unwrap();
+            let ip_norm_v = read_f32_vec(&mut f, NUM_PRIVATE_COMBOS).unwrap();
+            let pt_g = read_f32_vec(&mut f, EQV2_GLOBAL_DIM_V14).unwrap();
+            let pt_fo = read_f32_vec(&mut f, NUM_PRIVATE_COMBOS * EQV2_COMBO_DIM_V14).unwrap();
+            let pt_fi = read_f32_vec(&mut f, NUM_PRIVATE_COMBOS * EQV2_COMBO_DIM_V14).unwrap();
+            let pt_po = read_f32_vec(&mut f, NUM_PRIVATE_COMBOS).unwrap();
+            let pt_pi = read_f32_vec(&mut f, NUM_PRIVATE_COMBOS).unwrap();
+
+            let mut oop_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+            let mut ip_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+            oop_norm.copy_from_slice(&oop_norm_v);
+            ip_norm.copy_from_slice(&ip_norm_v);
+
+            let mut oop_combos = Vec::new();
+            let mut ip_combos = Vec::new();
+            let mut oop_r = Vec::new();
+            let mut ip_r = Vec::new();
+            let mut oop_idx_list = Vec::new();
+            let mut ip_idx_list = Vec::new();
+            for (idx, &(c1, c2)) in all.iter().enumerate() {
+                if board.contains(c1) || board.contains(c2) {
+                    continue;
+                }
+                if oop_norm[idx] > 0.0 {
+                    oop_combos.push(ComboWeight { first: c1, second: c2, weight: oop_norm[idx] });
+                    oop_r.push(oop_norm[idx]);
+                    oop_idx_list.push(idx);
+                }
+                if ip_norm[idx] > 0.0 {
+                    ip_combos.push(ComboWeight { first: c1, second: c2, weight: ip_norm[idx] });
+                    ip_r.push(ip_norm[idx]);
+                    ip_idx_list.push(idx);
+                }
+            }
+
+            let eq_feat = compute_exact_equity_features_for_combos(
+                &board,
+                &oop_norm,
+                &ip_norm,
+                Some((&oop_combos, &ip_combos)),
+            )
+            .unwrap();
+            let dt = cached_flop_draw_table(&board);
+            let oop_stats = OpponentRemovalStats::from_range_with_draw(
+                &oop_combos,
+                &oop_norm,
+                &eq_feat.eq_oop,
+                &dt.omega_fd,
+            );
+            let ip_stats = OpponentRemovalStats::from_range_with_draw(
+                &ip_combos,
+                &ip_norm,
+                &eq_feat.eq_ip,
+                &dt.omega_fd,
+            );
+            let (g_base, _pm) = encode_eqv2_global(
+                board.cards().len(),
+                pot,
+                eff_stack,
+                &oop_combos,
+                &ip_combos,
+                &oop_norm,
+                &ip_norm,
+                &eq_feat,
+                &oop_stats,
+                &ip_stats,
+            );
+            let mut g_rs = [0.0f32; EQV2_GLOBAL_DIM_V14];
+            g_rs[..EQV2_GLOBAL_DIM].copy_from_slice(&g_base);
+            g_rs[52] = if can_donk { 1.0 } else { 0.0 };
+            g_rs[53] = dt.is_twotone;
+            g_rs[54] = dt.is_monotone;
+            g_rs[55] = dt.is_paired;
+            g_rs[56] = (oop_stats.tot_fd - ip_stats.tot_fd).clamp(-1.0, 1.0);
+
+            let mut max_g_err = 0.0f32;
+            let mut max_g_dim = 0usize;
+            for d in 0..EQV2_GLOBAL_DIM_V14 {
+                let err = (g_rs[d] - pt_g[d]).abs();
+                if err > max_g_err {
+                    max_g_err = err;
+                    max_g_dim = d;
+                }
+            }
+            assert!(
+                max_g_err < 1e-4,
+                "case {ci}: g_in mismatch at dim {max_g_dim}: rs={} pt={} err={max_g_err:.2e}",
+                g_rs[max_g_dim],
+                pt_g[max_g_dim]
+            );
+
+            let spr_feat = g_base[47];
+            let mut max_f_err = 0.0f32;
+            let mut max_f_info = (0usize, 0usize, 0.0f32, 0.0f32);
+            for (k, &idx) in oop_idx_list.iter().enumerate() {
+                let cw = oop_combos[k];
+                let fo = encode_eqv2_combo_v14(
+                    cw.first, cw.second, idx, false, spr_feat,
+                    &oop_norm, &ip_norm, &eq_feat.eq_oop, &eq_feat.eq_ip,
+                    &eq_feat.eq6_oop, &eq_feat.std_oop, &eq_feat.nut_oop, &ip_stats, &dt,
+                );
+                for d in 0..EQV2_COMBO_DIM_V14 {
+                    let eo = (fo[d] - pt_fo[idx * EQV2_COMBO_DIM_V14 + d]).abs();
+                    if eo > max_f_err {
+                        max_f_err = eo;
+                        max_f_info = (idx, d, fo[d], pt_fo[idx * EQV2_COMBO_DIM_V14 + d]);
+                    }
+                }
+            }
+            for (k, &idx) in ip_idx_list.iter().enumerate() {
+                let cw = ip_combos[k];
+                let fi = encode_eqv2_combo_v14(
+                    cw.first, cw.second, idx, true, spr_feat,
+                    &ip_norm, &oop_norm, &eq_feat.eq_ip, &eq_feat.eq_oop,
+                    &eq_feat.eq6_ip, &eq_feat.std_ip, &eq_feat.nut_ip, &oop_stats, &dt,
+                );
+                for d in 0..EQV2_COMBO_DIM_V14 {
+                    let ei = (fi[d] - pt_fi[idx * EQV2_COMBO_DIM_V14 + d]).abs();
+                    if ei > max_f_err {
+                        max_f_err = ei;
+                        max_f_info = (idx, d + 100, fi[d], pt_fi[idx * EQV2_COMBO_DIM_V14 + d]);
+                    }
+                }
+            }
+            // Also verify all 7 draw-table dims [17..24] across EVERY non-board combo (even r==0)!
+            for (idx, &(c1, c2)) in all.iter().enumerate() {
+                if board.contains(c1) || board.contains(c2) {
+                    continue;
+                }
+                let fo = encode_eqv2_combo_v14(
+                    c1, c2, idx, false, spr_feat,
+                    &oop_norm, &ip_norm, &eq_feat.eq_oop, &eq_feat.eq_ip,
+                    &eq_feat.eq6_oop, &eq_feat.std_oop, &eq_feat.nut_oop, &ip_stats, &dt,
+                );
+                for d in 17..EQV2_COMBO_DIM_V14 {
+                    let eo = (fo[d] - pt_fo[idx * EQV2_COMBO_DIM_V14 + d]).abs();
+                    if eo > max_f_err {
+                        max_f_err = eo;
+                        max_f_info = (idx, d + 200, fo[d], pt_fo[idx * EQV2_COMBO_DIM_V14 + d]);
+                    }
+                }
+            }
+            assert!(
+                max_f_err < 1e-4,
+                "case {ci}: f_combo mismatch at combo={} dim={} rs={} pt={} err={max_f_err:.2e}",
+                max_f_info.0, max_f_info.1, max_f_info.2, max_f_info.3
+            );
+
+            // End-to-end model forward parity (pot units)!
+            let ctx = LeafEvalContext {
+                board: &board,
+                pot,
+                oop_total_commit: 0,
+                ip_total_commit: 0,
+                oop_stack: eff_stack,
+                ip_stack: eff_stack,
+                can_donk,
+                update_player: Player::Oop,
+                oop_combos: &oop_combos,
+                ip_combos: &ip_combos,
+                oop_reach: &oop_r,
+                ip_reach: &ip_r,
+            };
+            let mut out_o = vec![0.0f32; oop_combos.len()];
+            let mut out_i = vec![0.0f32; ip_combos.len()];
+            eval.evaluate_leaf_both(&ctx, &mut out_o, &mut out_i).unwrap();
+
+            // Convert Rust unnormalized CFVs (`pot * m_opp * pred_cond`) -> `pred_cond`
+            let mut max_v_err = 0.0f32;
+            for (k, &idx) in oop_idx_list.iter().enumerate() {
+                let cw = oop_combos[k];
+                let m_ip = (1.0 - ip_stats.card_sum[cw.first.index()] - ip_stats.card_sum[cw.second.index()] + ip_norm[idx]).max(0.0);
+                if m_ip > 1e-4 {
+                    let rs_v = out_o[k] / (pot as f32 * m_ip);
+                    max_v_err = max_v_err.max((rs_v - pt_po[idx]).abs());
+                }
+            }
+            for (k, &idx) in ip_idx_list.iter().enumerate() {
+                let cw = ip_combos[k];
+                let m_oop = (1.0 - oop_stats.card_sum[cw.first.index()] - oop_stats.card_sum[cw.second.index()] + oop_norm[idx]).max(0.0);
+                if m_oop > 1e-4 {
+                    let rs_v = out_i[k] / (pot as f32 * m_oop);
+                    max_v_err = max_v_err.max((rs_v - pt_pi[idx]).abs());
+                }
+            }
+            println!(
+                "PDRVN014 E2E parity case {ci} ({board:?}): max_g_err={max_g_err:.2e} max_f_err={max_f_err:.2e} max_v_err={max_v_err:.2e}"
+            );
+            assert!(
+                max_v_err < 5e-3,
+                "case {ci}: PDRVN014 end-to-end pred mismatch: max_v_err={max_v_err:.2e}"
+            );
         }
     }
 }

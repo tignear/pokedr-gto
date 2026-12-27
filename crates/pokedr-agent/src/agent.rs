@@ -121,6 +121,46 @@ impl HunlAgent {
         self.last_hand_key = None;
     }
 
+    /// Prune per-hand postflop caches strictly above `max_board_len` cards (e.g. `3` to keep Flop
+    /// solves while clearing Turn/River branches between multi-runout LBR rollouts).
+    pub(crate) fn prune_hand_cache_above_board_len(&mut self, max_board_len: usize) {
+        self.street_tree_cache
+            .retain(|k, _| k.board_cards.len() <= max_board_len);
+        self.solved_cache
+            .retain(|k, _| k.board_cards.len() <= max_board_len);
+        self.executed_hero_policy
+            .retain(|k, _| k.0.len() <= max_board_len);
+    }
+
+    /// Record Hero's EXACT executed purified postflop action distribution in the per-hand ledger
+    /// (identical to `act_slumbot`), used by Rao-Blackwellized public-state LBR so later streets
+    /// reuse Flop/Turn trees and condition beliefs without replay drift.
+    pub(crate) fn record_executed_hero_policy(
+        &mut self,
+        board_cards: &[Card],
+        action_str: &str,
+        chosen: HunlAction,
+        solved: &SolvedSubgameRoot,
+    ) {
+        let board_key: Vec<u8> = board_cards.iter().map(|c| c.index() as u8).collect();
+        let exec_probs = solved.combo_probs_for_observed_action_purified(chosen, 0.05);
+        self.executed_hero_policy.insert(
+            (board_key, action_str.to_string(), chosen),
+            (solved.combos.clone(), exec_probs),
+        );
+    }
+
+    fn decision_deadline_from(&self, wall_started: std::time::Instant) -> std::time::Instant {
+        let total_budget_ms = if self.config.flop_leaf_evaluator.is_none() {
+            self.config.decision_budget_ms.max(2000)
+        } else if self.config.turn_depth_limit == pokedr_core::DepthLimit::None {
+            self.config.decision_budget_ms.max(1200)
+        } else {
+            self.config.decision_budget_ms
+        };
+        wall_started + std::time::Duration::from_millis(total_budget_ms)
+    }
+
     /// Decide an action directly from Slumbot-style inputs.
     pub fn act_slumbot(
         &mut self,
@@ -145,14 +185,7 @@ impl HunlAgent {
             self.last_hand_key = hand_id.map(str::to_string);
         }
 
-        let total_budget_ms = if self.config.flop_leaf_evaluator.is_none() {
-            self.config.decision_budget_ms.max(2000)
-        } else if self.config.turn_depth_limit == pokedr_core::DepthLimit::None {
-            self.config.decision_budget_ms.max(1200)
-        } else {
-            self.config.decision_budget_ms
-        };
-        let decision_deadline = wall_started + std::time::Duration::from_millis(total_budget_ms);
+        let decision_deadline = self.decision_deadline_from(wall_started);
         let (state, solved_opt) = self.solve_position_anchored_with_deadline(
             action_str,
             board_cards,
@@ -968,7 +1001,8 @@ impl HunlAgent {
         action_str: &str,
         board_cards: &[Card],
     ) -> Result<(Vec<HunlAction>, Vec<f32>), String> {
-        self.query_public_strategy_1326_inner(action_str, board_cards, None)
+        let (acts, probs, _) = self.query_public_strategy_1326_inner(action_str, board_cards, None)?;
+        Ok((acts, probs))
     }
 
     /// Private-hand-blind public strategy query for a specific `hero_seat` (matches `act_slumbot`'s
@@ -979,8 +1013,29 @@ impl HunlAgent {
         board_cards: &[Card],
         hero_seat: Seat,
     ) -> Result<(Vec<HunlAction>, Vec<f32>), String> {
+        let (acts, probs, _) = self.query_public_strategy_1326_for_seat_with_solved(
+            action_str,
+            board_cards,
+            hero_seat,
+        )?;
+        Ok((acts, probs))
+    }
+
+    /// Like `query_public_strategy_1326_for_seat`, also returning the underlying postflop
+    /// `SolvedSubgameRoot` so Rao-Blackwellized LBR can record Hero's exact executed policy into
+    /// `executed_hero_policy` without a second lookup.
+    pub(crate) fn query_public_strategy_1326_for_seat_with_solved(
+        &mut self,
+        action_str: &str,
+        board_cards: &[Card],
+        hero_seat: Seat,
+    ) -> Result<(Vec<HunlAction>, Vec<f32>, Option<SolvedSubgameRoot>), String> {
         let deck = Card::deck();
-        self.query_public_strategy_1326_inner(action_str, board_cards, Some((hero_seat, (deck[0], deck[1]))))
+        self.query_public_strategy_1326_inner(
+            action_str,
+            board_cards,
+            Some((hero_seat, (deck[0], deck[1]))),
+        )
     }
 
     fn query_public_strategy_1326_inner(
@@ -988,14 +1043,38 @@ impl HunlAgent {
         action_str: &str,
         board_cards: &[Card],
         hero_opt: Option<(Seat, (Card, Card))>,
-    ) -> Result<(Vec<HunlAction>, Vec<f32>), String> {
-        let (state, solved_opt) = self.solve_position_anchored(action_str, board_cards, hero_opt, false)?;
+    ) -> Result<(Vec<HunlAction>, Vec<f32>, Option<SolvedSubgameRoot>), String> {
+        let deadline = hero_opt.map(|_| self.decision_deadline_from(std::time::Instant::now()));
+        let (state, solved_opt) = self.solve_position_anchored_with_deadline(
+            action_str,
+            board_cards,
+            hero_opt,
+            false,
+            deadline,
+        )?;
         if state.outcome != HandOutcome::Ongoing {
             return Err("query_public_strategy_1326 called on terminal state".to_string());
         }
         let all_combos = all_1326_combos();
         if state.street == HandStreet::Preflop {
             let preflop_prefix = action_str.split('/').next().unwrap_or("");
+            let hero_seat = hero_opt.map(|(s, _)| s);
+            let live_node_opt = if let Some(ref pvn) = self.config.preflop_vnet {
+                if self.preflop_offtree_cache.len() > 512 {
+                    self.preflop_offtree_cache.clear();
+                }
+                let trace = replay_preflop_with_realtime_solver(
+                    preflop_prefix,
+                    self.config.preflop_blueprint.as_deref(),
+                    pvn.as_ref(),
+                    &mut self.preflop_offtree_cache,
+                    hero_seat,
+                )?;
+                trace.live_node.filter(|(actor, acts, _)| *actor == state.to_act && !acts.is_empty())
+            } else {
+                None
+            };
+
             let mut actions: Vec<HunlAction> = Vec::new();
             let mut class_decs: Vec<Vec<(HunlAction, f32)>> = Vec::with_capacity(NUM_CLASSES_169);
             let mut seen_class = [false; NUM_CLASSES_169];
@@ -1007,20 +1086,65 @@ impl HunlAgent {
                     rep_cards[ci] = (c1, c2);
                 }
             }
-            for &(c1, c2) in &rep_cards {
-                let dec = preflop_strategy_with_blueprint(
-                    &state,
-                    preflop_prefix,
-                    c1,
-                    c2,
-                    self.config.preflop_blueprint.as_deref(),
-                );
-                for &(a, _) in &dec.actions {
+            for (ci, &(c1, c2)) in rep_cards.iter().enumerate() {
+                let raw_dec = if let Some((_, ref live_acts, ref strat)) = live_node_opt {
+                    let mut dist = Vec::with_capacity(live_acts.len());
+                    for (a_idx, &act) in live_acts.iter().enumerate() {
+                        dist.push((
+                            state.clamp_action(act),
+                            strat[a_idx * NUM_CLASSES_169 + ci],
+                        ));
+                    }
+                    PreflopDecision::normalize(dist)
+                } else {
+                    preflop_strategy_with_blueprint(
+                        &state,
+                        preflop_prefix,
+                        c1,
+                        c2,
+                        self.config.preflop_blueprint.as_deref(),
+                    )
+                };
+                // Apply the EXACT same `min_prob = 0.05` purification and action clamping as `act_slumbot`!
+                let max_p = raw_dec
+                    .actions
+                    .iter()
+                    .map(|(_, p)| p.max(0.0))
+                    .fold(0.0f32, f32::max);
+                let thresh = if max_p >= 0.05 { 0.05 } else { 0.0 };
+                let total: f32 = raw_dec
+                    .actions
+                    .iter()
+                    .map(|(_, p)| {
+                        let v = p.max(0.0);
+                        if v >= thresh { v } else { 0.0 }
+                    })
+                    .sum();
+                let mut purified: Vec<(HunlAction, f32)> = Vec::with_capacity(raw_dec.actions.len());
+                if total > 0.0 {
+                    let inv = 1.0 / total;
+                    for &(a, p) in &raw_dec.actions {
+                        let v = p.max(0.0);
+                        if v >= thresh {
+                            let ca = state.clamp_action(a);
+                            if let Some(slot) = purified.iter_mut().find(|(x, _)| *x == ca) {
+                                slot.1 += v * inv;
+                            } else {
+                                purified.push((ca, v * inv));
+                            }
+                        }
+                    }
+                } else if let Some(&(a, _)) = raw_dec.actions.first() {
+                    purified.push((state.clamp_action(a), 1.0));
+                } else {
+                    purified.push((state.clamp_action(HunlAction::Check), 1.0));
+                }
+                for &(a, _) in &purified {
                     if !actions.contains(&a) {
                         actions.push(a);
                     }
                 }
-                class_decs.push(dec.actions);
+                class_decs.push(purified);
             }
             let n_act = actions.len().max(1);
             let mut probs = vec![0.0f32; n_act * NUM_PRIVATE_COMBOS];
@@ -1028,11 +1152,11 @@ impl HunlAgent {
                 let ci = class169_from_cards(c1, c2);
                 for &(a, p) in &class_decs[ci] {
                     if let Some(a_idx) = actions.iter().position(|&x| x == a) {
-                        probs[a_idx * NUM_PRIVATE_COMBOS + idx] = p;
+                        probs[a_idx * NUM_PRIVATE_COMBOS + idx] += p;
                     }
                 }
             }
-            return Ok((actions, probs));
+            return Ok((actions, probs, None));
         }
 
         let solved = solved_opt
@@ -1117,7 +1241,7 @@ impl HunlAgent {
                 }
             }
         }
-        Ok((solved.actions, probs))
+        Ok((solved.actions.clone(), probs, Some(solved)))
     }
 
     fn sample_action(

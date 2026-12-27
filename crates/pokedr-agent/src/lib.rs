@@ -13,7 +13,9 @@ pub mod subgame;
 pub mod value_net;
 
 pub use agent::{AgentDecision, HunlAgent};
-pub use lbr::{LbrMode, LbrReport, evaluate_lbr};
+pub use lbr::{
+    LbrEstimator, LbrMode, LbrOptions, LbrReport, evaluate_lbr, evaluate_lbr_with_options,
+};
 pub use belief::{BeliefState, NUM_PRIVATE_COMBOS, all_1326_combos, combo_index_1326};
 pub use dataset::{
     DatasetGenConfig, DatasetSample, ExactFlopGenConfig, ExactFlopGenStats, PDRDS_MAGIC,
@@ -23,9 +25,10 @@ pub use dataset::{
 };
 pub use selfplay::{SelfPlayConfig, SelfPlayPbsBank, collect_selfplay_pbs};
 pub use equity_features::{
-    EQV2_COMBO_DIM, EQV2_GLOBAL_DIM, ExactEquityFeatures, OpponentRemovalStats, PDREQ_MAGIC,
+    EQV2_COMBO_DIM, EQV2_COMBO_DIM_V14, EQV2_GLOBAL_DIM, EQV2_GLOBAL_DIM_V14, ExactEquityFeatures,
+    FlopDrawTable, OpponentRemovalStats, PDREQ_MAGIC, cached_flop_draw_table,
     compute_exact_equity_features, compute_river_showdown_equity, encode_eqv2_combo,
-    encode_eqv2_global, enrich_pdrds_with_equity,
+    encode_eqv2_combo_v14, encode_eqv2_global, enrich_pdrds_with_equity,
 };
 pub use flop_sizing::{
     FLOP_SIZING_FEAT_DIM, FlopSizingNet, NUM_FLOP_BASINS, PDRFSZ_MAGIC, PDRFSZD_MAGIC,
@@ -59,8 +62,8 @@ pub use subgame::{
 };
 pub use value_net::{
     BlockerAttnValueNetModel, EquitySetValueNetModel, PDRVN_MAGIC, PDRVN2_MAGIC, PDRVN3_MAGIC,
-    PDRVN4_MAGIC, PDRVNQ_MAGIC, TwoRoundDeepSetValueNetModel, VNET_IN_DIM, VNET_OUT_DIM,
-    ValueNetLeafEvaluator, ValueNetModel, WeightCodec, encode_pbs_input,
+    PDRVN4_MAGIC, PDRVN13_MAGIC, PDRVN14_MAGIC, PDRVNQ_MAGIC, TwoRoundDeepSetValueNetModel,
+    VNET_IN_DIM, VNET_OUT_DIM, ValueNetLeafEvaluator, ValueNetModel, WeightCodec, encode_pbs_input,
 };
 
 use pokedr_core::{

@@ -57,6 +57,7 @@ def load_weighted_shards_to_gpu(
     exact_val_frac: float,
     pot_weight_power: float = 0.0,
     include_can_donk: bool = False,
+    include_draw_geom: bool = False,
 ):
     """Load shards with leak-free per-shard tail val split + per-sample training weights.
 
@@ -73,8 +74,9 @@ def load_weighted_shards_to_gpu(
     street_tag = None
     has_draw_stats = None
 
-    tr_parts: list[list[np.ndarray]] = [[] for _ in range(13)]
-    va_parts: list[list[np.ndarray]] = [[] for _ in range(13)]
+    num_cols = 16 if include_draw_geom else 13
+    tr_parts: list[list[np.ndarray]] = [[] for _ in range(num_cols)]
+    va_parts: list[list[np.ndarray]] = [[] for _ in range(num_cols)]
     shard_val_slices: list[tuple[str, int, int]] = []
     va_cursor = 0
 
@@ -104,8 +106,13 @@ def load_weighted_shards_to_gpu(
             )
 
         mm_ds = np.memmap(pdrds_path, dtype=RECORD_DTYPE, mode="r", offset=20, shape=(total,))
-        n_eq_arrs = 6 if draw_st else 2
+        n_eq_arrs = 8 if draw_st == 2 else (6 if draw_st else 2)
         mm_eq = np.memmap(pdreq_path, dtype="<f4", mode="r", offset=24, shape=(total, n_eq_arrs, NUM_COMBOS))
+        if include_draw_geom and st in (3, 30) and draw_st < 2:
+            raise ValueError(
+                f"PDRVN014 draw-geom training requires .pdreq with draw_stats=2 (eq6_oop/eq6_ip), "
+                f"but {pdreq_path} has draw_stats={draw_st}. Re-run `pokedr-cli enrich-equity`."
+            )
 
         blens = mm_ds["board_len"].astype(np.int64)
         pot = np.maximum(mm_ds["pot"].astype(np.float32), 1.0)
@@ -160,6 +167,14 @@ def load_weighted_shards_to_gpu(
             w_arr,
             sob_arr,
         ]
+        if include_draw_geom:
+            eq6_o_arr = np.ascontiguousarray(mm_eq[:, 6, :]) if draw_st == 2 else np.ascontiguousarray(mm_eq[:, 0, :])
+            eq6_i_arr = np.ascontiguousarray(mm_eq[:, 7, :]) if draw_st == 2 else np.ascontiguousarray(mm_eq[:, 1, :])
+            boards_u8 = np.ascontiguousarray(
+                np.concatenate([mm_ds["board_len"][:, None], mm_ds["board_cards"]], axis=1),
+                dtype=np.uint8,
+            )
+            cols.extend([eq6_o_arr, eq6_i_arr, boards_u8])
         for ci, col in enumerate(cols):
             if col is not None:
                 tr_parts[ci].append(col[:tn])
@@ -181,7 +196,8 @@ def load_weighted_shards_to_gpu(
                 out.append(None)
             else:
                 arr = np.concatenate(col_list, axis=0) if len(col_list) > 1 else col_list[0]
-                out.append(torch.from_numpy(np.ascontiguousarray(arr)).to(device=device, dtype=torch.float32))
+                t_dtype = torch.uint8 if arr.dtype == np.uint8 else torch.float32
+                out.append(torch.from_numpy(np.ascontiguousarray(arr)).to(device=device, dtype=t_dtype))
         return tuple(out)
 
     train_t = pack_gpu(tr_parts)
@@ -207,15 +223,35 @@ def weighted_eqv2_loss(
     sample_w: torch.Tensor,
     zero_sum_weight: float = 0.0,
     huber_delta: float = 0.05,
+    low_reach_mix: bool = False,
 ):
     w_oop = oop_r * m_ip
     w_ip = ip_r * m_oop
-    w_oop_eff = w_oop + 0.02 * (oop_r > 0).to(pred_oop.dtype) * (
-        m_ip / (oop_r > 0).sum(dim=1, keepdim=True).clamp_min(1)
-    )
-    w_ip_eff = w_ip + 0.02 * (ip_r > 0).to(pred_ip.dtype) * (
-        m_oop / (ip_r > 0).sum(dim=1, keepdim=True).clamp_min(1)
-    )
+    if low_reach_mix:
+        # 3-tier counterfactual supervision strictly on active (r > 0) combos:
+        # 60% range-weighted + 25% sqrt-reach-weighted + 15% uniform over active combos.
+        # NEVER supervises r == 0 sentinel combos (whose .pdrds targets are 0.0 garbage)!
+        pos_o = (oop_r > 0).to(pred_oop.dtype)
+        pos_i = (ip_r > 0).to(pred_ip.dtype)
+        w_rng_o = w_oop / w_oop.sum(dim=1, keepdim=True).clamp_min(1e-8)
+        w_rng_i = w_ip / w_ip.sum(dim=1, keepdim=True).clamp_min(1e-8)
+        sq_o = torch.sqrt(oop_r.clamp_min(0.0)) * m_ip * pos_o
+        sq_i = torch.sqrt(ip_r.clamp_min(0.0)) * m_oop * pos_i
+        w_sq_o = sq_o / sq_o.sum(dim=1, keepdim=True).clamp_min(1e-8)
+        w_sq_i = sq_i / sq_i.sum(dim=1, keepdim=True).clamp_min(1e-8)
+        un_o = m_ip * pos_o
+        un_i = m_oop * pos_i
+        w_un_o = un_o / un_o.sum(dim=1, keepdim=True).clamp_min(1e-8)
+        w_un_i = un_i / un_i.sum(dim=1, keepdim=True).clamp_min(1e-8)
+        w_oop_eff = 0.60 * w_rng_o + 0.25 * w_sq_o + 0.15 * w_un_o
+        w_ip_eff = 0.60 * w_rng_i + 0.25 * w_sq_i + 0.15 * w_un_i
+    else:
+        w_oop_eff = w_oop + 0.02 * (oop_r > 0).to(pred_oop.dtype) * (
+            m_ip / (oop_r > 0).sum(dim=1, keepdim=True).clamp_min(1)
+        )
+        w_ip_eff = w_ip + 0.02 * (ip_r > 0).to(pred_ip.dtype) * (
+            m_oop / (ip_r > 0).sum(dim=1, keepdim=True).clamp_min(1)
+        )
 
     err_oop = F.huber_loss(pred_oop, oop_y, reduction="none", delta=huber_delta)
     err_ip = F.huber_loss(pred_ip, ip_y, reduction="none", delta=huber_delta)
