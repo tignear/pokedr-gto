@@ -335,7 +335,23 @@ fn solve_single_sample(cfg: &DatasetGenConfig, sample_idx: usize) -> Result<Data
         (b, pot_u, eff_u, oop, ip, rec.can_donk)
     } else {
         let b = rng.sample_board(board_len);
-        let (p, e, o, i, cd) = sample_pbs(&mut rng, &b, cfg.max_range_combos);
+        let (p, mut e, o, i, cd) = sample_pbs(&mut rng, &b, cfg.max_range_combos);
+        if cfg.sobolev_tree && cfg.street == Street::Flop && cfg.before_chance {
+            // Stratified log-SPR across all 4 Gate 4B-1 strata (0.3-1.5 / 1.5-4.0 / 4.0-10.0 / 10.0-25.0)
+            // while selfplay_pbs covers real 200BB SPR up to 50+.
+            let u = rng.next_f32();
+            let (lo, hi) = if u < 0.25 {
+                (0.30f32, 1.50f32)
+            } else if u < 0.50 {
+                (1.50f32, 4.00f32)
+            } else if u < 0.75 {
+                (4.00f32, 10.00f32)
+            } else {
+                (10.00f32, 25.00f32)
+            };
+            let spr_s = (lo.ln() + rng.next_f32() * (hi.ln() - lo.ln())).exp();
+            e = ((p as f32 * spr_s).round() as u32).max(200);
+        }
         (b, p, e, o, i, cd)
     };
 
@@ -514,6 +530,16 @@ fn solve_single_sample(cfg: &DatasetGenConfig, sample_idx: usize) -> Result<Data
                 ip_cfv: ip_cfv_1326,
                 d_oop_ev_dlog1p_spr: f32::NAN,
             });
+        } else if cfg.street == Street::Flop && cfg.sobolev_tree {
+            return solve_exact_flop_end_sobolev(
+                &board,
+                pot,
+                eff_stack,
+                can_donk,
+                &oop_range,
+                &ip_range,
+                cfg.iterations,
+            );
         }
     }
 
@@ -778,6 +804,236 @@ pub fn write_pdrsob_file(
     w.flush().map_err(|e| format!("flush error: {e}"))
 }
 
+/// Direct exact 49-Turn x 48-River Flop-End (`street_tag = 3`) solver using the threshold-free
+/// pot-fraction + explicit-AllIn Sobolev tree. Because all 49 Turn cards are strategically
+/// independent once Flop betting closes, solving each 4-card Turn -> 48-River subgame sequentially
+/// uses < 10 MB RAM/thread (L3-cache resident) and produces exact continuation CFVs AND exact
+/// 1-pass `dV_O*/d[ln(1+s)]` Sobolev labels with zero neural bootstrapping.
+pub fn solve_exact_flop_end_sobolev(
+    board: &Board,
+    pot: u32,
+    eff_stack: u32,
+    can_donk: bool,
+    oop_range: &RangeSpec,
+    ip_range: &RangeSpec,
+    iterations: u32,
+) -> Result<DatasetSample, String> {
+    if board.cards().len() != 3 {
+        return Err(format!(
+            "solve_exact_flop_end_sobolev expects 3-card Flop board, got {}",
+            board.cards().len()
+        ));
+    }
+    let oop_combos: Vec<ComboWeight> = oop_range
+        .combos()
+        .iter()
+        .copied()
+        .filter(|cw| !board.contains(cw.first) && !board.contains(cw.second) && cw.weight > 0.0)
+        .collect();
+    let ip_combos: Vec<ComboWeight> = ip_range
+        .combos()
+        .iter()
+        .copied()
+        .filter(|cw| !board.contains(cw.first) && !board.contains(cw.second) && cw.weight > 0.0)
+        .collect();
+    let oop_sum: f32 = oop_combos.iter().map(|c| c.weight).sum();
+    let ip_sum: f32 = ip_combos.iter().map(|c| c.weight).sum();
+    if oop_sum <= 1e-9 || ip_sum <= 1e-9 {
+        return Err("degenerate empty range in exact flop-end sobolev sample".to_string());
+    }
+
+    let mut oop_range_1326 = vec![0.0f32; NUM_PRIVATE_COMBOS];
+    let mut ip_range_1326 = vec![0.0f32; NUM_PRIVATE_COMBOS];
+    let mut oop_norm_combos = Vec::with_capacity(oop_combos.len());
+    let mut ip_norm_combos = Vec::with_capacity(ip_combos.len());
+    for cw in &oop_combos {
+        let w = cw.weight / oop_sum;
+        oop_norm_combos.push(ComboWeight {
+            first: cw.first,
+            second: cw.second,
+            weight: w,
+        });
+        if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+            oop_range_1326[idx] = w;
+        }
+    }
+    for cw in &ip_combos {
+        let w = cw.weight / ip_sum;
+        ip_norm_combos.push(ComboWeight {
+            first: cw.first,
+            second: cw.second,
+            weight: w,
+        });
+        if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+            ip_range_1326[idx] = w;
+        }
+    }
+
+    let spr = eff_stack as f64 / pot.max(1) as f64;
+    let p_scale = 10_000u32;
+    let s_scale = ((p_scale as f64) * spr).round().clamp(100.0, 2_000_000.0) as u32;
+    let mut abs = threshold_free_sobolev_abstraction();
+    abs.turn = pokedr_core::StreetTemplate {
+        first_bet_sizes: vec![
+            pokedr_core::BetSizeSpec::PotFraction(0.50),
+            pokedr_core::BetSizeSpec::PotFraction(1.50),
+            pokedr_core::BetSizeSpec::AllIn,
+        ],
+        donk_bet_sizes: vec![pokedr_core::BetSizeSpec::PotFraction(0.50)],
+    };
+    abs.river = pokedr_core::StreetTemplate {
+        first_bet_sizes: vec![
+            pokedr_core::BetSizeSpec::PotFraction(0.75),
+            pokedr_core::BetSizeSpec::PotFraction(2.00),
+            pokedr_core::BetSizeSpec::AllIn,
+        ],
+        donk_bet_sizes: vec![pokedr_core::BetSizeSpec::PotFraction(0.75)],
+    };
+    abs.raise.raise_sizes = vec![pokedr_core::RaiseSizeSpec::AllIn];
+    abs.raise.max_raises_per_street = 1;
+
+    let tb = TreeBuilder::new(TreeTemplate {
+        action_abstraction: abs,
+        chance_expansion: ChanceExpansion::Isomorphic,
+    })
+    .map_err(|e| format!("TreeBuilder::new failed: {e:?}"))?;
+    let cfr_cfg = RealCfrConfig {
+        iterations,
+        variant: RealCfrVariant::DcfrPlus {
+            alpha: 1.5,
+            gamma: 3.5,
+        },
+        average_strategy: RealCfrAverageStrategy::ReachWeighted,
+    };
+
+    let mut num_oop = vec![0.0f64; NUM_PRIVATE_COMBOS];
+    let mut den_oop = vec![0.0f64; NUM_PRIVATE_COMBOS];
+    let mut num_ip = vec![0.0f64; NUM_PRIVATE_COMBOS];
+    let mut den_ip = vec![0.0f64; NUM_PRIVATE_COMBOS];
+    let mut sob_num = 0.0f64;
+    let mut sob_den = 0.0f64;
+
+    let mut oop_t_combos = Vec::with_capacity(oop_norm_combos.len());
+    let mut ip_t_combos = Vec::with_capacity(ip_norm_combos.len());
+    for tc in board.remaining_deck() {
+        let turn_board = board.push(tc)?;
+        oop_t_combos.clear();
+        ip_t_combos.clear();
+        let mut o_sum_t = 0.0f64;
+        let mut i_sum_t = 0.0f64;
+        let mut o_card_t = [0.0f64; 52];
+        let mut i_card_t = [0.0f64; 52];
+        for &cw in &oop_norm_combos {
+            if cw.first == tc || cw.second == tc {
+                continue;
+            }
+            oop_t_combos.push(cw);
+            let w = cw.weight as f64;
+            o_sum_t += w;
+            o_card_t[cw.first.index()] += w;
+            o_card_t[cw.second.index()] += w;
+        }
+        for &cw in &ip_norm_combos {
+            if cw.first == tc || cw.second == tc {
+                continue;
+            }
+            ip_t_combos.push(cw);
+            let w = cw.weight as f64;
+            i_sum_t += w;
+            i_card_t[cw.first.index()] += w;
+            i_card_t[cw.second.index()] += w;
+        }
+        if oop_t_combos.is_empty() || ip_t_combos.is_empty() || o_sum_t <= 1e-12 || i_sum_t <= 1e-12 {
+            continue;
+        }
+        let oop_t_range = RangeSpec::new(oop_t_combos.clone())?;
+        let ip_t_range = RangeSpec::new(ip_t_combos.clone())?;
+        let root_state = pokedr_core::PublicState {
+            street: Street::Turn,
+            board: turn_board,
+            pot: p_scale,
+            oop_stack: s_scale,
+            ip_stack: s_scale,
+            oop_street_commit: 0,
+            ip_street_commit: 0,
+            last_raise_size: 0,
+            raises_this_street: 0,
+            checks_this_street: 0,
+            can_donk,
+            player: Player::Oop,
+        };
+        let tree = tb
+            .build_from_state(root_state, oop_t_range.clone(), ip_t_range.clone(), DepthLimit::None)
+            .map_err(|e| format!("exact flop-end turn tree build failed: {e:?}"))?;
+        let mut solver = NodeLocalCfrSolver::new(tree, oop_t_range, ip_t_range)?;
+        solver.run_with_progress(cfr_cfg, |_| {})?;
+        let (oop_cfv_t, ip_cfv_t) = solver.root_cfv()?;
+        let sob_t = solver.stack_scaling_sobolev_gradient()?;
+        let o_reach_t: Vec<f32> = solver.oop_combos().iter().map(|c| c.weight).collect();
+        let i_reach_t: Vec<f32> = solver.ip_combos().iter().map(|c| c.weight).collect();
+        let z_t = solver.legal_joint_weight(&o_reach_t, &i_reach_t) as f64;
+        if z_t > 1e-12 && sob_t.d_oop_ev_dlog1p_spr.is_finite() {
+            sob_num += z_t * sob_t.d_oop_ev_dlog1p_spr;
+            sob_den += z_t;
+        }
+        for (cw, &cfv) in solver.oop_combos().iter().zip(&oop_cfv_t) {
+            if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                let same_ip = ip_range_1326[idx] as f64;
+                let ip_mass_t =
+                    (i_sum_t - i_card_t[cw.first.index()] - i_card_t[cw.second.index()] + same_ip)
+                        .max(0.0);
+                if ip_mass_t > 1e-12 {
+                    num_oop[idx] += cfv as f64;
+                    den_oop[idx] += (p_scale as f64) * ip_mass_t;
+                }
+            }
+        }
+        for (cw, &cfv) in solver.ip_combos().iter().zip(&ip_cfv_t) {
+            if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                let same_oop = oop_range_1326[idx] as f64;
+                let oop_mass_t =
+                    (o_sum_t - o_card_t[cw.first.index()] - o_card_t[cw.second.index()] + same_oop)
+                        .max(0.0);
+                if oop_mass_t > 1e-12 {
+                    num_ip[idx] += cfv as f64;
+                    den_ip[idx] += (p_scale as f64) * oop_mass_t;
+                }
+            }
+        }
+    }
+
+    let mut oop_cfv_1326 = vec![0.0f32; NUM_PRIVATE_COMBOS];
+    let mut ip_cfv_1326 = vec![0.0f32; NUM_PRIVATE_COMBOS];
+    for idx in 0..NUM_PRIVATE_COMBOS {
+        if den_oop[idx] > 1e-9 {
+            oop_cfv_1326[idx] = (num_oop[idx] / den_oop[idx]) as f32;
+        }
+        if den_ip[idx] > 1e-9 {
+            ip_cfv_1326[idx] = (num_ip[idx] / den_ip[idx]) as f32;
+        }
+    }
+    let mut board_cards = [255u8; 5];
+    for (i, card) in board.cards().iter().enumerate() {
+        board_cards[i] = card.index() as u8;
+    }
+    Ok(DatasetSample {
+        board_len: 3,
+        board_cards,
+        can_donk,
+        pot: p_scale as f32,
+        eff_stack: s_scale as f32,
+        oop_range: oop_range_1326,
+        ip_range: ip_range_1326,
+        oop_cfv: oop_cfv_1326,
+        ip_cfv: ip_cfv_1326,
+        d_oop_ev_dlog1p_spr: if sob_den > 1e-12 {
+            (sob_num / sob_den) as f32
+        } else {
+            0.0
+        },
+    })
+}
+
 /// Generate `cfg.num_samples` exact CFV training samples in parallel across CPU threads
 /// and write them to a flat `.pdrds` binary file ready for PyTorch `np.memmap` loading.
 pub fn generate_cfv_dataset(
@@ -785,9 +1041,12 @@ pub fn generate_cfv_dataset(
     out_path: impl AsRef<Path>,
     log_interval: usize,
 ) -> Result<(usize, f64), String> {
-    if cfg.before_chance && cfg.turn_leaf_evaluator.is_none() {
+    if cfg.before_chance
+        && cfg.turn_leaf_evaluator.is_none()
+        && !(cfg.street == Street::Flop && cfg.sobolev_tree)
+    {
         return Err(format!(
-            "generate_cfv_dataset: before_chance=true for {:?} requires a next-street leaf evaluator (refusing to silently fall through to root solve and mislabel street_tag)",
+            "generate_cfv_dataset: before_chance=true for {:?} requires a next-street leaf evaluator (or --sobolev-tree for exact 49-turn Flop-End)",
             cfg.street
         ));
     }
@@ -1680,6 +1939,194 @@ mod tests {
                 (ev_o + ev_i - mass).abs() < 0.025,
                 "exact flop {label} sample must be constant-sum: ev_o={ev_o} ev_i={ev_i} mass={mass}"
             );
+        }
+    }
+
+    #[test]
+    fn exact_49_turn_flop_end_sobolev_matches_fd() {
+        use std::str::FromStr;
+        let board = Board::from_str("Kd8c3s").unwrap();
+        let oop = RangeSpec::from_str("AA,KK,QQ,JJ,AKs,A5s,KQs,QJs,98s,76s")
+            .unwrap()
+            .without_board_conflicts(&board);
+        let ip = RangeSpec::from_str("KK:0.5,QQ,JJ,TT,99,AQ,AJ,KJs,QTs,JTs,87s")
+            .unwrap()
+            .without_board_conflicts(&board);
+
+        let pot = 10_000u32;
+        let spr = 2.2f64;
+        let eff = (pot as f64 * spr).round() as u32;
+        let s0 = solve_exact_flop_end_sobolev(&board, pot, eff, true, &oop, &ip, 256).unwrap();
+
+        let eval_ev_o = |sample: &DatasetSample| -> (f64, f64, f64) {
+            let all = all_1326_combos();
+            let mut oop_c = [0.0f64; 52];
+            let mut ip_c = [0.0f64; 52];
+            for (idx, &(c1, c2)) in all.iter().enumerate() {
+                if sample.oop_range[idx] > 0.0 {
+                    oop_c[c1.index()] += sample.oop_range[idx] as f64;
+                    oop_c[c2.index()] += sample.oop_range[idx] as f64;
+                }
+                if sample.ip_range[idx] > 0.0 {
+                    ip_c[c1.index()] += sample.ip_range[idx] as f64;
+                    ip_c[c2.index()] += sample.ip_range[idx] as f64;
+                }
+            }
+            let mut mass = 0.0f64;
+            let mut ev_o = 0.0f64;
+            let mut ev_i = 0.0f64;
+            for (idx, &(c1, c2)) in all.iter().enumerate() {
+                let rw = sample.oop_range[idx] as f64;
+                if rw > 0.0 {
+                    let m_ip = (1.0 - ip_c[c1.index()] - ip_c[c2.index()] + sample.ip_range[idx] as f64).max(0.0);
+                    mass += rw * m_ip;
+                    ev_o += rw * m_ip * sample.oop_cfv[idx] as f64;
+                }
+                let iw = sample.ip_range[idx] as f64;
+                if iw > 0.0 {
+                    let m_oop = (1.0 - oop_c[c1.index()] - oop_c[c2.index()] + sample.oop_range[idx] as f64).max(0.0);
+                    ev_i += iw * m_oop * sample.ip_cfv[idx] as f64;
+                }
+            }
+            (ev_o / mass, ev_i / mass, mass)
+        };
+
+        let (vo0, vi0, _) = eval_ev_o(&s0);
+        assert!((vo0 + vi0 - 1.0).abs() < 2e-3, "zero-sum failed: {vo0} + {vi0}");
+
+        let dw = 0.025f64;
+        let sp = ((1.0 + spr).ln() + dw).exp() - 1.0;
+        let sm = ((1.0 + spr).ln() - dw).exp() - 1.0;
+        let sp_u = (pot as f64 * sp).round() as u32;
+        let sm_u = (pot as f64 * sm).round() as u32;
+        let s_hi = solve_exact_flop_end_sobolev(&board, pot, sp_u, true, &oop, &ip, 256).unwrap();
+        let s_lo = solve_exact_flop_end_sobolev(&board, pot, sm_u, true, &oop, &ip, 256).unwrap();
+        let (v_hi, _, _) = eval_ev_o(&s_hi);
+        let (v_lo, _, _) = eval_ev_o(&s_lo);
+        let fd = (v_hi - v_lo) / ((1.0 + sp_u as f64 / pot as f64).ln() - (1.0 + sm_u as f64 / pot as f64).ln());
+        let anal = s0.d_oop_ev_dlog1p_spr as f64;
+        let err = (fd - anal).abs();
+        println!("49-Turn Flop-End Sobolev check: V_O={vo0:.5} FD={fd:+.6} 1-Pass={anal:+.6} |err|={err:.6}");
+        assert!(
+            err < 5e-3,
+            "49-Turn Flop-End Sobolev mismatch: fd={fd} anal={anal} err={err}"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_sobolev_tree_recipes() {
+        use pokedr_core::{ActionAbstraction, BetSizeSpec, RaisePolicy, RaiseSizeSpec, StreetTemplate};
+        use std::str::FromStr;
+        let board = Board::from_str("Kd8c3s").unwrap();
+        let oop = RangeSpec::from_str("AA,KK,QQ,JJ,TT,AKs,AQs,A5s,KQs,KJs,QJs,JTs,98s,76s")
+            .unwrap()
+            .without_board_conflicts(&board);
+        let ip = RangeSpec::from_str("KK:0.5,QQ,JJ,TT,99,88,AQ,AJ,ATs,KQs,KJs,QTs,JTs,T9s,87s")
+            .unwrap()
+            .without_board_conflicts(&board);
+        let make_abs = |t_bets: Vec<BetSizeSpec>, r_bets: Vec<BetSizeSpec>, raises: Vec<RaiseSizeSpec>| {
+            ActionAbstraction {
+                min_bet: 100,
+                flop: StreetTemplate { first_bet_sizes: vec![], donk_bet_sizes: vec![] },
+                turn: StreetTemplate { first_bet_sizes: t_bets, donk_bet_sizes: vec![BetSizeSpec::PotFraction(0.50)] },
+                river: StreetTemplate { first_bet_sizes: r_bets, donk_bet_sizes: vec![BetSizeSpec::PotFraction(0.75)] },
+                raise: RaisePolicy {
+                    raise_multiplier: 2.5,
+                    raise_sizes: raises,
+                    max_raises_per_street: 1,
+                    shove_spr_threshold: 0.0,
+                    shove_commit_fraction: 1.0,
+                    add_all_in_threshold: 0.0,
+                    force_all_in_threshold: 0.0,
+                    merging_threshold: 0.0,
+                },
+            }
+        };
+        let recipes: Vec<(&str, u32, ActionAbstraction)> = vec![
+            ("Ref_Heavy_256", 256, make_abs(
+                vec![BetSizeSpec::PotFraction(0.50), BetSizeSpec::PotFraction(1.50), BetSizeSpec::AllIn],
+                vec![BetSizeSpec::PotFraction(0.75), BetSizeSpec::PotFraction(2.00), BetSizeSpec::AllIn],
+                vec![RaiseSizeSpec::PotFraction(1.00), RaiseSizeSpec::AllIn],
+            )),
+            ("A_T3_R2_AI_96", 96, make_abs(
+                vec![BetSizeSpec::PotFraction(0.50), BetSizeSpec::PotFraction(1.50), BetSizeSpec::AllIn],
+                vec![BetSizeSpec::PotFraction(0.75), BetSizeSpec::AllIn],
+                vec![RaiseSizeSpec::AllIn],
+            )),
+            ("A2_T3_R3_AI_96", 96, make_abs(
+                vec![BetSizeSpec::PotFraction(0.50), BetSizeSpec::PotFraction(1.50), BetSizeSpec::AllIn],
+                vec![BetSizeSpec::PotFraction(0.75), BetSizeSpec::PotFraction(2.00), BetSizeSpec::AllIn],
+                vec![RaiseSizeSpec::AllIn],
+            )),
+            ("B_T2_R2_R2_96", 96, make_abs(
+                vec![BetSizeSpec::PotFraction(0.65), BetSizeSpec::AllIn],
+                vec![BetSizeSpec::PotFraction(0.75), BetSizeSpec::AllIn],
+                vec![RaiseSizeSpec::PotFraction(1.00), RaiseSizeSpec::AllIn],
+            )),
+            ("C_T2_R2_AI_96", 96, make_abs(
+                vec![BetSizeSpec::PotFraction(0.65), BetSizeSpec::AllIn],
+                vec![BetSizeSpec::PotFraction(0.75), BetSizeSpec::AllIn],
+                vec![RaiseSizeSpec::AllIn],
+            )),
+        ];
+        // Test 5 representative Turn cards across 5 SPRs
+        let turns: Vec<Card> = ["2h", "Ah", "8d", "Qd", "5s"].iter().map(|s| Card::from_str(s).unwrap()).collect();
+        let sprs = [0.6f64, 1.5, 3.5, 8.0, 15.0];
+        let mut ref_v = Vec::new();
+        let mut ref_d = Vec::new();
+        for (name, iters, abs) in &recipes {
+            let t0 = Instant::now();
+            let tb = TreeBuilder::new(TreeTemplate {
+                action_abstraction: abs.clone(),
+                chance_expansion: ChanceExpansion::Isomorphic,
+            }).unwrap();
+            let cfr_cfg = RealCfrConfig {
+                iterations: *iters,
+                variant: RealCfrVariant::DcfrPlus { alpha: 1.5, gamma: 3.5 },
+                average_strategy: RealCfrAverageStrategy::ReachWeighted,
+            };
+            let mut vs = Vec::new();
+            let mut ds = Vec::new();
+            for &spr in &sprs {
+                let p_scale = 10_000u32;
+                let s_scale = (p_scale as f64 * spr).round() as u32;
+                let mut v_sum = 0.0f64;
+                let mut d_sum = 0.0f64;
+                for &tc in &turns {
+                    let tb_board = board.push(tc).unwrap();
+                    let o_t = oop.without_board_conflicts(&tb_board);
+                    let i_t = ip.without_board_conflicts(&tb_board);
+                    let st = pokedr_core::PublicState {
+                        street: Street::Turn, board: tb_board, pot: p_scale,
+                        oop_stack: s_scale, ip_stack: s_scale,
+                        oop_street_commit: 0, ip_street_commit: 0,
+                        last_raise_size: 0, raises_this_street: 0, checks_this_street: 0,
+                        can_donk: false, player: Player::Oop,
+                    };
+                    let tree = tb.build_from_state(st, o_t.clone(), i_t.clone(), DepthLimit::None).unwrap();
+                    let mut solver = NodeLocalCfrSolver::new(tree, o_t, i_t).unwrap();
+                    solver.run_with_progress(cfr_cfg, |_| {}).unwrap();
+                    let sob = solver.stack_scaling_sobolev_gradient().unwrap();
+                    let (vo, _) = solver.root_cfv().unwrap();
+                    let or: Vec<f32> = solver.oop_combos().iter().map(|c| c.weight).collect();
+                    let ir: Vec<f32> = solver.ip_combos().iter().map(|c| c.weight).collect();
+                    let z = solver.legal_joint_weight(&or, &ir) as f64;
+                    let ev = or.iter().zip(&vo).map(|(&r, &v)| r as f64 * v as f64).sum::<f64>() / (z * p_scale as f64);
+                    v_sum += ev / turns.len() as f64;
+                    d_sum += sob.d_oop_ev_dlog1p_spr / turns.len() as f64;
+                }
+                vs.push(v_sum);
+                ds.push(d_sum);
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if ref_v.is_empty() {
+                ref_v = vs.clone();
+                ref_d = ds.clone();
+            }
+            let v_mae: f64 = vs.iter().zip(&ref_v).map(|(a, b)| (a - b).abs()).sum::<f64>() / vs.len() as f64;
+            let d_mae: f64 = ds.iter().zip(&ref_d).map(|(a, b)| (a - b).abs()).sum::<f64>() / ds.len() as f64;
+            println!("{name:<15} ms={ms:7.1}  V_MAE={v_mae:.5}  dV_MAE={d_mae:.5}  dV={ds:+.4?}");
         }
     }
 }

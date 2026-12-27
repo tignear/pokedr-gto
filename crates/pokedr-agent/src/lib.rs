@@ -16,8 +16,9 @@ pub use lbr::{LbrMode, LbrReport, evaluate_lbr};
 pub use belief::{BeliefState, NUM_PRIVATE_COMBOS, all_1326_combos, combo_index_1326};
 pub use dataset::{
     DatasetGenConfig, DatasetSample, ExactFlopGenConfig, ExactFlopGenStats, PDRDS_MAGIC,
-    PDRPBS_MAGIC, PbsRecord, generate_cfv_dataset, generate_exact_flop_ground_truth,
-    load_leaf_evaluator, load_leaf_evaluator_with_tag, load_pdrpbs_records, save_pdrpbs_records,
+    PDRPBS_MAGIC, PDRSOB_MAGIC, PbsRecord, generate_cfv_dataset, generate_exact_flop_ground_truth,
+    load_leaf_evaluator, load_leaf_evaluator_with_tag, load_pdrpbs_records, pdrsob_path_for,
+    save_pdrpbs_records, solve_exact_flop_end_sobolev,
 };
 pub use selfplay::{SelfPlayConfig, SelfPlayPbsBank, collect_selfplay_pbs};
 pub use equity_features::{

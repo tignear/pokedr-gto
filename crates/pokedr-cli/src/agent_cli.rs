@@ -1112,9 +1112,11 @@ pub fn run_generate_dataset(
             (Some(ev), tag == 40 || tag == 3)
         }
         None => {
-            if before_chance || street == Street::Flop {
+            if (before_chance || street == Street::Flop)
+                && !(street == Street::Flop && before_chance && sobolev_tree)
+            {
                 return Err(format!(
-                    "generate-dataset street={street_str} requires a valid next-street --turn-vnet"
+                    "generate-dataset street={street_str} requires a valid next-street --turn-vnet (or --sobolev-tree for exact 49-turn Flop-End)"
                 ));
             }
             (None, false)

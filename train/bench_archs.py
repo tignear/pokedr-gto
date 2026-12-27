@@ -295,8 +295,8 @@ def main() -> int:
                 if is_v11:
                     wo = oop_r * m_ip
                     wi = ip_r * m_oop
-                    po_f, pi_f, dpo_dw, dpi_dw, spr_val = train_model.forward_with_deriv(
-                        g_in, f_oop, f_ip, eq_oop, eq_ip, oop_r, ip_r, wo, wi, combo_cards
+                    po_f, pi_f, dpo_dw, dpi_dw, spr_val = train_model(
+                        g_in, f_oop, f_ip, eq_oop, eq_ip, oop_r, ip_r, wo, wi, combo_cards, return_deriv=True
                     )
                     if args.proj_zs:
                         po_p, pi_p, dV_pred, raw_zs = project_box_zs_with_deriv(
@@ -320,8 +320,9 @@ def main() -> int:
                             dV_pred, sob_tgt, reduction="none", delta=args.sobolev_huber_delta
                         )
                         sob_w = sw * sob_valid.to(sw.dtype)
+                        sob_scale = sob_valid.sum().to(sw.dtype).clamp_max(8.0) / 8.0
                         sob_loss = (sob_err * sob_w).sum() / sob_w.sum().clamp_min(1e-8)
-                        loss = loss + args.sobolev_weight * sob_loss
+                        loss = loss + args.sobolev_weight * sob_scale * sob_loss
                 else:
                     pred_oop, pred_ip = forward_net(
                         train_model, g_in, f_oop, f_ip, eq_oop, eq_ip, oop_r, ip_r, m_ip, m_oop

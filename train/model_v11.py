@@ -658,10 +658,13 @@ class SmoothSprSobolevNet(PolarSpecNet):
         w_oop: torch.Tensor,
         w_ip: torch.Tensor,
         combo_cards: torch.Tensor,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        po, pi, _, _, _ = self._forward_core(
+        return_deriv: bool = False,
+    ):
+        po, pi, dpo_dw, dpi_dw, spr_val = self._forward_core(
             g_in, f_oop, f_ip, eq_oop, eq_ip, oop_r, ip_r, w_oop, w_ip, combo_cards
         )
+        if return_deriv:
+            return po, pi, dpo_dw, dpi_dw, spr_val
         return po, pi
 
     def forward_with_deriv(
