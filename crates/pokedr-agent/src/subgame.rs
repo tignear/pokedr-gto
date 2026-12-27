@@ -68,6 +68,9 @@ pub struct SubgameConfig {
     /// Real-Time Maxmargin Safe Nested Preflop Subgame Solving for ANY off-tree bet size!
     pub preflop_vnet: Option<Arc<PreflopFlopAvgNet>>,
     pub flop_leaf_evaluator: Option<Arc<dyn LeafValueEvaluator>>,
+    pub flop_smooth_eval: Option<Arc<crate::value_net::ValueNetLeafEvaluator>>,
+    pub flop_sizing_net: Option<Arc<crate::flop_sizing::FlopSizingNet>>,
+    pub use_thick_flop_villain_grid: bool,
     pub turn_leaf_evaluator: Option<Arc<dyn LeafValueEvaluator>>,
     /// Per-Turn-card root ValueNet (`street_tag == 4`) used for Brown & Sandholm (2017)
     /// Safe Continual Re-Solving gadget constraints at the Flop->Turn boundary.
@@ -103,6 +106,9 @@ impl SubgameConfig {
                 preflop_blueprint: None,
                 preflop_vnet: None,
                 flop_leaf_evaluator: None,
+                flop_smooth_eval: None,
+                flop_sizing_net: None,
+                use_thick_flop_villain_grid: false,
                 turn_leaf_evaluator: None,
                 turn_root_safe_evaluator: None,
                 river_root_safe_evaluator: None,
@@ -129,6 +135,9 @@ impl SubgameConfig {
                 preflop_blueprint: None,
                 preflop_vnet: None,
                 flop_leaf_evaluator: None,
+                flop_smooth_eval: None,
+                flop_sizing_net: None,
+                use_thick_flop_villain_grid: false,
                 turn_leaf_evaluator: None,
                 turn_root_safe_evaluator: None,
                 river_root_safe_evaluator: None,
@@ -640,6 +649,13 @@ pub fn postflop_abstraction_for_spot(street: Street, mode: AgentMode, spr: f32) 
             BetSizeSpec::PotFraction(1.25),
             BetSizeSpec::AllIn,
         ]
+    } else if spr <= 12.0 {
+        vec![
+            BetSizeSpec::PotFraction(0.33),
+            BetSizeSpec::PotFraction(0.75),
+            BetSizeSpec::PotFraction(1.50),
+            BetSizeSpec::AllIn,
+        ]
     } else {
         vec![
             BetSizeSpec::PotFraction(0.33),
@@ -652,6 +668,13 @@ pub fn postflop_abstraction_for_spot(street: Street, mode: AgentMode, spr: f32) 
             BetSizeSpec::PotFraction(0.35),
             BetSizeSpec::PotFraction(0.75),
             BetSizeSpec::PotFraction(1.25),
+            BetSizeSpec::AllIn,
+        ]
+    } else if spr <= 12.0 {
+        vec![
+            BetSizeSpec::PotFraction(0.35),
+            BetSizeSpec::PotFraction(0.75),
+            BetSizeSpec::PotFraction(1.50),
             BetSizeSpec::AllIn,
         ]
     } else {
@@ -682,7 +705,7 @@ pub fn postflop_abstraction_for_spot(street: Street, mode: AgentMode, spr: f32) 
             },
             raise: RaisePolicy {
                 raise_multiplier: 2.5,
-                raise_sizes: if spr <= 2.5 {
+                raise_sizes: if spr <= 6.0 {
                     vec![RaiseSizeSpec::PreviousBetMultiplier(2.5), RaiseSizeSpec::AllIn]
                 } else {
                     vec![RaiseSizeSpec::PreviousBetMultiplier(2.5)]
@@ -711,7 +734,7 @@ pub fn postflop_abstraction_for_spot(street: Street, mode: AgentMode, spr: f32) 
             },
             raise: RaisePolicy {
                 raise_multiplier: 2.5,
-                raise_sizes: if spr <= 2.5 {
+                raise_sizes: if spr <= 6.0 {
                     vec![RaiseSizeSpec::PreviousBetMultiplier(2.5), RaiseSizeSpec::AllIn]
                 } else {
                     vec![RaiseSizeSpec::PreviousBetMultiplier(2.5)]
@@ -1478,12 +1501,90 @@ pub fn solve_street_anchored_subgame_with_safe_alt_and_deadline(
         None
     };
 
+    let is_flop_before_chance =
+        street == Street::Flop && depth_limit == DepthLimit::BeforeChance(Street::Flop);
+    let use_hero_flop_sizing =
+        is_flop_before_chance && hero_seat.is_some() && config.flop_sizing_net.is_some();
+    let use_thick_flop =
+        is_flop_before_chance && hero_seat.is_some() && config.use_thick_flop_villain_grid;
+
     let template = TreeTemplate {
         action_abstraction: abstraction,
         chance_expansion: ChanceExpansion::Isomorphic,
     };
-    let (tree, path_nodes) = TreeBuilder::new(template)
-        .map_err(|e| format!("TreeBuilder::new failed: {e:?}"))?
+    let mut tb = TreeBuilder::new(template)
+        .map_err(|e| format!("TreeBuilder::new failed: {e:?}"))?;
+    if use_hero_flop_sizing || use_thick_flop {
+        if let Some(hs) = hero_seat {
+            let hero_p = hs.postflop_player();
+            let vil_p = hero_p.other();
+            if use_hero_flop_sizing {
+                let sz_net = config.flop_sizing_net.as_ref().unwrap();
+                let eff_u = pub_state.oop_stack.min(pub_state.ip_stack);
+                let basin = match crate::flop_sizing::extract_flop_sizing_features(
+                    &pub_state.board,
+                    pub_state.pot,
+                    eff_u,
+                    pub_state.can_donk,
+                    hero_p,
+                    oop_range.combos(),
+                    ip_range.combos(),
+                    config.flop_smooth_eval.as_deref(),
+                ) {
+                    Ok(feat) => sz_net.propose_basin(&feat).0,
+                    Err(_) => crate::flop_sizing::default_flop_basin(spr),
+                };
+                let mut hero_bets = crate::flop_sizing::flop_hero_basin_bets(basin, spr);
+                // If Hero already made an observed first bet on Flop (e.g. external replay / audit),
+                // replace the closest basin bet when off-basin so `forced_path` never creates a 3-bet
+                // ghost branch that starves Hero's reach in finite-iteration DCFR+.
+                let obs_hero_bet = if hero_p == Player::Oop {
+                    match forced_path.first() {
+                        Some(ActionKind::Bet { amount }) => Some(*amount as f32 / pub_state.pot.max(1) as f32),
+                        _ => None,
+                    }
+                } else if matches!(forced_path.first(), Some(ActionKind::Check)) {
+                    match forced_path.get(1) {
+                        Some(ActionKind::Bet { amount }) => Some(*amount as f32 / pub_state.pot.max(1) as f32),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(f_obs) = obs_hero_bet {
+                    if f_obs > 0.05 {
+                        let mut best_idx = 0usize;
+                        let mut best_diff = f32::INFINITY;
+                        for (idx, b) in hero_bets.iter().enumerate() {
+                            let bf = match *b {
+                                BetSizeSpec::PotFraction(x) => x,
+                                BetSizeSpec::AllIn => spr,
+                                BetSizeSpec::Geometric { max_pot_fraction, .. } => max_pot_fraction.min(spr),
+                            };
+                            let d = (bf.max(0.05) / f_obs).ln().abs();
+                            if d < best_diff {
+                                best_diff = d;
+                                best_idx = idx;
+                            }
+                        }
+                        if best_diff > 0.12 && !matches!(hero_bets[best_idx], BetSizeSpec::AllIn) {
+                            hero_bets[best_idx] = BetSizeSpec::PotFraction(f_obs);
+                        }
+                    }
+                }
+                tb = tb.with_player_street_bets(Street::Flop, hero_p, hero_bets, false);
+            }
+            if use_thick_flop {
+                tb = tb.with_player_street_bets(
+                    Street::Flop,
+                    vil_p,
+                    crate::flop_sizing::flop_villain_thick_bets(spr),
+                    false,
+                );
+            }
+        }
+    }
+    let (tree, path_nodes) = tb
         .build_from_state_with_forced_path(
             pub_state,
             oop_range.clone(),

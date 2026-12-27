@@ -40,7 +40,7 @@ def main() -> int:
         choices=[
             "v3", "v4", "v5", "v5_r2", "v5_inv", "v5_inv_r2",
             "v7", "v7_r2", "v8", "v8_r2", "v9", "v9_r2", "v10", "v10_r2",
-            "v11", "v11_r2", "v12", "v12_r2",
+            "v11", "v11_r2", "v12", "v12_r2", "v13", "v13_r2",
         ],
         required=True,
     )
@@ -74,6 +74,7 @@ def main() -> int:
     parser.add_argument("--sobolev-huber-delta", type=float, default=0.05)
     parser.add_argument("--sobolev-spr-boost", type=float, default=0.0, help="Multiply Sobolev weight by (1 + boost * log1p(spr)) to balance deep-SPR small slopes")
     parser.add_argument("--ema-decay", type=float, default=0.995)
+    parser.add_argument("--init-pdrvn", type=Path, default=None, help="Warm-start v11/v12 weights from an existing .pdrvn file")
     parser.add_argument("--compile", action="store_true")
     parser.add_argument("--seed", type=int, default=20265001)
     args = parser.parse_args()
@@ -124,9 +125,10 @@ def main() -> int:
             num_heads=args.num_heads,
             street_tag=street_tag,
         ).to(device)
-    elif args.arch in ("v11", "v11_r2", "v12", "v12_r2"):
-        rounds = 2 if args.arch in ("v11_r2", "v12_r2") else 1
-        enh = args.arch in ("v12", "v12_r2")
+    elif args.arch in ("v11", "v11_r2", "v12", "v12_r2", "v13", "v13_r2"):
+        rounds = 2 if args.arch in ("v11_r2", "v12_r2", "v13_r2") else 1
+        enh = args.arch in ("v12", "v12_r2", "v13", "v13_r2")
+        full_spr = args.arch in ("v13", "v13_r2")
         model = SmoothSprSobolevNet(
             global_h=args.global_h,
             global_blocks=args.global_blocks,
@@ -138,6 +140,7 @@ def main() -> int:
             street_tag=street_tag,
             global_in=53 if args.with_can_donk else 52,
             enhanced_head=enh,
+            full_spr_backbone=full_spr,
         ).to(device)
     elif args.arch in ("v9", "v9_r2", "v10", "v10_r2"):
         rounds = 2 if args.arch in ("v9_r2", "v10_r2") else 1
@@ -193,6 +196,11 @@ def main() -> int:
         ).to(device)
 
     n_params = sum(p.numel() for p in model.parameters())
+    if args.init_pdrvn is not None:
+        if not hasattr(model, "load_pdrvn11"):
+            raise ValueError(f"--init-pdrvn is only supported for v11/v12 models (got {args.arch})")
+        model.load_pdrvn11(args.init_pdrvn)
+        print(f"Warm-started {args.arch} weights from {args.init_pdrvn}", flush=True)
     print(
         f"Arch={args.arch} g={args.global_h}x{args.global_blocks} ctx={args.context_dim} "
         f"c={args.combo_h} params={n_params / 1e6:.3f}M",
@@ -216,7 +224,73 @@ def main() -> int:
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
 
-    is_v11 = args.arch in ("v11", "v11_r2", "v12", "v12_r2")
+    is_v11 = args.arch in ("v11", "v11_r2", "v12", "v12_r2", "v13", "v13_r2")
+    is_v13 = args.arch in ("v13", "v13_r2")
+
+    def compute_v13_fd_sobolev(
+        net,
+        g_in_b, f_oop_b, f_ip_b, eq_oop_b, eq_ip_b, oop_r_b, ip_r_b, wo_b, wi_b, pm_b, spr_b,
+        sob_idx: torch.Tensor,
+        eps_w: float = 0.02,
+    ) -> torch.Tensor:
+        """Full-backbone exact C^inf central-FD Sobolev derivative dV_O/d[ln(1+s)] on sparse sob_idx."""
+        ns = sob_idx.numel()
+        g_s = g_in_b.index_select(0, sob_idx)
+        fo_s = f_oop_b.index_select(0, sob_idx)
+        fi_s = f_ip_b.index_select(0, sob_idx)
+        eqo_s = eq_oop_b.index_select(0, sob_idx)
+        eqi_s = eq_ip_b.index_select(0, sob_idx)
+        or_s = oop_r_b.index_select(0, sob_idx)
+        ir_s = ip_r_b.index_select(0, sob_idx)
+        wo_s = wo_b.index_select(0, sob_idx)
+        wi_s = wi_b.index_select(0, sob_idx)
+        pm_s = pm_b.index_select(0, sob_idx)
+        s0 = spr_b.index_select(0, sob_idx).float().clamp_min(0.0)
+        w0 = torch.log1p(s0)
+        w_hi = w0 + eps_w
+        w_lo = (w0 - eps_w).clamp_min(0.0)
+        dw = (w_hi - w_lo).squeeze(1).clamp_min(1e-6)
+        s_hi = torch.expm1(w_hi)
+        s_lo = torch.expm1(w_lo)
+
+        def make_perturbed(w_t, s_t):
+            w_f = (w_t * 0.25)
+            pf = 1.0 / (1.0 + 2.0 * s_t)
+            gn = g_s.clone()
+            gn[:, 47:48] = w_f.to(g_s.dtype)
+            gn[:, 48:49] = pf.to(g_s.dtype)
+            fon = fo_s.clone()
+            fin = fi_s.clone()
+            fon[..., 13] = (eqo_s.float() * w_f).to(fo_s.dtype)
+            fon[..., 14] = (fo_s[..., 3].float() * w_f).to(fo_s.dtype)
+            fin[..., 13] = (eqi_s.float() * w_f).to(fi_s.dtype)
+            fin[..., 14] = (fi_s[..., 3].float() * w_f).to(fi_s.dtype)
+            return gn, fon, fin
+
+        g_hi, fo_hi, fi_hi = make_perturbed(w_hi, s_hi)
+        g_lo, fo_lo, fi_lo = make_perturbed(w_lo, s_lo)
+        # Run tiny 2*Ns Sobolev FD slice in pure FP32 (NEVER BF16, whose 7-bit mantissa adds
+        # O(1e-3 / eps_w) quantization noise to finite differences!).
+        with torch.amp.autocast(device_type=g_in_b.device.type, enabled=False):
+            po_2, pi_2, dpo_2, dpi_2, spr_2 = net(
+                torch.cat([g_hi, g_lo], dim=0).float(),
+                torch.cat([fo_hi, fo_lo], dim=0).float(),
+                torch.cat([fi_hi, fi_lo], dim=0).float(),
+                torch.cat([eqo_s, eqo_s], dim=0).float(),
+                torch.cat([eqi_s, eqi_s], dim=0).float(),
+                torch.cat([or_s, or_s], dim=0).float(),
+                torch.cat([ir_s, ir_s], dim=0).float(),
+                torch.cat([wo_s, wo_s], dim=0).float(),
+                torch.cat([wi_s, wi_s], dim=0).float(),
+                combo_cards,
+                return_deriv=True,
+            )
+            wo_2 = torch.cat([wo_s, wo_s], dim=0).float()
+            wi_2 = torch.cat([wi_s, wi_s], dim=0).float()
+            pm_2 = torch.cat([pm_s, pm_s], dim=0).float()
+            po_p2, _, _, _ = project_box_zs_with_deriv(po_2, pi_2, dpo_2, dpi_2, wo_2, wi_2, pm_2, spr_2)
+            vo_2 = (wo_2 * po_p2).sum(dim=1) / pm_2.clamp_min(1e-8)
+            return (vo_2[:ns] - vo_2[ns:]) / dw
 
     def forward_net(net, g_in, f_oop, f_ip, eq_oop, eq_ip, oop_r, ip_r, m_ip, m_oop):
         if args.arch == "v3":
@@ -319,16 +393,35 @@ def main() -> int:
                         )
                     sob_valid = torch.isfinite(sob_y)
                     if args.sobolev_weight > 0.0 and sob_valid.any():
-                        sob_tgt = torch.where(sob_valid, sob_y, torch.zeros_like(sob_y))
-                        sob_err = torch.nn.functional.huber_loss(
-                            dV_pred, sob_tgt, reduction="none", delta=args.sobolev_huber_delta
-                        )
-                        sob_w = sw * sob_valid.to(sw.dtype)
-                        if args.sobolev_spr_boost > 0.0:
-                            sob_w = sob_w * (1.0 + args.sobolev_spr_boost * torch.log1p(spr_val.squeeze(1).float()))
-                        sob_scale = sob_valid.sum().to(sw.dtype).clamp_max(8.0) / 8.0
-                        sob_loss = (sob_err * sob_w).sum() / sob_w.sum().clamp_min(1e-8)
-                        loss = loss + args.sobolev_weight * sob_scale * sob_loss
+                        if is_v13:
+                            sob_idx = sob_valid.nonzero(as_tuple=False).squeeze(1)
+                            dV_sob = compute_v13_fd_sobolev(
+                                model, g_in, f_oop, f_ip, eq_oop, eq_ip, oop_r, ip_r,
+                                wo, wi, pm, spr_val, sob_idx, eps_w=0.02,
+                            )
+                            sob_tgt = sob_y.index_select(0, sob_idx)
+                            sob_err = torch.nn.functional.huber_loss(
+                                dV_sob, sob_tgt, reduction="none", delta=args.sobolev_huber_delta
+                            )
+                            sob_w = sw.index_select(0, sob_idx)
+                            if args.sobolev_spr_boost > 0.0:
+                                sob_w = sob_w * (
+                                    1.0 + args.sobolev_spr_boost * torch.log1p(spr_val.index_select(0, sob_idx).squeeze(1).float())
+                                )
+                            sob_scale = float(min(sob_idx.numel(), 8)) / 8.0
+                            sob_loss = (sob_err * sob_w).sum() / sob_w.sum().clamp_min(1e-8)
+                            loss = loss + args.sobolev_weight * sob_scale * sob_loss
+                        else:
+                            sob_tgt = torch.where(sob_valid, sob_y, torch.zeros_like(sob_y))
+                            sob_err = torch.nn.functional.huber_loss(
+                                dV_pred, sob_tgt, reduction="none", delta=args.sobolev_huber_delta
+                            )
+                            sob_w = sw * sob_valid.to(sw.dtype)
+                            if args.sobolev_spr_boost > 0.0:
+                                sob_w = sob_w * (1.0 + args.sobolev_spr_boost * torch.log1p(spr_val.squeeze(1).float()))
+                            sob_scale = sob_valid.sum().to(sw.dtype).clamp_max(8.0) / 8.0
+                            sob_loss = (sob_err * sob_w).sum() / sob_w.sum().clamp_min(1e-8)
+                            loss = loss + args.sobolev_weight * sob_scale * sob_loss
                 else:
                     pred_oop, pred_ip = forward_net(
                         train_model, g_in, f_oop, f_ip, eq_oop, eq_ip, oop_r, ip_r, m_ip, m_oop
@@ -400,6 +493,17 @@ def main() -> int:
                         zero_sum_weight=0.0, huber_delta=args.huber_delta,
                     )
                     val_zs_sum += float(raw_zs.abs().mean().item())
+                    if is_v13:
+                        sv_b = torch.isfinite(sob_y)
+                        if sv_b.any():
+                            sob_idx = sv_b.nonzero(as_tuple=False).squeeze(1)
+                            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                                dv_fd = compute_v13_fd_sobolev(
+                                    eval_net, g_in, f_oop, f_ip, eq_oop, eq_ip, oop_r, ip_r,
+                                    wo, wi, pm, spr_val, sob_idx, eps_w=0.01,
+                                )
+                            dV_pred = dV_pred.clone()
+                            dV_pred[sob_idx] = dv_fd.float()
                     val_sob_pred[s:e] = dV_pred
                     val_sob_tgt[s:e] = sob_y
                 else:

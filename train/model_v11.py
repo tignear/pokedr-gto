@@ -48,6 +48,7 @@ from model_v9 import compute_legal_bin_pair_mass_gpu, safe_conditional_mean
 
 PDRVN11_MAGIC = b"PDRVN011"
 PDRVN12_MAGIC = b"PDRVN012"
+PDRVN13_MAGIC = b"PDRVN013"
 SMOOTH_SPR_BASIS = 5
 SMOOTH_SPR_INIT_SCALES = (0.35, 1.0, 2.5, 6.0, 15.0)
 SMOOTH_SPR_BASIS_V12 = 8
@@ -230,6 +231,7 @@ class SmoothLegalRaiseGameHead(nn.Module):
         num_eq_bins: int = 16,
         num_spr_basis: int = SMOOTH_SPR_BASIS,
         strat_modes: int = 0,
+        smooth_min_p4: bool = False,
     ) -> None:
         super().__init__()
         self.dim = dim
@@ -237,6 +239,7 @@ class SmoothLegalRaiseGameHead(nn.Module):
         self.num_bins = num_eq_bins * 2
         self.num_spr_basis = num_spr_basis
         self.strat_modes = strat_modes
+        self.smooth_min_p4 = smooth_min_p4
         self.skew_u = nn.Linear(dim, GAME_SKEW_RANK)
         self.skew_v = nn.Linear(dim, GAME_SKEW_RANK)
         nn.init.zeros_(self.skew_u.weight)
@@ -324,20 +327,39 @@ class SmoothLegalRaiseGameHead(nn.Module):
         dr_duals = []
         r_duals = []
         for frac in GAME_BET_FRACS:
-            # b_a = f * s / (s + f)
-            bf_num = (frac * s, frac * ds_dw)
-            bf_den = (s + frac, ds_dw)
-            b_d = _d_div(bf_num, bf_den)
-            b_duals.append(b_d)
+            if self.smooth_min_p4:
+                # p=4 C^inf smooth-min: b(s) = s / (1 + (s/f)^4)^(1/4), exact All-In tangent at low SPR!
+                u_b = s / frac
+                q_b = 1.0 + u_b * u_b * u_b * u_b
+                b_v = s * torch.pow(q_b, -0.25)
+                b_dv = ds_dw * torch.pow(q_b, -1.25)
+                b_d = (b_v, b_dv)
 
-            # dr_a = 1.5 * f * s^2 / ((s + f) * (s + 1.5 * f))  (analytic everywhere on s >= 0!)
-            f_ext = GAME_RAISE_EXTRA * frac
-            s2_d = _d_mul(s_dual, s_dual)
-            dr_num = (f_ext * s2_d[0], f_ext * s2_d[1])
-            dr_den = _d_mul((s + frac, ds_dw), (s + f_ext, ds_dw))
-            dr_d = _d_div(dr_num, dr_den)
-            dr_duals.append(dr_d)
-            r_duals.append(_d_add(b_d, dr_d))
+                f_r = (1.0 + GAME_RAISE_EXTRA) * frac  # 2.5 * frac
+                u_r = s / f_r
+                q_r = 1.0 + u_r * u_r * u_r * u_r
+                r_v = s * torch.pow(q_r, -0.25)
+                r_dv = ds_dw * torch.pow(q_r, -1.25)
+                r_d = (r_v, r_dv)
+                dr_d = ((r_v - b_v).clamp_min(0.0), r_dv - b_dv)
+                b_duals.append(b_d)
+                dr_duals.append(dr_d)
+                r_duals.append(r_d)
+            else:
+                # b_a = f * s / (s + f)
+                bf_num = (frac * s, frac * ds_dw)
+                bf_den = (s + frac, ds_dw)
+                b_d = _d_div(bf_num, bf_den)
+                b_duals.append(b_d)
+
+                # dr_a = 1.5 * f * s^2 / ((s + f) * (s + 1.5 * f))  (analytic everywhere on s >= 0!)
+                f_ext = GAME_RAISE_EXTRA * frac
+                s2_d = _d_mul(s_dual, s_dual)
+                dr_num = (f_ext * s2_d[0], f_ext * s2_d[1])
+                dr_den = _d_mul((s + frac, ds_dw), (s + f_ext, ds_dw))
+                dr_d = _d_div(dr_num, dr_den)
+                dr_duals.append(dr_d)
+                r_duals.append(_d_add(b_d, dr_d))
 
         d_duals = [b_duals[0], _d_sub(b_duals[1], b_duals[0]), _d_sub(b_duals[2], b_duals[1])]
         m_duals = [_d_div(dd, (dd[0] + 0.02, dd[1])) for dd in d_duals]
@@ -498,6 +520,7 @@ class SmoothSprSobolevNet(PolarSpecNet):
         global_in: int = 52,
         num_spr_basis: int = SMOOTH_SPR_BASIS,
         enhanced_head: bool = False,
+        full_spr_backbone: bool = False,
     ) -> None:
         super().__init__(
             global_h=global_h,
@@ -510,12 +533,13 @@ class SmoothSprSobolevNet(PolarSpecNet):
             street_tag=street_tag,
             global_in=global_in,
         )
-        self.enhanced_head = enhanced_head
-        if enhanced_head and num_spr_basis == SMOOTH_SPR_BASIS:
+        self.enhanced_head = enhanced_head or full_spr_backbone
+        self.full_spr_backbone = full_spr_backbone
+        if self.enhanced_head and num_spr_basis == SMOOTH_SPR_BASIS:
             num_spr_basis = SMOOTH_SPR_BASIS_V12
         self.num_spr_basis = num_spr_basis
         self.transfer_rank_per_basis = (
-            SMOOTH_TRANSFER_RANK_PER_BASIS_V12 if enhanced_head else SMOOTH_TRANSFER_RANK_PER_BASIS
+            SMOOTH_TRANSFER_RANK_PER_BASIS_V12 if self.enhanced_head else SMOOTH_TRANSFER_RANK_PER_BASIS
         )
         total_tr = num_spr_basis * self.transfer_rank_per_basis
 
@@ -562,6 +586,7 @@ class SmoothSprSobolevNet(PolarSpecNet):
             num_eq_bins=num_eq_bins,
             num_spr_basis=num_spr_basis,
             strat_modes=self.strat_modes,
+            smooth_min_p4=self.full_spr_backbone,
         )
 
     def _forward_core(
@@ -578,19 +603,38 @@ class SmoothSprSobolevNet(PolarSpecNet):
         combo_cards: torch.Tensor,
         spr_override: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Run SPR-free backbone + M=5 smooth head, returning `(po, pi, dpo_dw, dpi_dw, spr_val)`."""
+        """Run backbone + smooth rational SPR head, returning `(po, pi, dpo_dw, dpi_dw, spr_val)`."""
         if spr_override is not None:
             spr_val = spr_override.float().clamp_min(0.0)
         else:
             spr_val = torch.expm1((g_in[:, 47:48].float() * 4.0).clamp(-2.0, 6.0)).clamp_min(0.0)
 
-        # 100% SPR-isolated backbone inputs (zero out g_in[47, 48] and f[..., 13, 14]!)
-        g_clean = g_in.clone()
-        g_clean[:, 47:49] = 0.0
-        fo_clean = f_oop.clone()
-        fi_clean = f_ip.clone()
-        fo_clean[..., 13:15] = 0.0
-        fi_clean[..., 13:15] = 0.0
+        if self.full_spr_backbone:
+            # PDRVN013: Full C^inf smooth SPR visibility inside the 2-round backbone!
+            if spr_override is not None:
+                w_ov = torch.log1p(spr_val) * 0.25  # [B, 1]
+                pot_frac_ov = 1.0 / (1.0 + 2.0 * spr_val)
+                g_clean = g_in.clone()
+                g_clean[:, 47:48] = w_ov.to(g_in.dtype)
+                g_clean[:, 48:49] = pot_frac_ov.to(g_in.dtype)
+                fo_clean = f_oop.clone()
+                fi_clean = f_ip.clone()
+                fo_clean[..., 13] = (eq_oop.float() * w_ov).to(f_oop.dtype)
+                fo_clean[..., 14] = (f_oop[..., 3].float() * w_ov).to(f_oop.dtype)
+                fi_clean[..., 13] = (eq_ip.float() * w_ov).to(f_ip.dtype)
+                fi_clean[..., 14] = (f_ip[..., 3].float() * w_ov).to(f_ip.dtype)
+            else:
+                g_clean = g_in
+                fo_clean = f_oop
+                fi_clean = f_ip
+        else:
+            # PDRVN011/012: 100% SPR-isolated backbone inputs (zero out g_in[47, 48] and f[..., 13, 14])
+            g_clean = g_in.clone()
+            g_clean[:, 47:49] = 0.0
+            fo_clean = f_oop.clone()
+            fi_clean = f_ip.clone()
+            fo_clean[..., 13:15] = 0.0
+            fi_clean[..., 13:15] = 0.0
 
         h = F.silu(self.g_in_norm(self.g_in_proj(g_clean)))
         for blk in self.g_blocks:
@@ -801,7 +845,11 @@ class SmoothSprSobolevNet(PolarSpecNet):
         """Export `PDRVN011` or `PDRVN012` binary format matching Rust `EquityGridDominanceModel`."""
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        magic = PDRVN12_MAGIC if self.enhanced_head else PDRVN11_MAGIC
+        magic = (
+            PDRVN13_MAGIC
+            if self.full_spr_backbone
+            else (PDRVN12_MAGIC if self.enhanced_head else PDRVN11_MAGIC)
+        )
         with path.open("wb") as f:
             f.write(magic)
             f.write(
@@ -889,3 +937,133 @@ class SmoothSprSobolevNet(PolarSpecNet):
                 _write_tensor_f32(f, gh.spr_strat_mix.weight)
                 _write_linear(f, gh.oop_strat_delta)
                 _write_linear(f, gh.ip_strat_delta)
+
+    @torch.no_grad()
+    def load_pdrvn11(self, path: str | Path) -> None:
+        """Load `PDRVN011` or `PDRVN012` FP32 weights into this model (exact inverse of `export_pdrvn11`)."""
+        import numpy as np
+
+        def _read_tensor(f, t: torch.Tensor) -> None:
+            n = t.numel()
+            raw = f.read(n * 4)
+            if len(raw) != n * 4:
+                raise EOFError(f"Expected {n * 4} bytes, got {len(raw)}")
+            arr = np.frombuffer(raw, dtype="<f4").reshape(t.shape).copy()
+            t.copy_(torch.from_numpy(arr).to(device=t.device, dtype=t.dtype))
+
+        def _read_linear(f, m: nn.Linear) -> None:
+            _read_tensor(f, m.weight)
+            assert m.bias is not None
+            _read_tensor(f, m.bias)
+
+        def _read_ln(f, m: nn.LayerNorm) -> None:
+            _read_tensor(f, m.weight)
+            _read_tensor(f, m.bias)
+
+        def _read_adaln(f, b) -> None:
+            _read_ln(f, b.norm1)
+            _read_linear(f, b.fc1)
+            _read_ln(f, b.norm2)
+            _read_linear(f, b.fc2)
+            _read_linear(f, b.ada)
+
+        path = Path(path)
+        with path.open("rb") as f:
+            magic = f.read(8)
+            valid_magics = (
+                (PDRVN13_MAGIC, PDRVN12_MAGIC)
+                if self.full_spr_backbone
+                else ((PDRVN12_MAGIC,) if self.enhanced_head else (PDRVN11_MAGIC,))
+            )
+            if magic not in valid_magics:
+                raise ValueError(f"Bad magic {magic!r} in {path}, expected one of {valid_magics!r}")
+            hdr = struct.unpack("<10I", f.read(40))
+            assert hdr[:9] == (
+                self.global_in,
+                self.combo_in,
+                self.global_h,
+                len(self.g_blocks),
+                self.context_dim,
+                self.combo_h,
+                self.num_eq_bins,
+                self.num_heads,
+                self.num_rounds,
+            ), f"Header mismatch: {hdr}"
+            (n_basis,) = struct.unpack("<I", f.read(4))
+            assert n_basis == self.num_spr_basis, f"SPR basis mismatch: {n_basis} vs {self.num_spr_basis}"
+            _read_tensor(f, self.spr_basis_raw)
+
+            _read_linear(f, self.g_in_proj)
+            _read_ln(f, self.g_in_norm)
+            for b in self.g_blocks:
+                _read_ln(f, b.norm1)
+                _read_linear(f, b.fc1)
+                _read_ln(f, b.norm2)
+                _read_linear(f, b.fc2)
+            _read_ln(f, self.g_out_norm)
+            _read_linear(f, self.g_out_proj)
+
+            _read_linear(f, self.c1_g_proj)
+            _read_linear(f, self.c1_f_proj)
+            _read_tensor(f, self.c1_spec_proj.weight)
+            _read_ln(f, self.c1_in_norm)
+            _read_adaln(f, self.c1_block)
+
+            for blk, dom, dec in zip(self.blockers, self.dom_blocks, self.dec_blocks):
+                _read_ln(f, blk.norm)
+                _read_linear(f, blk.proj)
+
+                _read_linear(f, dom.bin_in_proj)
+                _read_tensor(f, dom.bin_pos)
+                _read_ln(f, dom.conv_norm)
+                _read_tensor(f, dom.conv.weight)
+                assert dom.conv.bias is not None
+                _read_tensor(f, dom.conv.bias)
+                _read_linear(f, dom.conv_out)
+                _read_ln(f, dom.attn_norm)
+                _read_linear(f, dom.q_proj)
+                _read_linear(f, dom.k_proj)
+                _read_linear(f, dom.v_proj)
+                _read_linear(f, dom.o_proj)
+                _read_tensor(f, dom.rel_bias)
+                _read_ln(f, dom.ffn_norm)
+                _read_linear(f, dom.ffn_fc1)
+                _read_linear(f, dom.ffn_fc2)
+                _read_ln(f, dom.read_norm)
+                _read_linear(f, dom.read_proj)
+                (tr_rank,) = struct.unpack("<I", f.read(4))
+                assert tr_rank == dom.transfer_rank
+                _read_linear(f, dom.transfer_u)
+                _read_linear(f, dom.transfer_v)
+
+                _read_adaln(f, dec)
+
+            _read_ln(f, self.out_norm)
+            _read_linear(f, self.out_proj)
+
+            gh = self.game_head
+            (sk_rank,) = struct.unpack("<I", f.read(4))
+            assert sk_rank == GAME_SKEW_RANK
+            _read_linear(f, gh.skew_u)
+            _read_linear(f, gh.skew_v)
+            _read_linear(f, gh.oop_strat)
+            _read_linear(f, gh.ip_strat)
+            _read_tensor(f, gh.call_temp)
+            _read_tensor(f, gh.game_scale)
+
+            if self.enhanced_head:
+                assert self.combo_nl_c is not None and self.combo_nl_s is not None and self.combo_nl_out is not None
+                assert gh.spr_strat_mix is not None and gh.oop_strat_delta is not None and gh.ip_strat_delta is not None
+                (nl_h,) = struct.unpack("<I", f.read(4))
+                assert nl_h == self.combo_nl_h
+                _read_linear(f, self.combo_nl_c)
+                _read_tensor(f, self.combo_nl_s.weight)
+                _read_tensor(f, self.combo_nl_out.weight)
+                (sm,) = struct.unpack("<I", f.read(4))
+                assert sm == self.strat_modes
+                _read_tensor(f, gh.spr_strat_mix.weight)
+                _read_linear(f, gh.oop_strat_delta)
+                _read_linear(f, gh.ip_strat_delta)
+            rest = f.read(1)
+            if rest:
+                raise ValueError(f"Trailing bytes in {path}")

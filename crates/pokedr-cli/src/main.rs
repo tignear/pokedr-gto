@@ -481,6 +481,23 @@ enum Command {
         #[arg(long, default_value_t = 100)]
         log_interval: usize,
     },
+    #[command(about = "Generate offline 3-basin Flop Sizing Oracle dataset (.pdrfszd) using PDRVN011/012")]
+    GenFlopSizingDataset {
+        #[arg(long, help = "Flop-End ValueNet (.pdrvn, tag=3, preferably PDRVN011/012)")]
+        flop_vnet: PathBuf,
+        #[arg(long, help = "Optional PreflopBlueprint (.pdrpf) for realistic Flop ranges")]
+        preflop_bp: Option<PathBuf>,
+        #[arg(long, default_value_t = 1000)]
+        spots: usize,
+        #[arg(long, default_value_t = 250)]
+        iterations: u32,
+        #[arg(long, default_value_t = 128)]
+        max_combos: usize,
+        #[arg(long, default_value_t = 20268001)]
+        seed: u64,
+        #[arg(long)]
+        out: PathBuf,
+    },
 }
 
 fn main() -> Result<(), String> {
@@ -1078,6 +1095,25 @@ fn main() -> Result<(), String> {
                 sobolev_tree,
                 out,
                 log_interval,
+            )?;
+        }
+        Command::GenFlopSizingDataset {
+            flop_vnet,
+            preflop_bp,
+            spots,
+            iterations,
+            max_combos,
+            seed,
+            out,
+        } => {
+            agent_cli::run_gen_flop_sizing_dataset(
+                flop_vnet,
+                preflop_bp,
+                spots,
+                iterations,
+                max_combos,
+                seed,
+                out,
             )?;
         }
     }

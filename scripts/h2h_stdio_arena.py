@@ -76,10 +76,19 @@ def eval_7(card_strs: list[str]) -> tuple[int, ...]:
 
 
 class StdioAgent:
-    def __init__(self, binary: Path, args: list[str], seed: int, rayon_threads: int) -> None:
+    def __init__(
+        self,
+        binary: Path,
+        args: list[str],
+        seed: int,
+        rayon_threads: int,
+        extra_env: dict[str, str] | None = None,
+    ) -> None:
         cmd = [str(binary), "agent-stdio", "--seed", str(seed), *args]
         env = os.environ.copy()
         env["RAYON_NUM_THREADS"] = str(max(1, rayon_threads))
+        if extra_env:
+            env.update(extra_env)
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -291,11 +300,24 @@ def main() -> int:
     ap.add_argument("--log-interval", type=int, default=20, help="Progress print interval in pairs")
     ap.add_argument("--hero-bin", type=Path, required=True, help="Hero pokedr-cli binary")
     ap.add_argument("--hero-args", type=str, required=True, help="Hero agent-stdio flags (quoted string)")
+    ap.add_argument("--hero-env", type=str, default="", help="Optional comma-separated KEY=VAL env overrides for Hero")
     ap.add_argument("--villain-bin", type=Path, required=True, help="Villain pokedr-cli binary")
     ap.add_argument("--villain-args", type=str, required=True, help="Villain agent-stdio flags (quoted string)")
+    ap.add_argument("--villain-env", type=str, default="", help="Optional comma-separated KEY=VAL env overrides for Villain")
     ap.add_argument("--hand-log", type=Path, default=None, help="Optional Slumbot-compatible JSONL log (Hero POV)")
     args = ap.parse_args()
 
+    def parse_env(spec: str) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for item in spec.split(","):
+            item = item.strip()
+            if "=" in item:
+                k, v = item.split("=", 1)
+                out[k.strip()] = v.strip()
+        return out
+
+    hero_env = parse_env(args.hero_env)
+    villain_env = parse_env(args.villain_env)
     hero_flags = shlex.split(args.hero_args)
     villain_flags = shlex.split(args.villain_args)
 
@@ -322,9 +344,15 @@ def main() -> int:
     started = time.monotonic()
 
     def run_worker(wid: int, shard: list[tuple[int, list[str], list[str], list[str]]]) -> None:
-        hero = StdioAgent(args.hero_bin, hero_flags, args.seed + wid * 10_007, args.rayon_threads)
+        hero = StdioAgent(
+            args.hero_bin, hero_flags, args.seed + wid * 10_007, args.rayon_threads, hero_env
+        )
         villain = StdioAgent(
-            args.villain_bin, villain_flags, args.seed + 900_001 + wid * 10_007, args.rayon_threads
+            args.villain_bin,
+            villain_flags,
+            args.seed + 900_001 + wid * 10_007,
+            args.rayon_threads,
+            villain_env,
         )
         try:
             for p_idx, h1, h2, board in shard:

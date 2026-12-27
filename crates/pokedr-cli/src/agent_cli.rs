@@ -109,14 +109,27 @@ pub fn build_agent_config(
         }
     }
     if let Some(path) = flop_vnet {
-        let (eval, street_tag) = load_leaf_evaluator_with_tag(path)?;
-        cfg.flop_leaf_evaluator = Some(eval);
+        let vnet = Arc::new(pokedr_agent::ValueNetLeafEvaluator::load_file(path)?);
+        let street_tag = vnet.street_tag();
+        cfg.flop_leaf_evaluator = Some(vnet.clone());
+        cfg.flop_smooth_eval = Some(vnet);
         match street_tag {
             3 => {
                 // Stage-3 BeforeChance(Flop) Continuation ValueNet:
                 // Astra R4 P0 fix: ZERO 200-combo compression in Match mode!
                 // Runtime AVX-512F evaluates full legal Flop range with zero 12x weight distortion.
                 cfg.flop_depth_limit = DepthLimit::BeforeChance(Street::Flop);
+                cfg.use_thick_flop_villain_grid = match std::env::var("POKEDR_THICK_FLOP_GRID").ok().as_deref() {
+                    Some("1") | Some("true") => true,
+                    _ => false,
+                };
+                if let Ok(sz_path) = std::env::var("POKEDR_FLOP_SIZING_NET") {
+                    if !sz_path.is_empty() && sz_path != "none" {
+                        cfg.flop_sizing_net = Some(Arc::new(
+                            pokedr_agent::FlopSizingNet::load_file(&sz_path)?,
+                        ));
+                    }
+                }
                 cfg.max_range_combos_flop = match agent_mode {
                     AgentMode::FastEval => Some(240),
                     AgentMode::Match => None,
@@ -3105,6 +3118,37 @@ pub fn run_generate_exact_flop(
         out_end.display()
     );
     Ok(())
+}
+
+pub fn run_gen_flop_sizing_dataset(
+    flop_vnet: PathBuf,
+    preflop_bp: Option<PathBuf>,
+    spots: usize,
+    iterations: u32,
+    max_combos: usize,
+    seed: u64,
+    out: PathBuf,
+) -> Result<(), String> {
+    let vnet = Arc::new(pokedr_agent::ValueNetLeafEvaluator::load_file(&flop_vnet)?);
+    if vnet.street_tag() != 3 {
+        return Err(format!(
+            "gen-flop-sizing-dataset requires Flop-End ValueNet (tag=3), got tag={}",
+            vnet.street_tag()
+        ));
+    }
+    let bp = match preflop_bp {
+        Some(p) => Some(Arc::new(pokedr_agent::PreflopBlueprint::load_file(&p)?)),
+        None => None,
+    };
+    pokedr_agent::generate_flop_sizing_dataset(
+        vnet,
+        bp,
+        spots,
+        iterations,
+        max_combos,
+        seed,
+        &out,
+    )
 }
 
 #[cfg(test)]

@@ -313,7 +313,11 @@ def main() -> int:
     )
     parser.add_argument("--preflop-bp", type=Path, default=Path("work/models/preflop_200bb_pdrpf3_v3.pdrpf"))
     parser.add_argument("--preflop-vnet", type=Path, default=Path("work/models/preflop_flop_avg_v2.pdrpfvn"))
-    parser.add_argument("--flop-vnet", type=Path, default=Path("work/models/flop_end_v12_c48_r2_g52_ep24.pdrvn"))
+    parser.add_argument(
+        "--flop-vnet",
+        type=Path,
+        default=Path(os.environ.get("POKEDR_FLOP_VNET", "work/models/flop_end_v12_champ_c48_r2_g53.pdrvn")),
+    )
     parser.add_argument("--safe-river-vnet", type=Path, default=Path("work/models/river_v6_r2_100k_c48.pdrvn"))
     parser.add_argument(
         "--fixed-iters",

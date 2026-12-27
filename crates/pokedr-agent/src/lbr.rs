@@ -404,8 +404,8 @@ fn choose_lbr_action(
         }
         let mut child_action_str = action_str.to_string();
         child_action_str.push_str(&bet_act.to_slumbot_incr());
-        let Ok((hero_actions, hero_probs)) =
-            hero_agent.query_public_strategy_1326(&child_action_str, visible_board)
+        let Ok((hero_actions, hero_probs)) = hero_agent
+            .query_public_strategy_1326_for_seat(&child_action_str, visible_board, lbr_seat.other())
         else {
             continue;
         };
@@ -512,8 +512,8 @@ fn play_lbr_hand(
             )?;
             let clamped = state.clamp_action(dec.action);
             // Update LBR's exact Bayesian posterior over Hero's range using Hero's true public policy!
-            if let Ok((h_acts, h_probs)) =
-                hero_agent.query_public_strategy_1326(&action_str, visible_board)
+            if let Ok((h_acts, h_probs)) = hero_agent
+                .query_public_strategy_1326_for_seat(&action_str, visible_board, hero_seat)
             {
                 if let Some(a_idx) = h_acts.iter().position(|&a| a == clamped) {
                     let row = &h_probs[a_idx * NUM_PRIVATE_COMBOS..(a_idx + 1) * NUM_PRIVATE_COMBOS];

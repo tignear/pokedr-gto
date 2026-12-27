@@ -2,6 +2,7 @@ pub mod agent;
 pub mod belief;
 pub mod dataset;
 pub mod equity_features;
+pub mod flop_sizing;
 pub mod lbr;
 pub mod preflop;
 pub mod preflop_solver;
@@ -25,6 +26,11 @@ pub use equity_features::{
     EQV2_COMBO_DIM, EQV2_GLOBAL_DIM, ExactEquityFeatures, OpponentRemovalStats, PDREQ_MAGIC,
     compute_exact_equity_features, compute_river_showdown_equity, encode_eqv2_combo,
     encode_eqv2_global, enrich_pdrds_with_equity,
+};
+pub use flop_sizing::{
+    FLOP_SIZING_FEAT_DIM, FlopSizingNet, NUM_FLOP_BASINS, PDRFSZ_MAGIC, PDRFSZD_MAGIC,
+    default_flop_basin, extract_flop_sizing_features, flop_hero_basin_bets,
+    flop_villain_thick_bets, generate_flop_sizing_dataset,
 };
 pub use preflop::{
     HandClass169, PreflopDecision, preflop_strategy, preflop_strategy_with_blueprint,

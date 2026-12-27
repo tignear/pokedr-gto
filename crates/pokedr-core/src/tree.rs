@@ -196,6 +196,10 @@ pub enum TreeBuildError {
 
 pub struct TreeBuilder {
     template: TreeTemplate,
+    /// Optional player-specific first-bet size overrides `(street, player, sizes, apply_on_donk)`.
+    player_street_bets: Vec<(Street, Player, Vec<BetSizeSpec>, bool)>,
+    /// Optional player-specific raise size overrides `(street, player, sizes)`.
+    player_street_raises: Vec<(Street, Player, Vec<RaiseSizeSpec>)>,
 }
 
 impl Player {
@@ -332,7 +336,36 @@ impl TreeBuilder {
         {
             return Err(TreeBuildError::InvalidSizing);
         }
-        Ok(Self { template })
+        Ok(Self {
+            template,
+            player_street_bets: Vec::new(),
+            player_street_raises: Vec::new(),
+        })
+    }
+
+    /// Override first-bet sizes on `street` specifically for `player` (e.g., asymmetric thick
+    /// Villain attack grid vs crisp Hero proposed sizing basin on Flop).
+    pub fn with_player_street_bets(
+        mut self,
+        street: Street,
+        player: Player,
+        sizes: Vec<BetSizeSpec>,
+        apply_on_donk: bool,
+    ) -> Self {
+        self.player_street_bets
+            .push((street, player, sizes, apply_on_donk));
+        self
+    }
+
+    /// Override raise sizes on `street` specifically for `player`.
+    pub fn with_player_street_raises(
+        mut self,
+        street: Street,
+        player: Player,
+        sizes: Vec<RaiseSizeSpec>,
+    ) -> Self {
+        self.player_street_raises.push((street, player, sizes));
+        self
     }
 
     pub fn build(&self, spot: Spot) -> Result<PublicTree, TreeBuildError> {
@@ -713,7 +746,17 @@ impl TreeBuilder {
             Street::Turn => &self.template.action_abstraction.turn,
             Street::River => &self.template.action_abstraction.river,
         };
-        let sizes = if state.can_donk && !street_template.donk_bet_sizes.is_empty() {
+        let custom_bets = self
+            .player_street_bets
+            .iter()
+            .rev()
+            .find(|(st, pl, _, apply_on_donk)| {
+                *st == state.street && *pl == state.player && (!state.can_donk || *apply_on_donk)
+            })
+            .map(|(_, _, sizes, _)| sizes.as_slice());
+        let sizes: &[BetSizeSpec] = if let Some(cs) = custom_bets {
+            cs
+        } else if state.can_donk && !street_template.donk_bet_sizes.is_empty() {
             &street_template.donk_bet_sizes
         } else {
             &street_template.first_bet_sizes
@@ -758,7 +801,13 @@ impl TreeBuilder {
     }
 
     fn raise_actions(&self, state: &PublicState) -> Vec<ActionKind> {
-        let sizes = &self.template.action_abstraction.raise.raise_sizes;
+        let sizes: &[RaiseSizeSpec] = self
+            .player_street_raises
+            .iter()
+            .rev()
+            .find(|(st, pl, _)| *st == state.street && *pl == state.player)
+            .map(|(_, _, s)| s.as_slice())
+            .unwrap_or(&self.template.action_abstraction.raise.raise_sizes);
         let mut actions = Vec::with_capacity(sizes.len().max(1));
         if sizes.is_empty() {
             if let Some(action) = self.raise_action_for_size(

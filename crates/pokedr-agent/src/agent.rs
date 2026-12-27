@@ -968,7 +968,28 @@ impl HunlAgent {
         action_str: &str,
         board_cards: &[Card],
     ) -> Result<(Vec<HunlAction>, Vec<f32>), String> {
-        let (state, solved_opt) = self.solve_position_anchored(action_str, board_cards, None, false)?;
+        self.query_public_strategy_1326_inner(action_str, board_cards, None)
+    }
+
+    /// Private-hand-blind public strategy query for a specific `hero_seat` (matches `act_slumbot`'s
+    /// exact `SafeGadget`, `FlopSizingNet`, thick Villain grid, and street-tree cache key!).
+    pub fn query_public_strategy_1326_for_seat(
+        &mut self,
+        action_str: &str,
+        board_cards: &[Card],
+        hero_seat: Seat,
+    ) -> Result<(Vec<HunlAction>, Vec<f32>), String> {
+        let deck = Card::deck();
+        self.query_public_strategy_1326_inner(action_str, board_cards, Some((hero_seat, (deck[0], deck[1]))))
+    }
+
+    fn query_public_strategy_1326_inner(
+        &mut self,
+        action_str: &str,
+        board_cards: &[Card],
+        hero_opt: Option<(Seat, (Card, Card))>,
+    ) -> Result<(Vec<HunlAction>, Vec<f32>), String> {
+        let (state, solved_opt) = self.solve_position_anchored(action_str, board_cards, hero_opt, false)?;
         if state.outcome != HandOutcome::Ongoing {
             return Err("query_public_strategy_1326 called on terminal state".to_string());
         }
