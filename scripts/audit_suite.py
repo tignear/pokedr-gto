@@ -316,7 +316,7 @@ def main() -> int:
     parser.add_argument(
         "--flop-vnet",
         type=Path,
-        default=Path(os.environ.get("POKEDR_FLOP_VNET", "work/models/flop_end_v12_champ_c48_r2_g53.pdrvn")),
+        default=Path(os.environ.get("POKEDR_FLOP_VNET", "work/models/flop_end_v13_champ_c48_r2.pdrvn")),
     )
     parser.add_argument("--safe-river-vnet", type=Path, default=Path("work/models/river_v6_r2_100k_c48.pdrvn"))
     parser.add_argument(
