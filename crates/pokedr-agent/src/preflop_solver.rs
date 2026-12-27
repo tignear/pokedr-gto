@@ -1867,6 +1867,13 @@ pub fn solve_preflop_blueprint_with_flop_avg_net(
     let mut sb_vals = vec![[0.0f32; NUM_CLASSES_169]; n_nodes];
     let mut bb_vals = vec![[0.0f32; NUM_CLASSES_169]; n_nodes];
     let mut strats: Vec<Vec<f32>> = vec![Vec::new(); n_nodes];
+    // Predictive CFR+ (PCFR+) optimistic regret prediction buffers (damps neural-leaf cycling
+    // while preserving 100% exact zero-sum leaf evaluation on every single iteration!).
+    let mut prev_inst: Vec<Vec<f32>> = nodes
+        .iter()
+        .map(|n| vec![0.0f32; n.regrets.len()])
+        .collect();
+    let mut pred_buf: Vec<f32> = Vec::with_capacity(8 * NUM_CLASSES_169);
 
     let eval_all_terminals = |nodes: &[PfNode],
                               topo: &[usize],
@@ -1886,43 +1893,9 @@ pub fn solve_preflop_blueprint_with_flop_avg_net(
         );
     };
 
+    // Alternating Predictive DCFR+ (PCFR+, alpha = 1.5, gamma = 3.5) with reach floor
+    // `eff_r = own_reach[c].max(1e-6)` and exact zero-sum neural-leaf evaluation on every iteration!
     for iter in 1..=iterations {
-        sb_reaches[0] = unit_reach;
-        bb_reaches[0] = unit_reach;
-        for &nid in &topo {
-            let PfNodeKind::Decision { actor, ref children, .. } = nodes[nid].kind else {
-                continue;
-            };
-            let n_act = children.len();
-            strats[nid] = current_strat(&nodes[nid].regrets, n_act);
-            let st = &strats[nid];
-            let p_sb = sb_reaches[nid];
-            let p_bb = bb_reaches[nid];
-            for (a, &ch) in children.iter().enumerate() {
-                let off = a * NUM_CLASSES_169;
-                match actor {
-                    Seat::Sb => {
-                        let mut nsb = p_sb;
-                        for c in 0..NUM_CLASSES_169 {
-                            nsb[c] *= st[off + c];
-                        }
-                        sb_reaches[ch] = nsb;
-                        bb_reaches[ch] = p_bb;
-                    }
-                    Seat::Bb => {
-                        let mut nbb = p_bb;
-                        for c in 0..NUM_CLASSES_169 {
-                            nbb[c] *= st[off + c];
-                        }
-                        sb_reaches[ch] = p_sb;
-                        bb_reaches[ch] = nbb;
-                    }
-                }
-            }
-        }
-
-        eval_all_terminals(&nodes, &topo, &sb_reaches, &bb_reaches, &mut sb_vals, &mut bb_vals);
-
         let t = iter as f32;
         let pos_disc = if iter <= 1 {
             1.0
@@ -1933,61 +1906,114 @@ pub fn solve_preflop_blueprint_with_flop_avg_net(
         let strat_disc = if iter <= 1 {
             1.0
         } else {
-            ((t - 1.0) / t).powf(2.0)
+            ((t - 1.0) / t).powf(3.5)
         };
-        for &nid in topo.iter().rev() {
-            let PfNodeKind::Decision { actor, ref children, .. } = nodes[nid].kind else {
-                continue;
-            };
-            let n_act = children.len();
-            let st = &strats[nid];
-            let mut own_v = [0.0f32; NUM_CLASSES_169];
-            let mut opp_v = [0.0f32; NUM_CLASSES_169];
-            for (a, &ch) in children.iter().enumerate() {
-                let off = a * NUM_CLASSES_169;
+
+        for update_seat in [Seat::Sb, Seat::Bb] {
+            sb_reaches[0] = unit_reach;
+            bb_reaches[0] = unit_reach;
+            for &nid in &topo {
+                let PfNodeKind::Decision { actor, ref children, .. } = nodes[nid].kind else {
+                    continue;
+                };
+                let n_act = children.len();
+                let regs = &nodes[nid].regrets;
+                let pin = &prev_inst[nid];
+                pred_buf.clear();
+                pred_buf.reserve(regs.len());
+                for i in 0..regs.len() {
+                    pred_buf.push((regs[i] + pin[i]).max(0.0));
+                }
+                strats[nid] = current_strat(&pred_buf, n_act);
+                let st = &strats[nid];
+                let p_sb = sb_reaches[nid];
+                let p_bb = bb_reaches[nid];
+                for (a, &ch) in children.iter().enumerate() {
+                    let off = a * NUM_CLASSES_169;
+                    match actor {
+                        Seat::Sb => {
+                            let mut nsb = p_sb;
+                            for c in 0..NUM_CLASSES_169 {
+                                nsb[c] *= st[off + c];
+                            }
+                            sb_reaches[ch] = nsb;
+                            bb_reaches[ch] = p_bb;
+                        }
+                        Seat::Bb => {
+                            let mut nbb = p_bb;
+                            for c in 0..NUM_CLASSES_169 {
+                                nbb[c] *= st[off + c];
+                            }
+                            sb_reaches[ch] = p_sb;
+                            bb_reaches[ch] = nbb;
+                        }
+                    }
+                }
+            }
+
+            eval_all_terminals(&nodes, &topo, &sb_reaches, &bb_reaches, &mut sb_vals, &mut bb_vals);
+
+            for &nid in topo.iter().rev() {
+                let PfNodeKind::Decision { actor, ref children, .. } = nodes[nid].kind else {
+                    continue;
+                };
+                let n_act = children.len();
+                let st = &strats[nid];
+                let mut own_v = [0.0f32; NUM_CLASSES_169];
+                let mut opp_v = [0.0f32; NUM_CLASSES_169];
+                for (a, &ch) in children.iter().enumerate() {
+                    let off = a * NUM_CLASSES_169;
+                    match actor {
+                        Seat::Sb => {
+                            for c in 0..NUM_CLASSES_169 {
+                                own_v[c] += st[off + c] * sb_vals[ch][c];
+                                opp_v[c] += bb_vals[ch][c];
+                            }
+                        }
+                        Seat::Bb => {
+                            for c in 0..NUM_CLASSES_169 {
+                                own_v[c] += st[off + c] * bb_vals[ch][c];
+                                opp_v[c] += sb_vals[ch][c];
+                            }
+                        }
+                    }
+                }
                 match actor {
                     Seat::Sb => {
-                        for c in 0..NUM_CLASSES_169 {
-                            own_v[c] += st[off + c] * sb_vals[ch][c];
-                            opp_v[c] += bb_vals[ch][c];
-                        }
+                        sb_vals[nid] = own_v;
+                        bb_vals[nid] = opp_v;
                     }
                     Seat::Bb => {
-                        for c in 0..NUM_CLASSES_169 {
-                            own_v[c] += st[off + c] * bb_vals[ch][c];
-                            opp_v[c] += sb_vals[ch][c];
-                        }
+                        bb_vals[nid] = own_v;
+                        sb_vals[nid] = opp_v;
                     }
                 }
-            }
-            match actor {
-                Seat::Sb => {
-                    sb_vals[nid] = own_v;
-                    bb_vals[nid] = opp_v;
+                if actor != update_seat {
+                    continue;
                 }
-                Seat::Bb => {
-                    bb_vals[nid] = own_v;
-                    sb_vals[nid] = opp_v;
-                }
-            }
-            let own_reach = match actor {
-                Seat::Sb => &sb_reaches[nid],
-                Seat::Bb => &bb_reaches[nid],
-            };
-            let child_ids = children.clone();
-            let node = &mut nodes[nid];
-            for a in 0..n_act {
-                let off = a * NUM_CLASSES_169;
-                let ch = child_ids[a];
-                let ch_v = match actor {
-                    Seat::Sb => &sb_vals[ch],
-                    Seat::Bb => &bb_vals[ch],
+                let own_reach = match actor {
+                    Seat::Sb => &sb_reaches[nid],
+                    Seat::Bb => &bb_reaches[nid],
                 };
-                for c in 0..NUM_CLASSES_169 {
-                    let r_old = node.regrets[off + c].max(0.0) * pos_disc;
-                    node.regrets[off + c] = (r_old + ch_v[c] - own_v[c]).max(0.0);
-                    node.strategy_sum[off + c] =
-                        node.strategy_sum[off + c] * strat_disc + own_reach[c] * st[off + c];
+                let child_ids = children.clone();
+                let node = &mut nodes[nid];
+                let pin = &mut prev_inst[nid];
+                for a in 0..n_act {
+                    let off = a * NUM_CLASSES_169;
+                    let ch = child_ids[a];
+                    let ch_v = match actor {
+                        Seat::Sb => &sb_vals[ch],
+                        Seat::Bb => &bb_vals[ch],
+                    };
+                    for c in 0..NUM_CLASSES_169 {
+                        let inst = ch_v[c] - own_v[c];
+                        let r_old = node.regrets[off + c].max(0.0) * pos_disc;
+                        node.regrets[off + c] = (r_old + inst).max(0.0);
+                        pin[off + c] = inst;
+                        let eff_r = own_reach[c].max(1e-6);
+                        node.strategy_sum[off + c] =
+                            node.strategy_sum[off + c] * strat_disc + eff_r * st[off + c];
+                    }
                 }
             }
         }
@@ -2021,13 +2047,304 @@ pub fn solve_preflop_blueprint_with_flop_avg_net(
     }
 
     // Exact average-strategy profile & best-response evaluation (records exact per-node CFVs!)
+    let mut final_strats: Vec<Vec<f32>> = nodes
+        .iter()
+        .map(|n| match &n.kind {
+            PfNodeKind::Decision { children, .. } => average_strat(&n.strategy_sum, children.len()),
+            _ => Vec::new(),
+        })
+        .collect();
+
+    // Phase-2 Exact Zero-Sum Optimistic Hedge (OMWU) Last-Iterate Polish:
+    // Eliminates the neural-leaf Jensen cycling gap between oscillating RM+ iterates and the final
+    // average strategy by taking scale-invariant conditional-BB logit steps from Phase-1 avg_strat
+    // with 100% exact zero-sum leaf evaluation on every single step!
+    if iterations >= 500 {
+        let polish_iters: u32 = (iterations / 2).clamp(600, 4000);
+        let mut logits: Vec<Vec<f32>> = nodes
+            .iter()
+            .enumerate()
+            .map(|(nid, n)| match &n.kind {
+                PfNodeKind::Decision { children, .. } => {
+                    let n_act = children.len();
+                    let st = &final_strats[nid];
+                    let mut lg = vec![0.0f32; n_act * NUM_CLASSES_169];
+                    for c in 0..NUM_CLASSES_169 {
+                        let mut mx = f32::NEG_INFINITY;
+                        for a in 0..n_act {
+                            let v = st[a * NUM_CLASSES_169 + c].max(1e-5).ln();
+                            lg[a * NUM_CLASSES_169 + c] = v;
+                            if v > mx {
+                                mx = v;
+                            }
+                        }
+                        for a in 0..n_act {
+                            lg[a * NUM_CLASSES_169 + c] -= mx;
+                        }
+                    }
+                    lg
+                }
+                _ => Vec::new(),
+            })
+            .collect();
+        let node_step_denom: Vec<f32> = nodes
+            .iter()
+            .map(|n| {
+                let last_bet: f32 = n
+                    .key
+                    .rsplit('b')
+                    .next()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .map(|v| v as f32)
+                    .unwrap_or(100.0);
+                // Smooth pot-aware normalization so root (2bb), 3BP (9bb), 4BP (22.5bb),
+                // and 5BP (51.75bb / 200bb) all share the same dimensionless logit step scale!
+                100.0 + 0.12 * last_bet
+            })
+            .collect();
+        let mut prev_adv: Vec<Vec<f32>> = logits.iter().map(|v| vec![0.0f32; v.len()]).collect();
+        let mut omwu_st: Vec<Vec<f32>> = logits.iter().map(|v| vec![0.0f32; v.len()]).collect();
+        let mut omwu_tail_sum: Vec<Vec<f32>> = logits.iter().map(|v| vec![0.0f32; v.len()]).collect();
+        let tail_start = polish_iters / 2;
+        let mut tail_cnt = 0.0f32;
+
+        let softmax_from = |lg: &[f32], pa: &[f32], eta: f32, n_act: usize, out: &mut [f32]| {
+            for c in 0..NUM_CLASSES_169 {
+                let mut mx = f32::NEG_INFINITY;
+                for a in 0..n_act {
+                    let v = lg[a * NUM_CLASSES_169 + c] + eta * pa[a * NUM_CLASSES_169 + c];
+                    out[a * NUM_CLASSES_169 + c] = v;
+                    if v > mx {
+                        mx = v;
+                    }
+                }
+                let mut s = 0.0f32;
+                for a in 0..n_act {
+                    let e = (out[a * NUM_CLASSES_169 + c] - mx).clamp(-30.0, 0.0).exp();
+                    out[a * NUM_CLASSES_169 + c] = e;
+                    s += e;
+                }
+                let inv = 1.0 / s.max(1e-12);
+                for a in 0..n_act {
+                    out[a * NUM_CLASSES_169 + c] *= inv;
+                }
+            }
+        };
+
+        for p_it in 1..=polish_iters {
+            // Smooth cosine-decayed step size in BB^-1 units so last iterate settles cleanly
+            // without overshooting mixed hands on the neural value surface!
+            let frac = p_it as f32 / polish_iters as f32;
+            let eta = 0.04 * (0.05 + 0.95 * 0.5 * (1.0 + (std::f32::consts::PI * frac).cos()));
+            for update_seat in [Seat::Sb, Seat::Bb] {
+                sb_reaches[0] = unit_reach;
+                bb_reaches[0] = unit_reach;
+                for &nid in &topo {
+                    let PfNodeKind::Decision { actor, ref children, .. } = nodes[nid].kind else {
+                        continue;
+                    };
+                    let n_act = children.len();
+                    softmax_from(&logits[nid], &prev_adv[nid], eta, n_act, &mut omwu_st[nid]);
+                    let st = &omwu_st[nid];
+                    let p_sb = sb_reaches[nid];
+                    let p_bb = bb_reaches[nid];
+                    for (a, &ch) in children.iter().enumerate() {
+                        let off = a * NUM_CLASSES_169;
+                        match actor {
+                            Seat::Sb => {
+                                let mut nsb = p_sb;
+                                for c in 0..NUM_CLASSES_169 {
+                                    nsb[c] *= st[off + c];
+                                }
+                                sb_reaches[ch] = nsb;
+                                bb_reaches[ch] = p_bb;
+                            }
+                            Seat::Bb => {
+                                let mut nbb = p_bb;
+                                for c in 0..NUM_CLASSES_169 {
+                                    nbb[c] *= st[off + c];
+                                }
+                                sb_reaches[ch] = p_sb;
+                                bb_reaches[ch] = nbb;
+                            }
+                        }
+                    }
+                }
+                eval_all_terminals(&nodes, &topo, &sb_reaches, &bb_reaches, &mut sb_vals, &mut bb_vals);
+                for &nid in topo.iter().rev() {
+                    let PfNodeKind::Decision { actor, ref children, .. } = nodes[nid].kind else {
+                        continue;
+                    };
+                    let n_act = children.len();
+                    let st = &omwu_st[nid];
+                    let mut own_v = [0.0f32; NUM_CLASSES_169];
+                    let mut opp_v = [0.0f32; NUM_CLASSES_169];
+                    for (a, &ch) in children.iter().enumerate() {
+                        let off = a * NUM_CLASSES_169;
+                        match actor {
+                            Seat::Sb => {
+                                for c in 0..NUM_CLASSES_169 {
+                                    own_v[c] += st[off + c] * sb_vals[ch][c];
+                                    opp_v[c] += bb_vals[ch][c];
+                                }
+                            }
+                            Seat::Bb => {
+                                for c in 0..NUM_CLASSES_169 {
+                                    own_v[c] += st[off + c] * bb_vals[ch][c];
+                                    opp_v[c] += sb_vals[ch][c];
+                                }
+                            }
+                        }
+                    }
+                    match actor {
+                        Seat::Sb => {
+                            sb_vals[nid] = own_v;
+                            bb_vals[nid] = opp_v;
+                        }
+                        Seat::Bb => {
+                            bb_vals[nid] = own_v;
+                            sb_vals[nid] = opp_v;
+                        }
+                    }
+                    if actor != update_seat {
+                        continue;
+                    }
+                    let opp_r = match actor {
+                        Seat::Sb => &bb_reaches[nid],
+                        Seat::Bb => &sb_reaches[nid],
+                    };
+                    let lg = &mut logits[nid];
+                    let pa = &mut prev_adv[nid];
+                    for c in 0..NUM_CLASSES_169 {
+                        let row = c * NUM_CLASSES_169;
+                        let mut m_opp = 0.0f32;
+                        for j in 0..NUM_CLASSES_169 {
+                            m_opp += eq_table.pair_weight[row + j] * opp_r[j];
+                        }
+                        if m_opp <= 1e-7 {
+                            continue;
+                        }
+                        let inv_scale = 1.0 / (m_opp * node_step_denom[nid]);
+                        let mut mx = f32::NEG_INFINITY;
+                        for (a, &ch) in children.iter().enumerate() {
+                            let off = a * NUM_CLASSES_169;
+                            let ch_v = match actor {
+                                Seat::Sb => sb_vals[ch][c],
+                                Seat::Bb => bb_vals[ch][c],
+                            };
+                            let adv = ((ch_v - own_v[c]) * inv_scale).clamp(-6.0, 6.0);
+                            lg[off + c] += eta * adv;
+                            pa[off + c] = adv;
+                            if lg[off + c] > mx {
+                                mx = lg[off + c];
+                            }
+                        }
+                        for a in 0..n_act {
+                            lg[a * NUM_CLASSES_169 + c] = (lg[a * NUM_CLASSES_169 + c] - mx).max(-25.0);
+                        }
+                    }
+                }
+            }
+            if p_it > tail_start {
+                tail_cnt += 1.0;
+                for &nid in &topo {
+                    if let PfNodeKind::Decision { ref children, .. } = nodes[nid].kind {
+                        softmax_from(&logits[nid], &prev_adv[nid], 0.0, children.len(), &mut omwu_st[nid]);
+                        for (dst, &src) in omwu_tail_sum[nid].iter_mut().zip(omwu_st[nid].iter()) {
+                            *dst += src;
+                        }
+                    }
+                }
+            }
+        }
+        // Compute exact br_gap of Phase-1 avg_strat vs Phase-2 OMWU tail-avg & last-iterate, pick strictly best!
+        let eval_candidate_gap = |cand: &[Vec<f32>]| -> f32 {
+            let mut sr = vec![[0.0f32; NUM_CLASSES_169]; n_nodes];
+            let mut br = vec![[0.0f32; NUM_CLASSES_169]; n_nodes];
+            sr[0] = unit_reach;
+            br[0] = unit_reach;
+            for &nid in &topo {
+                let PfNodeKind::Decision { actor, ref children, .. } = nodes[nid].kind else { continue; };
+                let p_sb = sr[nid];
+                let p_bb = br[nid];
+                for (a, &ch) in children.iter().enumerate() {
+                    let off = a * NUM_CLASSES_169;
+                    match actor {
+                        Seat::Sb => {
+                            let mut nsb = p_sb;
+                            for c in 0..NUM_CLASSES_169 { nsb[c] *= cand[nid][off + c]; }
+                            sr[ch] = nsb; br[ch] = p_bb;
+                        }
+                        Seat::Bb => {
+                            let mut nbb = p_bb;
+                            for c in 0..NUM_CLASSES_169 { nbb[c] *= cand[nid][off + c]; }
+                            sr[ch] = p_sb; br[ch] = nbb;
+                        }
+                    }
+                }
+            }
+            let mut ps = vec![[0.0f32; NUM_CLASSES_169]; n_nodes];
+            let mut pb = vec![[0.0f32; NUM_CLASSES_169]; n_nodes];
+            eval_all_terminals(&nodes, &topo, &sr, &br, &mut ps, &mut pb);
+            let mut bs = ps.clone();
+            let mut bb = pb.clone();
+            for &nid in topo.iter().rev() {
+                let PfNodeKind::Decision { actor, ref children, .. } = nodes[nid].kind else { continue; };
+                let st = &cand[nid];
+                let mut vs = [0.0f32; NUM_CLASSES_169];
+                let mut vb = [0.0f32; NUM_CLASSES_169];
+                let mut b_s = if actor == Seat::Sb { [f32::NEG_INFINITY; NUM_CLASSES_169] } else { [0.0f32; NUM_CLASSES_169] };
+                let mut b_b = if actor == Seat::Bb { [f32::NEG_INFINITY; NUM_CLASSES_169] } else { [0.0f32; NUM_CLASSES_169] };
+                for (a, &ch) in children.iter().enumerate() {
+                    let off = a * NUM_CLASSES_169;
+                    for c in 0..NUM_CLASSES_169 {
+                        match actor {
+                            Seat::Sb => { vs[c] += st[off + c] * ps[ch][c]; vb[c] += pb[ch][c]; b_s[c] = b_s[c].max(bs[ch][c]); b_b[c] += bb[ch][c]; }
+                            Seat::Bb => { vb[c] += st[off + c] * pb[ch][c]; vs[c] += ps[ch][c]; b_b[c] = b_b[c].max(bb[ch][c]); b_s[c] += bs[ch][c]; }
+                        }
+                    }
+                }
+                ps[nid] = vs; pb[nid] = vb; bs[nid] = b_s; bb[nid] = b_b;
+            }
+            let tp: f64 = eq_table.pair_weight.iter().map(|&x| x as f64).sum();
+            let mc = |v: &[f32; NUM_CLASSES_169]| -> f64 { v.iter().map(|&x| x as f64).sum::<f64>() / tp };
+            (0.5 * ((mc(&bs[0]) - mc(&ps[0])).max(0.0) + (mc(&bb[0]) - mc(&pb[0])).max(0.0))) as f32
+        };
+
+        let mut omwu_tail: Vec<Vec<f32>> = vec![Vec::new(); n_nodes];
+        let mut omwu_last: Vec<Vec<f32>> = vec![Vec::new(); n_nodes];
+        for &nid in &topo {
+            if let PfNodeKind::Decision { ref children, .. } = nodes[nid].kind {
+                let n_act = children.len();
+                let mut last = vec![0.0f32; n_act * NUM_CLASSES_169];
+                softmax_from(&logits[nid], &prev_adv[nid], 0.0, n_act, &mut last);
+                omwu_last[nid] = last;
+                let mut tail = vec![0.0f32; n_act * NUM_CLASSES_169];
+                let inv_t = 1.0 / tail_cnt.max(1.0);
+                for (dst, &s) in tail.iter_mut().zip(omwu_tail_sum[nid].iter()) {
+                    *dst = s * inv_t;
+                }
+                omwu_tail[nid] = tail;
+            }
+        }
+        let g_p1 = eval_candidate_gap(&final_strats);
+        let g_last = eval_candidate_gap(&omwu_last);
+        let g_tail = eval_candidate_gap(&omwu_tail);
+        println!("  omwu_polish({polish_iters} iters): phase1_pcfr={g_p1:.4}bb/100 omwu_last={g_last:.4}bb/100 omwu_tail={g_tail:.4}bb/100");
+        if g_tail < g_p1 && g_tail <= g_last {
+            final_strats = omwu_tail;
+        } else if g_last < g_p1 {
+            final_strats = omwu_last;
+        }
+    }
+
     sb_reaches[0] = unit_reach;
     bb_reaches[0] = unit_reach;
     for &nid in &topo {
         let PfNodeKind::Decision { actor, ref children, .. } = nodes[nid].kind else {
             continue;
         };
-        strats[nid] = average_strat(&nodes[nid].strategy_sum, children.len());
+        strats[nid] = final_strats[nid].clone();
         let p_sb = sb_reaches[nid];
         let p_bb = bb_reaches[nid];
         for (a, &ch) in children.iter().enumerate() {
@@ -2104,6 +2421,56 @@ pub fn solve_preflop_blueprint_with_flop_avg_net(
         "preflop_avg_gto_done iters={iterations} br_gap={exploitability_bb100:.3}bb/100 sb_ev={sb_ev:+.2}bb/100 bb_ev={bb_ev:+.2}bb/100 elapsed_s={:.2}",
         started.elapsed().as_secs_f64()
     );
+    // Print per-node conditional max-hand BR gap (BB) on key 200BB nodes (Astra Stage-C Gate: < 0.05 BB!)
+    let key_nodes = [
+        "",
+        "b225",
+        "b225b675",
+        "b225b900",
+        "b225b900b2250",
+        "b225b900b2250b5175",
+        "b225b900b2250b20000",
+        "b250",
+        "b250b750",
+        "b250b1000",
+        "b250b1000b2500",
+    ];
+    for &k in &key_nodes {
+        if let Some((nid, node)) = nodes.iter().enumerate().find(|(_, nd)| nd.key == k) {
+            if let PfNodeKind::Decision { actor, .. } = node.kind {
+                let (own_r, opp_r, prof, br) = match actor {
+                    Seat::Sb => (&sb_reaches[nid], &bb_reaches[nid], &prof_sb[nid], &br_sb[nid]),
+                    Seat::Bb => (&bb_reaches[nid], &sb_reaches[nid], &prof_bb[nid], &br_bb[nid]),
+                };
+                let mut max_gap_bb = 0.0f64;
+                let mut worst_c = 0usize;
+                for c in 0..NUM_CLASSES_169 {
+                    if own_r[c] <= 1e-3 {
+                        continue;
+                    }
+                    let row = c * NUM_CLASSES_169;
+                    let mut m_opp = 0.0f64;
+                    for j in 0..NUM_CLASSES_169 {
+                        m_opp += eq_table.pair_weight[row + j] as f64 * opp_r[j] as f64;
+                    }
+                    if m_opp > 1e-9 {
+                        let gap_bb = ((br[c] - prof[c]) as f64).max(0.0) / (m_opp * 100.0);
+                        if gap_bb > max_gap_bb {
+                            max_gap_bb = gap_bb;
+                            worst_c = c;
+                        }
+                    }
+                }
+                println!(
+                    "  node_cond_br_gap key={:<22} actor={:?} max_gap={:.4}bb (worst={})",
+                    if k.is_empty() { "<root>" } else { k },
+                    actor,
+                    max_gap_bb,
+                    class169_label(worst_c),
+                );
+            }
+        }
+    }
 
     let mut map = HashMap::new();
     let mut node_cfvs = HashMap::new();
@@ -2337,7 +2704,7 @@ fn eval_preflop_tree_terminals_parallel(
     sb_v: &mut [[f32; NUM_CLASSES_169]],
     bb_v: &mut [[f32; NUM_CLASSES_169]],
 ) {
-    let mut neural_leaves: Vec<(usize, u32, u32, u32, u32)> = Vec::new();
+    let mut neural_leaves: Vec<(usize, u32, u32, u32, u32, bool)> = Vec::new();
     for &nid in topo {
         match nodes[nid].kind {
             PfNodeKind::Fold { .. } => {
@@ -2350,25 +2717,26 @@ fn eval_preflop_tree_terminals_parallel(
                 bb_commit,
                 eff_stack,
                 is_all_in,
-                ..
+                can_donk,
             } => {
                 if is_all_in || eff_stack == 0 {
                     eval_terminal_cfv(&nodes[nid].kind, Seat::Sb, &bb_r[nid], eq_table, &mut sb_v[nid]);
                     eval_terminal_cfv(&nodes[nid].kind, Seat::Bb, &sb_r[nid], eq_table, &mut bb_v[nid]);
                 } else {
-                    neural_leaves.push((nid, pot, sb_commit, bb_commit, eff_stack));
+                    neural_leaves.push((nid, pot, sb_commit, bb_commit, eff_stack, can_donk));
                 }
             }
             PfNodeKind::Decision { .. } => {}
         }
     }
     if neural_leaves.len() <= 1 {
-        for (nid, pot, sb_commit, bb_commit, eff_stack) in neural_leaves {
+        for (nid, pot, sb_commit, bb_commit, eff_stack, can_donk) in neural_leaves {
             let (sv, bv) = preflop_vnet.evaluate_cfv_both(
                 pot,
                 sb_commit,
                 bb_commit,
                 eff_stack,
+                can_donk,
                 &sb_r[nid],
                 &bb_r[nid],
             );
@@ -2378,12 +2746,13 @@ fn eval_preflop_tree_terminals_parallel(
     } else {
         let evaluated: Vec<(usize, [f32; NUM_CLASSES_169], [f32; NUM_CLASSES_169])> = neural_leaves
             .par_iter()
-            .map(|&(nid, pot, sb_commit, bb_commit, eff_stack)| {
+            .map(|&(nid, pot, sb_commit, bb_commit, eff_stack, can_donk)| {
                 let (sv, bv) = preflop_vnet.evaluate_cfv_both(
                     pot,
                     sb_commit,
                     bb_commit,
                     eff_stack,
+                    can_donk,
                     &sb_r[nid],
                     &bb_r[nid],
                 );
@@ -3584,5 +3953,283 @@ mod tests {
         }
         assert!(cache.contains_key("S:b225b788"));
         assert!(cache.contains_key("S:b225b1125"));
+    }
+
+    #[test]
+    #[ignore]
+    fn audit_stage_a_flop_root_v14_gates() {
+        use crate::dataset::load_leaf_evaluator;
+        use crate::subgame::{AgentMode, postflop_abstraction_for_spot};
+        use pokedr_core::{
+            ChanceExpansion, DepthLimit, NodeLocalCfrSolver, PublicState, RangeSpec,
+            RealCfrAverageStrategy, RealCfrConfig, RealCfrVariant, Street, TreeBuilder, TreeTemplate,
+        };
+        use std::path::Path;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let v14_end = load_leaf_evaluator(root.join("work/models/flop_end_v14_champ_c48_r2.pdrvn")).unwrap();
+        let v14_root = load_leaf_evaluator(root.join("work/models/flop_root_v14_c64_r2.pdrvn")).unwrap();
+        let v11_root = load_leaf_evaluator(root.join("work/models/flop_root_v11_c64_r2.pdrvn")).ok();
+        let all_1326 = all_1326_combos();
+        let by_label = |lbl: &str| -> usize {
+            (0..NUM_CLASSES_169).find(|&c| class169_label(c) == lbl).unwrap()
+        };
+        let build_r = |entries: &[(&str, f32)]| -> [f32; 169] {
+            let mut r = [0.0f32; 169];
+            for &(k, v) in entries { r[by_label(k)] = v; }
+            r
+        };
+
+        let srp_ip = build_r(&[("AA",1.0),("KK",1.0),("QQ",1.0),("JJ",1.0),("TT",1.0),("88",1.0),("66",1.0),("22",1.0),("AKs",1.0),("AQs",1.0),("AJs",1.0),("A5s",1.0),("KQs",1.0),("KJs",1.0),("QJs",1.0),("JTs",1.0),("T9s",1.0),("98s",1.0),("76s",1.0),("54s",1.0),("AKo",1.0),("AQo",1.0),("KQo",1.0),("QJo",1.0),("T9o",1.0)]);
+        let srp_oop = build_r(&[("AA",0.2),("KK",0.2),("QQ",0.3),("JJ",0.7),("TT",1.0),("88",1.0),("66",1.0),("22",1.0),("AKs",0.3),("AQs",1.0),("AJs",1.0),("A5s",1.0),("KQs",1.0),("KJs",1.0),("QJs",1.0),("JTs",1.0),("T9s",1.0),("98s",1.0),("76s",1.0),("54s",1.0),("AKo",0.3),("AQo",1.0),("KQo",1.0),("QJo",1.0),("T9o",1.0)]);
+        let tbp_oop = build_r(&[("AA",1.0),("KK",1.0),("QQ",1.0),("JJ",1.0),("TT",0.8),("88",0.3),("66",0.1),("22",0.05),("AKs",1.0),("AQs",1.0),("AJs",0.8),("A5s",0.8),("KQs",1.0),("KJs",0.8),("QJs",0.8),("JTs",0.7),("T9s",0.6),("76s",0.5),("54s",0.4),("AKo",1.0),("AQo",0.9),("KQo",0.6)]);
+        let tbp_ip = build_r(&[("AA",0.4),("KK",0.35),("QQ",0.6),("JJ",0.85),("TT",1.0),("88",1.0),("66",0.8),("22",0.3),("AKs",0.45),("AQs",0.9),("AJs",1.0),("A5s",0.8),("KQs",1.0),("KJs",1.0),("QJs",1.0),("JTs",1.0),("T9s",1.0),("76s",0.8),("54s",0.6),("AKo",0.5),("AQo",1.0),("KQo",1.0)]);
+        let fbp_ip = build_r(&[("AA",1.0),("KK",1.0),("QQ",0.7),("JJ",0.3),("88",0.05),("66",0.03),("22",0.02),("AKs",1.0),("AQs",0.6),("A5s",0.7),("KQs",0.4),("76s",0.15),("54s",0.10),("AKo",1.0),("AQo",0.6),("KQo",0.4)]);
+        let fbp_oop = build_r(&[("AA",0.45),("KK",0.45),("QQ",0.9),("JJ",1.0),("TT",1.0),("88",0.3),("66",0.05),("22",0.02),("AKs",0.8),("AQs",1.0),("A5s",0.6),("KQs",1.0),("QJs",0.8),("76s",0.15),("54s",0.05),("AKo",0.8),("AQo",0.7),("KQo",0.3)]);
+        let five_ip = build_r(&[("AA",1.0),("KK",1.0),("QQ",0.7),("JJ",0.4),("88",0.1),("AKs",1.0),("AKo",0.8),("A5s",0.5)]);
+        let five_oop = build_r(&[("AA",1.0),("KK",1.0),("QQ",0.4),("JJ",0.1),("88",0.05),("AKs",0.8),("AKo",0.5),("A5s",0.4)]);
+
+        let anchors: &[&str] = &["AA", "KK", "QQ", "88", "66", "22", "A5s", "54s"];
+        let anchors_5b: &[&str] = &["AA", "KK", "QQ", "88", "A5s"];
+
+        let eval_gt = |board: &Board, pot: u32, eff: u32, can_donk: bool, oop_rs: &RangeSpec, ip_rs: &RangeSpec| -> ([f64; 169], [f64; 169], [usize; 169], [usize; 169]) {
+            let spr = eff as f32 / pot as f32;
+            let exact_5bp = spr < 1.50;
+            let abs = postflop_abstraction_for_spot(Street::Flop, AgentMode::Match, spr);
+            let root_st = PublicState {
+                street: Street::Flop, board: board.clone(), pot, oop_stack: eff, ip_stack: eff,
+                oop_street_commit: 0, ip_street_commit: 0, last_raise_size: 0, raises_this_street: 0,
+                checks_this_street: 0, can_donk, player: Player::Oop,
+            };
+            let dl = if exact_5bp { DepthLimit::None } else { DepthLimit::BeforeChance(Street::Flop) };
+            let leaf = if exact_5bp { None } else { Some(v14_end.clone()) };
+            let tree = TreeBuilder::new(TreeTemplate { action_abstraction: abs, chance_expansion: ChanceExpansion::Isomorphic }).unwrap()
+                .build_from_state(root_st, oop_rs.clone(), ip_rs.clone(), dl).unwrap();
+            let mut solver = NodeLocalCfrSolver::new_with_leaf_evaluator(tree, oop_rs.clone(), ip_rs.clone(), leaf).unwrap();
+            let iters = if exact_5bp { 64 } else { 96 };
+            solver.run_with_progress(RealCfrConfig { iterations: iters, variant: RealCfrVariant::DcfrPlus { alpha: 1.5, gamma: 3.5 }, average_strategy: RealCfrAverageStrategy::ReachWeighted }, |_| {}).unwrap();
+            let (ocfv, icfv) = solver.root_cfv().unwrap();
+            let o_combos = solver.oop_combos(); let i_combos = solver.ip_combos();
+            let (mut osum, mut isum) = (0.0f64, 0.0f64);
+            let (mut ocard, mut icard) = ([0.0f64; 52], [0.0f64; 52]);
+            let (mut omap, mut imap) = ([0.0f64; NUM_PRIVATE_COMBOS], [0.0f64; NUM_PRIVATE_COMBOS]);
+            for cw in o_combos { let idx = crate::belief::combo_index_1326(cw.first, cw.second).unwrap(); let v = cw.weight as f64; osum+=v; ocard[cw.first.index()]+=v; ocard[cw.second.index()]+=v; omap[idx]=v; }
+            for cw in i_combos { let idx = crate::belief::combo_index_1326(cw.first, cw.second).unwrap(); let v = cw.weight as f64; isum+=v; icard[cw.first.index()]+=v; icard[cw.second.index()]+=v; imap[idx]=v; }
+            let (mut vo, mut no, mut vi, mut ni) = ([0.0f64; 169], [0usize; 169], [0.0f64; 169], [0usize; 169]);
+            for (i, cw) in o_combos.iter().enumerate() { let idx = crate::belief::combo_index_1326(cw.first, cw.second).unwrap(); let cl = class169_from_cards(cw.first, cw.second); let om = (isum - icard[cw.first.index()] - icard[cw.second.index()] + imap[idx]).max(0.0); if om > 1e-9 { vo[cl] += ocfv[i] as f64 / (pot as f64 * om); no[cl] += 1; } }
+            for (j, cw) in i_combos.iter().enumerate() { let idx = crate::belief::combo_index_1326(cw.first, cw.second).unwrap(); let cl = class169_from_cards(cw.first, cw.second); let im = (osum - ocard[cw.first.index()] - ocard[cw.second.index()] + omap[idx]).max(0.0); if im > 1e-9 { vi[cl] += icfv[j] as f64 / (pot as f64 * im); ni[cl] += 1; } }
+            (vo, vi, no, ni)
+        };
+
+        let eval_nn = |ev: &Arc<dyn LeafValueEvaluator>, board: &Board, pot: u32, eff: u32, can_donk: bool, oop_rs: &RangeSpec, ip_rs: &RangeSpec| -> ([f64; 169], [f64; 169], [usize; 169], [usize; 169]) {
+            let o_combos = oop_rs.combos();
+            let i_combos = ip_rs.combos();
+            let o_r: Vec<f32> = o_combos.iter().map(|c| c.weight).collect();
+            let i_r: Vec<f32> = i_combos.iter().map(|c| c.weight).collect();
+            let ctx = LeafEvalContext {
+                board, pot, oop_total_commit: 0, ip_total_commit: 0,
+                oop_stack: eff, ip_stack: eff, can_donk, update_player: Player::Oop,
+                oop_combos: o_combos, ip_combos: i_combos, oop_reach: &o_r, ip_reach: &i_r,
+            };
+            let mut obuf = vec![0.0f32; o_combos.len()];
+            let mut ibuf = vec![0.0f32; i_combos.len()];
+            ev.evaluate_leaf_both(&ctx, &mut obuf, &mut ibuf).unwrap();
+            let (mut osum, mut isum) = (0.0f64, 0.0f64);
+            let (mut ocard, mut icard) = ([0.0f64; 52], [0.0f64; 52]);
+            let (mut omap, mut imap) = ([0.0f64; NUM_PRIVATE_COMBOS], [0.0f64; NUM_PRIVATE_COMBOS]);
+            for cw in o_combos { let idx = crate::belief::combo_index_1326(cw.first, cw.second).unwrap(); let v = cw.weight as f64; osum+=v; ocard[cw.first.index()]+=v; ocard[cw.second.index()]+=v; omap[idx]=v; }
+            for cw in i_combos { let idx = crate::belief::combo_index_1326(cw.first, cw.second).unwrap(); let v = cw.weight as f64; isum+=v; icard[cw.first.index()]+=v; icard[cw.second.index()]+=v; imap[idx]=v; }
+            let (mut vo, mut no, mut vi, mut ni) = ([0.0f64; 169], [0usize; 169], [0.0f64; 169], [0usize; 169]);
+            for (i, cw) in o_combos.iter().enumerate() { let idx = crate::belief::combo_index_1326(cw.first, cw.second).unwrap(); let cl = class169_from_cards(cw.first, cw.second); let om = (isum - icard[cw.first.index()] - icard[cw.second.index()] + imap[idx]).max(0.0); if om > 1e-9 { vo[cl] += obuf[i] as f64 / (pot as f64 * om); no[cl] += 1; } }
+            for (j, cw) in i_combos.iter().enumerate() { let idx = crate::belief::combo_index_1326(cw.first, cw.second).unwrap(); let cl = class169_from_cards(cw.first, cw.second); let im = (osum - ocard[cw.first.index()] - ocard[cw.second.index()] + omap[idx]).max(0.0); if im > 1e-9 { vi[cl] += ibuf[j] as f64 / (pot as f64 * im); ni[cl] += 1; } }
+            (vo, vi, no, ni)
+        };
+
+        // Multi-flop (48 diverse canonical flops per regime) exact bias check for Stage A Gate!
+        let canon_flops = canonical_1755_flops();
+        let probe_idxs: Vec<usize> = (0..48).map(|k| (k * 37 + 13) % canon_flops.len()).collect();
+        let mut max_regime_bias = 0.0f64;
+        let mut max_dcd_err = 0.0f64;
+
+        for &(regime, pot, eff, can_donk, oop_r, ip_r, anc) in &[
+            ("SRP_SPR44",   450u32, 19775u32, true,  srp_oop,  srp_ip,  anchors),
+            ("3BP_SPR10.6",1800u32, 19100u32, false, tbp_oop,  tbp_ip,  anchors),
+            ("4BP_SPR3.9", 4500u32, 17750u32, true,  fbp_oop,  fbp_ip,  anchors),
+            ("5BP_SPR0.67",15000u32,10000u32, false, five_oop, five_ip, anchors_5b),
+        ] {
+            let mut sum_ei = [0.0f64; 169];
+            let mut sum_eo = [0.0f64; 169];
+            let mut sum_v11_ei = [0.0f64; 169];
+            let mut sum_v11_eo = [0.0f64; 169];
+            let mut sum_abs_ei = [0.0f64; 169];
+            let mut sum_abs_eo = [0.0f64; 169];
+            let mut cnt = [0usize; 169];
+            let (mut dcd_gt_o, mut dcd_nn_o, mut dcd_gt_i, mut dcd_nn_i, mut dcd_n) = (0.0, 0.0, 0.0, 0.0, 0usize);
+
+            for (fi_idx, &cf_idx) in probe_idxs.iter().enumerate() {
+                let (ref board, _) = canon_flops[cf_idx];
+                let mut oop_cw = Vec::new(); let mut ip_cw = Vec::new();
+                for &(c1, c2) in &all_1326 {
+                    if board.contains(c1) || board.contains(c2) { continue; }
+                    let cl = class169_from_cards(c1, c2);
+                    if oop_r[cl] > 0.0 { oop_cw.push(ComboWeight { first: c1, second: c2, weight: oop_r[cl] }); }
+                    if ip_r[cl] > 0.0 { ip_cw.push(ComboWeight { first: c1, second: c2, weight: ip_r[cl] }); }
+                }
+                let oop_rs = RangeSpec::new(oop_cw).unwrap();
+                let ip_rs = RangeSpec::new(ip_cw).unwrap();
+                let (gt_o, gt_i, gt_no, gt_ni) = eval_gt(board, pot, eff, can_donk, &oop_rs, &ip_rs);
+                let (nn_o, nn_i, nn_no, nn_ni) = eval_nn(&v14_root, board, pot, eff, can_donk, &oop_rs, &ip_rs);
+                let v11_res = v11_root.as_ref().map(|m| eval_nn(m, board, pot, eff, can_donk, &oop_rs, &ip_rs));
+
+                for &h in anc {
+                    let c = by_label(h);
+                    if gt_ni[c] == 0 || gt_no[c] == 0 { continue; }
+                    let ei = nn_i[c] / nn_ni[c] as f64 - gt_i[c] / gt_ni[c] as f64;
+                    let eo = nn_o[c] / nn_no[c] as f64 - gt_o[c] / gt_no[c] as f64;
+                    sum_ei[c] += ei; sum_eo[c] += eo;
+                    sum_abs_ei[c] += ei.abs(); sum_abs_eo[c] += eo.abs();
+                    if let Some((vo1, vi1, no1, ni1)) = &v11_res {
+                        sum_v11_ei[c] += vi1[c] / ni1[c] as f64 - gt_i[c] / gt_ni[c] as f64;
+                        sum_v11_eo[c] += vo1[c] / no1[c] as f64 - gt_o[c] / gt_no[c] as f64;
+                    }
+                    cnt[c] += 1;
+                }
+                if fi_idx < 4 {
+                    let (gt_o2, gt_i2, _, _) = eval_gt(board, pot, eff, !can_donk, &oop_rs, &ip_rs);
+                    let (nn_o2, nn_i2, _, _) = eval_nn(&v14_root, board, pot, eff, !can_donk, &oop_rs, &ip_rs);
+                    let sgn = if can_donk { 1.0 } else { -1.0 };
+                    for &h in anc {
+                        let c = by_label(h);
+                        if gt_ni[c] == 0 || gt_no[c] == 0 { continue; }
+                        dcd_gt_o += sgn * (gt_o[c] - gt_o2[c]) / gt_no[c] as f64;
+                        dcd_nn_o += sgn * (nn_o[c] - nn_o2[c]) / nn_no[c] as f64;
+                        dcd_gt_i += sgn * (gt_i[c] - gt_i2[c]) / gt_ni[c] as f64;
+                        dcd_nn_i += sgn * (nn_i[c] - nn_i2[c]) / nn_ni[c] as f64;
+                        dcd_n += 1;
+                    }
+                }
+            }
+            println!("\n=== Stage A Multi-Flop ({} unseen canonical flops): {regime} (pot={pot}, eff={eff}, SPR={:.2}, cd={can_donk}) ===", probe_idxs.len(), eff as f64 / pot as f64);
+            println!("  Hand | V14_IP_Bias (V11_Bias) IP_MAE | V14_OOP_Bias (V11_Bias) OOP_MAE");
+            for &h in anc {
+                let c = by_label(h);
+                let n = cnt[c].max(1) as f64;
+                let bi = sum_ei[c] / n; let bo = sum_eo[c] / n;
+                let v11_bi = sum_v11_ei[c] / n; let v11_bo = sum_v11_eo[c] / n;
+                max_regime_bias = max_regime_bias.max(bi.abs()).max(bo.abs());
+                println!("  {h:4} |   {bi:+.4}p   ({v11_bi:+.4}p)  {:.4}p |    {bo:+.4}p   ({v11_bo:+.4}p)   {:.4}p", sum_abs_ei[c]/n, sum_abs_eo[c]/n);
+            }
+            let dn = dcd_n.max(1) as f64;
+            let eo_cd = ((dcd_nn_o - dcd_gt_o) / dn).abs();
+            let ei_cd = ((dcd_nn_i - dcd_gt_i) / dn).abs();
+            max_dcd_err = max_dcd_err.max(eo_cd).max(ei_cd);
+            println!("  --> can_donk(T-F) 4-flop avg: OOP true={:+.4}p pred={:+.4}p (|err|={eo_cd:.4}p) | IP true={:+.4}p pred={:+.4}p (|err|={ei_cd:.4}p)",
+                dcd_gt_o/dn, dcd_nn_o/dn, dcd_gt_i/dn, dcd_nn_i/dn);
+        }
+        println!("\n=== STAGE A GATE SUMMARY: max_anchor_bias={max_regime_bias:.4}p (limit <0.015p) | max_dCD_err={max_dcd_err:.4}p (limit <0.015p) ===");
+    }
+
+    #[test]
+    #[ignore]
+    fn audit_stage_c_v4_vs_direct_v14() {
+        use crate::dataset::load_leaf_evaluator;
+        use crate::preflop_vnet::PreflopFlopAvgNet;
+        use std::path::Path;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let bp_path = std::env::var("POKEDR_AUDIT_BP")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| root.join("work/models/preflop_200bb_pdrpf3_v4.pdrpf"));
+        let pvn_path = std::env::var("POKEDR_AUDIT_PVN")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| root.join("work/models/preflop_flop_avg_v4.pdrpfvn"));
+        let bp = PreflopBlueprint::load_file(&bp_path).unwrap();
+        let pvn = PreflopFlopAvgNet::load_file(&pvn_path).unwrap();
+        let fr_v14 = load_leaf_evaluator(root.join("work/models/flop_root_v14_c64_r2.pdrvn")).unwrap();
+        let cache = FlopVnetTerminalCache::new();
+        let all_1755: Vec<usize> = (0..cache.flops.len()).collect();
+
+        let root_state = HunlState::new_hand(HUNL_SMALL_BLIND, HUNL_BIG_BLIND, HUNL_DEFAULT_STACK);
+        let mut nodes = Vec::new();
+        build_preflop_tree(&mut nodes, &root_state, String::new());
+        let mut topo = Vec::with_capacity(nodes.len());
+        let mut stack = vec![0usize];
+        while let Some(nid) = stack.pop() {
+            topo.push(nid);
+            if let PfNodeKind::Decision { children, .. } = &nodes[nid].kind {
+                for &ch in children.iter().rev() {
+                    stack.push(ch);
+                }
+            }
+        }
+        let unit = [1.0f32; NUM_CLASSES_169];
+        let mut sb_r = vec![[0.0f32; NUM_CLASSES_169]; nodes.len()];
+        let mut bb_r = vec![[0.0f32; NUM_CLASSES_169]; nodes.len()];
+        sb_r[0] = unit;
+        bb_r[0] = unit;
+        for &nid in &topo {
+            if let PfNodeKind::Decision { actor, ref children, .. } = nodes[nid].kind {
+                let (_, ref probs) = bp.nodes[&nodes[nid].key];
+                for (a, &ch) in children.iter().enumerate() {
+                    let off = a * NUM_CLASSES_169;
+                    for c in 0..NUM_CLASSES_169 {
+                        match actor {
+                            Seat::Sb => {
+                                sb_r[ch][c] = sb_r[nid][c] * probs[off + c];
+                                bb_r[ch][c] = bb_r[nid][c];
+                            }
+                            Seat::Bb => {
+                                sb_r[ch][c] = sb_r[nid][c];
+                                bb_r[ch][c] = bb_r[nid][c] * probs[off + c];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let by_label = |lbl: &str| -> usize {
+            (0..NUM_CLASSES_169).find(|&c| class169_label(c) == lbl).unwrap()
+        };
+        let eq_tbl = compute_preflop_equity_table(10, 1);
+        let probes = ["AA", "KK", "QQ", "JJ", "88", "66", "22", "AKs", "A5s", "54s", "AKo"];
+
+        for target_key in ["b225c", "b225b900c", "b225b900b2250c", "b225b900b2250b5175c"] {
+            let nid = nodes.iter().position(|n| n.key == target_key).unwrap();
+            let PfNodeKind::Showdown { pot, sb_commit, bb_commit, eff_stack, is_all_in: false, can_donk } = nodes[nid].kind else {
+                panic!("not a flop terminal: {target_key}");
+            };
+            let sr = &sb_r[nid];
+            let br = &bb_r[nid];
+            let (p_sb, p_bb) = pvn.evaluate_cfv_both(pot, sb_commit, bb_commit, eff_stack, can_donk, sr, br);
+            let (d_sb, d_bb) = cache.eval_flop_terminal_both(fr_v14.as_ref(), pot, sb_commit, bb_commit, eff_stack, can_donk, sr, br, &all_1755).unwrap();
+
+            println!("\n=== Direct Flop-Root V14 vs PDRPFVN2: {target_key} (pot={pot}, eff={eff_stack}, SPR={:.2}, cd={can_donk}) ===", eff_stack as f64 / pot as f64);
+            println!("  Hand | SB_r  BB_r |  SB_V14  SB_PVN   DiffBB |  BB_V14  BB_PVN   DiffBB");
+            let (mut max_diff_bb, mut sum_abs_sb, mut sum_abs_bb) = (0.0f64, 0.0f64, 0.0f64);
+            for &h in &probes {
+                let c = by_label(h);
+                let mut sb_opp_m = 0.0f64;
+                let mut bb_opp_m = 0.0f64;
+                for j in 0..NUM_CLASSES_169 {
+                    let pw = eq_tbl.pair_weight[c * NUM_CLASSES_169 + j] as f64;
+                    sb_opp_m += pw * br[j] as f64;
+                    bb_opp_m += pw * sr[j] as f64;
+                }
+                let s_v14 = d_sb[c] as f64 / (100.0 * sb_opp_m.max(1e-9));
+                let s_pvn = p_sb[c] as f64 / (100.0 * sb_opp_m.max(1e-9));
+                let b_v14 = d_bb[c] as f64 / (100.0 * bb_opp_m.max(1e-9));
+                let b_pvn = p_bb[c] as f64 / (100.0 * bb_opp_m.max(1e-9));
+                let ds = s_pvn - s_v14;
+                let db = b_pvn - b_v14;
+                max_diff_bb = max_diff_bb.max(ds.abs()).max(db.abs());
+                sum_abs_sb += ds.abs();
+                sum_abs_bb += db.abs();
+                println!("  {h:4} | {:4.2} {:4.2} | {:+7.2} {:+7.2} {:+7.2} | {:+7.2} {:+7.2} {:+7.2}",
+                    sr[c], br[c], s_v14, s_pvn, ds, b_v14, b_pvn, db);
+            }
+            let n = probes.len() as f64;
+            println!("  --> Mean|DiffBB|: SB={:.3} BB, BB={:.3} BB | Max|DiffBB|={:.3} BB", sum_abs_sb/n, sum_abs_bb/n, max_diff_bb);
+        }
     }
 }

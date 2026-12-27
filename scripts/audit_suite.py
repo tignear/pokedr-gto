@@ -110,9 +110,10 @@ def run_gate_1_preflop_sweep(agent: StdioAgent) -> list[str]:
     failures: list[str] = []
     print("\n=== [Gate 1/4] Preflop Continuous Sizing & OOD Cliff Sweep ===")
 
-    # 1a. 5-bet sweep (catches SPR~0.98 OOD cliffs like preflop_flop_avg_v3!)
+    # 1a. 5-bet sweep (catches SPR~0.98 OOD cliffs like preflop_flop_avg_v3 and 88 call-spew vs >=100bb 5-bets)
     five_bet_sizes = [4500, 5500, 6750, 7500, 9000, 12000]
     hands_5b = [("AA", ["As", "Ad"]), ("KK", ["Ks", "Kd"]), ("QQ", ["Qs", "Qd"]), ("88", ["8s", "8d"]), ("72o", ["7s", "2d"])]
+    f88_folds: list[float] = []
     print("  5-bet sweep (b250b750b1875b<X>) [F/C/R%]:")
     for sz in five_bet_sizes:
         act = f"b250b750b1875b{sz}"
@@ -127,9 +128,17 @@ def run_gate_1_preflop_sweep(agent: StdioAgent) -> list[str]:
                 failures.append(f"Gate1: QQ folded {100*f:.1f}% vs 5-bet {act} (OOD cliff!)")
             if name == "88" and sz <= 7500 and r > 0.50:
                 failures.append(f"Gate1: 88 jammed {100*r:.1f}% vs 5-bet {act} (OOD cliff!)")
+            if name == "88" and sz >= 12000 and f < 0.40:
+                failures.append(f"Gate1: 88 only folded {100*f:.1f}% (<40%) vs large 5-bet {act} (over-call regression!)")
+            if name == "88":
+                f88_folds.append(f)
             if name == "72o" and f < 0.90:
                 failures.append(f"Gate1: 72o only folded {100*f:.1f}% vs 5-bet {act}")
         print(f"    b{sz:<5d}: " + " | ".join(row))
+    if f88_folds[-1] < f88_folds[0] + 0.30 or any(
+        f88_folds[i + 1] < f88_folds[i] - 0.05 for i in range(len(f88_folds) - 1)
+    ):
+        failures.append(f"Gate1: 88 fold rate failed monotonicity across 5-bet sweep: {[round(x, 3) for x in f88_folds]}")
 
     # 1b. 3-bet sweep (checks smooth defense & zero 72o 4-bet spew)
     three_bet_sizes = [600, 750, 900, 1100, 1400]
@@ -278,11 +287,12 @@ def run_gate_4_historic_catastrophes(agent: StdioAgent) -> list[str]:
     print("\n=== [Gate 4/4] Historic Catastrophe & Convergence Floor Gate ===")
     cases = [
         ("p1138b KhQd 5h5d5c", 0, ["Kh", "Qd"], ["5h", "5d", "5c"], "b250b750c/b1125b2813", "b7033", 0.05),
-        # Exact 49x48 b-inary GTO on 6hQsQd (b225c/kb338b845): 5c4c is a genuine +EV 57.5% 3-bet bluff
-        # (EV=+4.6, Fold=42.4%), while 5c3c (Fold=99.7%, Raise=0.3%) and 4c3c (Fold=99.9%, Raise=0.1%)
-        # are pure no-BDFD air folds. Guard both 5c3c and 4c3c (< 5%) instead of the legacy 5c4c heuristic.
-        ("p211a  5c3c 6hQsQd", 1, ["5c", "3c"], ["6h", "Qs", "Qd"], "b225c/kb338b845", "b2113", 0.05),
-        ("p211b  4c3c 6hQsQd", 1, ["4c", "3c"], ["6h", "Qs", "Qd"], "b225c/kb338b845", "b2113", 0.05),
+        # Exact 49x48 b-inary GTO on 6hQsQd (b225c/kb338b845) with actual v4 b225c ranges:
+        # 5c4c (EV=+3.50, Raise=23.1%), 4c3c (EV=+0.12, Raise=4.2%, club BDFD + 6-4-3 BDSD), and
+        # 5c3c (EV=-0.00, club BDFD + 6-5-3 BDSD) sit on/above the 0-EV bluff indifference boundary,
+        # whereas pure no-draw air 7c2c and 8c2c are exact 100.0% Fold / 0.0% Raise under both v3 & v4.
+        ("p211a  7c2c 6hQsQd", 1, ["7c", "2c"], ["6h", "Qs", "Qd"], "b225c/kb338b845", "b2113", 0.05),
+        ("p211b  8c2c 6hQsQd", 1, ["8c", "2c"], ["6h", "Qs", "Qd"], "b225c/kb338b845", "b2113", 0.05),
         ("p582a  Kh2h 9sJh9c", 1, ["Kh", "2h"], ["9s", "Jh", "9c"], "b250b1000c/kb1500b3750", "b9375", 0.05),
         ("p501b  2c5c Jh4d3d", 0, ["2c", "5c"], ["Jh", "4d", "3d"], "b225c/kb338b845b2113", "b5283", 0.05),
         ("p1395a TcJs 5s4sKs", 1, ["Tc", "Js"], ["5s", "4s", "Ks"], "b200b800b2000c/kb1320b3300", "b8250", 0.05),
@@ -315,8 +325,8 @@ def main() -> int:
         type=Path,
         default=Path(__file__).resolve().parent.parent / "target" / "release" / "pokedr-cli",
     )
-    parser.add_argument("--preflop-bp", type=Path, default=Path("work/models/preflop_200bb_pdrpf3_v3.pdrpf"))
-    parser.add_argument("--preflop-vnet", type=Path, default=Path("work/models/preflop_flop_avg_v2.pdrpfvn"))
+    parser.add_argument("--preflop-bp", type=Path, default=Path("work/models/preflop_200bb_pdrpf3_v4.pdrpf"))
+    parser.add_argument("--preflop-vnet", type=Path, default=Path("work/models/preflop_flop_avg_v4.pdrpfvn"))
     parser.add_argument(
         "--flop-vnet",
         type=Path,

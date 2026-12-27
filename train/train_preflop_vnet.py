@@ -32,10 +32,18 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 PDRPFDS_MAGIC = b"PDRPFDS1"
+PDRPFDS2_MAGIC = b"PDRPFDS2"
 PDRPFVN_MAGIC = b"PDRPFVN1"
+PDRPFVN2_MAGIC = b"PDRPFVN2"
 NUM_CLASSES = 169
 PF_GLOBAL_DIM = 39
+PF2_GLOBAL_DIM = 42
 PF_CLASS_DIM = 16
+PF2_SPR_ANCHORS = (0.3, 1.0, 3.0, 10.0, 30.0)
+PF2_EQ_BIN_LO = 0.20
+PF2_EQ_BIN_SPAN = 0.68
+# Premium classes: AA(12), KK(11), QQ(10), JJ(9), AKs(90), AKo(168)
+PREMIUM_CLASS_INDICES = (12, 11, 10, 9, 90, 168)
 
 
 def class169_from_index(idx: int) -> tuple[int, int, bool]:
@@ -190,13 +198,15 @@ class PreflopFlopAvgNetTorch(nn.Module):
     def __init__(
         self,
         equity_169x169: np.ndarray,
-        global_h: int = 128,
-        combo_h: int = 64,
+        global_h: int = 192,
+        combo_h: int = 96,
         num_bins: int = 16,
         num_heads: int = 4,
         transfer_rank: int = 16,
+        version: int = 2,
     ):
         super().__init__()
+        self.version = version
         self.global_h = global_h
         self.combo_h = combo_h
         self.num_bins = num_bins
@@ -217,7 +227,9 @@ class PreflopFlopAvgNetTorch(nn.Module):
         self.register_buffer("rank_inc", torch.from_numpy(rank_inc))  # [13, 169]
 
         # Global trunk
-        self.g_in_proj = nn.Linear(PF_GLOBAL_DIM, global_h)
+        g_dim = PF2_GLOBAL_DIM if version >= 2 else PF_GLOBAL_DIM
+        out_dim = 6 if version >= 2 else 2
+        self.g_in_proj = nn.Linear(g_dim, global_h)
         self.g_in_norm = nn.LayerNorm(global_h)
         self.g_block = ResBlock(global_h)
         self.g_to_c = nn.Linear(global_h, combo_h)
@@ -255,10 +267,10 @@ class PreflopFlopAvgNetTorch(nn.Module):
         self.transfer_u = nn.Linear(combo_h, transfer_rank)
         self.transfer_v = nn.Linear(combo_h, transfer_rank)
 
-        # Round 2 AdaLN Decoder + EQR Head
+        # Round 2 AdaLN Decoder + EQR (v1) / 6-Basis SmoothSPR (v2) Head
         self.dec_block = AdaLNResBlock(combo_h, global_h)
         self.out_norm = nn.LayerNorm(combo_h)
-        self.out_proj = nn.Linear(combo_h, 2)
+        self.out_proj = nn.Linear(combo_h, out_dim)
         nn.init.zeros_(self.out_proj.weight)
         nn.init.zeros_(self.out_proj.bias)
         self.spr_scale = nn.Parameter(torch.tensor(0.0))
@@ -279,10 +291,11 @@ class PreflopFlopAvgNetTorch(nn.Module):
     @torch.no_grad()
     def encode_features(
         self,
-        pot: torch.Tensor,      # [B]
-        eff: torch.Tensor,      # [B]
-        sb_norm: torch.Tensor,  # [B, 169]
-        bb_norm: torch.Tensor,  # [B, 169]
+        pot: torch.Tensor,       # [B]
+        eff: torch.Tensor,       # [B]
+        can_donk: torch.Tensor,  # [B] float 0.0/1.0
+        sb_norm: torch.Tensor,   # [B, 169]
+        bb_norm: torch.Tensor,   # [B, 169]
     ):
         B = sb_norm.shape[0]
         # Exact pair mass & equity
@@ -306,6 +319,7 @@ class PreflopFlopAvgNetTorch(nn.Module):
             std_eq = (e2 - mean_eq * mean_eq).clamp_min(0.0).sqrt()
             nut60 = (wn * (eq >= 0.60).float()).sum(dim=-1)
             nut70 = (wn * (eq >= 0.70).float()).sum(dim=-1)
+            nut78 = (wn * (eq >= 0.78).float()).sum(dim=-1)
             pair_f = (mc * self.is_pair.unsqueeze(0)).sum(dim=-1)
             suit_f = (mc * self.is_suited.unsqueeze(0)).sum(dim=-1)
             bway_f = (mc * self.is_bway.unsqueeze(0)).sum(dim=-1)
@@ -329,10 +343,10 @@ class PreflopFlopAvgNetTorch(nn.Module):
                  nut60, nut70, pair_f, suit_f, bway_f, ace_f, conc],
                 dim=-1,
             )
-            return st, mean_eq
+            return st, mean_eq, nut78
 
-        sb_st, mean_sb = side_stats(sb_norm, eq_sb, m_bb)
-        bb_st, mean_bb = side_stats(bb_norm, eq_bb, m_sb)
+        sb_st, mean_sb, sb_nut78 = side_stats(sb_norm, eq_sb, m_bb)
+        bb_st, mean_bb, bb_nut78 = side_stats(bb_norm, eq_bb, m_sb)
 
         pot_f = pot.clamp_min(1.0)
         eff_f = eff
@@ -356,7 +370,11 @@ class PreflopFlopAvgNetTorch(nn.Module):
             ],
             dim=-1,
         )
-        g_in = torch.cat([g_spr, sb_st, bb_st, g_contrast], dim=-1)  # [B, 39]
+        if self.version >= 2:
+            g_v2 = torch.stack([can_donk.float(), sb_nut78, bb_nut78], dim=-1)
+            g_in = torch.cat([g_spr, sb_st, bb_st, g_contrast, g_v2], dim=-1)  # [B, 42]
+        else:
+            g_in = torch.cat([g_spr, sb_st, bb_st, g_contrast], dim=-1)  # [B, 39]
 
         cc = self.combo_counts.unsqueeze(0)
         msb = sb_norm * cc
@@ -396,17 +414,38 @@ class PreflopFlopAvgNetTorch(nn.Module):
         self,
         pot: torch.Tensor,
         eff: torch.Tensor,
+        can_donk: torch.Tensor,
         sb_norm: torch.Tensor,
         bb_norm: torch.Tensor,
+        own_reach_mask_prob: float = 0.0,
     ):
         g_in, f_sb, f_bb, eq_sb, eq_bb, m_bb, m_sb, total_mass, spr = self.encode_features(
-            pot, eff, sb_norm, bb_norm
+            pot, eff, can_donk, sb_norm, bb_norm
         )
+        if self.training and own_reach_mask_prob > 0.0:
+            # Random zero-reach masking on own-reach features f[..., 11:13] (`msb, log_msb`)
+            # with explicit boost on premium classes (AA..JJ, AK) so 0%-reach evaluation has zero cliff!
+            p_sb = torch.full((sb_norm.shape[0], NUM_CLASSES), own_reach_mask_prob, device=f_sb.device)
+            p_bb = torch.full((bb_norm.shape[0], NUM_CLASSES), own_reach_mask_prob, device=f_bb.device)
+            p_sb[:, PREMIUM_CLASS_INDICES] = min(0.40, own_reach_mask_prob * 2.5)
+            p_bb[:, PREMIUM_CLASS_INDICES] = min(0.40, own_reach_mask_prob * 2.5)
+            mk_sb = (torch.rand_like(p_sb) < p_sb).unsqueeze(-1)
+            mk_bb = (torch.rand_like(p_bb) < p_bb).unsqueeze(-1)
+            f_sb = f_sb.clone()
+            f_bb = f_bb.clone()
+            f_sb[..., 11:13] = torch.where(mk_sb, torch.zeros_like(f_sb[..., 11:13]), f_sb[..., 11:13])
+            f_bb[..., 11:13] = torch.where(mk_bb, torch.zeros_like(f_bb[..., 11:13]), f_bb[..., 11:13])
         B = sb_norm.shape[0]
         ch = self.combo_h
         nb = self.num_bins
         nh = self.num_heads
         dh = ch // nh
+        is_v2 = self.version >= 2
+
+        def eq_to_bin_pos(eq_side: torch.Tensor) -> torch.Tensor:
+            if is_v2:
+                return ((eq_side - PF2_EQ_BIN_LO) / PF2_EQ_BIN_SPAN).clamp(0.0, 1.0) * float(nb - 1)
+            return eq_side.clamp(0.0, 1.0) * float(nb - 1)
 
         # 1. Global trunk
         g_state = F.silu(self.g_in_norm(self.g_in_proj(g_in)))
@@ -450,8 +489,8 @@ class PreflopFlopAvgNetTorch(nn.Module):
         pool_ctx = self.pool_fc2(F.silu(self.pool_fc1(self.pool_norm(pool_in))))  # [B, C]
 
         # 5. 16-Bin Equity-Dominance Transformer + Exact Anti-Symmetric Strategic Transfer
-        def soft_pool_bins(c_side, eq_side, w_side):
-            pos = eq_side.clamp(0.0, 1.0) * float(nb - 1)
+        def soft_pool_bins(c_side, eq_side, w_side, mean_side):
+            pos = eq_to_bin_pos(eq_side)
             b0 = pos.floor().clamp(0.0, float(nb - 2)).long()
             b1 = b0 + 1
             frac = (pos - b0.float()).clamp(0.0, 1.0)
@@ -464,13 +503,16 @@ class PreflopFlopAvgNetTorch(nn.Module):
             be.scatter_add_(1, b0.unsqueeze(-1).expand(-1, -1, ch), w0.unsqueeze(-1) * c_side)
             be.scatter_add_(1, b1.unsqueeze(-1).expand(-1, -1, ch), w1.unsqueeze(-1) * c_side)
             valid = (bm > 1e-6).float()
-            mean_e = torch.where(bm.unsqueeze(-1) > 1e-6, be / bm.clamp_min(1e-6).unsqueeze(-1), torch.zeros_like(be))
+            if is_v2:
+                mean_e = (be + 1e-5 * mean_side.unsqueeze(1)) / (bm.unsqueeze(-1) + 1e-5)
+            else:
+                mean_e = torch.where(bm.unsqueeze(-1) > 1e-6, be / bm.clamp_min(1e-6).unsqueeze(-1), torch.zeros_like(be))
             log_m = torch.log1p(bm * float(nb)) / 3.0
             bin_in = torch.cat([mean_e, log_m.unsqueeze(-1), valid.unsqueeze(-1)], dim=-1)
             return self.bin_in_proj(bin_in), bm
 
-        tok_sb, bin_mass_sb = soft_pool_bins(c_sb, eq_sb, w_sb)
-        tok_bb, bin_mass_bb = soft_pool_bins(c_bb, eq_bb, w_bb)
+        tok_sb, bin_mass_sb = soft_pool_bins(c_sb, eq_sb, w_sb, mean_sb)
+        tok_bb, bin_mass_bb = soft_pool_bins(c_bb, eq_bb, w_bb, mean_bb)
         tokens = torch.cat([tok_sb, tok_bb], dim=1) + self.bin_pos.unsqueeze(0)  # [B, 2*nb, C]
 
         an = self.attn_norm(tokens)
@@ -488,7 +530,7 @@ class PreflopFlopAvgNetTorch(nn.Module):
         curve_bb = tokens[:, nb:, :]
 
         def read_dom(eq_side, own_c, opp_c):
-            pos = eq_side.clamp(0.0, 1.0) * float(nb - 1)
+            pos = eq_to_bin_pos(eq_side)
             b0 = pos.floor().clamp(0.0, float(nb - 2)).long()
             b1 = b0 + 1
             f = (pos - b0.float()).clamp(0.0, 1.0).unsqueeze(-1)
@@ -509,7 +551,7 @@ class PreflopFlopAvgNetTorch(nn.Module):
         t_bin_bb = -torch.matmul(t_mat.transpose(-2, -1), bin_mass_sb.unsqueeze(-1)).squeeze(-1)
 
         def interp_scalar(eq_side, vals):
-            pos = eq_side.clamp(0.0, 1.0) * float(nb - 1)
+            pos = eq_to_bin_pos(eq_side)
             b0 = pos.floor().clamp(0.0, float(nb - 2)).long()
             b1 = b0 + 1
             f = (pos - b0.float()).clamp(0.0, 1.0)
@@ -518,15 +560,30 @@ class PreflopFlopAvgNetTorch(nn.Module):
         t_sb = interp_scalar(eq_sb, t_bin_sb)
         t_bb = interp_scalar(eq_bb, t_bin_bb)
 
-        # 6. Round 2 AdaLN Decoder + EQR Output Head
+        # 6. Round 2 AdaLN Decoder + EQR (v1) / 6-Basis SmoothSPR (v2) Output Head
         d_sb = self.dec_block(c_sb + blk_sb + dom_sb + pool_ctx.unsqueeze(1), ctx_silu)
         d_bb = self.dec_block(c_bb + blk_bb + dom_bb + pool_ctx.unsqueeze(1), ctx_silu)
-        ab_sb = self.out_proj(self.out_norm(d_sb))
-        ab_bb = self.out_proj(self.out_norm(d_bb))
+        out_sb = self.out_proj(self.out_norm(d_sb))
+        out_bb = self.out_proj(self.out_norm(d_bb))
         c_pos = F.softplus(self.spr_scale) + 1e-4
         spr_gate = (spr / (spr + c_pos)).unsqueeze(-1)
-        pred_sb = eq_sb + spr_gate * (t_sb + eq_sb * ab_sb[..., 0] + ab_sb[..., 1])
-        pred_bb = eq_bb + spr_gate * (t_bb + eq_bb * ab_bb[..., 0] + ab_bb[..., 1])
+        if is_v2:
+            basis = torch.stack(
+                [
+                    spr / (spr + PF2_SPR_ANCHORS[0]),
+                    spr / (spr + PF2_SPR_ANCHORS[1]),
+                    spr / (spr + PF2_SPR_ANCHORS[2]),
+                    spr / (spr + PF2_SPR_ANCHORS[3]),
+                    spr / (spr + PF2_SPR_ANCHORS[4]),
+                    torch.log1p(spr) / 4.0,
+                ],
+                dim=-1,
+            ).unsqueeze(1)  # [B, 1, 6]
+            pred_sb = eq_sb + (out_sb * basis).sum(dim=-1) + spr_gate * t_sb
+            pred_bb = eq_bb + (out_bb * basis).sum(dim=-1) + spr_gate * t_bb
+        else:
+            pred_sb = eq_sb + spr_gate * (t_sb + eq_sb * out_sb[..., 0] + out_sb[..., 1])
+            pred_bb = eq_bb + spr_gate * (t_bb + eq_bb * out_bb[..., 0] + out_bb[..., 1])
         return pred_sb, pred_bb, m_bb, m_sb, total_mass, spr
 
     def export_pdrpfvn(self, out_path: Path) -> None:
@@ -543,7 +600,7 @@ class PreflopFlopAvgNetTorch(nn.Module):
             wr_t(f, ln.bias)
 
         with out_path.open("wb") as f:
-            f.write(PDRPFVN_MAGIC)
+            f.write(PDRPFVN2_MAGIC if self.version >= 2 else PDRPFVN_MAGIC)
             wr_u32(f, self.global_h)
             wr_u32(f, self.combo_h)
             wr_u32(f, self.num_bins)
@@ -596,7 +653,7 @@ class PreflopFlopAvgNetTorch(nn.Module):
             wr_t(f, self.spr_scale.view(1))
 
 
-RECORD_DTYPE = np.dtype(
+RECORD_DTYPE_V1 = np.dtype(
     [
         ("pot", "<u4"),
         ("eff", "<u4"),
@@ -609,23 +666,43 @@ RECORD_DTYPE = np.dtype(
     ]
 )
 
+RECORD_DTYPE_V2 = np.dtype(
+    [
+        ("pot", "<u4"),
+        ("eff", "<u4"),
+        ("can_donk", "<u1"),
+        ("pad", "<u1", (3,)),
+        ("sb_norm", "<f4", (NUM_CLASSES,)),
+        ("bb_norm", "<f4", (NUM_CLASSES,)),
+        ("sb_ev", "<f4", (NUM_CLASSES,)),
+        ("bb_ev", "<f4", (NUM_CLASSES,)),
+        ("sb_eq", "<f4", (NUM_CLASSES,)),
+        ("bb_eq", "<f4", (NUM_CLASSES,)),
+    ]
+)
+
 
 def load_pdrpfds_shards(paths: list[str]):
     eq_mat = None
-    pots, effs, sbn, bbn, sbe, bbe = [], [], [], [], [], []
+    pots, effs, cdonks, sbn, bbn, sbe, bbe = [], [], [], [], [], [], []
     for p in paths:
         with open(p, "rb") as f:
             magic = f.read(8)
-            if magic != PDRPFDS_MAGIC:
-                raise ValueError(f"bad magic in {p}: {magic!r}")
             ver, count = struct.unpack("<IQ", f.read(12))
-            assert ver == 1
             eq = np.frombuffer(f.read(NUM_CLASSES * NUM_CLASSES * 4), dtype="<f4").copy()
             if eq_mat is None:
                 eq_mat = eq
-        mm = np.memmap(p, dtype=RECORD_DTYPE, mode="r", offset=20 + NUM_CLASSES * NUM_CLASSES * 4, shape=(count,))
+        if magic == PDRPFDS2_MAGIC and ver == 2:
+            mm = np.memmap(p, dtype=RECORD_DTYPE_V2, mode="r", offset=20 + NUM_CLASSES * NUM_CLASSES * 4, shape=(count,))
+            cd = (mm["can_donk"] != 0).astype(np.float32).copy()
+        elif magic == PDRPFDS_MAGIC and ver == 1:
+            mm = np.memmap(p, dtype=RECORD_DTYPE_V1, mode="r", offset=20 + NUM_CLASSES * NUM_CLASSES * 4, shape=(count,))
+            cd = np.zeros((count,), dtype=np.float32)
+        else:
+            raise ValueError(f"bad magic/ver in {p}: {magic!r}, ver={ver}")
         pots.append(mm["pot"].astype(np.float32).copy())
         effs.append(mm["eff"].astype(np.float32).copy())
+        cdonks.append(cd)
         sbn.append(mm["sb_norm"].astype(np.float32).copy())
         bbn.append(mm["bb_norm"].astype(np.float32).copy())
         sbe.append(mm["sb_ev"].astype(np.float32).copy())
@@ -634,6 +711,7 @@ def load_pdrpfds_shards(paths: list[str]):
         eq_mat,
         np.concatenate(pots),
         np.concatenate(effs),
+        np.concatenate(cdonks),
         np.concatenate(sbn),
         np.concatenate(bbn),
         np.concatenate(sbe),
@@ -641,13 +719,15 @@ def load_pdrpfds_shards(paths: list[str]):
     )
 
 
-def export_parity_fixture(out_model: Path, out_ref: Path) -> None:
-    torch.manual_seed(12345)
-    np.random.seed(12345)
+def export_parity_fixture(out_model: Path, out_ref: Path, version: int = 2) -> None:
+    torch.manual_seed(12345 + version)
+    np.random.seed(12345 + version)
     eq = np.random.uniform(0.25, 0.75, size=(169, 169)).astype(np.float32)
     eq = 0.5 * (eq + (1.0 - eq.T))
     np.fill_diagonal(eq, 0.5)
-    model = PreflopFlopAvgNetTorch(eq, global_h=64, combo_h=32, num_bins=16, num_heads=4, transfer_rank=8)
+    model = PreflopFlopAvgNetTorch(
+        eq, global_h=64, combo_h=32, num_bins=16, num_heads=4, transfer_rank=8, version=version
+    )
     # Non-zero init on zero-init layers so EVERY weight path is exercised!
     with torch.no_grad():
         nn.init.normal_(model.c1_block.ada.weight, 0.0, 0.05)
@@ -664,44 +744,52 @@ def export_parity_fixture(out_model: Path, out_ref: Path) -> None:
     _, _, cc, *_ = build_static_tables()
     sb = np.random.uniform(0.0, 1.0, size=(169,)).astype(np.float32)
     bb = np.random.uniform(0.0, 1.0, size=(169,)).astype(np.float32)
+    sb[12] = 0.0  # Test 0%-reach AA bin smoothing parity too!
     sb /= float((sb * cc).sum())
     bb /= float((bb * cc).sum())
-    pot, eff = 1000, 8750
+    pot, eff, can_donk = 1000, 8750, 1
     with torch.no_grad():
         psb, pbb, *_ = model(
             torch.tensor([float(pot)]),
             torch.tensor([float(eff)]),
+            torch.tensor([float(can_donk)]),
             torch.from_numpy(sb).unsqueeze(0),
             torch.from_numpy(bb).unsqueeze(0),
         )
     out_ref.parent.mkdir(parents=True, exist_ok=True)
     with out_ref.open("wb") as f:
-        f.write(struct.pack("<II", pot, eff))
+        if version >= 2:
+            f.write(struct.pack("<III", pot, eff, can_donk))
+        else:
+            f.write(struct.pack("<II", pot, eff))
         f.write(sb.tobytes())
         f.write(bb.tobytes())
         f.write(psb[0].cpu().numpy().astype("<f4").tobytes())
         f.write(pbb[0].cpu().numpy().astype("<f4").tobytes())
-    print(f"Exported parity fixture -> {out_model} & {out_ref}")
+    print(f"Exported v{version} parity fixture -> {out_model} & {out_ref}")
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--export-parity", action="store_true")
+    ap.add_argument("--version", type=int, default=2, choices=[1, 2])
     ap.add_argument("--datasets", nargs="+", default=[])
-    ap.add_argument("--out", type=Path, default=Path("work/models/preflop_flop_avg_v1.pdrpfvn"))
-    ap.add_argument("--epochs", type=int, default=160)
+    ap.add_argument("--out", type=Path, default=Path("work/models/preflop_flop_avg_v4.pdrpfvn"))
+    ap.add_argument("--epochs", type=int, default=200)
     ap.add_argument("--batch-size", type=int, default=128)
-    ap.add_argument("--lr", type=float, default=1.5e-3)
+    ap.add_argument("--lr", type=float, default=1.2e-3)
     ap.add_argument("--val-frac", type=float, default=0.10)
-    ap.add_argument("--global-h", type=int, default=128)
-    ap.add_argument("--combo-h", type=int, default=64)
+    ap.add_argument("--global-h", type=int, default=192)
+    ap.add_argument("--combo-h", type=int, default=96)
+    ap.add_argument("--own-reach-mask-prob", type=float, default=0.12)
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
     if args.export_parity:
         export_parity_fixture(
-            Path("work/pdrpfvn1_parity_test.pdrpfvn"),
-            Path("work/pdrpfvn1_parity_ref.bin"),
+            Path(f"work/pdrpfvn{args.version}_parity_test.pdrpfvn"),
+            Path(f"work/pdrpfvn{args.version}_parity_ref.bin"),
+            version=args.version,
         )
         return 0
 
@@ -713,9 +801,9 @@ def main() -> int:
     for pat in args.datasets:
         matched = sorted(glob.glob(pat))
         files.extend(matched if matched else [pat])
-    eq_mat, pots, effs, sbn, bbn, sbe, bbe = load_pdrpfds_shards(files)
+    eq_mat, pots, effs, cdonks, sbn, bbn, sbe, bbe = load_pdrpfds_shards(files)
     n = len(pots)
-    print(f"Loaded {n} exact 1,755-Flop preflop samples from {len(files)} shards on {device}")
+    print(f"Loaded {n} exact 1,755-Flop preflop samples (can_donk_frac={cdonks.mean():.3f}) from {len(files)} shards on {device}")
 
     perm = np.random.permutation(n)
     n_val = max(1, int(n * args.val_frac))
@@ -724,44 +812,67 @@ def main() -> int:
     def to_t(arr, idx):
         return torch.from_numpy(arr[idx]).to(device)
 
-    tr_pot, tr_eff, tr_sbn, tr_bbn, tr_sbe, tr_bbe = (
-        to_t(pots, tr_idx), to_t(effs, tr_idx), to_t(sbn, tr_idx),
-        to_t(bbn, tr_idx), to_t(sbe, tr_idx), to_t(bbe, tr_idx),
+    tr_pot, tr_eff, tr_cd, tr_sbn, tr_bbn, tr_sbe, tr_bbe = (
+        to_t(pots, tr_idx), to_t(effs, tr_idx), to_t(cdonks, tr_idx),
+        to_t(sbn, tr_idx), to_t(bbn, tr_idx), to_t(sbe, tr_idx), to_t(bbe, tr_idx),
     )
-    va_pot, va_eff, va_sbn, va_bbn, va_sbe, va_bbe = (
-        to_t(pots, va_idx), to_t(effs, va_idx), to_t(sbn, va_idx),
-        to_t(bbn, va_idx), to_t(sbe, va_idx), to_t(bbe, va_idx),
+    va_pot, va_eff, va_cd, va_sbn, va_bbn, va_sbe, va_bbe = (
+        to_t(pots, va_idx), to_t(effs, va_idx), to_t(cdonks, va_idx),
+        to_t(sbn, va_idx), to_t(bbn, va_idx), to_t(sbe, va_idx), to_t(bbe, va_idx),
     )
 
     model = PreflopFlopAvgNetTorch(
-        eq_mat, global_h=args.global_h, combo_h=args.combo_h, num_bins=16, num_heads=4, transfer_rank=16
+        eq_mat,
+        global_h=args.global_h,
+        combo_h=args.combo_h,
+        num_bins=16,
+        num_heads=4,
+        transfer_rank=16,
+        version=args.version,
     ).to(device)
     ema = copy.deepcopy(model).eval()
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs, eta_min=args.lr * 0.02)
 
     n_params = sum(p.numel() for p in model.parameters())
-    print(f"PreflopFlopAvgNetTorch params={n_params:,} tr={len(tr_idx)} val={len(va_idx)}")
+    print(f"PreflopFlopAvgNetTorch(v{args.version}) params={n_params:,} tr={len(tr_idx)} val={len(va_idx)}")
 
-    def compute_loss(m, pot, eff, sbn_b, bbn_b, sbe_b, bbe_b):
-        psb, pbb, m_bb, m_sb, total_mass, _spr = m(pot, eff, sbn_b, bbn_b)
+    unif_vec = torch.ones((1, NUM_CLASSES), device=device, dtype=torch.float32)
+    unif_vec[:, PREMIUM_CLASS_INDICES] = 6.0  # Strong counterfactual emphasis on zero-reach AA..JJ, AK!
+    unif_vec = unif_vec / unif_vec.sum()
+
+    def compute_loss(m, pot, eff, cd, sbn_b, bbn_b, sbe_b, bbe_b, mask_p: float = 0.0):
+        psb, pbb, m_bb, m_sb, total_mass, spr = m(pot, eff, cd, sbn_b, bbn_b, own_reach_mask_prob=mask_p)
         inv_tm = 1.0 / total_mass.clamp_min(1e-12).unsqueeze(-1)
-        # Reach-weighted exact importance + small uniform coverage floor (0.15) so rare/0-reach hands stay sharp!
-        w_sb = 0.85 * (sbn_b * m_bb * inv_tm) + 0.15 / float(NUM_CLASSES)
-        w_bb = 0.85 * (bbn_b * m_sb * inv_tm) + 0.15 / float(NUM_CLASSES)
+        # Astra Stage-B 3-tier full-169 counterfactual loss:
+        # 0.60 * w_range + 0.25 * w_sqrt + 0.15 * w_unif_all_169 (ALL 169 classes have exact targets!)
+        rw_sb = sbn_b * m_bb * inv_tm
+        rw_bb = bbn_b * m_sb * inv_tm
+        sq_sb = torch.sqrt(sbn_b.clamp_min(0.0)) * m_bb
+        sq_bb = torch.sqrt(bbn_b.clamp_min(0.0)) * m_sb
+        sq_sb = sq_sb / sq_sb.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+        sq_bb = sq_bb / sq_bb.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+        w_sb = 0.60 * rw_sb + 0.25 * sq_sb + 0.15 * unif_vec
+        w_bb = 0.60 * rw_bb + 0.25 * sq_bb + 0.15 * unif_vec
+
+        # Mild Neyman 200BB pot-BB weighting so 4BP (45BB) & 5BP (105BB) get BB-proportional precision
+        # without sacrificing SRP/Limp (<0.02 BB): pot_bb = 400 / (1 + 2 * SPR).
+        pot_bb = 400.0 / (1.0 + 2.0 * spr.clamp_min(0.0))
+        sw = (pot_bb / 18.0).pow(0.35).clamp(0.65, 2.2)
+        sw = sw / sw.mean().clamp_min(1e-6)
+
         err_sb = F.smooth_l1_loss(psb, sbe_b, beta=0.015, reduction="none")
         err_bb = F.smooth_l1_loss(pbb, bbe_b, beta=0.015, reduction="none")
-        loss_ev = 0.5 * ((w_sb * err_sb).sum(dim=-1) + (w_bb * err_bb).sum(dim=-1)).mean()
+        per_sample_ev = 0.5 * ((w_sb * err_sb).sum(dim=-1) + (w_bb * err_bb).sum(dim=-1))
+        loss_ev = (sw * per_sample_ev).mean()
 
         # Zero-sum consistency penalty
         zs_pred = ((sbn_b * m_bb * psb).sum(dim=-1) + (bbn_b * m_sb * pbb).sum(dim=-1)) / total_mass.clamp_min(1e-12)
         loss_zs = F.mse_loss(zs_pred, torch.ones_like(zs_pred))
 
         # Exact weighted MAE metric (pure reach-weighted, pot units)
-        rw_sb = sbn_b * m_bb * inv_tm
-        rw_bb = bbn_b * m_sb * inv_tm
         mae = 0.5 * ((rw_sb * (psb - sbe_b).abs()).sum(dim=-1) + (rw_bb * (pbb - bbe_b).abs()).sum(dim=-1))
-        return loss_ev + 0.25 * loss_zs, mae
+        return loss_ev + 0.25 * loss_zs, mae, psb, pbb
 
     best_val = float("inf")
     t0 = time.monotonic()
@@ -773,8 +884,10 @@ def main() -> int:
         for s in range(0, len(tr_idx), args.batch_size):
             idx = order[s : s + args.batch_size]
             opt.zero_grad(set_to_none=True)
-            loss, _ = compute_loss(
-                model, tr_pot[idx], tr_eff[idx], tr_sbn[idx], tr_bbn[idx], tr_sbe[idx], tr_bbe[idx]
+            loss, _, _, _ = compute_loss(
+                model, tr_pot[idx], tr_eff[idx], tr_cd[idx],
+                tr_sbn[idx], tr_bbn[idx], tr_sbe[idx], tr_bbe[idx],
+                mask_p=args.own_reach_mask_prob,
             )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -790,23 +903,92 @@ def main() -> int:
         if ep % 10 == 0 or ep == args.epochs:
             ema.eval()
             with torch.no_grad():
-                _, va_maes = compute_loss(ema, va_pot, va_eff, va_sbn, va_bbn, va_sbe, va_bbe)
+                _, va_maes, psb_va, pbb_va = compute_loss(
+                    ema, va_pot, va_eff, va_cd, va_sbn, va_bbn, va_sbe, va_bbe, mask_p=0.0
+                )
                 va_mae = float(va_maes.mean().item())
                 va_p90 = float(torch.quantile(va_maes, 0.90).item())
                 va_spr = va_eff / va_pot.clamp_min(1.0)
                 b_str = []
-                for name, lo, hi in [("5BP", 0, 2), ("4BP", 2, 6), ("3BP", 6, 15), ("SRP", 15, 50), ("Limp", 50, 999)]:
+                for name, lo, hi in [("5BP", 0, 1.5), ("4BP", 1.5, 5.5), ("3BP", 5.5, 16), ("SRP", 16, 52), ("Limp", 52, 999)]:
                     mk = (va_spr >= lo) & (va_spr < hi)
                     if mk.any():
                         b_str.append(f"{name}={float(va_maes[mk].mean().item()):.4f}")
+                # Track exact AA(12), KK(11), 22(0) signed bias & zero-reach AA MAE!
+                aa_err = float(((psb_va[:, 12] - va_sbe[:, 12]).abs().mean() + (pbb_va[:, 12] - va_bbe[:, 12]).abs().mean()).item() * 0.5)
+                aa_bias = float(((psb_va[:, 12] - va_sbe[:, 12]).mean() + (pbb_va[:, 12] - va_bbe[:, 12]).mean()).item() * 0.5)
+                z_mk = va_sbn[:, 12] < 1e-4
+                z_aa = float((psb_va[z_mk, 12] - va_sbe[z_mk, 12]).abs().mean().item()) if z_mk.any() else 0.0
             el = time.monotonic() - t0
             print(
                 f"ep={ep:3d}/{args.epochs} elapsed={el:5.1f}s tr_loss={tr_loss_acc/max(n_batches,1):.5f} "
-                f"val_MAE={va_mae:.5f} P90={va_p90:.5f} | {' '.join(b_str)}"
+                f"val_MAE={va_mae:.5f} P90={va_p90:.5f} AA_mae={aa_err:.4f}({aa_bias:+.4f}) zAA={z_aa:.4f} | {' '.join(b_str)}",
+                flush=True,
             )
             if va_mae < best_val:
                 best_val = va_mae
                 ema.export_pdrpfvn(args.out)
+
+    # === Full Astra Stage-B Hard Pass/Fail Gate Report ===
+    ema.eval()
+    with torch.no_grad():
+        _, va_maes, psb_va, pbb_va = compute_loss(
+            ema, va_pot, va_eff, va_cd, va_sbn, va_bbn, va_sbe, va_bbe, mask_p=0.0
+        )
+        va_spr = va_eff / va_pot.clamp_min(1.0)
+        anchors = [("AA", 12), ("KK", 11), ("QQ", 10), ("88", 6), ("66", 4), ("22", 0)]
+        print("\n=== Stage B Gate Report (Held-Out Exact 1,755-Flop Validation) ===")
+        max_strata_bias = 0.0
+        for sname, lo, hi in [("5BP", 0, 1.5), ("4BP", 1.5, 5.5), ("3BP", 5.5, 16), ("SRP", 16, 52), ("Limp", 52, 999)]:
+            mk = (va_spr >= lo) & (va_spr < hi)
+            if not mk.any():
+                continue
+            parts = []
+            for hname, hi_idx in anchors:
+                b_sb = float((psb_va[mk, hi_idx] - va_sbe[mk, hi_idx]).mean().item())
+                b_bb = float((pbb_va[mk, hi_idx] - va_bbe[mk, hi_idx]).mean().item())
+                max_strata_bias = max(max_strata_bias, abs(b_sb), abs(b_bb))
+                parts.append(f"{hname}={b_sb:+.4f}/{b_bb:+.4f}")
+            print(f"  {sname:4s} (n={int(mk.sum()):4d}) MAE={float(va_maes[mk].mean()):.5f}p | bias(SB/BB): " + " ".join(parts))
+
+        # 0%-reach AA & KK counterfactual MAE (both SB & BB)
+        z_aa_sb = (psb_va[va_sbn[:, 12] < 1e-4, 12] - va_sbe[va_sbn[:, 12] < 1e-4, 12]).abs()
+        z_aa_bb = (pbb_va[va_bbn[:, 12] < 1e-4, 12] - va_bbe[va_bbn[:, 12] < 1e-4, 12]).abs()
+        z_kk_sb = (psb_va[va_sbn[:, 11] < 1e-4, 11] - va_sbe[va_sbn[:, 11] < 1e-4, 11]).abs()
+        z_kk_bb = (pbb_va[va_bbn[:, 11] < 1e-4, 11] - va_bbe[va_bbn[:, 11] < 1e-4, 11]).abs()
+        z_aa_all = torch.cat([z_aa_sb, z_aa_bb]) if (len(z_aa_sb) + len(z_aa_bb)) > 0 else torch.zeros(1, device=device)
+        z_kk_all = torch.cat([z_kk_sb, z_kk_bb]) if (len(z_kk_sb) + len(z_kk_bb)) > 0 else torch.zeros(1, device=device)
+
+        # Exact s=0 identity error
+        p_s0 = torch.full((16,), 1000.0, device=device)
+        e_s0 = torch.zeros((16,), device=device)
+        cd_s0 = torch.zeros((16,), device=device)
+        psb0, pbb0, m_bb0, m_sb0, _, _ = ema(p_s0, e_s0, cd_s0, va_sbn[:16], va_bbn[:16], own_reach_mask_prob=0.0)
+        eq_pw = ema.pw_mat * ema.equity_mat
+        eq_sb0 = (va_bbn[:16] @ eq_pw.t()) / m_bb0.clamp_min(1e-12)
+        eq_bb0 = (va_sbn[:16] @ eq_pw.t()) / m_sb0.clamp_min(1e-12)
+        s0_err = float(max((psb0 - eq_sb0).abs().max().item(), (pbb0 - eq_bb0).abs().max().item()))
+
+        # Smoothness sweep across SPR in [0.1, 2.0] (20 grid points, step=0.1) on typical 5BP range
+        spr_grid = torch.linspace(0.1, 2.0, 20, device=device)
+        n_g = len(spr_grid)
+        sbn_g = va_sbn[:1].expand(n_g, -1).contiguous()
+        bbn_g = va_bbn[:1].expand(n_g, -1).contiguous()
+        psb_g, pbb_g, _, _, _, _ = ema(
+            torch.full((n_g,), 1000.0, device=device),
+            spr_grid * 1000.0,
+            torch.zeros((n_g,), device=device),
+            sbn_g, bbn_g, own_reach_mask_prob=0.0,
+        )
+        max_step_aa = float(max((psb_g[1:, 12] - psb_g[:-1, 12]).abs().max().item(),
+                                (pbb_g[1:, 12] - pbb_g[:-1, 12]).abs().max().item()))
+        max_step_88 = float(max((psb_g[1:, 6] - psb_g[:-1, 6]).abs().max().item(),
+                                (pbb_g[1:, 6] - pbb_g[:-1, 6]).abs().max().item()))
+        print(
+            f"  SUMMARY: best_val_MAE={best_val:.5f}p (<0.008p) | max_strata_bias={max_strata_bias:.4f}p (<0.015p) | "
+            f"zAA_MAE={float(z_aa_all.mean()):.4f}p (n={len(z_aa_all)}) zKK_MAE={float(z_kk_all.mean()):.4f}p (n={len(z_kk_all)}) (<0.015p) | "
+            f"s=0_err={s0_err:.2e} (<1e-6) | SPR[0.1..2.0] max_step AA={max_step_aa:.4f}p 88={max_step_88:.4f}p"
+        )
 
     print(f"DONE best_val_MAE={best_val:.5f} pot -> {args.out}")
     return 0

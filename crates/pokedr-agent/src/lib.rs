@@ -39,7 +39,8 @@ pub use preflop::{
     HandClass169, PreflopDecision, preflop_strategy, preflop_strategy_with_blueprint,
 };
 pub use preflop_solver::{
-    NUM_CLASSES_169, PDRPF_MAGIC, PDRPF2_MAGIC, PreflopBlueprint, PreflopBlueprintSummary,
+    NUM_CLASSES_169, PDRPF_MAGIC, PDRPF2_MAGIC, PDRPF3_MAGIC, PreflopBlueprint,
+    PreflopBlueprintSummary,
     PreflopEquityTable, PreflopRealtimeTrace, SolvedPreflopOfftreeNode, canonical_1755_flops,
     class169_combo_count, class169_from_cards, class169_from_index, class169_index, class169_label,
     compute_preflop_equity_table, default_preflop_blueprint, replay_preflop_with_realtime_solver,
@@ -47,7 +48,8 @@ pub use preflop_solver::{
     solve_preflop_blueprint_with_flop_vnet, solve_preflop_safe_offtree_subgame,
 };
 pub use preflop_vnet::{
-    PDRPFDS_MAGIC, PDRPFQ_MAGIC, PDRPFVN_MAGIC, PF_CLASS_DIM, PF_GLOBAL_DIM, PreflopFlopAvgNet,
+    PDRPFDS_MAGIC, PDRPFDS2_MAGIC, PDRPFQ_MAGIC, PDRPFQ2_MAGIC, PDRPFVN_MAGIC, PDRPFVN2_MAGIC,
+    PF_CLASS_DIM, PF_GLOBAL_DIM, PF2_GLOBAL_DIM, PreflopFlopAvgNet,
     compute_preflop_exact_eq_and_mass, generate_preflop_flop_avg_dataset, normalize_reach_169,
     preflop_pair_weights_169,
 };

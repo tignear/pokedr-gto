@@ -261,7 +261,11 @@ pub fn run_quantize_model(
         f.read_exact(&mut magic)
             .map_err(|e| format!("failed to read magic from {}: {e}", input.display()))?;
     }
-    let kind = if &magic == pokedr_agent::PDRPFVN_MAGIC || &magic == pokedr_agent::PDRPFQ_MAGIC {
+    let kind = if &magic == pokedr_agent::PDRPFVN_MAGIC
+        || &magic == pokedr_agent::PDRPFQ_MAGIC
+        || &magic == pokedr_agent::PDRPFVN2_MAGIC
+        || &magic == pokedr_agent::PDRPFQ2_MAGIC
+    {
         let model = pokedr_agent::PreflopFlopAvgNet::load_file(input)?;
         model.save_quantized_file(output, codec)?;
         let _verified = pokedr_agent::PreflopFlopAvgNet::load_file(output)?;
@@ -3078,7 +3082,7 @@ pub fn run_gen_preflop_avg_dataset(
         None => None,
     };
     println!(
-        "=== Generating Exact 1,755-Flop-Integrated Preflop Dataset (PDRPFDS1) ===\n  flop_root_vnet={} samples={samples} seed={seed} bp={} out={}",
+        "=== Generating Exact 1,755-Flop-Integrated Preflop Dataset (PDRPFDS2) ===\n  flop_root_vnet={} samples={samples} seed={seed} bp={} out={}",
         flop_root_vnet.display(),
         bp.is_some(),
         out_path.display()

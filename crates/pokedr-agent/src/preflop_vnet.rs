@@ -29,11 +29,18 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 pub const PDRPFDS_MAGIC: &[u8; 8] = b"PDRPFDS1";
+pub const PDRPFDS2_MAGIC: &[u8; 8] = b"PDRPFDS2";
 pub const PDRPFVN_MAGIC: &[u8; 8] = b"PDRPFVN1";
+pub const PDRPFVN2_MAGIC: &[u8; 8] = b"PDRPFVN2";
 pub const PDRPFQ_MAGIC: &[u8; 8] = b"PDRPFQ01";
+pub const PDRPFQ2_MAGIC: &[u8; 8] = b"PDRPFQ02";
 
 pub const PF_GLOBAL_DIM: usize = 39;
+pub const PF2_GLOBAL_DIM: usize = 42;
 pub const PF_CLASS_DIM: usize = 16;
+pub const PF2_SPR_ANCHORS: [f32; 5] = [0.3, 1.0, 3.0, 10.0, 30.0];
+pub const PF2_EQ_BIN_LO: f32 = 0.20;
+pub const PF2_EQ_BIN_SPAN: f32 = 0.68;
 
 /// Exact integer counts of non-colliding concrete hand pairs `(h in c_a, v in c_b)`.
 pub fn preflop_pair_weights_169() -> &'static [f32; NUM_CLASSES_169 * NUM_CLASSES_169] {
@@ -208,13 +215,14 @@ fn encode_side_stats(
     norm: &[f32; NUM_CLASSES_169],
     eq: &[f32; NUM_CLASSES_169],
     m_opp: &[f32; NUM_CLASSES_169],
-) -> ([f32; 15], f32) {
+) -> ([f32; 15], f32, f32) {
     let meta = class169_meta_table();
     let mut active_frac = 0.0f32;
     let mut mean_eq = 0.0f32;
     let mut e2 = 0.0f32;
     let mut nut60 = 0.0f32;
     let mut nut70 = 0.0f32;
+    let mut nut78 = 0.0f32;
     let mut pair_frac = 0.0f32;
     let mut suited_frac = 0.0f32;
     let mut bway_frac = 0.0f32;
@@ -240,6 +248,9 @@ fn encode_side_stats(
         if e >= 0.70 {
             nut70 += w;
         }
+        if e >= 0.78 {
+            nut78 += w;
+        }
         if meta[c].is_pair {
             pair_frac += mc;
         }
@@ -259,6 +270,7 @@ fn encode_side_stats(
     let std_eq = (e2 * inv_w - mean_eq * mean_eq).max(0.0).sqrt();
     nut60 *= inv_w;
     nut70 *= inv_w;
+    nut78 *= inv_w;
 
     pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     let mut qs = [mean_eq; 5];
@@ -294,13 +306,15 @@ fn encode_side_stats(
         ace_frac,
         (conc * 169.0).clamp(0.0, 10.0) / 10.0,
     ];
-    (stats, mean_eq)
+    (stats, mean_eq, nut78)
 }
 
-/// Encode global (`39`) and per-class (`169 x 16` SB, `169 x 16` BB) features matching PyTorch bit-for-bit.
+/// Encode global (`42`, first `39` match v1) and per-class (`169 x 16` SB, `169 x 16` BB) features
+/// matching PyTorch bit-for-bit.
 pub fn encode_preflop_vnet_features(
     pot: u32,
     eff_stack: u32,
+    can_donk: bool,
     sb_norm: &[f32; NUM_CLASSES_169],
     bb_norm: &[f32; NUM_CLASSES_169],
     eq_sb: &[f32; NUM_CLASSES_169],
@@ -309,7 +323,7 @@ pub fn encode_preflop_vnet_features(
     m_sb: &[f32; NUM_CLASSES_169],
     total_mass: f32,
 ) -> (
-    [f32; PF_GLOBAL_DIM],
+    [f32; PF2_GLOBAL_DIM],
     [[f32; PF_CLASS_DIM]; NUM_CLASSES_169],
     [[f32; PF_CLASS_DIM]; NUM_CLASSES_169],
 ) {
@@ -317,10 +331,10 @@ pub fn encode_preflop_vnet_features(
     let eff_f = eff_stack as f32;
     let spr = eff_f / pot_f;
 
-    let (sb_st, mean_sb) = encode_side_stats(sb_norm, eq_sb, m_bb);
-    let (bb_st, mean_bb) = encode_side_stats(bb_norm, eq_bb, m_sb);
+    let (sb_st, mean_sb, sb_nut78) = encode_side_stats(sb_norm, eq_sb, m_bb);
+    let (bb_st, mean_bb, bb_nut78) = encode_side_stats(bb_norm, eq_bb, m_sb);
 
-    let mut g = [0.0f32; PF_GLOBAL_DIM];
+    let mut g = [0.0f32; PF2_GLOBAL_DIM];
     g[0] = spr.ln_1p() / 4.0;
     g[1] = spr / (spr + 1.0);
     g[2] = spr / (spr + 5.0);
@@ -332,6 +346,9 @@ pub fn encode_preflop_vnet_features(
     g[36] = sb_st[9] - bb_st[9];
     g[37] = ((sb_st[0] + 0.01) / (bb_st[0] + 0.01)).ln() / 4.0;
     g[38] = total_mass.clamp(0.0, 1.5);
+    g[39] = if can_donk { 1.0 } else { 0.0 };
+    g[40] = sb_nut78;
+    g[41] = bb_nut78;
 
     let meta = class169_meta_table();
     let mut f_sb = [[0.0f32; PF_CLASS_DIM]; NUM_CLASSES_169];
@@ -386,12 +403,15 @@ pub struct PreflopDominanceBlock {
     pub transfer_v: LinearWeights, // C -> R
 }
 
-/// Self-contained 1,755-Flop-Integrated Preflop Value Network (`PDRPFVN1`).
+/// Self-contained 1,755-Flop-Integrated Preflop Value Network (`PDRPFVN1` / `PDRPFVN2`).
 ///
 /// Embeds the exact `169x169` preflop equity matrix (114 KB) for zero startup delay and
-/// bit-exact Rust/PyTorch parity, and runs in ~30-50 us/leaf on AVX-512F CPU!
+/// bit-exact Rust/PyTorch parity, and runs in ~30-60 us/leaf on AVX-512F CPU!
 #[derive(Debug, Clone)]
 pub struct PreflopFlopAvgNet {
+    /// `1` = legacy `PDRPFVN1` (39 global, `[0,1]` bins, 2-param single-gate head);
+    /// `2` = `PDRPFVN2` (42 global w/ `can_donk + nut78`, `[0.20,0.88]` smoothed bins, 6-basis SmoothSPR head).
+    pub version: u32,
     pub global_h: usize,
     pub combo_h: usize,
     pub num_bins: usize,
@@ -418,10 +438,10 @@ pub struct PreflopFlopAvgNet {
     pub pool_fc2: LinearWeights, // C -> C
     // 16-Bin Equity Dominance + Anti-Symmetric Transfer
     pub dom: PreflopDominanceBlock,
-    // Round 2 AdaLN Decoder + EQR Head
+    // Round 2 AdaLN Decoder + EQR / SmoothSPR Head
     pub dec_block: AdaLNResBlockWeights,
     pub out_norm: LayerNormWeights,
-    pub out_proj: LinearWeights, // C -> 2 (alpha, beta)
+    pub out_proj: LinearWeights, // C -> 2 (v1) or C -> 6 (v2)
     pub spr_scale: f32,
 }
 
@@ -508,7 +528,8 @@ impl PreflopFlopAvgNet {
         if codec == WeightCodec::F32 {
             return self.write_to_coded(w, WeightCodec::F32);
         }
-        w.write_all(PDRPFQ_MAGIC)
+        let qmagic = if self.version >= 2 { PDRPFQ2_MAGIC } else { PDRPFQ_MAGIC };
+        w.write_all(qmagic)
             .map_err(|e| format!("write pdrpfq magic failed: {e}"))?;
         w.write_all(&[codec as u8])
             .map_err(|e| format!("write pdrpfq codec failed: {e}"))?;
@@ -517,7 +538,8 @@ impl PreflopFlopAvgNet {
 
     fn write_to_coded<W: Write>(&self, w: &mut W, codec: WeightCodec) -> Result<(), String> {
         if codec == WeightCodec::F32 {
-            w.write_all(PDRPFVN_MAGIC)
+            let magic = if self.version >= 2 { PDRPFVN2_MAGIC } else { PDRPFVN_MAGIC };
+            w.write_all(magic)
                 .map_err(|e| format!("write magic failed: {e}"))?;
         }
         write_u32(w, self.global_h as u32)?;
@@ -587,16 +609,25 @@ impl PreflopFlopAvgNet {
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)
             .map_err(|e| format!("failed to read pdrpfvn magic: {e}"))?;
-        let codec = if &magic == PDRPFVN_MAGIC {
-            WeightCodec::F32
+        let (version, codec) = if &magic == PDRPFVN_MAGIC {
+            (1u32, WeightCodec::F32)
+        } else if &magic == PDRPFVN2_MAGIC {
+            (2u32, WeightCodec::F32)
         } else if &magic == PDRPFQ_MAGIC {
             let mut c = [0u8; 1];
             r.read_exact(&mut c)
                 .map_err(|e| format!("failed to read pdrpfq codec: {e}"))?;
-            WeightCodec::from_u8(c[0])?
+            (1u32, WeightCodec::from_u8(c[0])?)
+        } else if &magic == PDRPFQ2_MAGIC {
+            let mut c = [0u8; 1];
+            r.read_exact(&mut c)
+                .map_err(|e| format!("failed to read pdrpfq2 codec: {e}"))?;
+            (2u32, WeightCodec::from_u8(c[0])?)
         } else {
             return Err(format!("invalid pdrpfvn magic: {magic:?}"));
         };
+        let g_dim = if version >= 2 { PF2_GLOBAL_DIM } else { PF_GLOBAL_DIM };
+        let out_dim = if version >= 2 { 6usize } else { 2usize };
         let gh = read_u32(r)? as usize;
         let ch = read_u32(r)? as usize;
         let nb = read_u32(r)? as usize;
@@ -615,7 +646,7 @@ impl PreflopFlopAvgNet {
             }
             eq
         };
-        let g_in_proj = read_linear_coded(r, PF_GLOBAL_DIM, gh, codec)?;
+        let g_in_proj = read_linear_coded(r, g_dim, gh, codec)?;
         let g_in_norm = read_ln(r, gh)?;
         let g_block = ResBlockWeights {
             norm1: read_ln(r, gh)?,
@@ -665,9 +696,10 @@ impl PreflopFlopAvgNet {
             ada: read_linear_coded(r, gh, ch * 3, codec)?,
         };
         let out_norm = read_ln(r, ch)?;
-        let out_proj = read_linear_coded(r, ch, 2, codec)?;
+        let out_proj = read_linear_coded(r, ch, out_dim, codec)?;
         let spr_scale = read_f32_vec(r, 1)?[0];
         Ok(Self {
+            version,
             global_h: gh,
             combo_h: ch,
             num_bins: nb,
@@ -709,13 +741,14 @@ impl PreflopFlopAvgNet {
         };
         let z_lin = |i: usize, o: usize| LinearWeights::new(i, o, vec![0.0; i * o], vec![0.0; o]);
         Self {
+            version: 2,
             global_h: gh,
             combo_h: ch,
             num_bins: nb,
             num_heads: nh,
             transfer_rank: tr,
             equity_169x169: eq_table.equity.clone(),
-            g_in_proj: z_lin(PF_GLOBAL_DIM, gh),
+            g_in_proj: z_lin(PF2_GLOBAL_DIM, gh),
             g_in_norm: z_ln(gh),
             g_block: ResBlockWeights {
                 norm1: z_ln(gh),
@@ -765,7 +798,7 @@ impl PreflopFlopAvgNet {
                 ada: z_lin(gh, ch * 3),
             },
             out_norm: z_ln(ch),
-            out_proj: z_lin(ch, 2),
+            out_proj: z_lin(ch, 6),
             spr_scale: 0.0,
         }
     }
@@ -784,6 +817,7 @@ impl PreflopFlopAvgNet {
         &self,
         pot: u32,
         eff_stack: u32,
+        can_donk: bool,
         sb_norm: &[f32; NUM_CLASSES_169],
         bb_norm: &[f32; NUM_CLASSES_169],
     ) -> (
@@ -798,9 +832,15 @@ impl PreflopFlopAvgNet {
         if total_mass <= 1e-12 {
             return (eq_sb, eq_bb, m_bb, m_sb, 0.0);
         }
-        let (g_in, f_sb, f_bb) = encode_preflop_vnet_features(
-            pot, eff_stack, sb_norm, bb_norm, &eq_sb, &eq_bb, &m_bb, &m_sb, total_mass,
+        let (g_in_full, f_sb, f_bb) = encode_preflop_vnet_features(
+            pot, eff_stack, can_donk, sb_norm, bb_norm, &eq_sb, &eq_bb, &m_bb, &m_sb, total_mass,
         );
+        let g_in: &[f32] = if self.version >= 2 {
+            &g_in_full[..PF2_GLOBAL_DIM]
+        } else {
+            &g_in_full[..PF_GLOBAL_DIM]
+        };
+        let is_v2 = self.version >= 2;
         let gh = self.global_h;
         let ch = self.combo_h;
         let nb = self.num_bins;
@@ -814,8 +854,23 @@ impl PreflopFlopAvgNet {
             self.spr_scale.exp().ln_1p()
         } + 1e-4;
         let spr_gate = spr / (spr + c_pos);
+        let spr_basis = [
+            spr / (spr + PF2_SPR_ANCHORS[0]),
+            spr / (spr + PF2_SPR_ANCHORS[1]),
+            spr / (spr + PF2_SPR_ANCHORS[2]),
+            spr / (spr + PF2_SPR_ANCHORS[3]),
+            spr / (spr + PF2_SPR_ANCHORS[4]),
+            spr.ln_1p() / 4.0,
+        ];
         const B: usize = 16;
         let meta = class169_meta_table();
+        let eq_to_bin_pos = |eq: f32| -> f32 {
+            if is_v2 {
+                ((eq - PF2_EQ_BIN_LO) / PF2_EQ_BIN_SPAN).clamp(0.0, 1.0) * (nb - 1) as f32
+            } else {
+                eq.clamp(0.0, 1.0) * (nb - 1) as f32
+            }
+        };
 
         let mut pred_sb = [0.0f32; NUM_CLASSES_169];
         let mut pred_bb = [0.0f32; NUM_CLASSES_169];
@@ -843,7 +898,7 @@ impl PreflopFlopAvgNet {
             s.ffn_buf.resize(ch * 2, [0.0; B]);
 
             // 1. Global trunk
-            linear_forward(&self.g_in_proj, &g_in, &mut s.g_buf1);
+            linear_forward(&self.g_in_proj, g_in, &mut s.g_buf1);
             layer_norm_into(&self.g_in_norm, &s.g_buf1, &mut s.g_state);
             silu_inplace(&mut s.g_state);
             layer_norm_into(&self.g_block.norm1, &s.g_state, &mut s.g_buf1);
@@ -1060,7 +1115,7 @@ impl PreflopFlopAvgNet {
                     if w <= 0.0 {
                         continue;
                     }
-                    let pos = eq_side[c].clamp(0.0, 1.0) * (nb - 1) as f32;
+                    let pos = eq_to_bin_pos(eq_side[c]);
                     let b0 = pos.floor().clamp(0.0, max_b) as usize;
                     let b1 = b0 + 1;
                     let frac = (pos - b0 as f32).clamp(0.0, 1.0);
@@ -1074,6 +1129,11 @@ impl PreflopFlopAvgNet {
                         bin_emb[b1 * ch + d] += w1 * src[d];
                     }
                 }
+                let mean_side = if side == 0 {
+                    &s.pool_in[0..ch]
+                } else {
+                    &s.pool_in[ch..2 * ch]
+                };
                 let tok_base = side * nb;
                 let mut bs = 0usize;
                 while bs < nb {
@@ -1084,7 +1144,17 @@ impl PreflopFlopAvgNet {
                     for lane in 0..count {
                         let bi = bs + lane;
                         let m = bmass[bi];
-                        if m > 1e-6 {
+                        if is_v2 {
+                            // Safe empty-bin smoothing: prevents isolated empty top-bins (e.g. 0%-reach AA)
+                            // from collapsing to an OOD zero vector while preserving exact `valid` & `log_m`!
+                            let inv = 1.0 / (m + 1e-5);
+                            for d in 0..ch {
+                                s.state2[d][lane] = (bin_emb[bi * ch + d] + 1e-5 * mean_side[d]) * inv;
+                            }
+                            if m > 1e-6 {
+                                s.state2[ch + 1][lane] = 1.0;
+                            }
+                        } else if m > 1e-6 {
                             let inv = 1.0 / m;
                             for d in 0..ch {
                                 s.state2[d][lane] = bin_emb[bi * ch + d] * inv;
@@ -1236,7 +1306,7 @@ impl PreflopFlopAvgNet {
                         s.state2[d] = [0.0; B];
                     }
                     for lane in 0..count {
-                        let pos = eq_side[si + lane].clamp(0.0, 1.0) * (nb - 1) as f32;
+                        let pos = eq_to_bin_pos(eq_side[si + lane]);
                         let b0 = pos.floor().clamp(0.0, max_b) as usize;
                         let b1 = b0 + 1;
                         let f = (pos - b0 as f32).clamp(0.0, 1.0);
@@ -1296,23 +1366,19 @@ impl PreflopFlopAvgNet {
             let mut t_sb = [0.0f32; NUM_CLASSES_169];
             let mut t_bb = [0.0f32; NUM_CLASSES_169];
             for c in 0..NUM_CLASSES_169 {
-                let ps = eq_sb[c].clamp(0.0, 1.0) * (nb - 1) as f32;
+                let ps = eq_to_bin_pos(eq_sb[c]);
                 let b0 = ps.floor().clamp(0.0, max_b) as usize;
                 let fs = (ps - b0 as f32).clamp(0.0, 1.0);
                 t_sb[c] = t_bin_sb[b0] * (1.0 - fs) + t_bin_sb[b0 + 1] * fs;
 
-                let pb = eq_bb[c].clamp(0.0, 1.0) * (nb - 1) as f32;
+                let pb = eq_to_bin_pos(eq_bb[c]);
                 let b0 = pb.floor().clamp(0.0, max_b) as usize;
                 let fb = (pb - b0 as f32).clamp(0.0, 1.0);
                 t_bb[c] = t_bin_bb[b0] * (1.0 - fb) + t_bin_bb[b0 + 1] * fb;
             }
 
-            // 6. Round 2 AdaLN Decoder + EQR Output Head
+            // 6. Round 2 AdaLN Decoder + EQR (v1) / 6-Basis SmoothSPR (v2) Output Head
             linear_forward(&self.dec_block.ada, &s.ctx_silu, &mut s.ada_mod);
-            let w0 = &self.out_proj.weight[0..ch];
-            let w1 = &self.out_proj.weight[ch..2 * ch];
-            let b0 = self.out_proj.bias[0];
-            let b1 = self.out_proj.bias[1];
 
             for side in 0..2usize {
                 let (eq_side, t_side, out_pred) = if side == 0 {
@@ -1357,21 +1423,49 @@ impl PreflopFlopAvgNet {
                         }
                     }
                     layer_norm_batch16(&self.out_norm, &s.state, &mut s.buf1);
-                    let mut alpha = [b0; B];
-                    let mut beta = [b1; B];
-                    for j in 0..ch {
-                        let wj0 = w0[j];
-                        let wj1 = w1[j];
-                        let xj = &s.buf1[j];
-                        for b in 0..B {
-                            alpha[b] += wj0 * xj[b];
-                            beta[b] += wj1 * xj[b];
+                    if is_v2 {
+                        let mut acc = [0.0f32; B];
+                        for m in 0..6usize {
+                            let bm = spr_basis[m];
+                            let wm = &self.out_proj.weight[m * ch..(m + 1) * ch];
+                            let bias_m = self.out_proj.bias[m];
+                            let mut am = [bias_m; B];
+                            for j in 0..ch {
+                                let wmj = wm[j];
+                                let xj = &s.buf1[j];
+                                for b in 0..B {
+                                    am[b] += wmj * xj[b];
+                                }
+                            }
+                            for b in 0..count {
+                                acc[b] += am[b] * bm;
+                            }
                         }
-                    }
-                    for b in 0..count {
-                        let c = start + b;
-                        let eqv = eq_side[c];
-                        out_pred[c] = eqv + spr_gate * (t_side[c] + eqv * alpha[b] + beta[b]);
+                        for b in 0..count {
+                            let c = start + b;
+                            out_pred[c] = eq_side[c] + acc[b] + spr_gate * t_side[c];
+                        }
+                    } else {
+                        let w0 = &self.out_proj.weight[0..ch];
+                        let w1 = &self.out_proj.weight[ch..2 * ch];
+                        let b0 = self.out_proj.bias[0];
+                        let b1 = self.out_proj.bias[1];
+                        let mut alpha = [b0; B];
+                        let mut beta = [b1; B];
+                        for j in 0..ch {
+                            let wj0 = w0[j];
+                            let wj1 = w1[j];
+                            let xj = &s.buf1[j];
+                            for b in 0..B {
+                                alpha[b] += wj0 * xj[b];
+                                beta[b] += wj1 * xj[b];
+                            }
+                        }
+                        for b in 0..count {
+                            let c = start + b;
+                            let eqv = eq_side[c];
+                            out_pred[c] = eqv + spr_gate * (t_side[c] + eqv * alpha[b] + beta[b]);
+                        }
                     }
                     start += count;
                 }
@@ -1387,13 +1481,14 @@ impl PreflopFlopAvgNet {
         &self,
         pot: u32,
         eff_stack: u32,
+        can_donk: bool,
         sb_reach: &[f32; NUM_CLASSES_169],
         bb_reach: &[f32; NUM_CLASSES_169],
     ) -> ([f32; NUM_CLASSES_169], [f32; NUM_CLASSES_169]) {
         let (sb_norm, _) = normalize_reach_169(sb_reach);
         let (bb_norm, _) = normalize_reach_169(bb_reach);
         let (mut pred_sb, mut pred_bb, m_bb, m_sb, total_mass) =
-            self.forward_raw_cond_ev(pot, eff_stack, &sb_norm, &bb_norm);
+            self.forward_raw_cond_ev(pot, eff_stack, can_donk, &sb_norm, &bb_norm);
         if total_mass <= 1e-12 {
             return (pred_sb, pred_bb);
         }
@@ -1470,18 +1565,19 @@ impl PreflopFlopAvgNet {
         (pred_sb, pred_bb)
     }
 
-    /// Evaluate exact unnormalized 169-class CFR counterfactual values `(cfv_sb, cfv_bb)` matching
-    /// `FlopVnetTerminalCache::eval_flop_terminal_both` and `eval_terminal_cfv` scale identically!
-    pub fn evaluate_cfv_both(
-        &self,
+    /// Evaluate exact unnormalized 169-class CFR counterfactual values `(cfv_sb, cfv_bb)` using
+    /// precomputed conditional EVs `(cond_sb, cond_bb)` (in pot units) weighted by current opponent
+    /// reaches `(sb_reach, bb_reach)`.
+    #[inline]
+    pub fn cfv_from_cond_ev(
         pot: u32,
         sb_commit: u32,
         bb_commit: u32,
-        eff_stack: u32,
+        cond_sb: &[f32; NUM_CLASSES_169],
+        cond_bb: &[f32; NUM_CLASSES_169],
         sb_reach: &[f32; NUM_CLASSES_169],
         bb_reach: &[f32; NUM_CLASSES_169],
     ) -> ([f32; NUM_CLASSES_169], [f32; NUM_CLASSES_169]) {
-        let (cond_sb, cond_bb) = self.evaluate_cond_ev_both(pot, eff_stack, sb_reach, bb_reach);
         let pw = preflop_pair_weights_169();
         let pot_f = pot as f32;
         let sb_c = sb_commit as f32;
@@ -1511,6 +1607,23 @@ impl PreflopFlopAvgNet {
             cfv_bb[b] = m_opp * (pot_f * cond_bb[b] - bb_c);
         }
         (cfv_sb, cfv_bb)
+    }
+
+    /// Evaluate exact unnormalized 169-class CFR counterfactual values `(cfv_sb, cfv_bb)` matching
+    /// `FlopVnetTerminalCache::eval_flop_terminal_both` and `eval_terminal_cfv` scale identically!
+    pub fn evaluate_cfv_both(
+        &self,
+        pot: u32,
+        sb_commit: u32,
+        bb_commit: u32,
+        eff_stack: u32,
+        can_donk: bool,
+        sb_reach: &[f32; NUM_CLASSES_169],
+        bb_reach: &[f32; NUM_CLASSES_169],
+    ) -> ([f32; NUM_CLASSES_169], [f32; NUM_CLASSES_169]) {
+        let (cond_sb, cond_bb) =
+            self.evaluate_cond_ev_both(pot, eff_stack, can_donk, sb_reach, bb_reach);
+        Self::cfv_from_cond_ev(pot, sb_commit, bb_commit, &cond_sb, &cond_bb, sb_reach, bb_reach)
     }
 }
 
@@ -1651,7 +1764,7 @@ fn sample_synthetic_poker_range(rng: &mut SplitMix, style: u32) -> [f32; NUM_CLA
 fn sample_preflop_tree_spot(
     rng: &mut SplitMix,
     bp: Option<&PreflopBlueprint>,
-) -> (u32, u32, [f32; NUM_CLASSES_169], [f32; NUM_CLASSES_169]) {
+) -> (u32, u32, bool, [f32; NUM_CLASSES_169], [f32; NUM_CLASSES_169]) {
     let mut state = HunlState::new_hand(HUNL_SMALL_BLIND, HUNL_BIG_BLIND, HUNL_DEFAULT_STACK);
     let mut sb_r = [1.0f32; NUM_CLASSES_169];
     let mut bb_r = [1.0f32; NUM_CLASSES_169];
@@ -1673,10 +1786,10 @@ fn sample_preflop_tree_spot(
     // Walk a random preflop sequence (including off-tree 2.5x/3.5x/5.0x sizings!) until flop call
     let target_raises = match rng.next_u64() % 10 {
         0 => 0,     // Limp
-        1..=3 => 1, // SRP
-        4..=6 => 2, // 3BP
-        7..=8 => 3, // 4BP
-        _ => 4,     // 5BP
+        1..=2 => 1, // SRP
+        3..=5 => 2, // 3BP
+        6..=7 => 3, // 4BP
+        _ => 4,     // 5BP (20% explicit coverage including deep/shallow 5-bets!)
     };
 
     for step in 0..6 {
@@ -1698,7 +1811,7 @@ fn sample_preflop_tree_spot(
             let mult = match state.raises_this_street {
                 1 => 2.2 + rng.next_f32() * 3.8, // 2.2x .. 6.0x 3-bets!
                 2 => 2.0 + rng.next_f32() * 1.4, // 2.0x .. 3.4x 4-bets!
-                _ => 1.8 + rng.next_f32() * 1.2, // 1.8x .. 3.0x 5-bets!
+                _ => 1.8 + rng.next_f32() * 3.8, // 1.8x .. 5.6x 5-bets (covers b4500..b15000)!
             };
             let r_to = ((opp_c as f32 * mult).round() as u32)
                 .max(min_r)
@@ -1742,7 +1855,7 @@ fn sample_preflop_tree_spot(
         }
     }
 
-    // Mild random perturbation on final ranges
+    // Mild random perturbation on final ranges (+ optional AA/KK/QQ/AK trap/cap variation)
     if rng.next_f32() < 0.70 {
         let j = 0.15 + rng.next_f32() * 0.45;
         for c in 0..NUM_CLASSES_169 {
@@ -1752,11 +1865,12 @@ fn sample_preflop_tree_spot(
     }
     let eff = state.sb_stack.min(state.bb_stack).max(50);
     let pot = state.pot.max(200);
-    (pot, eff, sb_r, bb_r)
+    (pot, eff, state.can_donk, sb_r, bb_r)
 }
 
-/// Generate `num_samples` EXACT 1,755-Flop-integrated preflop training samples (`PDRPFDS1`) using
-/// a trained Stage-3B `Flop-Root` ValueNet (`street_tag == 30`).
+/// Generate `num_samples` EXACT 1,755-Flop-integrated preflop training samples (`PDRPFDS2`) using
+/// a trained Stage-3B `Flop-Root` ValueNet (`street_tag == 30`), with exact `can_donk` labels
+/// and explicit zero/low-reach `AA/KK/QQ/AK` counterfactual coverage across all 5 SPR strata!
 pub fn generate_preflop_flop_avg_dataset(
     flop_root_eval: Arc<dyn LeafValueEvaluator>,
     blueprint: Option<&PreflopBlueprint>,
@@ -1780,9 +1894,9 @@ pub fn generate_preflop_flop_avg_dataset(
     let file = File::create(out_path)
         .map_err(|e| format!("failed to create {}: {e}", out_path.display()))?;
     let mut w = BufWriter::new(file);
-    w.write_all(PDRPFDS_MAGIC)
+    w.write_all(PDRPFDS2_MAGIC)
         .map_err(|e| format!("write magic failed: {e}"))?;
-    w.write_all(&1u32.to_le_bytes())
+    w.write_all(&2u32.to_le_bytes())
         .map_err(|e| format!("write version failed: {e}"))?;
     w.write_all(&(num_samples as u64).to_le_bytes())
         .map_err(|e| format!("write count failed: {e}"))?;
@@ -1792,39 +1906,78 @@ pub fn generate_preflop_flop_avg_dataset(
     let mut max_zs_err = 0.0f32;
     let mut written = 0usize;
 
+    // 5-stratum SPR sampler ensuring dense coverage of 5BP/4BP/3BP/SRP/Limp
+    let sample_stratified_spr = |rng: &mut SplitMix, idx: usize| -> (u32, u32) {
+        let (lo, hi) = match idx % 5 {
+            0 => (0.06f32, 1.50f32),
+            1 => (1.50f32, 5.50f32),
+            2 => (5.50f32, 16.0f32),
+            3 => (16.0f32, 52.0f32),
+            _ => (52.0f32, 110.0f32),
+        };
+        sample_log_uniform_spr(rng, lo, hi)
+    };
+
     while written < num_samples {
         let regime = rng.next_f32();
-        let (pot, eff, sb_raw, bb_raw) = if regime < 0.40 {
+        let (pot, eff, can_donk_pf, mut sb_raw, mut bb_raw) = if regime < 0.35 {
             sample_preflop_tree_spot(&mut rng, blueprint)
-        } else if regime < 0.65 {
-            let (p, e) = sample_log_uniform_spr(&mut rng, 0.25, 100.0);
+        } else if regime < 0.55 {
+            let (p, e) = sample_stratified_spr(&mut rng, written);
+            let cd = (rng.next_u64() & 1) == 1;
             let s1 = rng.next_u64() as u32 % 3;
             let s2 = rng.next_u64() as u32 % 3;
             (
                 p,
                 e,
+                cd,
                 sample_synthetic_poker_range(&mut rng, s1),
                 sample_synthetic_poker_range(&mut rng, s2),
             )
-        } else if regime < 0.85 {
-            let (p, e) = sample_log_uniform_spr(&mut rng, 0.05, 100.0);
+        } else if regime < 0.75 {
+            // Explicit Capped / Low-Reach AA/KK/QQ/AK Counterfactual regime (eliminates 0%-reach cliff!)
+            let (p, e) = sample_stratified_spr(&mut rng, written);
+            let cd = (rng.next_u64() & 1) == 1;
+            let s1 = rng.next_u64() as u32 % 3;
+            let s2 = rng.next_u64() as u32 % 3;
+            let mut r1 = sample_synthetic_poker_range(&mut rng, s1);
+            let mut r2 = sample_synthetic_poker_range(&mut rng, s2);
+            // Premium classes: AA(12), KK(11), QQ(10), JJ(9), AKs(90), AKo(168)
+            let prems = [12usize, 11, 10, 9, 90, 168];
+            let cap_side = rng.next_u64() % 3; // 0=SB capped, 1=BB capped, 2=both capped/low-trap
+            let scale = if rng.next_f32() < 0.60 { 0.0 } else { 0.005 + 0.04 * rng.next_f32() };
+            for &pc in &prems {
+                if rng.next_f32() < 0.75 {
+                    if cap_side == 0 || cap_side == 2 { r1[pc] *= scale; }
+                    if cap_side == 1 || cap_side == 2 { r2[pc] *= scale; }
+                }
+            }
+            (p, e, cd, r1, r2)
+        } else if regime < 0.90 {
+            let (p, e) = sample_stratified_spr(&mut rng, written);
+            let cd = (rng.next_u64() & 1) == 1;
             let s1 = if rng.next_f32() < 0.7 { 3 } else { rng.next_u64() as u32 % 3 };
             let s2 = if rng.next_f32() < 0.7 { 3 } else { rng.next_u64() as u32 % 3 };
             (
                 p,
                 e,
+                cd,
                 sample_synthetic_poker_range(&mut rng, s1),
                 sample_synthetic_poker_range(&mut rng, s2),
             )
         } else {
-            let (p, e) = sample_log_uniform_spr(&mut rng, 0.05, 100.0);
+            let (p, e) = sample_stratified_spr(&mut rng, written);
+            let cd = (rng.next_u64() & 1) == 1;
             (
                 p,
                 e,
+                cd,
                 sample_synthetic_poker_range(&mut rng, 4),
                 sample_synthetic_poker_range(&mut rng, 4),
             )
         };
+        if sb_raw.iter().copied().sum::<f32>() <= 1e-8 { sb_raw.fill(1.0); }
+        if bb_raw.iter().copied().sum::<f32>() <= 1e-8 { bb_raw.fill(1.0); }
 
         let (sb_norm, _) = normalize_reach_169(&sb_raw);
         let (bb_norm, _) = normalize_reach_169(&bb_raw);
@@ -1834,10 +1987,7 @@ pub fn generate_preflop_flop_avg_dataset(
             continue;
         }
 
-        // Normalize pot to 1000 while preserving exact SPR for Flop-Root evaluation.
-        // Set realistic preflop-derived `can_donk`: true in SRP (pot ~400-1000) and 4BP (pot >= 3600)
-        // where BB called SB's raise; false in Limp (pot <= 250) and 3BP (pot ~1200-3200) where SB called.
-        let can_donk_pf = (pot > 250 && pot <= 1100) || pot >= 3400;
+        // Normalize pot to 1000 while preserving exact SPR and exact `can_donk_pf`!
         let pot_eval = 1000u32;
         let eff_eval = ((eff as f64 / pot.max(1) as f64) * pot_eval as f64)
             .round()
@@ -1881,6 +2031,9 @@ pub fn generate_preflop_flop_avg_dataset(
             .map_err(|e| format!("write pot failed: {e}"))?;
         w.write_all(&eff_eval.to_le_bytes())
             .map_err(|e| format!("write eff failed: {e}"))?;
+        let cd_hdr = [if can_donk_pf { 1u8 } else { 0u8 }, 0u8, 0u8, 0u8];
+        w.write_all(&cd_hdr)
+            .map_err(|e| format!("write can_donk failed: {e}"))?;
         write_f32_slice(&mut w, &sb_norm)?;
         write_f32_slice(&mut w, &bb_norm)?;
         write_f32_slice(&mut w, &sb_ev)?;
@@ -1921,7 +2074,8 @@ mod tests {
             sb_r[c] = if c % 2 == 0 { 1.0 } else { 0.2 };
             bb_r[c] = if c % 3 == 0 { 1.0 } else { 0.4 };
         }
-        let (sb_cfv, bb_cfv) = loaded.evaluate_cfv_both(2000, 1000, 1000, 19000, &sb_r, &bb_r);
+        let (sb_cfv, bb_cfv) =
+            loaded.evaluate_cfv_both(2000, 1000, 1000, 19000, false, &sb_r, &bb_r);
         let mut tot = 0.0f64;
         let mut abs_scale = 0.0f64;
         for c in 0..NUM_CLASSES_169 {
@@ -1935,51 +2089,60 @@ mod tests {
             rel < 1e-5,
             "PreflopFlopAvgNet CFVs must be strictly zero-sum, got sum={tot} rel={rel}"
         );
+        // Exact s = 0 identity check (PDRPFVN2 6-basis SmoothSPR must return exact equity at eff=0!)
+        let (sb_n, _) = normalize_reach_169(&sb_r);
+        let (bb_n, _) = normalize_reach_169(&bb_r);
+        let (eq_sb, eq_bb, _, _, _) =
+            compute_preflop_exact_eq_and_mass(&loaded.equity_169x169, &sb_n, &bb_n);
+        let (s0_sb, s0_bb, _, _, _) = loaded.forward_raw_cond_ev(2000, 0, true, &sb_n, &bb_n);
+        for c in 0..NUM_CLASSES_169 {
+            assert!((s0_sb[c] - eq_sb[c]).abs() < 1e-6 && (s0_bb[c] - eq_bb[c]).abs() < 1e-6);
+        }
     }
 
     #[test]
     fn pdrpfvn_matches_pytorch_reference_if_present() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../work/pdrpfvn1_parity_test.pdrpfvn");
-        let ref_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../work/pdrpfvn1_parity_ref.bin");
-        if !path.exists() || !ref_path.exists() {
-            return;
+        for (model_rel, ref_rel, expect_can_donk) in [
+            ("../../work/pdrpfvn1_parity_test.pdrpfvn", "../../work/pdrpfvn1_parity_ref.bin", false),
+            ("../../work/pdrpfvn2_parity_test.pdrpfvn", "../../work/pdrpfvn2_parity_ref.bin", true),
+        ] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(model_rel);
+            let ref_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(ref_rel);
+            if !path.exists() || !ref_path.exists() {
+                continue;
+            }
+            let model = PreflopFlopAvgNet::load_file(&path).unwrap();
+            let mut f = BufReader::new(File::open(&ref_path).unwrap());
+            let pot = read_u32(&mut f).unwrap();
+            let eff = read_u32(&mut f).unwrap();
+            let can_donk = if expect_can_donk { read_u32(&mut f).unwrap() != 0 } else { false };
+            let sb_v = read_f32_vec(&mut f, NUM_CLASSES_169).unwrap();
+            let bb_v = read_f32_vec(&mut f, NUM_CLASSES_169).unwrap();
+            let ref_sb = read_f32_vec(&mut f, NUM_CLASSES_169).unwrap();
+            let ref_bb = read_f32_vec(&mut f, NUM_CLASSES_169).unwrap();
+            let mut sb = [0.0f32; NUM_CLASSES_169];
+            let mut bb = [0.0f32; NUM_CLASSES_169];
+            sb.copy_from_slice(&sb_v);
+            bb.copy_from_slice(&bb_v);
+            let (out_sb, out_bb, _, _, _) =
+                model.forward_raw_cond_ev(pot, eff, can_donk, &sb, &bb);
+            let mut max_err = 0.0f32;
+            for c in 0..NUM_CLASSES_169 {
+                max_err = max_err
+                    .max((out_sb[c] - ref_sb[c]).abs())
+                    .max((out_bb[c] - ref_bb[c]).abs());
+            }
+            assert!(
+                max_err < 3e-3,
+                "PDRPFVN v{} PyTorch parity mismatch ({model_rel}): max_err={max_err}",
+                model.version
+            );
         }
-        let model = PreflopFlopAvgNet::load_file(&path).unwrap();
-        let mut f = BufReader::new(File::open(&ref_path).unwrap());
-        let pot = read_u32(&mut f).unwrap();
-        let eff = read_u32(&mut f).unwrap();
-        let sb_v = read_f32_vec(&mut f, NUM_CLASSES_169).unwrap();
-        let bb_v = read_f32_vec(&mut f, NUM_CLASSES_169).unwrap();
-        let ref_sb = read_f32_vec(&mut f, NUM_CLASSES_169).unwrap();
-        let ref_bb = read_f32_vec(&mut f, NUM_CLASSES_169).unwrap();
-        let mut sb = [0.0f32; NUM_CLASSES_169];
-        let mut bb = [0.0f32; NUM_CLASSES_169];
-        sb.copy_from_slice(&sb_v);
-        bb.copy_from_slice(&bb_v);
-        let (out_sb, out_bb, _, _, _) = model.forward_raw_cond_ev(pot, eff, &sb, &bb);
-        let mut max_err = 0.0f32;
-        for c in 0..NUM_CLASSES_169 {
-            max_err = max_err
-                .max((out_sb[c] - ref_sb[c]).abs())
-                .max((out_bb[c] - ref_bb[c]).abs());
-        }
-        assert!(
-            max_err < 3e-3,
-            "PDRPFVN1 PyTorch parity mismatch: max_err={max_err}"
-        );
     }
 
     #[test]
     fn quantized_pdrpfvn_bf16_and_int8_roundtrip_and_parity() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../work/models/preflop_flop_avg_v2.pdrpfvn");
-        if !path.exists() {
-            return;
-        }
-        let orig_bytes = std::fs::metadata(&path).unwrap().len() as f64;
-        let model = PreflopFlopAvgNet::load_file(&path).unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut sb_r = [0.0f32; NUM_CLASSES_169];
         let mut bb_r = [0.0f32; NUM_CLASSES_169];
         for c in 0..NUM_CLASSES_169 {
@@ -1988,37 +2151,82 @@ mod tests {
         }
         let (sb_n, _) = normalize_reach_169(&sb_r);
         let (bb_n, _) = normalize_reach_169(&bb_r);
-        let (ref_sb, ref_bb, _, _, _) = model.forward_raw_cond_ev(1800, 19100, &sb_n, &bb_n);
 
-        for (codec, min_ratio, max_mae) in [
-            (WeightCodec::Bf16, 1.90, 0.002f32),
-            (WeightCodec::Int8PerRow, 2.80, 0.008f32),
+        for (rel, can_donk) in [
+            ("work/models/preflop_flop_avg_v2.pdrpfvn", false),
+            ("work/models/preflop_flop_avg_v4.pdrpfvn", false),
+            ("work/models/preflop_flop_avg_v4.pdrpfvn", true),
         ] {
-            let mut buf = Vec::new();
-            model.write_quantized_to(&mut buf, codec).unwrap();
-            let ratio = orig_bytes / buf.len() as f64;
-            let loaded = PreflopFlopAvgNet::read_from(&mut buf.as_slice()).unwrap();
-            let (q_sb, q_bb, _, _, _) = loaded.forward_raw_cond_ev(1800, 19100, &sb_n, &bb_n);
-            let mae_sb = q_sb
-                .iter()
-                .zip(&ref_sb)
-                .map(|(a, b)| (a - b).abs())
-                .sum::<f32>()
-                / NUM_CLASSES_169 as f32;
-            let mae_bb = q_bb
-                .iter()
-                .zip(&ref_bb)
-                .map(|(a, b)| (a - b).abs())
-                .sum::<f32>()
-                / NUM_CLASSES_169 as f32;
-            assert!(
-                ratio >= min_ratio,
-                "pdrpfvn {codec:?}: ratio {ratio:.2}x < {min_ratio:.2}x"
-            );
-            assert!(
-                mae_sb < max_mae && mae_bb < max_mae,
-                "pdrpfvn {codec:?}: mae_sb={mae_sb:.6} mae_bb={mae_bb:.6}"
-            );
+            let path = root.join(rel);
+            if !path.exists() {
+                continue;
+            }
+            let orig_bytes = std::fs::metadata(&path).unwrap().len() as f64;
+            let model = PreflopFlopAvgNet::load_file(&path).unwrap();
+            let (ref_sb, ref_bb, _, _, _) =
+                model.forward_raw_cond_ev(1800, 19100, can_donk, &sb_n, &bb_n);
+
+            for (codec, min_ratio, max_mae) in [
+                (WeightCodec::Bf16, 1.90, 0.002f32),
+                (WeightCodec::Int8PerRow, 2.80, 0.008f32),
+            ] {
+                let mut buf = Vec::new();
+                model.write_quantized_to(&mut buf, codec).unwrap();
+                let ratio = orig_bytes / buf.len() as f64;
+                let loaded = PreflopFlopAvgNet::read_from(&mut buf.as_slice()).unwrap();
+                let (q_sb, q_bb, _, _, _) =
+                    loaded.forward_raw_cond_ev(1800, 19100, can_donk, &sb_n, &bb_n);
+                let mae_sb = q_sb
+                    .iter()
+                    .zip(&ref_sb)
+                    .map(|(a, b)| (a - b).abs())
+                    .sum::<f32>()
+                    / NUM_CLASSES_169 as f32;
+                let mae_bb = q_bb
+                    .iter()
+                    .zip(&ref_bb)
+                    .map(|(a, b)| (a - b).abs())
+                    .sum::<f32>()
+                    / NUM_CLASSES_169 as f32;
+                assert!(
+                    ratio >= min_ratio,
+                    "pdrpfvn ({rel}, cd={can_donk}) {codec:?}: ratio {ratio:.2}x < {min_ratio:.2}x"
+                );
+                assert!(
+                    mae_sb < max_mae && mae_bb < max_mae,
+                    "pdrpfvn ({rel}, cd={can_donk}) {codec:?}: mae_sb={mae_sb:.6} mae_bb={mae_bb:.6}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_pdrpfvn_latency_single_thread() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let sb_r = [0.6f32; NUM_CLASSES_169];
+        let bb_r = [0.5f32; NUM_CLASSES_169];
+        for rel in [
+            "work/models/preflop_flop_avg_v2.pdrpfvn",
+            "work/models/preflop_flop_avg_v4.pdrpfvn",
+        ] {
+            let p = root.join(rel);
+            if !p.exists() {
+                continue;
+            }
+            let net = PreflopFlopAvgNet::load_file(&p).unwrap();
+            for _ in 0..50 {
+                let _ = net.evaluate_cond_ev_both(1800, 19100, false, &sb_r, &bb_r);
+            }
+            let n = 1000usize;
+            let t0 = Instant::now();
+            let mut acc = 0.0f32;
+            for _ in 0..n {
+                let (s, b) = net.evaluate_cond_ev_both(1800, 19100, false, &sb_r, &bb_r);
+                acc += s[12] + b[12];
+            }
+            let us = t0.elapsed().as_secs_f64() * 1e6 / n as f64;
+            println!("{rel}: {us:.2} us/leaf (single-thread, acc={acc:.2})");
         }
     }
 }

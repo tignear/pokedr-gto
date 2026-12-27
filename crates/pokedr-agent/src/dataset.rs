@@ -293,6 +293,247 @@ fn sample_pbs(
     (pot, eff_stack, oop, ip, can_donk)
 }
 
+/// Sample a clean, unpoisoned, 169-class suit-symmetric preflop range for `Flop-Root` (`tag=30`)
+/// dataset generation (ZERO legacy blueprint bias, explicit trapped & capped counterfactuals).
+fn sample_clean_flop_root_class_range(rng: &mut FastRng, style: u32) -> [f32; 169] {
+    use crate::preflop_solver::class169_from_index;
+    let mut r = [0.0f32; 169];
+    match style % 6 {
+        0 => {
+            // Linear top-p% range (open / value-heavy 3-bet / 4-bet)
+            let cutoff = 0.06 + rng.next_f32() * 0.84;
+            let width = 0.03 + rng.next_f32() * 0.12;
+            for c in 0..169 {
+                let s = class169_from_index(c).hunl_strength();
+                let z = (s - cutoff) / width;
+                r[c] = (1.0 / (1.0 + (-z).exp())).max(0.0);
+            }
+        }
+        1 => {
+            // Polarized value + suited/blocker bluffs (3BP / 4BP / 5BP aggressor)
+            let val_thr = 0.55 + rng.next_f32() * 0.36;
+            let bluff_lo = 0.22 + rng.next_f32() * 0.28;
+            let bluff_w = 0.12 + rng.next_f32() * 0.65;
+            for c in 0..169 {
+                let h = class169_from_index(c);
+                let s = h.hunl_strength();
+                let v = 1.0 / (1.0 + (-(s - val_thr) / 0.04).exp());
+                let bl = if s >= bluff_lo && s < val_thr {
+                    h.polar_bluff_affinity() * bluff_w
+                } else {
+                    0.0
+                };
+                r[c] = (v + bl).clamp(0.0, 1.0);
+            }
+        }
+        2 => {
+            // Capped / condensed calling range WITH realistic AA/KK/QQ slow-play traps (0%..55%)
+            let lo = 0.12 + rng.next_f32() * 0.48;
+            let hi = (lo + 0.15 + rng.next_f32() * 0.45).min(0.96);
+            let top_trap = if rng.next_f32() < 0.35 {
+                0.0 // Explicitly include pure capped 0%-AA/KK calling ranges!
+            } else {
+                0.05 + rng.next_f32() * 0.50
+            };
+            for c in 0..169 {
+                let s = class169_from_index(c).hunl_strength();
+                let p_lo = 1.0 / (1.0 + (-(s - lo) / 0.05).exp());
+                let p_hi = 1.0 / (1.0 + ((s - hi) / 0.05).exp());
+                r[c] = (p_lo * (p_hi + (1.0 - p_hi) * top_trap)).clamp(0.0, 1.0);
+            }
+        }
+        3 => {
+            // Narrow 4BP / 5BP top-heavy range (pairs + broadways + A5s-A4s)
+            let pair_floor = (rng.next_u64() % 10) as usize; // 22..JJ floor
+            let suited_thr = 0.52 + rng.next_f32() * 0.32;
+            let off_thr = 0.68 + rng.next_f32() * 0.24;
+            for c in 0..169 {
+                let h = class169_from_index(c);
+                let s = h.hunl_strength();
+                let keep = if h.is_pair() {
+                    (h.high as usize) >= pair_floor
+                } else if h.suited {
+                    s >= suited_thr || (h.high == 12 && h.low <= 3 && rng.next_f32() < 0.6)
+                } else {
+                    s >= off_thr
+                };
+                if keep {
+                    r[c] = 0.25 + 0.75 * rng.next_f32();
+                }
+            }
+            // Guarantee AA/KK/AKs present unless explicitly dropped 25% of time
+            if rng.next_f32() > 0.25 {
+                r[12] = 0.4 + 0.6 * rng.next_f32(); // AA
+                r[11] = 0.4 + 0.6 * rng.next_f32(); // KK
+            }
+        }
+        4 => {
+            // Sparse / Gadget-game / Counterfactual subset (6..45 classes)
+            let k = 6 + (rng.next_u64() as usize % 40);
+            for _ in 0..k {
+                let idx = rng.next_u64() as usize % 169;
+                r[idx] = 0.15 + 0.85 * rng.next_f32();
+            }
+        }
+        _ => {
+            // Continuous softmax / Dirichlet-like 169-class distribution
+            let temp = 0.4 + rng.next_f32() * 2.5;
+            for c in 0..169 {
+                let u1 = rng.next_f32().max(1e-6);
+                let u2 = rng.next_f32();
+                let z = (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos();
+                r[c] = (z * temp).clamp(-5.5, 5.5).exp();
+            }
+        }
+    }
+    // Smooth class-level multiplicative jitter
+    let jitter = rng.next_f32() * 0.40;
+    if jitter > 0.05 {
+        for v in &mut r {
+            if *v > 0.0 {
+                let u1 = rng.next_f32().max(1e-6);
+                let u2 = rng.next_f32();
+                let z = (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos();
+                *v *= (jitter * z).clamp(-1.5, 1.5).exp();
+            }
+        }
+    }
+    if r.iter().copied().sum::<f32>() <= 1e-8 {
+        r.fill(1.0);
+    }
+    r
+}
+
+/// Stratified 5-regime `Flop-Root` (`street_tag = 30`) PBS sampler with:
+/// - Exact quotient-space canonical 1,755-Flop Feistel coverage
+/// - 5 equal 20% SPR strata: 5BP `[0.08, 1.5]`, 4BP `[1.5, 5.5]`, 3BP `[5.5, 16.0]`,
+///   SRP `[16.0, 52.0]`, Limp `[52.0, 110.0]`
+/// - Strict 50/50 independent `can_donk` across ALL SPR strata (zero confounding!)
+/// - Clean, unpoisoned 169-class suit-symmetric ranges (uncompressed for `SPR >= 1.50`).
+fn sample_flop_root_pbs(
+    rng: &mut FastRng,
+    sample_idx: usize,
+    seed: u64,
+    max_combos: Option<usize>,
+) -> (Board, u32, u32, RangeSpec, RangeSpec, bool) {
+    use crate::preflop_solver::{canonical_1755_flops, class169_from_cards};
+    let canon = canonical_1755_flops();
+    let stride = 733usize; // gcd(733, 1755) == 1
+    let offset = (seed as usize) % canon.len();
+    let f_idx = (offset + sample_idx.wrapping_mul(stride)) % canon.len();
+    let board = canon[f_idx].0.clone();
+
+    // 5 equal 20% SPR strata spanning 5BP -> Limp
+    let stratum = (sample_idx + (seed as usize)) % 5;
+    let (lo_spr, hi_spr) = match stratum {
+        0 => (0.08f32, 1.50f32),  // 5BP / Committed (solved EXACT DepthLimit::None!)
+        1 => (1.50f32, 5.50f32),  // 4BP
+        2 => (5.50f32, 16.0f32),  // 3BP
+        3 => (16.0f32, 52.0f32),  // SRP
+        _ => (52.0f32, 110.0f32), // Limp / Ultra-deep
+    };
+    let spr = (lo_spr.ln() + rng.next_f32() * (hi_spr.ln() - lo_spr.ln())).exp();
+    let pot = 1000u32;
+    let eff_stack = ((pot as f32 * spr).round() as u32).clamp(80, 120_000);
+
+    // Strict 50/50 independent can_donk across ALL strata (eliminates spurious SPR/can_donk shortcuts!)
+    let can_donk = (rng.next_u64() & 1) == 1;
+
+    let mut belief = BeliefState::uniform();
+    let u_mode = rng.next_f32();
+    if u_mode < 0.30 {
+        // Clean heuristic preflop line matched roughly to SPR band (+ smooth 169-class perturbation)
+        let mut st = HunlState::new_slumbot_hand();
+        let line: &[HunlAction] = match stratum {
+            0 => &[HunlAction::BetTo(250), HunlAction::BetTo(1000), HunlAction::BetTo(2500), HunlAction::BetTo(6000), HunlAction::Call],
+            1 => &[HunlAction::BetTo(250), HunlAction::BetTo(1000), HunlAction::BetTo(2500), HunlAction::Call],
+            2 => &[HunlAction::BetTo(250), HunlAction::BetTo(1000), HunlAction::Call],
+            3 => &[HunlAction::BetTo(250), HunlAction::Call],
+            _ => &[HunlAction::Call, HunlAction::Check],
+        };
+        for &act in line {
+            if st.outcome != crate::state::HandOutcome::Ongoing || st.street != crate::state::HandStreet::Preflop {
+                break;
+            }
+            let clamped = st.clamp_action(act);
+            belief.update_preflop_action(&st, clamped);
+            let _ = st.apply_action(clamped);
+        }
+        // Class-consistent perturbation preserving suit symmetry + optional AA/KK/QQ trap boost
+        let all = all_1326_combos();
+        for seat in [Seat::Bb, Seat::Sb] {
+            let mut cm = [1.0f32; 169];
+            let sharp = 0.4 + rng.next_f32() * 1.6;
+            let drop_p = rng.next_f32() * 0.25;
+            for c in 0..169 {
+                cm[c] = if rng.next_f32() < drop_p {
+                    0.02 + 0.15 * rng.next_f32()
+                } else {
+                    rng.next_f32().max(1e-2).powf(sharp)
+                };
+            }
+            // Explicitly ensure trapped AA/KK/QQ appear in 3BP/4BP calling ranges 50% of the time
+            if stratum <= 2 && rng.next_f32() < 0.50 {
+                cm[12] = 0.25 + 0.75 * rng.next_f32();
+                cm[11] = 0.25 + 0.75 * rng.next_f32();
+                cm[10] = 0.25 + 0.75 * rng.next_f32();
+            }
+            let ws = belief.weights_mut(seat);
+            for (idx, &(c1, c2)) in all.iter().enumerate() {
+                let cl = class169_from_cards(c1, c2);
+                if ws[idx] > 0.0 {
+                    ws[idx] *= cm[cl];
+                } else if stratum <= 2 && cl >= 10 && cl <= 12 && rng.next_f32() < 0.35 {
+                    ws[idx] = 0.20 * cm[cl];
+                }
+            }
+        }
+    } else {
+        // Pure 169-class suit-symmetric synthetic / counterfactual ranges
+        let (s1, s2) = if stratum == 0 && rng.next_f32() < 0.65 {
+            // Shallow 5BP realistic narrow / polarized / sparse ranges
+            (
+                if rng.next_f32() < 0.5 { 3 } else { 1 },
+                if rng.next_f32() < 0.5 { 3 } else { 2 },
+            )
+        } else {
+            (rng.next_u64() as u32 % 6, rng.next_u64() as u32 % 6)
+        };
+        let r_sb = sample_clean_flop_root_class_range(rng, s1);
+        let r_bb = sample_clean_flop_root_class_range(rng, s2);
+        let all = all_1326_combos();
+        for (idx, &(c1, c2)) in all.iter().enumerate() {
+            let cl = class169_from_cards(c1, c2);
+            belief.sb_weights[idx] = r_sb[cl];
+            belief.bb_weights[idx] = r_bb[cl];
+        }
+    }
+    belief.remove_board_conflicts(&board);
+
+    // At SPR < 1.50 we solve EXACT 49x48 DepthLimit::None: real 5BP ranges have 30-150 combos;
+    // cap only ultra-wide synthetic ranges at 180 suit-symmetric combos so every exact low-SPR
+    // solve finishes in ~0.1-0.4s with zero stragglers!
+    // At SPR >= 1.50 (V14-Champ179k BeforeChance(Flop)), keep UNCOMPRESSED full active ranges!
+    let eff_max_combos = if spr < 1.50 {
+        Some(max_combos.unwrap_or(180).min(180))
+    } else {
+        max_combos
+    };
+    let oop = if let Some(mc) = eff_max_combos {
+        build_suit_symmetric_range(&belief, Seat::Bb, &board, mc)
+            .unwrap_or_else(|_| belief.to_range_spec(Seat::Bb, &board, 0.001, Some(mc), None))
+    } else {
+        belief.to_range_spec(Seat::Bb, &board, 0.001, None, None)
+    };
+    let ip = if let Some(mc) = eff_max_combos {
+        build_suit_symmetric_range(&belief, Seat::Sb, &board, mc)
+            .unwrap_or_else(|_| belief.to_range_spec(Seat::Sb, &board, 0.001, Some(mc), None))
+    } else {
+        belief.to_range_spec(Seat::Sb, &board, 0.001, None, None)
+    };
+    (board, pot, eff_stack, oop, ip, can_donk)
+}
+
 fn solve_single_sample(cfg: &DatasetGenConfig, sample_idx: usize) -> Result<DatasetSample, String> {
     let mut rng = FastRng::new(
         cfg.seed
@@ -309,6 +550,7 @@ fn solve_single_sample(cfg: &DatasetGenConfig, sample_idx: usize) -> Result<Data
         .as_ref()
         .filter(|bank| !bank.is_empty())
         .is_some_and(|_| rng.next_f32() < cfg.selfplay_frac.clamp(0.0, 1.0));
+    let is_flop_root = cfg.street == Street::Flop && !cfg.before_chance;
     let (board, pot, eff_stack, oop_range, ip_range, can_donk) = if use_sp {
         let bank = cfg.selfplay_pbs.as_ref().unwrap();
         let rec = &bank[(rng.next_u64() as usize) % bank.len()];
@@ -333,6 +575,8 @@ fn solve_single_sample(cfg: &DatasetGenConfig, sample_idx: usize) -> Result<Data
         let pot_u = (rec.pot.round() as u32).max(100);
         let eff_u = (rec.eff_stack.round() as u32).max(100);
         (b, pot_u, eff_u, oop, ip, rec.can_donk)
+    } else if is_flop_root {
+        sample_flop_root_pbs(&mut rng, sample_idx, cfg.seed, cfg.max_range_combos)
     } else {
         let b = rng.sample_board(board_len);
         let (p, mut e, o, i, cd) = sample_pbs(&mut rng, &b, cfg.max_range_combos);
@@ -544,18 +788,44 @@ fn solve_single_sample(cfg: &DatasetGenConfig, sample_idx: usize) -> Result<Data
     }
 
     let spr = eff_stack as f32 / pot.max(1) as f32;
+    // Per Astra Pre-A Guard: at shallow 5BP SPR < 1.50, Flop-Root uses EXACT 49x48 DepthLimit::None
+    // (0 neural error, < 0.5s/tree!), while at SPR >= 1.50 it uses V14-Champ179k BeforeChance(Flop)
+    // under the FULL `AgentMode::Match` Flop abstraction (100% Preflop->Flop self-consistent!).
+    let exact_low_spr_flop_root = is_flop_root && spr < 1.50;
     let (pot, eff_stack, abstraction) = if cfg.sobolev_tree && cfg.turn_leaf_evaluator.is_none() {
         let p_scale = 10_000u32;
         let s_scale = ((p_scale as f64) * (spr as f64)).round().max(100.0) as u32;
         let abs = threshold_free_sobolev_abstraction();
         (p_scale, s_scale, abs)
-    } else {
-        let abstraction_mode = if cfg.street == Street::Turn && cfg.turn_leaf_evaluator.is_none() {
-            // Use slim river continuation tree for fast exact Turn-to-River solving
-            AgentMode::Match
-        } else {
-            AgentMode::FastEval
+    } else if exact_low_spr_flop_root {
+        let mut abs = postflop_abstraction_for_spot(Street::Flop, AgentMode::Match, spr);
+        abs.turn = pokedr_core::StreetTemplate {
+            first_bet_sizes: vec![
+                pokedr_core::BetSizeSpec::PotFraction(0.50),
+                pokedr_core::BetSizeSpec::AllIn,
+            ],
+            donk_bet_sizes: vec![
+                pokedr_core::BetSizeSpec::PotFraction(0.50),
+                pokedr_core::BetSizeSpec::AllIn,
+            ],
         };
+        abs.river = pokedr_core::StreetTemplate {
+            first_bet_sizes: vec![
+                pokedr_core::BetSizeSpec::PotFraction(0.50),
+                pokedr_core::BetSizeSpec::AllIn,
+            ],
+            donk_bet_sizes: vec![pokedr_core::BetSizeSpec::AllIn],
+        };
+        abs.raise.raise_sizes = vec![pokedr_core::RaiseSizeSpec::AllIn];
+        abs.raise.max_raises_per_street = 1;
+        (pot, eff_stack, abs)
+    } else {
+        let abstraction_mode =
+            if is_flop_root || (cfg.street == Street::Turn && cfg.turn_leaf_evaluator.is_none()) {
+                AgentMode::Match
+            } else {
+                AgentMode::FastEval
+            };
         (
             pot,
             eff_stack,
@@ -576,16 +846,22 @@ fn solve_single_sample(cfg: &DatasetGenConfig, sample_idx: usize) -> Result<Data
             }
         }
         Street::Flop => {
-            if cfg.turn_leaf_evaluator.is_some() && cfg.turn_leaf_before_chance {
+            if exact_low_spr_flop_root {
+                DepthLimit::None
+            } else if cfg.turn_leaf_evaluator.is_some() && cfg.turn_leaf_before_chance {
                 DepthLimit::BeforeChance(Street::Flop)
             } else {
                 DepthLimit::AfterChance(Street::Turn)
             }
         }
     };
-    let leaf_eval = match cfg.street {
-        Street::Turn | Street::Flop => cfg.turn_leaf_evaluator.clone(),
-        _ => None,
+    let leaf_eval = if exact_low_spr_flop_root {
+        None
+    } else {
+        match cfg.street {
+            Street::Turn | Street::Flop => cfg.turn_leaf_evaluator.clone(),
+            _ => None,
+        }
     };
 
     let root_state = pokedr_core::PublicState {
@@ -625,10 +901,14 @@ fn solve_single_sample(cfg: &DatasetGenConfig, sample_idx: usize) -> Result<Data
         );
     }
     let cfr_config = RealCfrConfig {
-        iterations: cfg.iterations,
+        iterations: if exact_low_spr_flop_root {
+            cfg.iterations.min(64)
+        } else {
+            cfg.iterations
+        },
         variant: RealCfrVariant::DcfrPlus {
             alpha: 1.5,
-            gamma: 2.0,
+            gamma: if exact_low_spr_flop_root { 3.5 } else { 2.0 },
         },
         average_strategy: RealCfrAverageStrategy::ReachWeighted,
     };
