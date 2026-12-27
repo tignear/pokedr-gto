@@ -8,7 +8,7 @@ from pathlib import Path
 
 HEADER_FMT = "<8sIQ"
 HEADER_SIZE = struct.calcsize(HEADER_FMT)  # 20 bytes
-VALID_MAGICS = (b"PDRDS001", b"PDRPBS01")
+VALID_MAGICS = (b"PDRDS001", b"PDRPBS01", b"PDRSOB01")
 
 
 def main() -> None:

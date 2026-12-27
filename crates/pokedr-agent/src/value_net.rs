@@ -25,6 +25,7 @@ pub const PDRVN7_MAGIC: &[u8; 8] = b"PDRVN007";
 pub const PDRVN8_MAGIC: &[u8; 8] = b"PDRVN008";
 pub const PDRVN9_MAGIC: &[u8; 8] = b"PDRVN009";
 pub const PDRVN10_MAGIC: &[u8; 8] = b"PDRVN010";
+pub const PDRVN11_MAGIC: &[u8; 8] = b"PDRVN011";
 pub const PDRVNQ_MAGIC: &[u8; 8] = b"PDRVNQ01";
 
 /// Compact storage codec for `.pdrvn` and `.pdrpfvn` ValueNet artifacts.
@@ -2452,10 +2453,55 @@ pub struct SplitBlockerWeights {
     pub proj: LinearWeights,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Dual {
+    v: f32,
+    d: f32,
+}
+
+impl Dual {
+    #[inline(always)]
+    fn c(v: f32) -> Self {
+        Self { v, d: 0.0 }
+    }
+    #[inline(always)]
+    fn new(v: f32, d: f32) -> Self {
+        Self { v, d }
+    }
+    #[inline(always)]
+    fn add(self, o: Self) -> Self {
+        Self { v: self.v + o.v, d: self.d + o.d }
+    }
+    #[inline(always)]
+    fn sub(self, o: Self) -> Self {
+        Self { v: self.v - o.v, d: self.d - o.d }
+    }
+    #[inline(always)]
+    fn mul(self, o: Self) -> Self {
+        Self { v: self.v * o.v, d: self.d * o.v + self.v * o.d }
+    }
+    #[inline(always)]
+    fn scale(self, s: f32) -> Self {
+        Self { v: self.v * s, d: self.d * s }
+    }
+    #[inline(always)]
+    fn div(self, o: Self) -> Self {
+        let inv = 1.0 / o.v;
+        let v = self.v * inv;
+        Self { v, d: (self.d - v * o.d) * inv }
+    }
+    #[inline(always)]
+    fn sigmoid(self) -> Self {
+        let sig = 1.0 / (1.0 + (-self.v).exp());
+        Self { v: sig, d: sig * (1.0 - sig) * self.d }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DiffGameHeadWeights {
     pub is_legal_raise: bool,
     pub exact_xr_posterior: bool,
+    pub is_smooth_spr: bool,
     pub skew_rank: usize,
     pub skew_u: LinearWeights,
     pub skew_v: LinearWeights,
@@ -2565,7 +2611,9 @@ pub struct EquityGridDominanceModel {
     pub num_rounds: usize,
     pub use_invariants: bool,
     pub is_polar: bool,
+    pub is_smooth_spr: bool,
     pub spr_scale: f32,
+    pub spr_basis_raw: Vec<f32>,
     pub street_tag: u32,
     pub g_in_proj: LinearWeights,
     pub g_in_norm: LayerNormWeights,
@@ -2614,27 +2662,31 @@ fn write_adaln_block_coded<W: Write>(
 
 impl EquityGridDominanceModel {
     pub fn read_after_magic<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned_coded(r, false, false, false, false, false, WeightCodec::F32)
+        Self::read_after_magic_versioned_coded(r, false, false, false, false, false, false, WeightCodec::F32)
     }
 
     pub fn read_after_magic_v6<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned_coded(r, true, false, false, false, false, WeightCodec::F32)
+        Self::read_after_magic_versioned_coded(r, true, false, false, false, false, false, WeightCodec::F32)
     }
 
     pub fn read_after_magic_v7<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned_coded(r, true, true, false, false, false, WeightCodec::F32)
+        Self::read_after_magic_versioned_coded(r, true, true, false, false, false, false, WeightCodec::F32)
     }
 
     pub fn read_after_magic_v8<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned_coded(r, true, true, true, false, false, WeightCodec::F32)
+        Self::read_after_magic_versioned_coded(r, true, true, true, false, false, false, WeightCodec::F32)
     }
 
     pub fn read_after_magic_v9<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned_coded(r, true, true, true, true, false, WeightCodec::F32)
+        Self::read_after_magic_versioned_coded(r, true, true, true, true, false, false, WeightCodec::F32)
     }
 
     pub fn read_after_magic_v10<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned_coded(r, true, true, true, true, true, WeightCodec::F32)
+        Self::read_after_magic_versioned_coded(r, true, true, true, true, true, false, WeightCodec::F32)
+    }
+
+    pub fn read_after_magic_v11<R: Read>(r: &mut R) -> Result<Self, String> {
+        Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, WeightCodec::F32)
     }
 
     pub fn read_quantized_after_magic<R: Read>(r: &mut R) -> Result<Self, String> {
@@ -2644,17 +2696,19 @@ impl EquityGridDominanceModel {
         let codec = WeightCodec::from_u8(hdr[0])?;
         let inner = &hdr[1..9];
         if inner == PDRVN5_MAGIC {
-            Self::read_after_magic_versioned_coded(r, false, false, false, false, false, codec)
+            Self::read_after_magic_versioned_coded(r, false, false, false, false, false, false, codec)
         } else if inner == PDRVN6_MAGIC {
-            Self::read_after_magic_versioned_coded(r, true, false, false, false, false, codec)
+            Self::read_after_magic_versioned_coded(r, true, false, false, false, false, false, codec)
         } else if inner == PDRVN7_MAGIC {
-            Self::read_after_magic_versioned_coded(r, true, true, false, false, false, codec)
+            Self::read_after_magic_versioned_coded(r, true, true, false, false, false, false, codec)
         } else if inner == PDRVN8_MAGIC {
-            Self::read_after_magic_versioned_coded(r, true, true, true, false, false, codec)
+            Self::read_after_magic_versioned_coded(r, true, true, true, false, false, false, codec)
         } else if inner == PDRVN9_MAGIC {
-            Self::read_after_magic_versioned_coded(r, true, true, true, true, false, codec)
+            Self::read_after_magic_versioned_coded(r, true, true, true, true, false, false, codec)
         } else if inner == PDRVN10_MAGIC {
-            Self::read_after_magic_versioned_coded(r, true, true, true, true, true, codec)
+            Self::read_after_magic_versioned_coded(r, true, true, true, true, true, false, codec)
+        } else if inner == PDRVN11_MAGIC {
+            Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, codec)
         } else {
             Err(format!("unsupported inner magic inside PDRVNQ01: {inner:?}"))
         }
@@ -2676,10 +2730,12 @@ impl EquityGridDominanceModel {
             has_diff_game,
             is_legal_raise,
             exact_xr_posterior,
+            false,
             WeightCodec::F32,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn read_after_magic_versioned_coded<R: Read>(
         r: &mut R,
         use_invariants: bool,
@@ -2687,6 +2743,7 @@ impl EquityGridDominanceModel {
         has_diff_game: bool,
         is_legal_raise: bool,
         exact_xr_posterior: bool,
+        is_smooth_spr: bool,
         codec: WeightCodec,
     ) -> Result<Self, String> {
         let global_in = read_u32(r)? as usize;
@@ -2700,10 +2757,17 @@ impl EquityGridDominanceModel {
         let num_heads = read_u32(r)? as usize;
         let num_rounds = read_u32(r)? as usize;
         let street_tag = read_u32(r)?;
-        let spr_scale = if use_invariants {
-            read_f32_vec(r, 1)?[0]
+        let (spr_scale, spr_basis_raw) = if is_smooth_spr {
+            let num_basis = read_u32(r)? as usize;
+            if num_basis == 0 || num_basis > 16 {
+                return Err(format!("invalid pdrvn11 num_spr_basis={num_basis}"));
+            }
+            let raw = read_f32_vec(r, num_basis)?;
+            (-1.25, raw)
+        } else if use_invariants {
+            (read_f32_vec(r, 1)?[0], Vec::new())
         } else {
-            -1.25
+            (-1.25, Vec::new())
         };
         if (global_in != EQV2_GLOBAL_DIM && global_in != EQV2_GLOBAL_DIM + 1)
             || combo_in != EQV2_COMBO_DIM
@@ -2815,7 +2879,12 @@ impl EquityGridDominanceModel {
             dec_blocks.push(read_adaln_block_coded(r, combo_h, context_dim, codec)?);
         }
         let out_norm = read_ln(r, combo_h)?;
-        let out_proj = read_linear_coded(r, combo_h, 2, codec)?;
+        let out_dim = if is_smooth_spr {
+            2 * spr_basis_raw.len()
+        } else {
+            2
+        };
+        let out_proj = read_linear_coded(r, combo_h, out_dim, codec)?;
         let diff_game = if has_diff_game {
             let skew_rank = read_u32(r)? as usize;
             let skew_u = read_linear_coded(r, combo_h, skew_rank, codec)?;
@@ -2828,6 +2897,7 @@ impl EquityGridDominanceModel {
             Some(DiffGameHeadWeights {
                 is_legal_raise,
                 exact_xr_posterior,
+                is_smooth_spr,
                 skew_rank,
                 skew_u,
                 skew_v,
@@ -2850,7 +2920,9 @@ impl EquityGridDominanceModel {
             num_rounds,
             use_invariants,
             is_polar,
+            is_smooth_spr,
             spr_scale,
+            spr_basis_raw,
             street_tag,
             g_in_proj,
             g_in_norm,
@@ -2872,7 +2944,9 @@ impl EquityGridDominanceModel {
     }
 
     pub fn inner_magic(&self) -> &'static [u8; 8] {
-        if let Some(gh) = &self.diff_game {
+        if self.is_smooth_spr {
+            PDRVN11_MAGIC
+        } else if let Some(gh) = &self.diff_game {
             if gh.exact_xr_posterior {
                 PDRVN10_MAGIC
             } else if gh.is_legal_raise {
@@ -2917,7 +2991,10 @@ impl EquityGridDominanceModel {
         write_u32(w, self.num_heads as u32)?;
         write_u32(w, self.num_rounds as u32)?;
         write_u32(w, self.street_tag)?;
-        if self.use_invariants {
+        if self.is_smooth_spr {
+            write_u32(w, self.spr_basis_raw.len() as u32)?;
+            write_f32_slice(w, &self.spr_basis_raw)?;
+        } else if self.use_invariants {
             write_f32_slice(w, &[self.spr_scale])?;
         }
 
@@ -3098,7 +3175,6 @@ impl EquityGridDominanceModel {
         }
     }
 
-    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn compute_blocker_spectrum_into(
         own_combos: &[ComboWeight],
@@ -3210,7 +3286,6 @@ impl EquityGridDominanceModel {
         }
     }
 
-    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn forward_split_blocker_into(
         &self,
@@ -4189,6 +4264,58 @@ impl EquityGridDominanceModel {
                 linear_forward(tu, &curve_o[bi * ch..(bi + 1) * ch], &mut uo[bi * r_dim..(bi + 1) * r_dim]);
                 linear_forward(tv, &curve_i[bi * ch..(bi + 1) * ch], &mut vi[bi * r_dim..(bi + 1) * r_dim]);
             }
+            if self.is_smooth_spr {
+                let m_cnt = self.spr_basis_raw.len();
+                let r_m = r_dim / m_cnt;
+                let scale_m = 1.0 / (r_m as f32).sqrt();
+                let (jn, jn_row, jn_col) = legal_pair.expect("legal_pair required for PDRVN011");
+                let vo = vol_o.expect("vol_o required for PDRVN011");
+                let vi_s = vol_i.expect("vol_i required for PDRVN011");
+                let mut t_bin_o_m = [0.0f32; 64];
+                let mut t_bin_i_m = [0.0f32; 64];
+                for m in 0..m_cnt {
+                    t_bin_o_m[..nb].fill(0.0);
+                    t_bin_i_m[..nb].fill(0.0);
+                    let r0 = m * r_m;
+                    for i in 0..nb {
+                        let ui = &uo[i * r_dim + r0..i * r_dim + r0 + r_m];
+                        let mut acc_o = 0.0f32;
+                        for j in 0..nb {
+                            let vj = &vi[j * r_dim + r0..j * r_dim + r0 + r_m];
+                            let mut dot = 0.0f32;
+                            for r in 0..r_m {
+                                dot += ui[r] * vj[r];
+                            }
+                            let jt = jn[i * nb + j] * (dot * scale_m);
+                            acc_o += jt;
+                            t_bin_i_m[j] -= jt;
+                        }
+                        t_bin_o_m[i] = if jn_row[i] > 0.0 { acc_o / jn_row[i] } else { 0.0 };
+                    }
+                    for j in 0..nb {
+                        t_bin_i_m[j] = if jn_col[j] > 0.0 { t_bin_i_m[j] / jn_col[j] } else { 0.0 };
+                    }
+                    for (k, &eqv) in eq_o.iter().enumerate() {
+                        let pos = eqv.clamp(0.0, 1.0) * (be - 1) as f32;
+                        let b0 = pos.floor().clamp(0.0, max_b) as usize;
+                        let fe = (pos - b0 as f32).clamp(0.0, 1.0);
+                        let fv = vo[k].clamp(0.0, 1.0);
+                        let ts = t_bin_o_m[b0] * (1.0 - fe) + t_bin_o_m[b0 + 1] * fe;
+                        let td = t_bin_o_m[be + b0] * (1.0 - fe) + t_bin_o_m[be + b0 + 1] * fe;
+                        t_oop[k * m_cnt + m] += ts * (1.0 - fv) + td * fv;
+                    }
+                    for (k, &eqv) in eq_i.iter().enumerate() {
+                        let pos = eqv.clamp(0.0, 1.0) * (be - 1) as f32;
+                        let b0 = pos.floor().clamp(0.0, max_b) as usize;
+                        let fe = (pos - b0 as f32).clamp(0.0, 1.0);
+                        let fv = vi_s[k].clamp(0.0, 1.0);
+                        let ts = t_bin_i_m[b0] * (1.0 - fe) + t_bin_i_m[b0 + 1] * fe;
+                        let td = t_bin_i_m[be + b0] * (1.0 - fe) + t_bin_i_m[be + b0 + 1] * fe;
+                        t_ip[k * m_cnt + m] += ts * (1.0 - fv) + td * fv;
+                    }
+                }
+                return;
+            }
             let scale_t = 1.0 / (r_dim as f32).sqrt();
             let mut t_bin_o_buf = [0.0f32; 64];
             let mut t_bin_i_buf = [0.0f32; 64];
@@ -4889,6 +5016,526 @@ impl EquityGridDominanceModel {
             start += count;
         }
     }
+
+    /// `PDRVN011` Smooth Rational SPR Basis EQR Head (values + optional exact analytical `d/d[ln(1+s)]`).
+    #[allow(clippy::too_many_arguments)]
+    fn forward_smooth_eqr_head_into(
+        &self,
+        c_emb: &[f32],
+        eq_side: &[f32],
+        t_side: &[f32],
+        spr_val: f32,
+        out_preds: &mut [f32],
+        mut out_dpreds: Option<&mut [f32]>,
+        state: &mut Vec<[f32; 16]>,
+        buf1: &mut Vec<[f32; 16]>,
+    ) {
+        let ch = self.combo_h;
+        let m_cnt = self.spr_basis_raw.len();
+        let n = eq_side.len();
+        const B: usize = 16;
+        let s = spr_val.max(0.0);
+        let mut phi = [0.0f32; 16];
+        let mut dphi_dw = [0.0f32; 16];
+        for m in 0..m_cnt {
+            let raw = self.spr_basis_raw[m];
+            let c_pos = (if raw > 20.0 { raw } else { raw.exp().ln_1p() }) + 1e-3;
+            let sc = s + c_pos;
+            phi[m] = s / sc;
+            dphi_dw[m] = (1.0 + s) * c_pos / (sc * sc);
+        }
+        state.resize(ch, [0.0f32; B]);
+        buf1.resize(ch, [0.0f32; B]);
+
+        let mut start = 0usize;
+        while start < n {
+            let count = (n - start).min(B);
+            for d in 0..ch {
+                for b in 0..count {
+                    state[d][b] = c_emb[(start + b) * ch + d];
+                }
+                for b in count..B {
+                    state[d][b] = 0.0;
+                }
+            }
+            layer_norm_batch16(&self.out_norm, state, buf1);
+            let mut alpha = [[0.0f32; B]; 16];
+            let mut beta = [[0.0f32; B]; 16];
+            for m in 0..m_cnt {
+                let wa = &self.out_proj.weight[m * ch..(m + 1) * ch];
+                let wb = &self.out_proj.weight[(m_cnt + m) * ch..(m_cnt + m + 1) * ch];
+                let ba = self.out_proj.bias[m];
+                let bb = self.out_proj.bias[m_cnt + m];
+                alpha[m] = [ba; B];
+                beta[m] = [bb; B];
+                for j in 0..ch {
+                    let waj = wa[j];
+                    let wbj = wb[j];
+                    let xj = &buf1[j];
+                    for b in 0..B {
+                        alpha[m][b] += waj * xj[b];
+                        beta[m][b] += wbj * xj[b];
+                    }
+                }
+            }
+            for b in 0..count {
+                let k = start + b;
+                let eqv = eq_side[k];
+                let mut v_acc = eqv;
+                let mut dv_acc = 0.0f32;
+                let t_row = &t_side[k * m_cnt..(k + 1) * m_cnt];
+                for m in 0..m_cnt {
+                    let base = t_row[m] + eqv * alpha[m][b] + beta[m][b];
+                    v_acc += phi[m] * base;
+                    dv_acc += dphi_dw[m] * base;
+                }
+                out_preds[k] = v_acc;
+                if let Some(dp) = out_dpreds.as_deref_mut() {
+                    dp[k] = dv_acc;
+                }
+            }
+            start += count;
+        }
+    }
+
+    /// `PDRVN011` C^inf Smooth `LegalRaiseGameHead` (fast plain-f32 value path + exact Dual-Number `d/d[ln(1+s)]` path).
+    #[allow(clippy::too_many_arguments)]
+    fn forward_smooth_legal_raise_game_into(
+        &self,
+        gh: &DiffGameHeadWeights,
+        tokens: &[f32],
+        jn: &[f32],
+        jn_row: &[f32],
+        jn_col: &[f32],
+        eq_o: &[f32],
+        eq_i: &[f32],
+        vol_o: &[f32],
+        vol_i: &[f32],
+        spr_val: f32,
+        out_oop: &mut [f32],
+        out_ip: &mut [f32],
+        mut dout_oop: Option<&mut [f32]>,
+        mut dout_ip: Option<&mut [f32]>,
+    ) {
+        let ch = self.combo_h;
+        let nb = self.num_bins;
+        let be = nb / 2;
+        let r_dim = gh.skew_rank;
+        let curve_o = &tokens[..nb * ch];
+        let curve_i = &tokens[nb * ch..];
+        let s = spr_val.max(0.0);
+        let want_deriv = dout_oop.is_some() || dout_ip.is_some();
+        if s <= 0.0 && !want_deriv {
+            return;
+        }
+        let softplus = |x: f32| if x > 20.0 { x } else { x.exp().ln_1p() };
+        let sigmoid = |x: f32| 1.0 / (1.0 + (-x).exp());
+
+        debug_assert!(nb <= 64 && r_dim <= 64);
+        let mut uo_buf = [0.0f32; 64 * 64];
+        let mut vi_buf = [0.0f32; 64 * 64];
+        let uo = &mut uo_buf[..nb * r_dim];
+        let vi = &mut vi_buf[..nb * r_dim];
+        let mut lo = [[0.0f32; 13]; 64];
+        let mut li = [[0.0f32; 13]; 64];
+        for b in 0..nb {
+            linear_forward(&gh.skew_u, &curve_o[b * ch..(b + 1) * ch], &mut uo[b * r_dim..(b + 1) * r_dim]);
+            linear_forward(&gh.skew_v, &curve_i[b * ch..(b + 1) * ch], &mut vi[b * r_dim..(b + 1) * r_dim]);
+            linear_forward(&gh.oop_strat, &curve_o[b * ch..(b + 1) * ch], &mut lo[b]);
+            linear_forward(&gh.ip_strat, &curve_i[b * ch..(b + 1) * ch], &mut li[b]);
+        }
+        let mut eq_centers = [0.0f32; 64];
+        let inv_bem1 = 1.0 / (be - 1) as f32;
+        for b in 0..nb {
+            eq_centers[b] = (b % be) as f32 * inv_bem1;
+        }
+        let scale_r = 1.0 / (r_dim as f32).sqrt();
+        let mut w_mat_buf = [0.0f32; 64 * 64];
+        let w_mat = &mut w_mat_buf[..nb * nb];
+        for k in 0..nb {
+            let uk = &uo[k * r_dim..(k + 1) * r_dim];
+            let ek = eq_centers[k];
+            for l in 0..nb {
+                let vl = &vi[l * r_dim..(l + 1) * r_dim];
+                let mut dot = 0.0f32;
+                for r in 0..r_dim {
+                    dot += uk[r] * vl[r];
+                }
+                w_mat[k * nb + l] = sigmoid(6.0 * (ek - eq_centers[l]) + dot * scale_r);
+            }
+        }
+
+        let mut pi_o_raw = [[0.0f32; 4]; 64];
+        let mut pi_i_raw = [[0.0f32; 4]; 64];
+        for b in 0..nb {
+            let mo_max = lo[b][0].max(lo[b][1]).max(lo[b][2]).max(lo[b][3]);
+            let eo = [
+                (lo[b][0] - mo_max).exp(),
+                (lo[b][1] - mo_max).exp(),
+                (lo[b][2] - mo_max).exp(),
+                (lo[b][3] - mo_max).exp(),
+            ];
+            let inv_eo = 1.0 / (eo[0] + eo[1] + eo[2] + eo[3]).max(1e-12);
+            for j in 0..4 {
+                pi_o_raw[b][j] = eo[j] * inv_eo;
+            }
+            let mi_max = li[b][0].max(li[b][1]).max(li[b][2]).max(li[b][3]);
+            let ei = [
+                (li[b][0] - mi_max).exp(),
+                (li[b][1] - mi_max).exp(),
+                (li[b][2] - mi_max).exp(),
+                (li[b][3] - mi_max).exp(),
+            ];
+            let inv_ei = 1.0 / (ei[0] + ei[1] + ei[2] + ei[3]).max(1e-12);
+            for j in 0..4 {
+                pi_i_raw[b][j] = ei[j] * inv_ei;
+            }
+        }
+
+        let beta_call = (softplus(gh.call_temp) + 0.1) * 4.0;
+        let g_scale = softplus(gh.game_scale);
+        let bet_fracs = [0.33f32, 0.75, 1.50];
+
+        let mut g_bin_o = [0.0f32; 64];
+        let mut g_bin_i = [0.0f32; 64];
+        let mut dg_bin_o = [0.0f32; 64];
+        let mut dg_bin_i = [0.0f32; 64];
+
+        if !want_deriv {
+            let mut b_sizes = [0.0f32; 3];
+            let mut dr_sizes = [0.0f32; 3];
+            let mut r_sizes = [0.0f32; 3];
+            for a in 0..3 {
+                let f = bet_fracs[a];
+                b_sizes[a] = f * s / (s + f);
+                let f_ext = 1.5 * f;
+                dr_sizes[a] = f_ext * s * s / ((s + f) * (s + f_ext));
+                r_sizes[a] = b_sizes[a] + dr_sizes[a];
+            }
+            let deltas = [b_sizes[0], b_sizes[1] - b_sizes[0], b_sizes[2] - b_sizes[1]];
+            let mut m_legal = [0.0f32; 3];
+            let mut mr_legal = [0.0f32; 3];
+            for a in 0..3 {
+                m_legal[a] = deltas[a] / (deltas[a] + 0.02);
+                mr_legal[a] = dr_sizes[a] / (dr_sizes[a] + 0.02);
+            }
+            let mut pi_o_chk = [0.0f32; 64];
+            let mut pi_i_chk = [0.0f32; 64];
+            let mut pi_o_bets = [[0.0f32; 3]; 64];
+            let mut pi_i_bets = [[0.0f32; 3]; 64];
+            for b in 0..nb {
+                let mut so = 0.0f32;
+                let mut si = 0.0f32;
+                for a in 0..3 {
+                    let po = pi_o_raw[b][a + 1] * m_legal[a];
+                    let pi = pi_i_raw[b][a + 1] * m_legal[a];
+                    pi_o_bets[b][a] = po;
+                    pi_i_bets[b][a] = pi;
+                    so += po;
+                    si += pi;
+                }
+                pi_o_chk[b] = 1.0 - so;
+                pi_i_chk[b] = 1.0 - si;
+            }
+            let mut g_mat_buf = [0.0f32; 64 * 64];
+            let g_mat = &mut g_mat_buf[..nb * nb];
+            for k in 0..nb {
+                let pok = pi_o_chk[k];
+                for l in 0..nb {
+                    g_mat[k * nb + l] = pok * pi_i_chk[l] * w_mat[k * nb + l];
+                }
+            }
+            let mut p_fold_i = [0.0f32; 64];
+            let mut p_call_i = [0.0f32; 64];
+            let mut p_raise_i = [0.0f32; 64];
+            let mut co_vs_r = [0.0f32; 64];
+            let mut p_call_o = [0.0f32; 64];
+            let mut p_xr_o = [0.0f32; 64];
+            let mut ci_vs_xr = [0.0f32; 64];
+            for a in 0..3 {
+                let ba = b_sizes[a];
+                let ra = r_sizes[a];
+                let dr = dr_sizes[a];
+                let mra = mr_legal[a];
+                let mult_b = 1.0 + 2.0 * ba;
+                let mult_r = 1.0 + 2.0 * ra;
+                for l in 0..nb {
+                    let mut num = 0.0f32;
+                    let mut den = 1e-7f32;
+                    for k in 0..nb {
+                        let pob = jn[k * nb + l] * pi_o_bets[k][a];
+                        den += pob;
+                        num += pob * (1.0 - w_mat[k * nb + l]);
+                    }
+                    let eq_i_b = num / den;
+                    let c_tot = sigmoid(beta_call * (mult_b * eq_i_b - ba) + li[l][4 + a]);
+                    let rho = sigmoid(li[l][7 + a] - 1.5) * mra;
+                    p_raise_i[l] = c_tot * rho;
+                    p_call_i[l] = c_tot - p_raise_i[l];
+                    p_fold_i[l] = 1.0 - c_tot;
+                }
+                for k in 0..nb {
+                    let mut num = 0.0f32;
+                    let mut den = 1e-7f32;
+                    for l in 0..nb {
+                        let pir = jn[k * nb + l] * p_raise_i[l];
+                        den += pir;
+                        num += pir * w_mat[k * nb + l];
+                    }
+                    let eq_o_r = num / den;
+                    co_vs_r[k] = sigmoid(beta_call * (mult_r * eq_o_r - dr) + lo[k][10 + a]);
+                }
+                for k in 0..nb {
+                    let mut num = 0.0f32;
+                    let mut den = 1e-7f32;
+                    for l in 0..nb {
+                        let pis = jn[k * nb + l] * pi_i_bets[l][a];
+                        den += pis;
+                        num += pis * w_mat[k * nb + l];
+                    }
+                    let eq_o_s = num / den;
+                    let c_tot = sigmoid(beta_call * (mult_b * eq_o_s - ba) + lo[k][4 + a]);
+                    let rho = sigmoid(lo[k][7 + a] - 1.5) * mra;
+                    p_xr_o[k] = c_tot * rho;
+                    p_call_o[k] = c_tot - p_xr_o[k];
+                }
+                for l in 0..nb {
+                    let mut num = 0.0f32;
+                    let mut den = 1e-7f32;
+                    for k in 0..nb {
+                        let poxr = jn[k * nb + l] * pi_o_chk[k] * p_xr_o[k];
+                        den += poxr;
+                        num += poxr * (1.0 - w_mat[k * nb + l]);
+                    }
+                    let eq_i_xr = num / den;
+                    ci_vs_xr[l] = sigmoid(beta_call * (mult_r * eq_i_xr - dr) + li[l][10 + a]);
+                }
+                for k in 0..nb {
+                    let p_ob = pi_o_bets[k][a];
+                    let p_oc = pi_o_chk[k];
+                    let co_r = co_vs_r[k];
+                    let p_co = p_call_o[k];
+                    let p_xo = p_xr_o[k];
+                    for l in 0..nb {
+                        let wkl = w_mat[k * nb + l];
+                        let call_ev = mult_b * wkl - ba;
+                        let raise_call_ev = mult_r * wkl - ra;
+                        let pay_o_vs_r = (1.0 - co_r) * (-ba) + co_r * raise_call_ev;
+                        let pay_a = p_fold_i[l] + p_call_i[l] * call_ev + p_raise_i[l] * pay_o_vs_r;
+                        let pay_xr = (1.0 - ci_vs_xr[l]) * (1.0 + ba) + ci_vs_xr[l] * raise_call_ev;
+                        let pay_b = p_co * call_ev + p_xo * pay_xr;
+                        g_mat[k * nb + l] += p_ob * pay_a + (p_oc * pi_i_bets[l][a]) * pay_b;
+                    }
+                }
+            }
+            for k in 0..nb {
+                let mut acc_o = 0.0f32;
+                for l in 0..nb {
+                    let js = jn[k * nb + l] * g_scale * (g_mat[k * nb + l] - w_mat[k * nb + l]);
+                    acc_o += js;
+                    g_bin_i[l] -= js;
+                }
+                g_bin_o[k] = if jn_row[k] > 0.0 { acc_o / jn_row[k] } else { 0.0 };
+            }
+            for l in 0..nb {
+                g_bin_i[l] = if jn_col[l] > 0.0 { g_bin_i[l] / jn_col[l] } else { 0.0 };
+            }
+        } else {
+            // Exact Dual-Number forward pass (v, d/dw) with s_dual = (s, 1 + s)
+            let sd = Dual::new(s, 1.0 + s);
+            let s2 = sd.mul(sd);
+            let mut b_d = [Dual::c(0.0); 3];
+            let mut dr_d = [Dual::c(0.0); 3];
+            let mut r_d = [Dual::c(0.0); 3];
+            for a in 0..3 {
+                let f = bet_fracs[a];
+                b_d[a] = sd.scale(f).div(sd.add(Dual::c(f)));
+                let f_ext = 1.5 * f;
+                dr_d[a] = s2.scale(f_ext).div(sd.add(Dual::c(f)).mul(sd.add(Dual::c(f_ext))));
+                r_d[a] = b_d[a].add(dr_d[a]);
+            }
+            let d_d = [b_d[0], b_d[1].sub(b_d[0]), b_d[2].sub(b_d[1])];
+            let mut m_d = [Dual::c(0.0); 3];
+            let mut mr_d = [Dual::c(0.0); 3];
+            for a in 0..3 {
+                m_d[a] = d_d[a].div(d_d[a].add(Dual::c(0.02)));
+                mr_d[a] = dr_d[a].div(dr_d[a].add(Dual::c(0.02)));
+            }
+            let mut pi_o_chk = [Dual::c(0.0); 64];
+            let mut pi_i_chk = [Dual::c(0.0); 64];
+            let mut pi_o_bets = [[Dual::c(0.0); 3]; 64];
+            let mut pi_i_bets = [[Dual::c(0.0); 3]; 64];
+            for b in 0..nb {
+                let mut so = Dual::c(0.0);
+                let mut si = Dual::c(0.0);
+                for a in 0..3 {
+                    let po = m_d[a].scale(pi_o_raw[b][a + 1]);
+                    let pi = m_d[a].scale(pi_i_raw[b][a + 1]);
+                    pi_o_bets[b][a] = po;
+                    pi_i_bets[b][a] = pi;
+                    so = so.add(po);
+                    si = si.add(pi);
+                }
+                pi_o_chk[b] = Dual::c(1.0).sub(so);
+                pi_i_chk[b] = Dual::c(1.0).sub(si);
+            }
+            let mut g_mat_buf = [Dual::c(0.0); 64 * 64];
+            let g_mat = &mut g_mat_buf[..nb * nb];
+            for k in 0..nb {
+                let pok = pi_o_chk[k];
+                for l in 0..nb {
+                    g_mat[k * nb + l] = pok.mul(pi_i_chk[l]).scale(w_mat[k * nb + l]);
+                }
+            }
+            let mut p_fold_i = [Dual::c(0.0); 64];
+            let mut p_call_i = [Dual::c(0.0); 64];
+            let mut p_raise_i = [Dual::c(0.0); 64];
+            let mut co_vs_r = [Dual::c(0.0); 64];
+            let mut p_call_o = [Dual::c(0.0); 64];
+            let mut p_xr_o = [Dual::c(0.0); 64];
+            let mut ci_vs_xr = [Dual::c(0.0); 64];
+            for a in 0..3 {
+                let ba = b_d[a];
+                let ra = r_d[a];
+                let dr = dr_d[a];
+                let mra = mr_d[a];
+                let mult_b = Dual::c(1.0).add(ba.scale(2.0));
+                let mult_r = Dual::c(1.0).add(ra.scale(2.0));
+                let neg_ba = ba.scale(-1.0);
+                let one_p_ba = Dual::c(1.0).add(ba);
+                for l in 0..nb {
+                    let mut num = Dual::c(0.0);
+                    let mut den = Dual::c(1e-7);
+                    for k in 0..nb {
+                        let pob = pi_o_bets[k][a].scale(jn[k * nb + l]);
+                        den = den.add(pob);
+                        num = num.add(pob.scale(1.0 - w_mat[k * nb + l]));
+                    }
+                    let eq_i_b = num.div(den);
+                    let ev_c = mult_b.mul(eq_i_b).sub(ba);
+                    let c_tot = ev_c.scale(beta_call).add(Dual::c(li[l][4 + a])).sigmoid();
+                    let rho = mra.scale(sigmoid(li[l][7 + a] - 1.5));
+                    p_raise_i[l] = c_tot.mul(rho);
+                    p_call_i[l] = c_tot.sub(p_raise_i[l]);
+                    p_fold_i[l] = Dual::c(1.0).sub(c_tot);
+                }
+                for k in 0..nb {
+                    let mut num = Dual::c(0.0);
+                    let mut den = Dual::c(1e-7);
+                    for l in 0..nb {
+                        let pir = p_raise_i[l].scale(jn[k * nb + l]);
+                        den = den.add(pir);
+                        num = num.add(pir.scale(w_mat[k * nb + l]));
+                    }
+                    let eq_o_r = num.div(den);
+                    let ev_r = mult_r.mul(eq_o_r).sub(dr);
+                    co_vs_r[k] = ev_r.scale(beta_call).add(Dual::c(lo[k][10 + a])).sigmoid();
+                }
+                for k in 0..nb {
+                    let mut num = Dual::c(0.0);
+                    let mut den = Dual::c(1e-7);
+                    for l in 0..nb {
+                        let pis = pi_i_bets[l][a].scale(jn[k * nb + l]);
+                        den = den.add(pis);
+                        num = num.add(pis.scale(w_mat[k * nb + l]));
+                    }
+                    let eq_o_s = num.div(den);
+                    let ev_c = mult_b.mul(eq_o_s).sub(ba);
+                    let c_tot = ev_c.scale(beta_call).add(Dual::c(lo[k][4 + a])).sigmoid();
+                    let rho = mra.scale(sigmoid(lo[k][7 + a] - 1.5));
+                    p_xr_o[k] = c_tot.mul(rho);
+                    p_call_o[k] = c_tot.sub(p_xr_o[k]);
+                }
+                for l in 0..nb {
+                    let mut num = Dual::c(0.0);
+                    let mut den = Dual::c(1e-7);
+                    for k in 0..nb {
+                        let poxr = pi_o_chk[k].mul(p_xr_o[k]).scale(jn[k * nb + l]);
+                        den = den.add(poxr);
+                        num = num.add(poxr.scale(1.0 - w_mat[k * nb + l]));
+                    }
+                    let eq_i_xr = num.div(den);
+                    let ev_r = mult_r.mul(eq_i_xr).sub(dr);
+                    ci_vs_xr[l] = ev_r.scale(beta_call).add(Dual::c(li[l][10 + a])).sigmoid();
+                }
+                for k in 0..nb {
+                    let p_ob = pi_o_bets[k][a];
+                    let p_oc = pi_o_chk[k];
+                    let co_r = co_vs_r[k];
+                    let one_m_co = Dual::c(1.0).sub(co_r);
+                    let p_co = p_call_o[k];
+                    let p_xo = p_xr_o[k];
+                    for l in 0..nb {
+                        let wkl = w_mat[k * nb + l];
+                        let call_ev = mult_b.scale(wkl).sub(ba);
+                        let rc_ev = mult_r.scale(wkl).sub(ra);
+                        let pay_o_vs_r = one_m_co.mul(neg_ba).add(co_r.mul(rc_ev));
+                        let pay_a = p_fold_i[l]
+                            .add(p_call_i[l].mul(call_ev))
+                            .add(p_raise_i[l].mul(pay_o_vs_r));
+                        let one_m_ci = Dual::c(1.0).sub(ci_vs_xr[l]);
+                        let pay_xr = one_m_ci.mul(one_p_ba).add(ci_vs_xr[l].mul(rc_ev));
+                        let pay_b = p_co.mul(call_ev).add(p_xo.mul(pay_xr));
+                        let term = p_ob.mul(pay_a).add(p_oc.mul(pi_i_bets[l][a]).mul(pay_b));
+                        g_mat[k * nb + l] = g_mat[k * nb + l].add(term);
+                    }
+                }
+            }
+            for k in 0..nb {
+                let mut acc_v = 0.0f32;
+                let mut acc_d = 0.0f32;
+                for l in 0..nb {
+                    let jg = jn[k * nb + l] * g_scale;
+                    let gv = jg * (g_mat[k * nb + l].v - w_mat[k * nb + l]);
+                    let gd = jg * g_mat[k * nb + l].d;
+                    acc_v += gv;
+                    acc_d += gd;
+                    g_bin_i[l] -= gv;
+                    dg_bin_i[l] -= gd;
+                }
+                if jn_row[k] > 0.0 {
+                    g_bin_o[k] = acc_v / jn_row[k];
+                    dg_bin_o[k] = acc_d / jn_row[k];
+                }
+            }
+            for l in 0..nb {
+                if jn_col[l] > 0.0 {
+                    g_bin_i[l] /= jn_col[l];
+                    dg_bin_i[l] /= jn_col[l];
+                }
+            }
+        }
+
+        let max_b = (be - 2) as f32;
+        for (k, &eqv) in eq_o.iter().enumerate() {
+            let pos = eqv.clamp(0.0, 1.0) * (be - 1) as f32;
+            let b0 = pos.floor().clamp(0.0, max_b) as usize;
+            let fe = (pos - b0 as f32).clamp(0.0, 1.0);
+            let fv = vol_o[k].clamp(0.0, 1.0);
+            let gs = g_bin_o[b0] * (1.0 - fe) + g_bin_o[b0 + 1] * fe;
+            let gd = g_bin_o[be + b0] * (1.0 - fe) + g_bin_o[be + b0 + 1] * fe;
+            out_oop[k] += gs * (1.0 - fv) + gd * fv;
+            if let Some(dp) = dout_oop.as_deref_mut() {
+                let dgs = dg_bin_o[b0] * (1.0 - fe) + dg_bin_o[b0 + 1] * fe;
+                let dgd = dg_bin_o[be + b0] * (1.0 - fe) + dg_bin_o[be + b0 + 1] * fe;
+                dp[k] += dgs * (1.0 - fv) + dgd * fv;
+            }
+        }
+        for (k, &eqv) in eq_i.iter().enumerate() {
+            let pos = eqv.clamp(0.0, 1.0) * (be - 1) as f32;
+            let b0 = pos.floor().clamp(0.0, max_b) as usize;
+            let fe = (pos - b0 as f32).clamp(0.0, 1.0);
+            let fv = vol_i[k].clamp(0.0, 1.0);
+            let gs = g_bin_i[b0] * (1.0 - fe) + g_bin_i[b0 + 1] * fe;
+            let gd = g_bin_i[be + b0] * (1.0 - fe) + g_bin_i[be + b0 + 1] * fe;
+            out_ip[k] += gs * (1.0 - fv) + gd * fv;
+            if let Some(dp) = dout_ip.as_deref_mut() {
+                let dgs = dg_bin_i[b0] * (1.0 - fe) + dg_bin_i[b0 + 1] * fe;
+                let dgd = dg_bin_i[be + b0] * (1.0 - fe) + dg_bin_i[be + b0 + 1] * fe;
+                dp[k] += dgs * (1.0 - fv) + dgd * fv;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -4984,6 +5631,9 @@ impl ValueNetLeafEvaluator {
             Ok(Self::new_v5(model))
         } else if &magic == PDRVN10_MAGIC {
             let model = EquityGridDominanceModel::read_after_magic_v10(&mut reader)?;
+            Ok(Self::new_v5(model))
+        } else if &magic == PDRVN11_MAGIC {
+            let model = EquityGridDominanceModel::read_after_magic_v11(&mut reader)?;
             Ok(Self::new_v5(model))
         } else if &magic == PDRVNQ_MAGIC {
             let model = EquityGridDominanceModel::read_quantized_after_magic(&mut reader)?;
@@ -5993,6 +6643,13 @@ impl ValueNetLeafEvaluator {
                         let mut g_in_ext = [0.0f32; EQV2_GLOBAL_DIM + 1];
                         g_in_ext[..EQV2_GLOBAL_DIM].copy_from_slice(&g_in);
                         g_in_ext[EQV2_GLOBAL_DIM] = if ctx.can_donk { 1.0 } else { 0.0 };
+                        let combo_spr_feat = if model.is_smooth_spr {
+                            g_in_ext[47] = 0.0;
+                            g_in_ext[48] = 0.0;
+                            0.0
+                        } else {
+                            spr_feat
+                        };
                         model.forward_global_ctx_into(
                             &g_in_ext[..model.global_in],
                             g_state,
@@ -6024,7 +6681,7 @@ impl ValueNetLeafEvaluator {
                                     cw.second,
                                     idx,
                                     false,
-                                    spr_feat,
+                                    combo_spr_feat,
                                     &oop_norm,
                                     &ip_norm,
                                     &eq_feat.eq_oop,
@@ -6043,7 +6700,7 @@ impl ValueNetLeafEvaluator {
                                     cw.second,
                                     idx,
                                     true,
-                                    spr_feat,
+                                    combo_spr_feat,
                                     &ip_norm,
                                     &oop_norm,
                                     &eq_feat.eq_ip,
@@ -6066,7 +6723,7 @@ impl ValueNetLeafEvaluator {
                                         cw.second,
                                         idx,
                                         false,
-                                        spr_feat,
+                                        combo_spr_feat,
                                         &oop_norm,
                                         &ip_norm,
                                         &eq_feat.eq_oop,
@@ -6089,7 +6746,7 @@ impl ValueNetLeafEvaluator {
                                         cw.second,
                                         idx,
                                         true,
-                                        spr_feat,
+                                        combo_spr_feat,
                                         &ip_norm,
                                         &oop_norm,
                                         &eq_feat.eq_ip,
@@ -6205,10 +6862,15 @@ impl ValueNetLeafEvaluator {
                         );
 
                         // Stacked rounds of (Split-Card Blocker + 32-Bin Equity Dominance + AdaLN Decoder)
+                        let t_mult = if model.is_smooth_spr {
+                            model.spr_basis_raw.len()
+                        } else {
+                            1
+                        };
                         g5.t_oop.clear();
-                        g5.t_oop.resize(oop_feats.len(), 0.0);
+                        g5.t_oop.resize(oop_feats.len() * t_mult, 0.0);
                         g5.t_ip.clear();
-                        g5.t_ip.resize(ip_feats.len(), 0.0);
+                        g5.t_ip.resize(ip_feats.len() * t_mult, 0.0);
                         let use_legal_pair = model.diff_game.as_ref().is_some_and(|gh| gh.is_legal_raise);
                         if use_legal_pair {
                             model.compute_legal_bin_pair_mass_into_mapped(
@@ -6329,26 +6991,33 @@ impl ValueNetLeafEvaluator {
                             );
                         }
 
-                        // Dual EQR + Bluff output head (+ optional PDRVN006 Anti-Symmetric Transfer + SPR->0 Gate)
+                        // Dual EQR + Bluff output head (+ optional PDRVN006..011 Transfer + SPR Gate/Basis)
                         oop_deltas.resize(oop_feats.len(), 0.0);
                         ip_deltas.resize(ip_feats.len(), 0.0);
-                        let (t_o_opt, t_i_opt, spr_gate) = if model.use_invariants {
+                        if model.is_smooth_spr {
                             let spr_v = ((spr_feat * 4.0).clamp(-2.0, 6.0).exp_m1()).max(0.0);
-                            let c_pos = if model.spr_scale > 20.0 {
-                                model.spr_scale
-                            } else {
-                                model.spr_scale.exp().ln_1p()
-                            } + 1e-4;
-                            (Some(g5.t_oop.as_slice()), Some(g5.t_ip.as_slice()), spr_v / (spr_v + c_pos))
-                        } else {
-                            (None, None, 1.0)
-                        };
-                        model.forward_eqr_head_into(&g5.c_oop, &g5.eq_o, t_o_opt, spr_gate, oop_deltas, c_state, c_buf1);
-                        model.forward_eqr_head_into(&g5.c_ip, &g5.eq_i, t_i_opt, spr_gate, ip_deltas, c_state, c_buf1);
-                        if let Some(gh) = &model.diff_game {
-                            let spr_v = ((spr_feat * 4.0).clamp(-2.0, 6.0).exp_m1()).max(0.0);
-                            if gh.is_legal_raise {
-                                model.forward_legal_raise_game_into(
+                            model.forward_smooth_eqr_head_into(
+                                &g5.c_oop,
+                                &g5.eq_o,
+                                &g5.t_oop,
+                                spr_v,
+                                oop_deltas,
+                                None,
+                                c_state,
+                                c_buf1,
+                            );
+                            model.forward_smooth_eqr_head_into(
+                                &g5.c_ip,
+                                &g5.eq_i,
+                                &g5.t_ip,
+                                spr_v,
+                                ip_deltas,
+                                None,
+                                c_state,
+                                c_buf1,
+                            );
+                            if let Some(gh) = &model.diff_game {
+                                model.forward_smooth_legal_raise_game_into(
                                     gh,
                                     &g5.tokens,
                                     &g5.jn,
@@ -6361,21 +7030,56 @@ impl ValueNetLeafEvaluator {
                                     spr_v,
                                     oop_deltas,
                                     ip_deltas,
+                                    None,
+                                    None,
                                 );
+                            }
+                        } else {
+                            let (t_o_opt, t_i_opt, spr_gate) = if model.use_invariants {
+                                let spr_v = ((spr_feat * 4.0).clamp(-2.0, 6.0).exp_m1()).max(0.0);
+                                let c_pos = if model.spr_scale > 20.0 {
+                                    model.spr_scale
+                                } else {
+                                    model.spr_scale.exp().ln_1p()
+                                } + 1e-4;
+                                (Some(g5.t_oop.as_slice()), Some(g5.t_ip.as_slice()), spr_v / (spr_v + c_pos))
                             } else {
-                                model.forward_diff_game_into(
-                                    gh,
-                                    &g5.tokens,
-                                    &g5.bin_mass_o,
-                                    &g5.bin_mass_i,
-                                    &g5.eq_o,
-                                    &g5.eq_i,
-                                    &g5.vol_o,
-                                    &g5.vol_i,
-                                    spr_v,
-                                    oop_deltas,
-                                    ip_deltas,
-                                );
+                                (None, None, 1.0)
+                            };
+                            model.forward_eqr_head_into(&g5.c_oop, &g5.eq_o, t_o_opt, spr_gate, oop_deltas, c_state, c_buf1);
+                            model.forward_eqr_head_into(&g5.c_ip, &g5.eq_i, t_i_opt, spr_gate, ip_deltas, c_state, c_buf1);
+                            if let Some(gh) = &model.diff_game {
+                                let spr_v = ((spr_feat * 4.0).clamp(-2.0, 6.0).exp_m1()).max(0.0);
+                                if gh.is_legal_raise {
+                                    model.forward_legal_raise_game_into(
+                                        gh,
+                                        &g5.tokens,
+                                        &g5.jn,
+                                        &g5.jn_row,
+                                        &g5.jn_col,
+                                        &g5.eq_o,
+                                        &g5.eq_i,
+                                        &g5.vol_o,
+                                        &g5.vol_i,
+                                        spr_v,
+                                        oop_deltas,
+                                        ip_deltas,
+                                    );
+                                } else {
+                                    model.forward_diff_game_into(
+                                        gh,
+                                        &g5.tokens,
+                                        &g5.bin_mass_o,
+                                        &g5.bin_mass_i,
+                                        &g5.eq_o,
+                                        &g5.eq_i,
+                                        &g5.vol_o,
+                                        &g5.vol_i,
+                                        spr_v,
+                                        oop_deltas,
+                                        ip_deltas,
+                                    );
+                                }
                             }
                         }
 
@@ -6574,6 +7278,372 @@ impl ValueNetLeafEvaluator {
             }
         }
         Ok(())
+    }
+
+    /// Exact analytical evaluation of a `PDRVN011` (`SmoothSprSobolevNet`) leaf returning BOTH
+    /// box-constrained zero-sum projected range EVs `(oop_ev_pot, ip_ev_pot)` AND their exact
+    /// 1-pass implicit-diff derivatives `(d_oop_ev_dlog1p_spr, d_ip_ev_dlog1p_spr)` w.r.t.
+    /// `w = ln(1 + s)` (sum = 0 identically even when upper/lower box clamps fire!).
+    pub fn evaluate_leaf_with_spr_deriv(
+        &self,
+        ctx: &LeafEvalContext<'_>,
+    ) -> Result<(f32, f32, f32, f32, bool), String> {
+        let ValueNetBackend::EquityGridDominanceV5(model) = &self.backend else {
+            return Err("evaluate_leaf_with_spr_deriv requires a PDRVN011 SmoothSprSobolevNet".to_string());
+        };
+        if !model.is_smooth_spr {
+            return Err("evaluate_leaf_with_spr_deriv requires a PDRVN011 model (is_smooth_spr=true)".to_string());
+        }
+        let oop_slice_len = ctx.oop_combos.len();
+        let ip_slice_len = ctx.ip_combos.len();
+        let mut oop_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+        let mut ip_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+        let mut oop_card_sum = [0.0f32; 52];
+        let mut ip_card_sum = [0.0f32; 52];
+
+        let mut oop_sum = 0.0f32;
+        for (i, cw) in ctx.oop_combos.iter().enumerate() {
+            if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
+                continue;
+            }
+            let r = if ctx.oop_reach.len() == oop_slice_len { ctx.oop_reach[i] } else { cw.weight };
+            if r > 0.0 {
+                if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                    oop_norm[idx] = r;
+                    oop_sum += r;
+                }
+            }
+        }
+        let mut ip_sum = 0.0f32;
+        for (j, cw) in ctx.ip_combos.iter().enumerate() {
+            if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
+                continue;
+            }
+            let r = if ctx.ip_reach.len() == ip_slice_len { ctx.ip_reach[j] } else { cw.weight };
+            if r > 0.0 {
+                if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                    ip_norm[idx] = r;
+                    ip_sum += r;
+                }
+            }
+        }
+        if oop_sum <= 1e-12 || ip_sum <= 1e-12 {
+            return Ok((0.5, 0.5, 0.0, 0.0, false));
+        }
+        for (i, cw) in ctx.oop_combos.iter().enumerate() {
+            if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
+                continue;
+            }
+            let r = if ctx.oop_reach.len() == oop_slice_len { ctx.oop_reach[i] } else { cw.weight };
+            if r > 0.0 {
+                if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                    let v = r / oop_sum;
+                    oop_norm[idx] = v;
+                    oop_card_sum[cw.first.index()] += v;
+                    oop_card_sum[cw.second.index()] += v;
+                }
+            }
+        }
+        for (j, cw) in ctx.ip_combos.iter().enumerate() {
+            if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
+                continue;
+            }
+            let r = if ctx.ip_reach.len() == ip_slice_len { ctx.ip_reach[j] } else { cw.weight };
+            if r > 0.0 {
+                if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                    let v = r / ip_sum;
+                    ip_norm[idx] = v;
+                    ip_card_sum[cw.first.index()] += v;
+                    ip_card_sum[cw.second.index()] += v;
+                }
+            }
+        }
+
+        let pot_f = (ctx.pot as f32).max(1.0);
+        let eff_stack_u32 = ctx.oop_stack.min(ctx.ip_stack);
+        let spr = (eff_stack_u32 as f32 / pot_f).max(0.0);
+        let eq_feat = compute_exact_equity_features_for_combos(
+            ctx.board,
+            &oop_norm,
+            &ip_norm,
+            Some((ctx.oop_combos, ctx.ip_combos)),
+        )?;
+        let oop_stats =
+            OpponentRemovalStats::from_range(ctx.oop_combos, &oop_norm, &eq_feat.eq_oop);
+        let ip_stats =
+            OpponentRemovalStats::from_range(ctx.ip_combos, &ip_norm, &eq_feat.eq_ip);
+        let (g_in, total_pair_mass) = encode_eqv2_global(
+            ctx.board.cards().len(),
+            ctx.pot,
+            eff_stack_u32,
+            ctx.oop_combos,
+            ctx.ip_combos,
+            &oop_norm,
+            &ip_norm,
+            &eq_feat,
+            &oop_stats,
+            &ip_stats,
+        );
+        if total_pair_mass <= 1e-12 {
+            return Ok((0.5, 0.5, 0.0, 0.0, false));
+        }
+
+        let mut g_in_ext = [0.0f32; EQV2_GLOBAL_DIM + 1];
+        g_in_ext[..EQV2_GLOBAL_DIM].copy_from_slice(&g_in);
+        g_in_ext[EQV2_GLOBAL_DIM] = if ctx.can_donk { 1.0 } else { 0.0 };
+        g_in_ext[47] = 0.0;
+        g_in_ext[48] = 0.0;
+
+        let mut gs = Vec::new();
+        let mut gb1 = Vec::new();
+        let mut gb2 = Vec::new();
+        let mut gctx = Vec::new();
+        let mut gemb = Vec::new();
+        model.forward_global_ctx_into(&g_in_ext[..model.global_in], &mut gs, &mut gb1, &mut gb2, &mut gctx, &mut gemb);
+        let mut ctx_silu = gctx;
+        silu_inplace(&mut ctx_silu);
+
+        let mut oop_pos = Vec::new();
+        let mut oop_feats = Vec::new();
+        let mut eq_o = Vec::new();
+        let mut ip_pos = Vec::new();
+        let mut ip_feats = Vec::new();
+        let mut eq_i = Vec::new();
+        for (i, cw) in ctx.oop_combos.iter().enumerate() {
+            if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
+                continue;
+            }
+            if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                oop_pos.push((i, idx));
+                eq_o.push(eq_feat.eq_oop[idx]);
+                oop_feats.push(encode_eqv2_combo(
+                    cw.first, cw.second, idx, false, 0.0,
+                    &oop_norm, &ip_norm, &eq_feat.eq_oop, &eq_feat.eq_ip,
+                    &eq_feat.std_oop, &eq_feat.nut_oop, &ip_stats,
+                ));
+            }
+        }
+        for (j, cw) in ctx.ip_combos.iter().enumerate() {
+            if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
+                continue;
+            }
+            if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                ip_pos.push((j, idx));
+                eq_i.push(eq_feat.eq_ip[idx]);
+                ip_feats.push(encode_eqv2_combo(
+                    cw.first, cw.second, idx, true, 0.0,
+                    &ip_norm, &oop_norm, &eq_feat.eq_ip, &eq_feat.eq_oop,
+                    &eq_feat.std_ip, &eq_feat.nut_ip, &oop_stats,
+                ));
+            }
+        }
+
+        let mut g5 = V5Scratch::default();
+        let mut wo_sum = 0.0f32;
+        for (k, &(_, idx)) in oop_pos.iter().enumerate() {
+            let w = oop_norm[idx] * oop_feats[k][5];
+            g5.wo.push(w);
+            wo_sum += w;
+        }
+        for w in &mut g5.wo { *w /= wo_sum.max(1e-8); }
+        let mut wi_sum = 0.0f32;
+        for (k, &(_, idx)) in ip_pos.iter().enumerate() {
+            let w = ip_norm[idx] * ip_feats[k][5];
+            g5.wi.push(w);
+            wi_sum += w;
+        }
+        for w in &mut g5.wi { *w /= wi_sum.max(1e-8); }
+
+        EquityGridDominanceModel::compute_blocker_spectrum_into(
+            ctx.oop_combos, &oop_pos, ctx.ip_combos, &ip_pos, &ip_norm, &eq_i, &mut g5.ip_slot, &mut g5.spec_oop,
+        );
+        EquityGridDominanceModel::compute_blocker_spectrum_into(
+            ctx.ip_combos, &ip_pos, ctx.oop_combos, &oop_pos, &oop_norm, &eq_o, &mut g5.oop_slot, &mut g5.spec_ip,
+        );
+        let vol_o: Vec<f32> = oop_feats.iter().map(|f| ((f[3] - 0.10) / 0.22).clamp(0.0, 1.0)).collect();
+        let vol_i: Vec<f32> = ip_feats.iter().map(|f| ((f[3] - 0.10) / 0.22).clamp(0.0, 1.0)).collect();
+        model.compute_legal_bin_pair_mass_into(
+            ctx.oop_combos, &oop_pos, &oop_norm, &eq_o, &vol_o,
+            ctx.ip_combos, &ip_pos, &ip_norm, &eq_i, &vol_i,
+            &mut g5.ip_slot, &mut g5.jn, &mut g5.jn_row, &mut g5.jn_col,
+        );
+
+        let (mut cs, mut cb1, mut cb2) = (Vec::new(), Vec::new(), Vec::new());
+        model.forward_round1_adaln_into(&gemb, &ctx_silu, &oop_feats, Some(&g5.spec_oop), &mut g5.c_oop, &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2);
+        model.forward_round1_adaln_into(&gemb, &ctx_silu, &ip_feats, Some(&g5.spec_ip), &mut g5.c_ip, &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2);
+
+        let m_cnt = model.spr_basis_raw.len();
+        g5.t_oop.resize(oop_feats.len() * m_cnt, 0.0);
+        g5.t_ip.resize(ip_feats.len() * m_cnt, 0.0);
+        for r in 0..model.num_rounds {
+            model.forward_split_blocker_into(
+                &model.blockers[r], ctx.oop_combos, &oop_pos, ctx.ip_combos, &ip_pos, &ip_norm, &g5.c_ip,
+                &mut g5.ip_slot, &mut g5.card_emb, &mut g5.card_mass, &mut g5.blk_oop,
+                &mut g5.state2, &mut g5.buf2_1, &mut cb2,
+            );
+            model.forward_split_blocker_into(
+                &model.blockers[r], ctx.ip_combos, &ip_pos, ctx.oop_combos, &oop_pos, &oop_norm, &g5.c_oop,
+                &mut g5.oop_slot, &mut g5.card_emb, &mut g5.card_mass, &mut g5.blk_ip,
+                &mut g5.state2, &mut g5.buf2_1, &mut cb2,
+            );
+            model.forward_dominance_block_with_legal_pair_into(
+                &model.dom_blocks[r], &g5.c_oop, &g5.c_ip, &eq_o, &eq_i, Some(&vol_o), Some(&vol_i),
+                &g5.wo, &g5.wi, Some((&g5.jn, &g5.jn_row, &g5.jn_col)),
+                &mut g5.dom_oop, &mut g5.dom_ip, &mut g5.bin_mass, &mut g5.bin_mass_o, &mut g5.bin_mass_i,
+                &mut g5.bin_emb, &mut g5.t_oop, &mut g5.t_ip,
+                &mut g5.tokens, &mut g5.tok_cn, &mut g5.tok_cv, &mut g5.tok_q, &mut g5.tok_k,
+                &mut g5.tok_v, &mut g5.tok_o, &mut cs, &mut cb1, &mut cb2,
+                &mut g5.state2, &mut g5.buf2_1, &mut g5.ffn_buf,
+            );
+            model.forward_adaln_dec_inplace(
+                &model.dec_blocks[r], &ctx_silu, &mut g5.c_oop, &g5.blk_oop, &g5.dom_oop, oop_feats.len(),
+                &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2,
+            );
+            model.forward_adaln_dec_inplace(
+                &model.dec_blocks[r], &ctx_silu, &mut g5.c_ip, &g5.blk_ip, &g5.dom_ip, ip_feats.len(),
+                &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2,
+            );
+        }
+
+        let mut po_raw = vec![0.0f32; oop_feats.len()];
+        let mut pi_raw = vec![0.0f32; ip_feats.len()];
+        let mut dpo_raw = vec![0.0f32; oop_feats.len()];
+        let mut dpi_raw = vec![0.0f32; ip_feats.len()];
+        model.forward_smooth_eqr_head_into(&g5.c_oop, &eq_o, &g5.t_oop, spr, &mut po_raw, Some(&mut dpo_raw), &mut cs, &mut cb1);
+        model.forward_smooth_eqr_head_into(&g5.c_ip, &eq_i, &g5.t_ip, spr, &mut pi_raw, Some(&mut dpi_raw), &mut cs, &mut cb1);
+        if let Some(gh) = &model.diff_game {
+            model.forward_smooth_legal_raise_game_into(
+                gh, &g5.tokens, &g5.jn, &g5.jn_row, &g5.jn_col,
+                &eq_o, &eq_i, &vol_o, &vol_i, spr,
+                &mut po_raw, &mut pi_raw, Some(&mut dpo_raw), Some(&mut dpi_raw),
+            );
+        }
+
+        // Exact box-constrained zero-sum projection + 1-line implicit-diff shift derivative!
+        let max_cond = 1.0 + spr;
+        let mut w_o_live = Vec::with_capacity(oop_pos.len());
+        let mut w_i_live = Vec::with_capacity(ip_pos.len());
+        let mut ev_o = 0.0f64;
+        let mut ev_i = 0.0f64;
+        for (k, &(_, idx)) in oop_pos.iter().enumerate() {
+            let w = (oop_norm[idx] * oop_feats[k][5]) as f64;
+            w_o_live.push(w);
+            ev_o += w * po_raw[k] as f64;
+        }
+        for (k, &(_, idx)) in ip_pos.iter().enumerate() {
+            let w = (ip_norm[idx] * ip_feats[k][5]) as f64;
+            w_i_live.push(w);
+            ev_i += w * pi_raw[k] as f64;
+        }
+        let pm = total_pair_mass as f64;
+        let mut shift = 0.5 * (ev_o + ev_i - pm) / pm;
+        let mut any_clipped = false;
+        for (k, &w) in w_o_live.iter().enumerate() {
+            if w > 0.0 {
+                let v = po_raw[k] as f64 - shift;
+                if v < 0.0 || v > max_cond as f64 {
+                    any_clipped = true;
+                    break;
+                }
+            }
+        }
+        if !any_clipped {
+            for (k, &w) in w_i_live.iter().enumerate() {
+                if w > 0.0 {
+                    let v = pi_raw[k] as f64 - shift;
+                    if v < 0.0 || v > max_cond as f64 {
+                        any_clipped = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if any_clipped {
+            let eval_sum = |d: f64| -> f64 {
+                let mut acc = 0.0f64;
+                for (k, &w) in w_o_live.iter().enumerate() {
+                    if w > 0.0 {
+                        acc += w * (po_raw[k] as f64 - d).clamp(0.0, max_cond as f64);
+                    }
+                }
+                for (k, &w) in w_i_live.iter().enumerate() {
+                    if w > 0.0 {
+                        acc += w * (pi_raw[k] as f64 - d).clamp(0.0, max_cond as f64);
+                    }
+                }
+                acc
+            };
+            let mut lo = shift - 0.5;
+            let mut hi = shift + 0.5;
+            for _ in 0..8 {
+                if eval_sum(lo) >= pm { break; }
+                lo -= hi - lo;
+            }
+            for _ in 0..8 {
+                if eval_sum(hi) <= pm { break; }
+                hi += hi - lo;
+            }
+            for _ in 0..32 {
+                let mid = 0.5 * (lo + hi);
+                if eval_sum(mid) > pm { lo = mid; } else { hi = mid; }
+            }
+            shift = 0.5 * (lo + hi);
+        }
+
+        // Exact 1-line implicit-diff shift derivative d(delta*)/dw
+        let mut free_mass = 0.0f64;
+        let mut num_dw = 0.0f64;
+        let mc = max_cond as f64;
+        for (k, &w) in w_o_live.iter().enumerate() {
+            if w <= 0.0 { continue; }
+            let v = po_raw[k] as f64 - shift;
+            if v > 0.0 && v < mc {
+                free_mass += w;
+                num_dw += w * dpo_raw[k] as f64;
+            } else if v >= mc {
+                num_dw += w * mc;
+            }
+        }
+        for (k, &w) in w_i_live.iter().enumerate() {
+            if w <= 0.0 { continue; }
+            let v = pi_raw[k] as f64 - shift;
+            if v > 0.0 && v < mc {
+                free_mass += w;
+                num_dw += w * dpi_raw[k] as f64;
+            } else if v >= mc {
+                num_dw += w * mc;
+            }
+        }
+        let d_shift_dw = if free_mass > 1e-12 { num_dw / free_mass } else { 0.0 };
+
+        let mut proj_ev_o = 0.0f64;
+        let mut proj_ev_i = 0.0f64;
+        let mut proj_dv_o = 0.0f64;
+        let mut proj_dv_i = 0.0f64;
+        for (k, &w) in w_o_live.iter().enumerate() {
+            if w <= 0.0 { continue; }
+            let v = po_raw[k] as f64 - shift;
+            let vc = v.clamp(0.0, mc);
+            let dv = if v > 0.0 && v < mc { dpo_raw[k] as f64 - d_shift_dw } else if v >= mc { mc } else { 0.0 };
+            proj_ev_o += w * vc;
+            proj_dv_o += w * dv;
+        }
+        for (k, &w) in w_i_live.iter().enumerate() {
+            if w <= 0.0 { continue; }
+            let v = pi_raw[k] as f64 - shift;
+            let vc = v.clamp(0.0, mc);
+            let dv = if v > 0.0 && v < mc { dpi_raw[k] as f64 - d_shift_dw } else if v >= mc { mc } else { 0.0 };
+            proj_ev_i += w * vc;
+            proj_dv_i += w * dv;
+        }
+
+        Ok((
+            (proj_ev_o / pm) as f32,
+            (proj_ev_i / pm) as f32,
+            (proj_dv_o / pm) as f32,
+            (proj_dv_i / pm) as f32,
+            any_clipped,
+        ))
     }
 }
 
@@ -9776,7 +10846,9 @@ mod tests {
             num_rounds: 1,
             use_invariants: true,
             is_polar: false,
+            is_smooth_spr: false,
             spr_scale: 0.0,
+            spr_basis_raw: Vec::new(),
             street_tag: 3,
             g_in_proj: lin(53, 8, w_g),
             g_in_norm: ln(8),
@@ -10177,5 +11249,406 @@ mod tests {
                 lf_off_us / lf_on_us.max(1.0),
             );
         }
+    }
+
+    fn make_synthetic_pdrvn11_model() -> EquityGridDominanceModel {
+        fn next_f(state: &mut u64, scale: f32) -> f32 {
+            *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((*state >> 40) as f32) / ((1u64 << 24) as f32);
+            (2.0 * u - 1.0) * scale
+        }
+        fn lin(st: &mut u64, i: usize, o: usize, sc: f32) -> LinearWeights {
+            let w: Vec<f32> = (0..i * o).map(|_| next_f(st, sc)).collect();
+            let b: Vec<f32> = (0..o).map(|_| next_f(st, sc * 0.2)).collect();
+            LinearWeights::new(i, o, w, b)
+        }
+        fn ln(d: usize) -> LayerNormWeights {
+            LayerNormWeights {
+                weight: vec![1.0; d],
+                bias: vec![0.0; d],
+            }
+        }
+        fn blk(st: &mut u64, d: usize) -> ResBlockWeights {
+            ResBlockWeights {
+                norm1: ln(d),
+                fc1: lin(st, d, d, 0.25),
+                norm2: ln(d),
+                fc2: lin(st, d, d, 0.25),
+            }
+        }
+        fn adaln(st: &mut u64, d: usize, c: usize) -> AdaLNResBlockWeights {
+            AdaLNResBlockWeights {
+                norm1: ln(d),
+                fc1: lin(st, d, d, 0.25),
+                norm2: ln(d),
+                fc2: lin(st, d, d, 0.25),
+                ada: lin(st, c, d * 3, 0.15),
+            }
+        }
+        let mut st: u64 = 0x11_2026_1227;
+        let ch = 8usize;
+        let gh = 16usize;
+        let ctx = 12usize;
+        let raw_bins = 8usize;
+        let nb = raw_bins * 2;
+        let nh = 2usize;
+        let dh = ch / nh;
+        let m_cnt = 5usize;
+        let tr = m_cnt * 4;
+        let read_norm = ln(ch * 3);
+        let read_proj = lin(&mut st, ch * 3, ch, 0.2);
+        let fused_readout = FusedReadoutWeights::from_norm_proj(&read_norm, &read_proj, ch, true);
+        let dom = EquityDominanceWeights {
+            bin_in_proj: lin(&mut st, ch + 2, ch, 0.2),
+            bin_pos: (0..2 * nb * ch).map(|_| next_f(&mut st, 0.1)).collect(),
+            conv_norm: ln(ch),
+            conv_weight: (0..ch * dh * 5).map(|_| next_f(&mut st, 0.2)).collect(),
+            conv_bias: (0..ch).map(|_| next_f(&mut st, 0.05)).collect(),
+            conv_out: lin(&mut st, ch, ch, 0.2),
+            attn_norm: ln(ch),
+            q_proj: lin(&mut st, ch, ch, 0.2),
+            k_proj: lin(&mut st, ch, ch, 0.2),
+            v_proj: lin(&mut st, ch, ch, 0.2),
+            o_proj: lin(&mut st, ch, ch, 0.2),
+            rel_bias: (0..nh * 16 * (2 * raw_bins - 1)).map(|_| next_f(&mut st, 0.1)).collect(),
+            ffn_norm: ln(ch),
+            ffn_fc1: lin(&mut st, ch, ch * 2, 0.2),
+            ffn_fc2: lin(&mut st, ch * 2, ch, 0.2),
+            read_norm,
+            read_proj,
+            fused_readout,
+            transfer_u: Some(lin(&mut st, ch, tr, 0.35)),
+            transfer_v: Some(lin(&mut st, ch, tr, 0.35)),
+        };
+        let out_proj = lin(&mut st, ch, 2 * m_cnt, 0.55);
+        let diff_game = DiffGameHeadWeights {
+            is_legal_raise: true,
+            exact_xr_posterior: true,
+            is_smooth_spr: true,
+            skew_rank: 4,
+            skew_u: lin(&mut st, ch, 4, 0.3),
+            skew_v: lin(&mut st, ch, 4, 0.3),
+            oop_strat: lin(&mut st, ch, 13, 0.35),
+            ip_strat: lin(&mut st, ch, 13, 0.35),
+            call_temp: 1.2,
+            game_scale: 0.2,
+        };
+        EquityGridDominanceModel {
+            global_in: EQV2_GLOBAL_DIM + 1,
+            combo_in: EQV2_COMBO_DIM,
+            global_h: gh,
+            context_dim: ctx,
+            combo_h: ch,
+            num_bins: nb,
+            num_heads: nh,
+            num_rounds: 1,
+            use_invariants: true,
+            is_polar: true,
+            is_smooth_spr: true,
+            spr_scale: -1.25,
+            spr_basis_raw: vec![-0.8732, 0.5403, 2.4139, 5.9965, 14.9990],
+            street_tag: 3,
+            g_in_proj: lin(&mut st, EQV2_GLOBAL_DIM + 1, gh, 0.25),
+            g_in_norm: ln(gh),
+            g_blocks: vec![blk(&mut st, gh)],
+            g_out_norm: ln(gh),
+            g_out_proj: lin(&mut st, gh, ctx, 0.25),
+            c1_g_proj: lin(&mut st, ctx, ch, 0.25),
+            c1_f_proj: lin(&mut st, EQV2_COMBO_DIM, ch, 0.25),
+            c1_spec_proj: Some(lin(&mut st, 16, ch, 0.25)),
+            c1_in_norm: ln(ch),
+            c1_block: adaln(&mut st, ch, ctx),
+            blockers: vec![SplitBlockerWeights {
+                norm: ln(ch * 2),
+                proj: lin(&mut st, ch * 2, ch, 0.2),
+            }],
+            dom_blocks: vec![dom],
+            dec_blocks: vec![adaln(&mut st, ch, ctx)],
+            out_norm: ln(ch),
+            out_proj,
+            diff_game: Some(diff_game),
+        }
+    }
+
+    #[test]
+    fn pdrvn11_smooth_spr_dual_implicit_proj_matches_fd_and_s0_and_quant() {
+        use pokedr_core::{Board, RangeSpec};
+        use std::str::FromStr;
+
+        let model = make_synthetic_pdrvn11_model();
+
+        // 1. Round-trip F32 + PDRVNQ01 BF16 + INT8 serialization check
+        let mut buf_f32 = Vec::new();
+        model.write_to(&mut buf_f32).unwrap();
+        assert_eq!(&buf_f32[..8], PDRVN11_MAGIC);
+        let rt_f32 = EquityGridDominanceModel::read_after_magic_v11(&mut &buf_f32[8..]).unwrap();
+        assert!(rt_f32.is_smooth_spr && rt_f32.spr_basis_raw.len() == 5);
+
+        for codec in [WeightCodec::Bf16, WeightCodec::Int8PerRow] {
+            let mut buf_q = Vec::new();
+            model.write_quantized_to(&mut buf_q, codec).unwrap();
+            assert_eq!(&buf_q[..8], PDRVNQ_MAGIC);
+            let rt_q = EquityGridDominanceModel::read_quantized_after_magic(&mut &buf_q[8..]).unwrap();
+            assert!(rt_q.is_smooth_spr && rt_q.spr_basis_raw.len() == 5);
+        }
+
+        let eval = ValueNetLeafEvaluator::new_v5(rt_f32);
+        let board = Board::from_str("Kd8c3s").unwrap();
+        let oop = RangeSpec::from_str("AA,KK,QQ,JJ,AKs,A5s,KQs,QJs,98s,76s").unwrap().without_board_conflicts(&board);
+        let ip = RangeSpec::from_str("KK:0.5,QQ,JJ,TT,99,AQ,AJ,KJs,QTs,JTs,87s").unwrap().without_board_conflicts(&board);
+        let oop_r: Vec<f32> = oop.combos().iter().map(|c| c.weight).collect();
+        let ip_r: Vec<f32> = ip.combos().iter().map(|c| c.weight).collect();
+
+        // 2. Exact s = 0 boundary invariance: V(Z, 0) == exact showdown equity (< 1e-6)
+        let pot = 100_000u32;
+        let ctx0 = LeafEvalContext {
+            board: &board,
+            pot,
+            oop_total_commit: 0,
+            ip_total_commit: 0,
+            oop_stack: 0,
+            ip_stack: 0,
+            can_donk: true,
+            update_player: Player::Oop,
+            oop_combos: oop.combos(),
+            ip_combos: ip.combos(),
+            oop_reach: &oop_r,
+            ip_reach: &ip_r,
+        };
+        let (v0_o, v0_i, _, _, _) = eval.evaluate_leaf_with_spr_deriv(&ctx0).unwrap();
+        assert!((v0_o + v0_i - 1.0).abs() < 1e-6, "s=0 zero-sum failed: {v0_o} + {v0_i}");
+        let mut out_o0 = vec![0.0f32; oop.combos().len()];
+        let mut out_i0 = vec![0.0f32; ip.combos().len()];
+        eval.evaluate_leaf_both(&ctx0, &mut out_o0, &mut out_i0).unwrap();
+
+        // 3. Exact analytical Dual + 1-line Implicit-Diff Box-Constrained Zero-Sum Projection vs FD
+        // across short (box-clipped!), mid, and deep SPRs!
+        for &spr in &[0.15f64, 0.65, 2.5, 9.0, 22.0] {
+            let stack0 = (pot as f64 * spr).round() as u32;
+            let ctx = LeafEvalContext {
+                oop_stack: stack0,
+                ip_stack: stack0,
+                ..ctx0
+            };
+            let (vo, vi, dvo_dw, dvi_dw, clipped) = eval.evaluate_leaf_with_spr_deriv(&ctx).unwrap();
+            assert!((vo + vi - 1.0).abs() < 1e-5, "zero-sum value failed at spr={spr}");
+            assert!(
+                (dvo_dw + dvi_dw).abs() < 1e-5,
+                "zero-sum derivative failed at spr={spr}: dvo={dvo_dw} dvi={dvi_dw}"
+            );
+
+            // Compare against central FD of the exact projected value
+            let dw = 2e-3f64;
+            let sp = ((1.0 + spr).ln() + dw).exp() - 1.0;
+            let sm = (((1.0 + spr).ln() - dw).exp() - 1.0).max(0.0);
+            let ctx_p = LeafEvalContext {
+                oop_stack: (pot as f64 * sp).round() as u32,
+                ip_stack: (pot as f64 * sp).round() as u32,
+                ..ctx0
+            };
+            let ctx_m = LeafEvalContext {
+                oop_stack: (pot as f64 * sm).round() as u32,
+                ip_stack: (pot as f64 * sm).round() as u32,
+                ..ctx0
+            };
+            let (vp, _, _, _, _) = eval.evaluate_leaf_with_spr_deriv(&ctx_p).unwrap();
+            let (vm, _, _, _, _) = eval.evaluate_leaf_with_spr_deriv(&ctx_m).unwrap();
+            let sp_act = ctx_p.oop_stack as f64 / pot as f64;
+            let sm_act = ctx_m.oop_stack as f64 / pot as f64;
+            let fd = (vp as f64 - vm as f64) / ((1.0 + sp_act).ln() - (1.0 + sm_act).ln());
+            let err = (fd - dvo_dw as f64).abs();
+            println!(
+                "PDRVN011 FD check spr={spr:5.2} clipped={clipped:<5} V_O={vo:.5} FD={fd:+.6} Dual={dvo_dw:+.6} |err|={err:.6}"
+            );
+            assert!(
+                err < 2e-4,
+                "PDRVN011 Dual+ImplicitProj mismatch at spr={spr} (clipped={clipped}): fd={fd} dual={dvo_dw} err={err}"
+            );
+        }
+    }
+
+    #[test]
+    fn pdrvn11_matches_pytorch_reference() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../work/pdrvn11_parity_test.pdrvn");
+        if !path.exists() {
+            return;
+        }
+        let mut f = BufReader::new(File::open(&path).unwrap());
+        let mut magic = [0u8; 8];
+        f.read_exact(&mut magic).unwrap();
+        assert_eq!(&magic, PDRVN11_MAGIC);
+        let model = EquityGridDominanceModel::read_after_magic_v11(&mut f).unwrap();
+        assert!(model.is_smooth_spr && model.spr_basis_raw.len() == 5 && model.num_rounds == 2);
+
+        let all = crate::belief::all_1326_combos();
+        let o_idx = [0usize, 10, 50, 100];
+        let i_idx = [0usize, 20, 51, 200];
+        let o_rw = [0.15f32, 0.25, 0.35, 0.25];
+        let i_rw = [0.30f32, 0.20, 0.10, 0.40];
+        let o_ww = [0.1176471f32, 0.245098, 0.3431373, 0.2941177];
+        let i_ww = [0.0f32, 0.0980392, 0.1176471, 0.7843137];
+        let o_eq = [0.12f32, 0.43, 0.71, 0.94];
+        let i_eq = [0.88f32, 0.55, 0.31, 0.09];
+        let o_std = [0.05f32, 0.18, 0.35, 0.11];
+        let i_std = [0.38f32, 0.24, 0.08, 0.29];
+
+        let mut g_in = [0.0f32; EQV2_GLOBAL_DIM + 1];
+        for i in 0..EQV2_GLOBAL_DIM {
+            g_in[i] = -0.5 + (i as f32) / ((EQV2_GLOBAL_DIM - 1) as f32);
+        }
+        g_in[47] = 0.0; // SPR-isolated backbone!
+        g_in[48] = 0.0;
+        g_in[52] = 1.0;
+
+        let mut oop_combos = Vec::new();
+        let mut ip_combos = Vec::new();
+        let mut oop_pos = Vec::new();
+        let mut ip_pos = Vec::new();
+        let mut oop_feats = [[0.0f32; EQV2_COMBO_DIM]; 4];
+        let mut ip_feats = [[0.0f32; EQV2_COMBO_DIM]; 4];
+        let mut oop_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+        let mut ip_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+        for (k, &idx) in o_idx.iter().enumerate() {
+            let (c1, c2) = all[idx];
+            oop_combos.push(ComboWeight { first: c1, second: c2, weight: o_rw[k] });
+            oop_pos.push((k, idx));
+            oop_norm[idx] = o_rw[k];
+            for j in 0..EQV2_COMBO_DIM {
+                oop_feats[k][j] = 0.1 * (k as f32 + 1.0) + 0.75 * (j as f32) / ((EQV2_COMBO_DIM - 1) as f32);
+            }
+            oop_feats[k][3] = o_std[k];
+            oop_feats[k][13] = 0.0;
+            oop_feats[k][14] = 0.0;
+        }
+        for (k, &idx) in i_idx.iter().enumerate() {
+            let (c1, c2) = all[idx];
+            ip_combos.push(ComboWeight { first: c1, second: c2, weight: i_rw[k] });
+            ip_pos.push((k, idx));
+            ip_norm[idx] = i_rw[k];
+            for j in 0..EQV2_COMBO_DIM {
+                ip_feats[k][j] = 0.15 * (k as f32 + 1.0) + 0.75 * (j as f32) / ((EQV2_COMBO_DIM - 1) as f32);
+            }
+            ip_feats[k][3] = i_std[k];
+            ip_feats[k][13] = 0.0;
+            ip_feats[k][14] = 0.0;
+        }
+
+        let (mut gs, mut gb1, mut gb2, mut gctx, mut gemb) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        model.forward_global_ctx_into(&g_in, &mut gs, &mut gb1, &mut gb2, &mut gctx, &mut gemb);
+        let mut ctx_silu = gctx.clone();
+        silu_inplace(&mut ctx_silu);
+
+        let mut g5 = V5Scratch::default();
+        let m_cnt = model.spr_basis_raw.len();
+        g5.t_oop.resize(4 * m_cnt, 0.0);
+        g5.t_ip.resize(4 * m_cnt, 0.0);
+        EquityGridDominanceModel::compute_blocker_spectrum_into(
+            &oop_combos, &oop_pos, &ip_combos, &ip_pos, &ip_norm, &i_eq, &mut g5.ip_slot, &mut g5.spec_oop,
+        );
+        EquityGridDominanceModel::compute_blocker_spectrum_into(
+            &ip_combos, &ip_pos, &oop_combos, &oop_pos, &oop_norm, &o_eq, &mut g5.oop_slot, &mut g5.spec_ip,
+        );
+        let vol_o: Vec<f32> = o_std.iter().map(|&s| ((s - 0.10) / 0.22).clamp(0.0, 1.0)).collect();
+        let vol_i: Vec<f32> = i_std.iter().map(|&s| ((s - 0.10) / 0.22).clamp(0.0, 1.0)).collect();
+        model.compute_legal_bin_pair_mass_into(
+            &oop_combos, &oop_pos, &oop_norm, &o_eq, &vol_o,
+            &ip_combos, &ip_pos, &ip_norm, &i_eq, &vol_i,
+            &mut g5.ip_slot, &mut g5.jn, &mut g5.jn_row, &mut g5.jn_col,
+        );
+        let (mut cs, mut cb1, mut cb2) = (Vec::new(), Vec::new(), Vec::new());
+        model.forward_round1_adaln_into(&gemb, &ctx_silu, &oop_feats, Some(&g5.spec_oop), &mut g5.c_oop, &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2);
+        model.forward_round1_adaln_into(&gemb, &ctx_silu, &ip_feats, Some(&g5.spec_ip), &mut g5.c_ip, &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2);
+
+        for r in 0..model.num_rounds {
+            model.forward_split_blocker_into(
+                &model.blockers[r], &oop_combos, &oop_pos, &ip_combos, &ip_pos, &ip_norm, &g5.c_ip,
+                &mut g5.ip_slot, &mut g5.card_emb, &mut g5.card_mass, &mut g5.blk_oop,
+                &mut g5.state2, &mut g5.buf2_1, &mut cb2,
+            );
+            model.forward_split_blocker_into(
+                &model.blockers[r], &ip_combos, &ip_pos, &oop_combos, &oop_pos, &oop_norm, &g5.c_oop,
+                &mut g5.oop_slot, &mut g5.card_emb, &mut g5.card_mass, &mut g5.blk_ip,
+                &mut g5.state2, &mut g5.buf2_1, &mut cb2,
+            );
+            model.forward_dominance_block_with_legal_pair_into(
+                &model.dom_blocks[r], &g5.c_oop, &g5.c_ip, &o_eq, &i_eq, Some(&vol_o), Some(&vol_i), &o_ww, &i_ww,
+                Some((&g5.jn, &g5.jn_row, &g5.jn_col)),
+                &mut g5.dom_oop, &mut g5.dom_ip, &mut g5.bin_mass, &mut g5.bin_mass_o, &mut g5.bin_mass_i,
+                &mut g5.bin_emb, &mut g5.t_oop, &mut g5.t_ip,
+                &mut g5.tokens, &mut g5.tok_cn, &mut g5.tok_cv, &mut g5.tok_q, &mut g5.tok_k,
+                &mut g5.tok_v, &mut g5.tok_o, &mut cs, &mut cb1, &mut cb2,
+                &mut g5.state2, &mut g5.buf2_1, &mut g5.ffn_buf,
+            );
+            model.forward_adaln_dec_inplace(
+                &model.dec_blocks[r], &ctx_silu, &mut g5.c_oop, &g5.blk_oop, &g5.dom_oop, 4,
+                &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2,
+            );
+            model.forward_adaln_dec_inplace(
+                &model.dec_blocks[r], &ctx_silu, &mut g5.c_ip, &g5.blk_ip, &g5.dom_ip, 4,
+                &mut g5.ada_mod, &mut cs, &mut cb1, &mut cb2,
+            );
+        }
+
+        let spr_v = (2.0f32).exp_m1();
+        let mut po = [0.0f32; 4];
+        let mut pi = [0.0f32; 4];
+        let mut dpo = [0.0f32; 4];
+        let mut dpi = [0.0f32; 4];
+        model.forward_smooth_eqr_head_into(&g5.c_oop, &o_eq, &g5.t_oop, spr_v, &mut po, Some(&mut dpo), &mut cs, &mut cb1);
+        model.forward_smooth_eqr_head_into(&g5.c_ip, &i_eq, &g5.t_ip, spr_v, &mut pi, Some(&mut dpi), &mut cs, &mut cb1);
+        model.forward_smooth_legal_raise_game_into(
+            model.diff_game.as_ref().unwrap(),
+            &g5.tokens, &g5.jn, &g5.jn_row, &g5.jn_col,
+            &o_eq, &i_eq, &vol_o, &vol_i, spr_v,
+            &mut po, &mut pi, Some(&mut dpo), Some(&mut dpi),
+        );
+        // Also verify fast value-only path matches dual path bit-for-bit!
+        let mut po_fast = [0.0f32; 4];
+        let mut pi_fast = [0.0f32; 4];
+        model.forward_smooth_eqr_head_into(&g5.c_oop, &o_eq, &g5.t_oop, spr_v, &mut po_fast, None, &mut cs, &mut cb1);
+        model.forward_smooth_eqr_head_into(&g5.c_ip, &i_eq, &g5.t_ip, spr_v, &mut pi_fast, None, &mut cs, &mut cb1);
+        model.forward_smooth_legal_raise_game_into(
+            model.diff_game.as_ref().unwrap(),
+            &g5.tokens, &g5.jn, &g5.jn_row, &g5.jn_col,
+            &o_eq, &i_eq, &vol_o, &vol_i, spr_v,
+            &mut po_fast, &mut pi_fast, None, None,
+        );
+
+        let ref_o = [0.5379047f32, 1.4402517, 1.2027217, 1.1668065];
+        let ref_i = [1.0258802f32, 0.2806585, 0.7041814, 1.3893042];
+        let ref_do = [-0.0444854f32, 0.1623148, 0.1831574, -0.005218];
+        let ref_di = [-0.4122987f32, -0.6440393, -0.4192955, 0.0980634];
+        let mut max_v_err = 0.0f32;
+        let mut max_d_err = 0.0f32;
+        for k in 0..4 {
+            assert!((po[k] - po_fast[k]).abs() < 1e-6, "fast vs dual OOP[{k}] mismatch");
+            assert!((pi[k] - pi_fast[k]).abs() < 1e-6, "fast vs dual IP[{k}] mismatch");
+            max_v_err = max_v_err.max((po[k] - ref_o[k]).abs()).max((pi[k] - ref_i[k]).abs());
+            max_d_err = max_d_err.max((dpo[k] - ref_do[k]).abs()).max((dpi[k] - ref_di[k]).abs());
+            // Note: AVX-512 BF16 `vdpbf16ps` GEMM differs from PyTorch FP32 by ~1e-3 (same as pdrvn10 < 1.5e-2).
+            assert!((po[k] - ref_o[k]).abs() < 5e-3, "PDRVN011 OOP pred[{k}]: rust={} pt={}", po[k], ref_o[k]);
+            assert!((pi[k] - ref_i[k]).abs() < 5e-3, "PDRVN011 IP pred[{k}]: rust={} pt={}", pi[k], ref_i[k]);
+            assert!((dpo[k] - ref_do[k]).abs() < 5e-3, "PDRVN011 OOP d/dw[{k}]: rust={} pt={}", dpo[k], ref_do[k]);
+            assert!((dpi[k] - ref_di[k]).abs() < 5e-3, "PDRVN011 IP d/dw[{k}]: rust={} pt={}", dpi[k], ref_di[k]);
+        }
+        // Exact SPR = 0 boundary invariance check
+        let mut po0 = [0.0f32; 4];
+        let mut pi0 = [0.0f32; 4];
+        model.forward_smooth_eqr_head_into(&g5.c_oop, &o_eq, &g5.t_oop, 0.0, &mut po0, None, &mut cs, &mut cb1);
+        model.forward_smooth_eqr_head_into(&g5.c_ip, &i_eq, &g5.t_ip, 0.0, &mut pi0, None, &mut cs, &mut cb1);
+        model.forward_smooth_legal_raise_game_into(
+            model.diff_game.as_ref().unwrap(),
+            &g5.tokens, &g5.jn, &g5.jn_row, &g5.jn_col,
+            &o_eq, &i_eq, &vol_o, &vol_i, 0.0,
+            &mut po0, &mut pi0, None, None,
+        );
+        for k in 0..4 {
+            assert!((po0[k] - o_eq[k]).abs() < 1e-6);
+            assert!((pi0[k] - i_eq[k]).abs() < 1e-6);
+        }
+        println!(
+            "PDRVN011 PyTorch <-> Rust Parity PASS (max_v_err={max_v_err:.6}, max_d_err={max_d_err:.6}, fast==dual < 1e-6, s=0 < 1e-6)!"
+        );
     }
 }

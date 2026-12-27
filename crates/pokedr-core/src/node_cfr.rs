@@ -272,6 +272,10 @@ pub struct FlopChanceNodeCfv {
     /// Raw root-scale CFVs at this node (`E[oop_cfv] + E[ip_cfv] == root_pot * pair_mass`).
     pub oop_cfv: Vec<f32>,
     pub ip_cfv: Vec<f32>,
+    /// Exact 1-pass Scaling Envelope-Theorem Sobolev derivative `dV_O* / d[ln(1 + s)]` for the
+    /// continuation subgame rooted at this chance node (exact when Turn/River subtrees use
+    /// threshold-free, non-geometric pot-fraction + explicit AllIn sizings).
+    pub d_oop_ev_dlog1p_spr: f32,
 }
 
 #[derive(Debug)]
@@ -3416,6 +3420,9 @@ impl NodeLocalCfrSolver {
         let min_oop = root_oop_sum * min_reach_frac.max(1e-6);
         let min_ip = root_ip_sum * min_reach_frac.max(1e-6);
         let mut scratch = NodeLocalScratch::new(self);
+        let mut has_allin = vec![false; self.nodes.len()];
+        self.mark_allin_descendants(0, &mut has_allin);
+        let mut d_oop_buf = vec![0.0f32; self.oop_combos.len()];
         let mut out = Vec::new();
         for node_index in 0..self.nodes.len() {
             let node = self.nodes[node_index].get();
@@ -3454,6 +3461,31 @@ impl NodeLocalCfrSolver {
                 &mut ip_cfv,
                 &mut scratch,
             )?;
+            let d_oop_ev_dlog1p_spr = if self.leaf_evaluator.is_none() && node.pot > 0 {
+                let legal_z = self.legal_joint_weight(&oop_reach, &ip_reach) as f64;
+                if legal_z > 1e-12 {
+                    scratch.side_cache.entries.clear();
+                    self.evaluate_stack_deriv_side_into(
+                        node_index,
+                        &oop_reach,
+                        &ip_reach,
+                        &has_allin,
+                        &mut d_oop_buf,
+                        &mut scratch,
+                    )?;
+                    let mut num = 0.0f64;
+                    for (&r, &v) in oop_reach.iter().zip(&d_oop_buf) {
+                        num += (r as f64) * (v as f64);
+                    }
+                    let eff_s = node.oop_stack.min(node.ip_stack) as f64;
+                    let spr = eff_s / (node.pot as f64);
+                    ((1.0 + spr) * (num / legal_z)) as f32
+                } else {
+                    0.0
+                }
+            } else {
+                f32::NAN
+            };
             out.push(FlopChanceNodeCfv {
                 node_index,
                 board: node.board.clone(),
@@ -3467,6 +3499,7 @@ impl NodeLocalCfrSolver {
                 ip_reach,
                 oop_cfv,
                 ip_cfv,
+                d_oop_ev_dlog1p_spr,
             });
         }
         Ok(out)

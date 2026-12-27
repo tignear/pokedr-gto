@@ -28,13 +28,21 @@ from model_v5 import EquityGridDominanceNet
 from model_v7 import PolarSpecNet
 from model_v8 import DiffGamePolarNet
 from model_v9 import LegalRaiseDiffGameNet
+from model_v11 import SmoothSprSobolevNet, project_box_zs_with_deriv
 from suit_aug import build_combo_tables
 from train_v4 import load_weighted_shards_to_gpu, weighted_eqv2_loss
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Train/Benchmark PDRVN003/004/005 architectures on Blackwell")
-    parser.add_argument("--arch", choices=["v3", "v4", "v5", "v5_r2", "v5_inv", "v5_inv_r2", "v7", "v7_r2", "v8", "v8_r2", "v9", "v9_r2", "v10", "v10_r2"], required=True)
+    parser = argparse.ArgumentParser(description="Train/Benchmark PDRVN003..011 architectures on Blackwell")
+    parser.add_argument(
+        "--arch",
+        choices=[
+            "v3", "v4", "v5", "v5_r2", "v5_inv", "v5_inv_r2",
+            "v7", "v7_r2", "v8", "v8_r2", "v9", "v9_r2", "v10", "v10_r2", "v11", "v11_r2",
+        ],
+        required=True,
+    )
     parser.add_argument("--dataset", type=Path, nargs="+", required=True)
     parser.add_argument("--equity", type=Path, nargs="+", required=True)
     parser.add_argument("--sample-weights", type=float, nargs="*", default=[])
@@ -61,6 +69,8 @@ def main() -> int:
     parser.add_argument("--proj-zs", action="store_true")
     parser.add_argument("--with-can-donk", action="store_true", help="Include 53rd global feature can_donk (from .pdrds pad[0])")
     parser.add_argument("--huber-delta", type=float, default=0.05)
+    parser.add_argument("--sobolev-weight", type=float, default=0.25, help="Sobolev Huber loss weight on scalar dV_O/d[ln(1+s)] for v11/v11_r2")
+    parser.add_argument("--sobolev-huber-delta", type=float, default=0.05)
     parser.add_argument("--ema-decay", type=float, default=0.995)
     parser.add_argument("--compile", action="store_true")
     parser.add_argument("--seed", type=int, default=20265001)
@@ -111,6 +121,19 @@ def main() -> int:
             num_tokens=args.num_tokens,
             num_heads=args.num_heads,
             street_tag=street_tag,
+        ).to(device)
+    elif args.arch in ("v11", "v11_r2"):
+        rounds = 2 if args.arch == "v11_r2" else 1
+        model = SmoothSprSobolevNet(
+            global_h=args.global_h,
+            global_blocks=args.global_blocks,
+            context_dim=args.context_dim,
+            combo_h=args.combo_h,
+            num_eq_bins=max(args.num_bins // 2, 8),
+            num_heads=args.num_heads,
+            num_rounds=rounds,
+            street_tag=street_tag,
+            global_in=53 if args.with_can_donk else 52,
         ).to(device)
     elif args.arch in ("v9", "v9_r2", "v10", "v10_r2"):
         rounds = 2 if args.arch in ("v9_r2", "v10_r2") else 1
@@ -189,6 +212,8 @@ def main() -> int:
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
 
+    is_v11 = args.arch in ("v11", "v11_r2")
+
     def forward_net(net, g_in, f_oop, f_ip, eq_oop, eq_ip, oop_r, ip_r, m_ip, m_oop):
         if args.arch == "v3":
             return net(g_in, f_oop, f_ip, eq_oop, eq_ip, oop_r * m_ip, ip_r * m_oop)
@@ -199,6 +224,8 @@ def main() -> int:
             net.export_pdrvn3(out_path)
         elif args.arch == "v4":
             net.export_pdrvn4(out_path)
+        elif is_v11:
+            net.export_pdrvn11(out_path)
         elif args.arch in ("v9", "v9_r2", "v10", "v10_r2"):
             net.export_pdrvn9(out_path)
         elif args.arch in ("v8", "v8_r2"):
@@ -229,7 +256,8 @@ def main() -> int:
             nut_oop = (eq_oop >= 0.85).to(eq_oop.dtype)
             nut_ip = (eq_ip >= 0.85).to(eq_ip.dtype)
         sw = split_t[11].index_select(0, idx)
-        return meta_b, oop_r, ip_r, oop_y, ip_y, eq_oop, eq_ip, std_oop, std_ip, nut_oop, nut_ip, sw
+        sob_y = split_t[12].index_select(0, idx)
+        return meta_b, oop_r, ip_r, oop_y, ip_y, eq_oop, eq_ip, std_oop, std_ip, nut_oop, nut_ip, sw, sob_y
 
     best_score = float("inf")
     t_start = time.monotonic()
@@ -244,7 +272,7 @@ def main() -> int:
 
         for s in range(0, end, bsz):
             idx = perm[s : s + bsz]
-            meta_b, oop_r, ip_r, oop_y, ip_y, eq_oop, eq_ip, std_oop, std_ip, nut_oop, nut_ip, sw = (
+            meta_b, oop_r, ip_r, oop_y, ip_y, eq_oop, eq_ip, std_oop, std_ip, nut_oop, nut_ip, sw, sob_y = (
                 unpack_batch(train_t, idx)
             )
             if exact_train_mask is not None and epoch >= args.exact_ramp_epoch:
@@ -264,25 +292,56 @@ def main() -> int:
             )
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                pred_oop, pred_ip = forward_net(
-                    train_model, g_in, f_oop, f_ip, eq_oop, eq_ip, oop_r, ip_r, m_ip, m_oop
-                )
-                po_f, pi_f = pred_oop.float(), pred_ip.float()
-                if args.proj_zs:
+                if is_v11:
                     wo = oop_r * m_ip
                     wi = ip_r * m_oop
-                    raw_zs = ((wo * po_f).sum(dim=1) + (wi * pi_f).sum(dim=1) - pm) / pm
-                    shift = 0.5 * raw_zs.unsqueeze(1)
-                    loss_p, m, _ = weighted_eqv2_loss(
-                        po_f - shift, pi_f - shift, oop_r, ip_r, oop_y, ip_y, m_ip, m_oop, pm, sw,
-                        zero_sum_weight=0.0, huber_delta=args.huber_delta,
+                    po_f, pi_f, dpo_dw, dpi_dw, spr_val = train_model.forward_with_deriv(
+                        g_in, f_oop, f_ip, eq_oop, eq_ip, oop_r, ip_r, wo, wi, combo_cards
                     )
-                    loss = loss_p + 0.05 * (raw_zs ** 2).mean()
+                    if args.proj_zs:
+                        po_p, pi_p, dV_pred, raw_zs = project_box_zs_with_deriv(
+                            po_f, pi_f, dpo_dw, dpi_dw, wo, wi, pm, spr_val
+                        )
+                        loss_p, m, _ = weighted_eqv2_loss(
+                            po_p, pi_p, oop_r, ip_r, oop_y, ip_y, m_ip, m_oop, pm, sw,
+                            zero_sum_weight=0.0, huber_delta=args.huber_delta,
+                        )
+                        loss = loss_p + 0.05 * (raw_zs ** 2).mean()
+                    else:
+                        dV_pred = (wo * dpo_dw).sum(dim=1) / pm.clamp_min(1e-8)
+                        loss, m, _ = weighted_eqv2_loss(
+                            po_f, pi_f, oop_r, ip_r, oop_y, ip_y, m_ip, m_oop, pm, sw,
+                            zero_sum_weight=0.5, huber_delta=args.huber_delta,
+                        )
+                    sob_valid = torch.isfinite(sob_y)
+                    if args.sobolev_weight > 0.0 and sob_valid.any():
+                        sob_tgt = torch.where(sob_valid, sob_y, torch.zeros_like(sob_y))
+                        sob_err = torch.nn.functional.huber_loss(
+                            dV_pred, sob_tgt, reduction="none", delta=args.sobolev_huber_delta
+                        )
+                        sob_w = sw * sob_valid.to(sw.dtype)
+                        sob_loss = (sob_err * sob_w).sum() / sob_w.sum().clamp_min(1e-8)
+                        loss = loss + args.sobolev_weight * sob_loss
                 else:
-                    loss, m, _ = weighted_eqv2_loss(
-                        po_f, pi_f, oop_r, ip_r, oop_y, ip_y, m_ip, m_oop, pm, sw,
-                        zero_sum_weight=0.5, huber_delta=args.huber_delta,
+                    pred_oop, pred_ip = forward_net(
+                        train_model, g_in, f_oop, f_ip, eq_oop, eq_ip, oop_r, ip_r, m_ip, m_oop
                     )
+                    po_f, pi_f = pred_oop.float(), pred_ip.float()
+                    if args.proj_zs:
+                        wo = oop_r * m_ip
+                        wi = ip_r * m_oop
+                        raw_zs = ((wo * po_f).sum(dim=1) + (wi * pi_f).sum(dim=1) - pm) / pm
+                        shift = 0.5 * raw_zs.unsqueeze(1)
+                        loss_p, m, _ = weighted_eqv2_loss(
+                            po_f - shift, pi_f - shift, oop_r, ip_r, oop_y, ip_y, m_ip, m_oop, pm, sw,
+                            zero_sum_weight=0.0, huber_delta=args.huber_delta,
+                        )
+                        loss = loss_p + 0.05 * (raw_zs ** 2).mean()
+                    else:
+                        loss, m, _ = weighted_eqv2_loss(
+                            po_f, pi_f, oop_r, ip_r, oop_y, ip_y, m_ip, m_oop, pm, sw,
+                            zero_sum_weight=0.5, huber_delta=args.huber_delta,
+                        )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
@@ -300,13 +359,15 @@ def main() -> int:
         eval_net = ema_model if (ema_model is not None and epoch >= 5) else model
         eval_net.eval()
         val_per_mae = torch.empty((val_n,), device=device, dtype=torch.float32)
+        val_sob_pred = torch.full((val_n,), float("nan"), device=device, dtype=torch.float32)
+        val_sob_tgt = torch.full((val_n,), float("nan"), device=device, dtype=torch.float32)
         val_zs_sum = 0.0
         val_batches = 0
         with torch.no_grad():
             for s in range(0, val_n, args.batch_size):
                 e = min(s + args.batch_size, val_n)
                 idx = torch.arange(s, e, device=device)
-                meta_b, oop_r, ip_r, oop_y, ip_y, eq_oop, eq_ip, std_oop, std_ip, nut_oop, nut_ip, sw = (
+                meta_b, oop_r, ip_r, oop_y, ip_y, eq_oop, eq_ip, std_oop, std_ip, nut_oop, nut_ip, sw, sob_y = (
                     unpack_batch(val_t, idx)
                 )
                 if args.with_can_donk and meta_b.shape[1] >= 6:
@@ -317,27 +378,45 @@ def main() -> int:
                 g_in, f_oop, f_ip, m_ip, m_oop, pm = compute_eqv2_features_gpu(
                     meta_b, oop_r, ip_r, eq_oop, eq_ip, std_oop, std_ip, nut_oop, nut_ip, combo_cards
                 )
-                with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                    pred_oop, pred_ip = forward_net(
-                        eval_net, g_in, f_oop, f_ip, eq_oop, eq_ip, oop_r, ip_r, m_ip, m_oop
-                    )
-                po_f, pi_f = pred_oop.float(), pred_ip.float()
-                if args.proj_zs:
+                if is_v11:
                     wo = oop_r * m_ip
                     wi = ip_r * m_oop
-                    raw_zs = ((wo * po_f).sum(dim=1) + (wi * pi_f).sum(dim=1) - pm) / pm
-                    shift = 0.5 * raw_zs.unsqueeze(1)
+                    with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                        po_f, pi_f, dpo_dw, dpi_dw, spr_val = eval_net.forward_with_deriv(
+                            g_in, f_oop, f_ip, eq_oop, eq_ip, oop_r, ip_r, wo, wi, combo_cards
+                        )
+                    po_p, pi_p, dV_pred, raw_zs = project_box_zs_with_deriv(
+                        po_f, pi_f, dpo_dw, dpi_dw, wo, wi, pm, spr_val
+                    )
                     _, _, pmae = weighted_eqv2_loss(
-                        po_f - shift, pi_f - shift, oop_r, ip_r, oop_y, ip_y, m_ip, m_oop, pm, sw,
+                        po_p, pi_p, oop_r, ip_r, oop_y, ip_y, m_ip, m_oop, pm, sw,
                         zero_sum_weight=0.0, huber_delta=args.huber_delta,
                     )
                     val_zs_sum += float(raw_zs.abs().mean().item())
+                    val_sob_pred[s:e] = dV_pred
+                    val_sob_tgt[s:e] = sob_y
                 else:
-                    _, m, pmae = weighted_eqv2_loss(
-                        po_f, pi_f, oop_r, ip_r, oop_y, ip_y, m_ip, m_oop, pm, sw,
-                        zero_sum_weight=0.5, huber_delta=args.huber_delta,
-                    )
-                    val_zs_sum += m["zs_abs"]
+                    with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                        pred_oop, pred_ip = forward_net(
+                            eval_net, g_in, f_oop, f_ip, eq_oop, eq_ip, oop_r, ip_r, m_ip, m_oop
+                        )
+                    po_f, pi_f = pred_oop.float(), pred_ip.float()
+                    if args.proj_zs:
+                        wo = oop_r * m_ip
+                        wi = ip_r * m_oop
+                        raw_zs = ((wo * po_f).sum(dim=1) + (wi * pi_f).sum(dim=1) - pm) / pm
+                        shift = 0.5 * raw_zs.unsqueeze(1)
+                        _, _, pmae = weighted_eqv2_loss(
+                            po_f - shift, pi_f - shift, oop_r, ip_r, oop_y, ip_y, m_ip, m_oop, pm, sw,
+                            zero_sum_weight=0.0, huber_delta=args.huber_delta,
+                        )
+                        val_zs_sum += float(raw_zs.abs().mean().item())
+                    else:
+                        _, m, pmae = weighted_eqv2_loss(
+                            po_f, pi_f, oop_r, ip_r, oop_y, ip_y, m_ip, m_oop, pm, sw,
+                            zero_sum_weight=0.5, huber_delta=args.huber_delta,
+                        )
+                        val_zs_sum += m["zs_abs"]
                 val_per_mae[s:e] = pmae
                 val_batches += 1
 
@@ -366,10 +445,23 @@ def main() -> int:
             export_net(eval_net, args.out)
             saved = " [SAVED]"
 
+        sob_str = ""
+        if is_v11:
+            sv = torch.isfinite(val_sob_tgt)
+            if sv.any():
+                sp = val_sob_pred[sv]
+                st = val_sob_tgt[sv]
+                s_mae = float((sp - st).abs().mean().item())
+                s_sign = float((((sp >= 0) & (st >= 0)) | ((sp <= 0) & (st <= 0))).float().mean().item()) * 100.0
+                dx = sp - sp.mean()
+                dy = st - st.mean()
+                s_r = float((dx * dy).sum().item() / (dx.norm().item() * dy.norm().item() + 1e-12))
+                sob_str = f" sob[mae={s_mae:.4f} r={s_r:.3f} sign={s_sign:.1f}%]"
+
         if epoch == 1 or epoch % 5 == 0 or epoch >= args.epochs - 5 or saved:
             print(
                 f"[{args.arch}] epoch={epoch:03d}/{args.epochs} lr={lr_now:.2e} "
-                f"train_mae={tr_mae:.4f}pot val_mae={val_mae:.4f}pot{shard_str} "
+                f"train_mae={tr_mae:.4f}pot val_mae={val_mae:.4f}pot{shard_str}{sob_str} "
                 f"val_zs={val_zs:.4f} elapsed={elapsed:.1f}s{saved}",
                 flush=True,
             )

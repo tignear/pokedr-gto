@@ -1077,6 +1077,7 @@ pub fn run_generate_dataset(
     turn_vnet: Option<PathBuf>,
     selfplay_pbs_path: Option<PathBuf>,
     selfplay_frac: f32,
+    sobolev_tree: bool,
     out_path: PathBuf,
     log_interval: usize,
 ) -> Result<(), String> {
@@ -1143,6 +1144,7 @@ pub fn run_generate_dataset(
         turn_leaf_before_chance,
         selfplay_pbs,
         selfplay_frac,
+        sobolev_tree,
     };
     let (count, elapsed) = generate_cfv_dataset(&cfg, &out_path, log_interval)?;
     println!(
@@ -3049,6 +3051,7 @@ pub fn run_generate_exact_flop(
     selfplay_pbs: Option<PathBuf>,
     selfplay_frac: f32,
     preflop_bp: Option<PathBuf>,
+    sobolev_tree: bool,
     out_root: PathBuf,
     out_end: PathBuf,
     log_interval: usize,
@@ -3082,6 +3085,7 @@ pub fn run_generate_exact_flop(
         selfplay_pbs: sp_bank,
         selfplay_frac,
         preflop_bp: bp,
+        sobolev_tree,
     };
     let stats = pokedr_agent::generate_exact_flop_ground_truth(
         &cfg,

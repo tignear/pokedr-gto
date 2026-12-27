@@ -17,6 +17,7 @@ use std::time::Instant;
 
 pub const PDRDS_MAGIC: &[u8; 8] = b"PDRDS001";
 pub const PDRPBS_MAGIC: &[u8; 8] = b"PDRPBS01";
+pub const PDRSOB_MAGIC: &[u8; 8] = b"PDRSOB01";
 
 /// Compact Public Belief State (PBS) record collected during ReBeL self-play.
 #[derive(Debug, Clone)]
@@ -141,6 +142,8 @@ pub struct DatasetSample {
     pub ip_range: Vec<f32>,  // 1326, sum=1
     pub oop_cfv: Vec<f32>,   // 1326, pot=1 normalized
     pub ip_cfv: Vec<f32>,    // 1326, pot=1 normalized
+    /// Exact 1-pass Scaling Envelope-Theorem Sobolev label `dV_O* / d[ln(1 + s)]` (`NaN` if N/A).
+    pub d_oop_ev_dlog1p_spr: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -167,6 +170,9 @@ pub struct DatasetGenConfig {
     pub selfplay_pbs: Option<Arc<Vec<PbsRecord>>>,
     /// Fraction of generated samples drawn from `selfplay_pbs` when provided (e.g. `0.60`).
     pub selfplay_frac: f32,
+    /// Use threshold-free, non-geometric fixed-pot-fraction + explicit-AllIn trees (`max_raises=2`)
+    /// and write exact 1-pass `dV_O*/d[ln(1+s)]` Sobolev sidecar (`.pdrsob`).
+    pub sobolev_tree: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -506,18 +512,30 @@ fn solve_single_sample(cfg: &DatasetGenConfig, sample_idx: usize) -> Result<Data
                 ip_range: ip_range_1326,
                 oop_cfv: oop_cfv_1326,
                 ip_cfv: ip_cfv_1326,
+                d_oop_ev_dlog1p_spr: f32::NAN,
             });
         }
     }
 
     let spr = eff_stack as f32 / pot.max(1) as f32;
-    let abstraction_mode = if cfg.street == Street::Turn && cfg.turn_leaf_evaluator.is_none() {
-        // Use slim river continuation tree for fast exact Turn-to-River solving
-        AgentMode::Match
+    let (pot, eff_stack, abstraction) = if cfg.sobolev_tree && cfg.turn_leaf_evaluator.is_none() {
+        let p_scale = 10_000u32;
+        let s_scale = ((p_scale as f64) * (spr as f64)).round().max(100.0) as u32;
+        let abs = threshold_free_sobolev_abstraction();
+        (p_scale, s_scale, abs)
     } else {
-        AgentMode::FastEval
+        let abstraction_mode = if cfg.street == Street::Turn && cfg.turn_leaf_evaluator.is_none() {
+            // Use slim river continuation tree for fast exact Turn-to-River solving
+            AgentMode::Match
+        } else {
+            AgentMode::FastEval
+        };
+        (
+            pot,
+            eff_stack,
+            postflop_abstraction_for_spot(cfg.street, abstraction_mode, spr),
+        )
     };
-    let abstraction = postflop_abstraction_for_spot(cfg.street, abstraction_mode, spr);
     let depth_limit = match cfg.street {
         Street::River => DepthLimit::None,
         Street::Turn => {
@@ -591,6 +609,11 @@ fn solve_single_sample(cfg: &DatasetGenConfig, sample_idx: usize) -> Result<Data
     solver.run_with_progress(cfr_config, |_| {})?;
 
     let (oop_cfv_raw, ip_cfv_raw) = solver.root_cfv()?;
+    let d_oop_ev_dlog1p_spr = if cfg.sobolev_tree && leaf_eval.is_none() {
+        solver.stack_scaling_sobolev_gradient()?.d_oop_ev_dlog1p_spr as f32
+    } else {
+        f32::NAN
+    };
     let oop_combos = solver.oop_combos();
     let ip_combos = solver.ip_combos();
     let oop_sum: f32 = oop_combos.iter().map(|c| c.weight).sum();
@@ -664,7 +687,95 @@ fn solve_single_sample(cfg: &DatasetGenConfig, sample_idx: usize) -> Result<Data
         ip_range: ip_range_1326,
         oop_cfv: oop_cfv_1326,
         ip_cfv: ip_cfv_1326,
+        d_oop_ev_dlog1p_spr,
     })
+}
+
+/// Threshold-free, non-geometric fixed-pot-fraction + overbet + explicit-AllIn abstraction
+/// (`max_raises = 2`) where ONLY `TerminalReason::AllIn` showdowns depend on effective stack `S_0`,
+/// guaranteeing exact 1-pass `stack_scaling_sobolev_gradient()` across `SPR 0.3..100.0`.
+pub fn threshold_free_sobolev_abstraction() -> pokedr_core::ActionAbstraction {
+    use pokedr_core::{ActionAbstraction, BetSizeSpec, RaisePolicy, RaiseSizeSpec, StreetTemplate};
+    ActionAbstraction {
+        min_bet: 100,
+        flop: StreetTemplate {
+            first_bet_sizes: vec![
+                BetSizeSpec::PotFraction(0.33),
+                BetSizeSpec::PotFraction(0.85),
+                BetSizeSpec::AllIn,
+            ],
+            donk_bet_sizes: vec![
+                BetSizeSpec::PotFraction(0.33),
+                BetSizeSpec::AllIn,
+            ],
+        },
+        turn: StreetTemplate {
+            first_bet_sizes: vec![
+                BetSizeSpec::PotFraction(0.50),
+                BetSizeSpec::PotFraction(1.50),
+                BetSizeSpec::AllIn,
+            ],
+            donk_bet_sizes: vec![
+                BetSizeSpec::PotFraction(0.50),
+                BetSizeSpec::AllIn,
+            ],
+        },
+        river: StreetTemplate {
+            first_bet_sizes: vec![
+                BetSizeSpec::PotFraction(0.75),
+                BetSizeSpec::PotFraction(2.00),
+                BetSizeSpec::AllIn,
+            ],
+            donk_bet_sizes: vec![
+                BetSizeSpec::PotFraction(0.75),
+                BetSizeSpec::AllIn,
+            ],
+        },
+        raise: RaisePolicy {
+            raise_multiplier: 2.5,
+            raise_sizes: vec![RaiseSizeSpec::PotFraction(1.00), RaiseSizeSpec::AllIn],
+            max_raises_per_street: 2,
+            shove_spr_threshold: 0.0,
+            shove_commit_fraction: 1.0,
+            add_all_in_threshold: 0.0,
+            force_all_in_threshold: 0.0,
+            merging_threshold: 0.0,
+        },
+    }
+}
+
+/// Companion `.pdrsob` path for a `.pdrds` path (replaces extension with `pdrsob`).
+pub fn pdrsob_path_for(pdrds_path: impl AsRef<Path>) -> std::path::PathBuf {
+    pdrds_path.as_ref().with_extension("pdrsob")
+}
+
+/// Write `PDRSOB01` sidecar (`magic[8] + street_tag[u32] + count[u64] + f32[count]`) containing
+/// exact 1-pass scalar Sobolev labels `dV_O* / d[ln(1 + s)]`.
+pub fn write_pdrsob_file(
+    out_path: impl AsRef<Path>,
+    street_tag: u32,
+    samples: &[DatasetSample],
+) -> Result<(), String> {
+    if let Some(parent) = out_path.as_ref().parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create dir {}: {e}", parent.display()))?;
+        }
+    }
+    let file = File::create(out_path.as_ref())
+        .map_err(|e| format!("failed to create {}: {e}", out_path.as_ref().display()))?;
+    let mut w = BufWriter::new(file);
+    w.write_all(PDRSOB_MAGIC)
+        .map_err(|e| format!("write error: {e}"))?;
+    w.write_all(&street_tag.to_le_bytes())
+        .map_err(|e| format!("write error: {e}"))?;
+    w.write_all(&(samples.len() as u64).to_le_bytes())
+        .map_err(|e| format!("write error: {e}"))?;
+    for s in samples {
+        w.write_all(&s.d_oop_ev_dlog1p_spr.to_le_bytes())
+            .map_err(|e| format!("write error: {e}"))?;
+    }
+    w.flush().map_err(|e| format!("flush error: {e}"))
 }
 
 /// Generate `cfg.num_samples` exact CFV training samples in parallel across CPU threads
@@ -752,6 +863,9 @@ pub fn generate_cfv_dataset(
         }
     }
     w.flush().map_err(|e| format!("flush error: {e}"))?;
+    if cfg.sobolev_tree && cfg.turn_leaf_evaluator.is_none() {
+        write_pdrsob_file(pdrsob_path_for(&out_path), street_tag, &samples)?;
+    }
     Ok((samples.len(), started.elapsed().as_secs_f64()))
 }
 
@@ -817,6 +931,9 @@ pub struct ExactFlopGenConfig {
     pub selfplay_pbs: Option<Arc<Vec<PbsRecord>>>,
     pub selfplay_frac: f32,
     pub preflop_bp: Option<Arc<crate::preflop_solver::PreflopBlueprint>>,
+    /// Use threshold-free, non-geometric fixed-pot-fraction + overbet + explicit-AllIn trees
+    /// (with no stack thresholds) and emit `.pdrsob` sidecar Sobolev labels `dV_O*/d[ln(1+s)]`.
+    pub sobolev_tree: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -896,6 +1013,7 @@ fn pack_node_cfv_sample(
     ip_reach: &[f32],
     oop_cfv_raw: &[f32],
     ip_cfv_raw: &[f32],
+    d_oop_ev_dlog1p_spr: f32,
 ) -> Option<DatasetSample> {
     let oop_sum: f32 = oop_reach.iter().sum();
     let ip_sum: f32 = ip_reach.iter().sum();
@@ -972,6 +1090,7 @@ fn pack_node_cfv_sample(
         ip_range: ip_range_1326,
         oop_cfv: oop_cfv_1326,
         ip_cfv: ip_cfv_1326,
+        d_oop_ev_dlog1p_spr,
     })
 }
 
@@ -1094,30 +1213,70 @@ fn solve_single_exact_flop_tree(
     };
 
     let spr = eff_stack as f32 / pot.max(1) as f32;
-    let mut abs = postflop_abstraction_for_spot(Street::Flop, AgentMode::FastEval, spr);
-    // Crisp 2-size Flop + 1-size geometric Turn/River full 49x48 tree: ~2.5x faster exact solving
-    // while yielding 6-8 rich Flop->Turn chance nodes (x-x, small-c, big-c, donk-c, xr-c) per tree!
-    let big_flop = if spr >= 12.0 { 1.00 } else if spr <= 2.5 { 0.75 } else { 0.85 };
-    abs.flop = pokedr_core::StreetTemplate {
-        first_bet_sizes: vec![
-            pokedr_core::BetSizeSpec::PotFraction(0.33),
-            pokedr_core::BetSizeSpec::PotFraction(big_flop),
-        ],
-        donk_bet_sizes: vec![pokedr_core::BetSizeSpec::PotFraction(0.33)],
+    let (pot, eff_stack, abs) = if cfg.sobolev_tree {
+        // Threshold-free, non-geometric fixed-pot-fraction + explicit-AllIn tree with `pot=10_000`
+        // so every Flop->Turn chance node emits exact 1-pass `dV_O*/d[ln(1+s)]` Sobolev labels AND
+        // richer Turn/River overbet+AllIn continuation values.
+        let p_scale = 10_000u32;
+        let s_scale = ((p_scale as f64) * (spr as f64)).round().clamp(300.0, 1_000_000.0) as u32;
+        let mut a = threshold_free_sobolev_abstraction();
+        a.flop = pokedr_core::StreetTemplate {
+            first_bet_sizes: vec![
+                pokedr_core::BetSizeSpec::PotFraction(0.33),
+                pokedr_core::BetSizeSpec::PotFraction(0.85),
+                pokedr_core::BetSizeSpec::AllIn,
+            ],
+            donk_bet_sizes: vec![pokedr_core::BetSizeSpec::PotFraction(0.33)],
+        };
+        a.turn = pokedr_core::StreetTemplate {
+            first_bet_sizes: vec![
+                pokedr_core::BetSizeSpec::PotFraction(0.50),
+                pokedr_core::BetSizeSpec::PotFraction(1.50),
+                pokedr_core::BetSizeSpec::AllIn,
+            ],
+            donk_bet_sizes: vec![pokedr_core::BetSizeSpec::PotFraction(0.50)],
+        };
+        a.river = pokedr_core::StreetTemplate {
+            first_bet_sizes: vec![
+                pokedr_core::BetSizeSpec::PotFraction(0.75),
+                pokedr_core::BetSizeSpec::PotFraction(2.00),
+                pokedr_core::BetSizeSpec::AllIn,
+            ],
+            donk_bet_sizes: vec![pokedr_core::BetSizeSpec::PotFraction(0.75)],
+        };
+        a.raise.raise_sizes = vec![
+            pokedr_core::RaiseSizeSpec::PotFraction(1.00),
+            pokedr_core::RaiseSizeSpec::AllIn,
+        ];
+        a.raise.max_raises_per_street = 1;
+        (p_scale, s_scale, a)
+    } else {
+        let mut abs = postflop_abstraction_for_spot(Street::Flop, AgentMode::FastEval, spr);
+        // Crisp 2-size Flop + 1-size geometric Turn/River full 49x48 tree: ~2.5x faster exact solving
+        // while yielding 6-8 rich Flop->Turn chance nodes (x-x, small-c, big-c, donk-c, xr-c) per tree!
+        let big_flop = if spr >= 12.0 { 1.00 } else if spr <= 2.5 { 0.75 } else { 0.85 };
+        abs.flop = pokedr_core::StreetTemplate {
+            first_bet_sizes: vec![
+                pokedr_core::BetSizeSpec::PotFraction(0.33),
+                pokedr_core::BetSizeSpec::PotFraction(big_flop),
+            ],
+            donk_bet_sizes: vec![pokedr_core::BetSizeSpec::PotFraction(0.33)],
+        };
+        let turn_frac = if spr >= 8.0 { 1.0 } else { 0.75 };
+        abs.turn = pokedr_core::StreetTemplate {
+            first_bet_sizes: vec![
+                pokedr_core::BetSizeSpec::PotFraction(0.50),
+                pokedr_core::BetSizeSpec::PotFraction(turn_frac),
+            ],
+            donk_bet_sizes: vec![pokedr_core::BetSizeSpec::PotFraction(0.50)],
+        };
+        abs.river = pokedr_core::StreetTemplate {
+            first_bet_sizes: vec![pokedr_core::BetSizeSpec::PotFraction(0.75)],
+            donk_bet_sizes: Vec::new(),
+        };
+        abs.raise.max_raises_per_street = 1;
+        (pot, eff_stack, abs)
     };
-    let turn_frac = if spr >= 8.0 { 1.0 } else { 0.75 };
-    abs.turn = pokedr_core::StreetTemplate {
-        first_bet_sizes: vec![
-            pokedr_core::BetSizeSpec::PotFraction(0.50),
-            pokedr_core::BetSizeSpec::PotFraction(turn_frac),
-        ],
-        donk_bet_sizes: vec![pokedr_core::BetSizeSpec::PotFraction(0.50)],
-    };
-    abs.river = pokedr_core::StreetTemplate {
-        first_bet_sizes: vec![pokedr_core::BetSizeSpec::PotFraction(0.75)],
-        donk_bet_sizes: Vec::new(),
-    };
-    abs.raise.max_raises_per_street = 1;
 
     let root_state = pokedr_core::PublicState {
         street: Street::Flop,
@@ -1153,6 +1312,11 @@ fn solve_single_exact_flop_tree(
     solver.run_with_progress(cfr_cfg, |_| {})?;
 
     let (root_oop_cfv, root_ip_cfv) = solver.root_cfv()?;
+    let root_sobolev = if cfg.sobolev_tree {
+        solver.stack_scaling_sobolev_gradient()?.d_oop_ev_dlog1p_spr as f32
+    } else {
+        f32::NAN
+    };
     let root_oop_reach: Vec<f32> = solver.oop_combos().iter().map(|c| c.weight).collect();
     let root_ip_reach: Vec<f32> = solver.ip_combos().iter().map(|c| c.weight).collect();
     let root_sample = pack_node_cfv_sample(
@@ -1168,6 +1332,7 @@ fn solve_single_exact_flop_tree(
         &root_ip_reach,
         &root_oop_cfv,
         &root_ip_cfv,
+        root_sobolev,
     )
     .ok_or_else(|| "degenerate exact flop root sample".to_string())?;
 
@@ -1175,6 +1340,11 @@ fn solve_single_exact_flop_tree(
     let mut end_samples = Vec::with_capacity(chance_nodes.len());
     for cn in chance_nodes {
         let eff = cn.oop_stack.min(cn.ip_stack);
+        let cn_sobolev = if cfg.sobolev_tree {
+            cn.d_oop_ev_dlog1p_spr
+        } else {
+            f32::NAN
+        };
         if let Some(s) = pack_node_cfv_sample(
             &cn.board,
             cn.pot,
@@ -1188,6 +1358,7 @@ fn solve_single_exact_flop_tree(
             &cn.ip_reach,
             &cn.oop_cfv,
             &cn.ip_cfv,
+            cn_sobolev,
         ) {
             end_samples.push(s);
         }
@@ -1238,6 +1409,10 @@ pub fn generate_exact_flop_ground_truth(
 
     write_pdrds_file(&out_flop_root, 30, &root_samples)?;
     write_pdrds_file(&out_flop_end, 3, &end_samples)?;
+    if cfg.sobolev_tree {
+        write_pdrsob_file(pdrsob_path_for(&out_flop_root), 30, &root_samples)?;
+        write_pdrsob_file(pdrsob_path_for(&out_flop_end), 3, &end_samples)?;
+    }
     Ok(ExactFlopGenStats {
         trees_solved: cfg.num_trees,
         root_samples: root_samples.len(),
@@ -1285,6 +1460,7 @@ mod tests {
             turn_leaf_before_chance: false,
             selfplay_pbs: None,
             selfplay_frac: 0.0,
+            sobolev_tree: false,
         };
         let sample = solve_single_sample(&cfg, 0).unwrap();
         assert_eq!(sample.board_len, 5);
@@ -1352,6 +1528,7 @@ mod tests {
             turn_leaf_before_chance: false,
             selfplay_pbs: None,
             selfplay_frac: 0.0,
+            sobolev_tree: false,
         };
         let sample = solve_single_sample(&cfg, 0).unwrap();
         assert_eq!(sample.board_len, 3);
@@ -1407,6 +1584,7 @@ mod tests {
             turn_leaf_before_chance: false,
             selfplay_pbs: None,
             selfplay_frac: 0.0,
+            sobolev_tree: false,
         };
         let sample = solve_single_sample(&cfg, 0).unwrap();
         assert_eq!(sample.board_len, 4);
@@ -1456,8 +1634,11 @@ mod tests {
             selfplay_pbs: None,
             selfplay_frac: 0.0,
             preflop_bp: None,
+            sobolev_tree: true,
         };
         let (root_s, end_s) = solve_single_exact_flop_tree(&cfg, 0).unwrap();
+        assert!(root_s.d_oop_ev_dlog1p_spr.is_finite());
+        assert!(end_s.iter().all(|s| s.d_oop_ev_dlog1p_spr.is_finite()));
         assert_eq!(root_s.board_len, 3);
         assert!(
             !end_s.is_empty(),

@@ -25,6 +25,28 @@ from suit_aug import build_combo_tables
 from train_v2 import PDREQ_MAGIC
 from train_value_net import PDRDS_MAGIC, RECORD_DTYPE
 
+PDRSOB_MAGIC = b"PDRSOB01"
+
+
+def _load_optional_pdrsob(pdrds_path: Path, expected_street: int, expected_total: int) -> np.ndarray:
+    """Load companion `.pdrsob` Sobolev `dV_O*/d[ln(1+s)]` sidecar if present, else all-NaN."""
+    sob_path = pdrds_path.with_suffix(".pdrsob")
+    if not sob_path.exists():
+        return np.full((expected_total,), np.nan, dtype=np.float32)
+    with sob_path.open("rb") as f:
+        magic = f.read(8)
+        if magic != PDRSOB_MAGIC:
+            raise ValueError(f"bad .pdrsob magic in {sob_path}: {magic!r}")
+        st, total = struct.unpack("<IQ", f.read(12))
+        if st != expected_street or total != expected_total:
+            raise ValueError(
+                f"mismatch between {pdrds_path} ({expected_street}, {expected_total}) and {sob_path} ({st}, {total})"
+            )
+        arr = np.fromfile(f, dtype="<f4", count=total)
+    if arr.shape[0] != expected_total:
+        raise ValueError(f"truncated .pdrsob file {sob_path}: got {arr.shape[0]}, expected {expected_total}")
+    return np.ascontiguousarray(arr, dtype=np.float32)
+
 
 def load_weighted_shards_to_gpu(
     pdrds_paths: list[Path],
@@ -51,8 +73,8 @@ def load_weighted_shards_to_gpu(
     street_tag = None
     has_draw_stats = None
 
-    tr_parts: list[list[np.ndarray]] = [[] for _ in range(12)]
-    va_parts: list[list[np.ndarray]] = [[] for _ in range(12)]
+    tr_parts: list[list[np.ndarray]] = [[] for _ in range(13)]
+    va_parts: list[list[np.ndarray]] = [[] for _ in range(13)]
     shard_val_slices: list[tuple[str, int, int]] = []
     va_cursor = 0
 
@@ -122,6 +144,7 @@ def load_weighted_shards_to_gpu(
             pw = np.clip((pot / max(pot_ref, 1.0)) ** float(pot_weight_power), 0.3, 4.0).astype(np.float32)
             pw /= max(float(pw.mean()), 1e-6)
             w_arr = w_arr * pw
+        sob_arr = _load_optional_pdrsob(pdrds_path, st, total)
         cols = [
             meta,
             np.ascontiguousarray(mm_ds["oop_range"]),
@@ -135,6 +158,7 @@ def load_weighted_shards_to_gpu(
             np.ascontiguousarray(mm_eq[:, 4, :]) if draw_st else None,
             np.ascontiguousarray(mm_eq[:, 5, :]) if draw_st else None,
             w_arr,
+            sob_arr,
         ]
         for ci, col in enumerate(cols):
             if col is not None:
@@ -142,8 +166,9 @@ def load_weighted_shards_to_gpu(
                 va_parts[ci].append(col[tn:])
         shard_val_slices.append((pdrds_path.name, va_cursor, va_cursor + vn))
         va_cursor += vn
+        n_sob = int(np.isfinite(sob_arr).sum())
         print(
-            f"  shard[{shard_idx}] {pdrds_path.name}: total={total} train={tn} val={vn} weight={sw:.2f}",
+            f"  shard[{shard_idx}] {pdrds_path.name}: total={total} train={tn} val={vn} weight={sw:.2f} sobolev={n_sob}",
             flush=True,
         )
 

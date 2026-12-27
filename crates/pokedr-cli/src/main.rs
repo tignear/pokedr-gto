@@ -376,6 +376,8 @@ enum Command {
         selfplay_frac: f32,
         #[arg(long, help = "Optional PreflopBlueprint (.pdrpf) for realistic synthetic Flop ranges")]
         preflop_bp: Option<PathBuf>,
+        #[arg(long, default_value_t = false, help = "Use threshold-free pot-frac + explicit AllIn tree and write exact 1-pass .pdrsob Sobolev labels")]
+        sobolev_tree: bool,
         #[arg(long, help = "Output Flop-Root (tag=30) exact ground-truth .pdrds")]
         out_root: PathBuf,
         #[arg(long, help = "Output Flop-End (tag=3) exact ground-truth .pdrds")]
@@ -472,6 +474,8 @@ enum Command {
         selfplay_pbs: Option<PathBuf>,
         #[arg(long, default_value_t = 0.60, help = "Fraction of samples drawn from --selfplay-pbs")]
         selfplay_frac: f32,
+        #[arg(long, default_value_t = false, help = "Use threshold-free pot-frac + explicit AllIn tree and write exact 1-pass .pdrsob Sobolev labels")]
+        sobolev_tree: bool,
         #[arg(long)]
         out: PathBuf,
         #[arg(long, default_value_t = 100)]
@@ -957,6 +961,7 @@ fn main() -> Result<(), String> {
             selfplay_pbs,
             selfplay_frac,
             preflop_bp,
+            sobolev_tree,
             out_root,
             out_end,
             log_interval,
@@ -970,6 +975,7 @@ fn main() -> Result<(), String> {
                 selfplay_pbs,
                 selfplay_frac,
                 preflop_bp,
+                sobolev_tree,
                 out_root,
                 out_end,
                 log_interval,
@@ -1056,6 +1062,7 @@ fn main() -> Result<(), String> {
             turn_vnet,
             selfplay_pbs,
             selfplay_frac,
+            sobolev_tree,
             out,
             log_interval,
         } => {
@@ -1068,6 +1075,7 @@ fn main() -> Result<(), String> {
                 turn_vnet,
                 selfplay_pbs,
                 selfplay_frac,
+                sobolev_tree,
                 out,
                 log_interval,
             )?;
