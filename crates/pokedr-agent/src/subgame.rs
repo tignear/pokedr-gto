@@ -110,6 +110,13 @@ pub struct SubgameConfig {
     /// Zero-sum neural leaf evaluators and zero-sum `Maxmargin` safe re-solving are explicitly
     /// guarded when ICM is active.
     pub icm: Option<TournamentIcmSpec>,
+    /// Enable stack- & Bubble-Factor-adaptive asymmetric tournament bet/raise sizing
+    /// (`0.20p–0.25p` small range-bets, 2/3-street geometric, cover-stack ICM coercion jams).
+    /// Automatically active whenever `icm.is_some()`; opt-in for ChipEV tournament spots.
+    pub enable_tournament_sizing: bool,
+    /// Enable fast online compact-range bet-size screening & pruning (`~10–30ms`) at street roots
+    /// to dynamically select the top 2–3 equilibrium sizes from a 5–6 size tournament candidate grid.
+    pub enable_online_size_pruning: bool,
 }
 
 impl SubgameConfig {
@@ -161,6 +168,8 @@ impl SubgameConfig {
                 dead_pot: 0,
                 rake: pokedr_core::RakeConfig::NONE,
                 icm: None,
+                enable_tournament_sizing: false,
+                enable_online_size_pruning: false,
             },
             AgentMode::Match => Self {
                 mode,
@@ -197,6 +206,8 @@ impl SubgameConfig {
                 dead_pot: 0,
                 rake: pokedr_core::RakeConfig::NONE,
                 icm: None,
+                enable_tournament_sizing: false,
+                enable_online_size_pruning: false,
             },
         }
     }
@@ -1658,6 +1669,48 @@ pub fn solve_street_anchored_subgame_with_safe_alt_and_deadline(
                 );
             }
         }
+    } else if config.icm.is_some() || config.enable_tournament_sizing {
+        let profile = crate::tourney_sizing::TournamentSizingProfile::from_spot(
+            pub_state.pot,
+            pub_state.oop_stack,
+            pub_state.ip_stack,
+            config.icm.as_ref(),
+        );
+        let screened = if config.enable_online_size_pruning
+            && forced_path.is_empty()
+            && (street == Street::River || leaf_eval.is_some())
+        {
+            let icm_cfg_opt = config.icm.as_ref().and_then(|s| {
+                pokedr_core::IcmConfig::new(
+                    pub_state.pot,
+                    pub_state.oop_stack,
+                    pub_state.ip_stack,
+                    s.other_stacks.clone(),
+                    s.payouts.clone(),
+                )
+                .ok()
+            });
+            crate::tourney_sizing::screen_and_prune_street_bets(
+                &pub_state,
+                &oop_range,
+                &ip_range,
+                depth_limit,
+                leaf_eval.clone(),
+                icm_cfg_opt.as_ref(),
+                &profile,
+                3,
+                16,
+            )
+            .ok()
+        } else {
+            None
+        };
+        tb = crate::tourney_sizing::apply_tournament_sizing_to_tree_builder(
+            tb,
+            street,
+            &profile,
+            screened.as_ref(),
+        );
     }
     let (root_pot, root_oop_stack, root_ip_stack) =
         (pub_state.pot, pub_state.oop_stack, pub_state.ip_stack);

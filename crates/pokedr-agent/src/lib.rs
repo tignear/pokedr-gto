@@ -11,6 +11,7 @@ pub mod preflop_vnet;
 pub mod selfplay;
 pub mod state;
 pub mod subgame;
+pub mod tourney_sizing;
 pub mod value_net;
 
 pub use agent::{AgentDecision, HunlAgent};
@@ -69,6 +70,12 @@ pub use subgame::{
     TournamentIcmSpec,
     postflop_abstraction_for_spot, solve_postflop_subgame, solve_postflop_subgame_diagnostic,
     solve_postflop_subgame_with_constraint, solve_street_anchored_subgame,
+};
+pub use tourney_sizing::{
+    ScreenedBetSizes, TournamentSizingProfile, TournamentSizingRole,
+    apply_tournament_sizing_to_tree_builder, screen_and_prune_street_bets,
+    tournament_candidate_bet_grid, tournament_player_street_bets,
+    tournament_player_street_raises,
 };
 pub use value_net::{
     BlockerAttnValueNetModel, EquitySetValueNetModel, PDRVN_MAGIC, PDRVN2_MAGIC, PDRVN3_MAGIC,

@@ -4545,4 +4545,302 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    #[ignore]
+    fn audit_v14u_noncircular_20bb_gate() {
+        use crate::dataset::load_leaf_evaluator;
+        use crate::preflop_vnet::PreflopFlopAvgNet;
+        use crate::subgame::{AgentMode, postflop_abstraction_for_spot};
+        use pokedr_core::{
+            Board, ChanceExpansion, DepthLimit, NodeLocalCfrSolver, PublicState, RangeSpec,
+            RealCfrAverageStrategy, RealCfrConfig, RealCfrVariant, Street, TreeBuilder,
+            TreeTemplate,
+        };
+        use std::path::Path;
+        use std::str::FromStr;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let pvn_path = std::env::var("PFVN_PATH")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| root.join("work/models/preflop_flop_avg_v4.pdrpfvn"));
+        let base_fe_path = std::env::var("BASE_FLOP_END_VNET")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| root.join("work/models/flop_end_v14_champ_c48_r2.pdrvn"));
+        let cand_fe_path = std::env::var("CAND_FLOP_END_VNET")
+            .map(std::path::PathBuf::from)
+            .ok();
+
+        let pvn = PreflopFlopAvgNet::load_file(&pvn_path).unwrap();
+        let mut models: Vec<(String, std::sync::Arc<dyn LeafValueEvaluator>)> = vec![(
+            base_fe_path.file_name().unwrap().to_string_lossy().into_owned(),
+            load_leaf_evaluator(&base_fe_path).unwrap(),
+        )];
+        if let Some(cp) = cand_fe_path {
+            models.push((
+                cp.file_name().unwrap().to_string_lossy().into_owned(),
+                load_leaf_evaluator(&cp).unwrap(),
+            ));
+        }
+
+        // Solve 20BB 0-ante HU preflop ranges (fixed across model comparisons for apples-to-apples gate!)
+        let root_state = HunlState::new_hand_with_antes(50, 100, 2_000, 2_000, 0, 0, 0);
+        let bp = solve_preflop_blueprint_for_root_with_flop_avg_net(
+            root_state.clone(),
+            2000,
+            &pvn,
+            2000,
+        )
+        .unwrap();
+        let mut nodes = Vec::new();
+        build_preflop_tree(&mut nodes, &root_state, String::new());
+        let mut sb_r = vec![[0.0f32; 169]; nodes.len()];
+        let mut bb_r = vec![[0.0f32; 169]; nodes.len()];
+        sb_r[0] = [1.0; 169];
+        bb_r[0] = [1.0; 169];
+        let mut stack = vec![0usize];
+        while let Some(nid) = stack.pop() {
+            if let PfNodeKind::Decision { actor, ref children, .. } = nodes[nid].kind {
+                let (_, ref probs) = bp.nodes[&nodes[nid].key];
+                for (a, &ch) in children.iter().enumerate() {
+                    let off = a * 169;
+                    for c in 0..169 {
+                        match actor {
+                            Seat::Sb => {
+                                sb_r[ch][c] = sb_r[nid][c] * probs[off + c];
+                                bb_r[ch][c] = bb_r[nid][c];
+                            }
+                            Seat::Bb => {
+                                sb_r[ch][c] = sb_r[nid][c];
+                                bb_r[ch][c] = bb_r[nid][c] * probs[off + c];
+                            }
+                        }
+                    }
+                    stack.push(ch);
+                }
+            }
+        }
+
+        let all_1326 = all_1326_combos();
+        let spots = [
+            ("b200c", "As8d3c"),
+            ("b200c", "Jh7h2s"),
+            ("b200c", "Kd9d4d"),
+            ("ck", "As8d3c"),
+            ("b200b600c", "Kd9d4d"),
+        ];
+        println!("\n=== Non-Circular Exact 49x48 20BB 0-Ante Wide-Range Gate B ===");
+        let mut sum_cmae = vec![0.0f64; models.len()];
+        let mut sum_tvd = vec![0.0f64; models.len()];
+        let mut sum_abs_ip_bias = vec![0.0f64; models.len()];
+        let mut n_spots = 0usize;
+
+        for (key, bstr) in spots {
+            let nid = nodes.iter().position(|n| n.key == key).unwrap();
+            let PfNodeKind::Showdown { pot, eff_stack, can_donk, .. } = nodes[nid].kind else {
+                continue;
+            };
+            let board = Board::from_str(bstr).unwrap();
+            let sr = &sb_r[nid];
+            let br = &bb_r[nid];
+            // Build suit-symmetric wide 96-combo ranges
+            let mut oop_cw = Vec::new();
+            let mut ip_cw = Vec::new();
+            for &(c1, c2) in &all_1326 {
+                if board.contains(c1) || board.contains(c2) {
+                    continue;
+                }
+                let cl = class169_from_cards(c1, c2);
+                if br[cl] > 1e-3 {
+                    oop_cw.push(ComboWeight { first: c1, second: c2, weight: br[cl] });
+                }
+                if sr[cl] > 1e-3 {
+                    ip_cw.push(ComboWeight { first: c1, second: c2, weight: sr[cl] });
+                }
+            }
+            // Subsample evenly to ~96 combos while preserving suit symmetry
+            let subsample = |mut v: Vec<ComboWeight>, max_c: usize| -> RangeSpec {
+                if v.len() > max_c {
+                    let step = v.len() as f64 / max_c as f64;
+                    let mut out = Vec::with_capacity(max_c);
+                    for i in 0..max_c {
+                        out.push(v[((i as f64 * step) as usize).min(v.len() - 1)]);
+                    }
+                    v = out;
+                }
+                RangeSpec::new(v).unwrap()
+            };
+            let oop_rs = subsample(oop_cw, 96);
+            let ip_rs = subsample(ip_cw, 96);
+            let spr = eff_stack as f32 / pot as f32;
+            let mut abs = postflop_abstraction_for_spot(Street::Flop, AgentMode::FastEval, spr);
+            abs.flop.first_bet_sizes = vec![
+                pokedr_core::BetSizeSpec::PotFraction(0.33),
+                pokedr_core::BetSizeSpec::PotFraction(0.75),
+            ];
+            abs.flop.donk_bet_sizes = vec![pokedr_core::BetSizeSpec::PotFraction(0.33)];
+            abs.turn.first_bet_sizes = vec![
+                pokedr_core::BetSizeSpec::PotFraction(0.50),
+                pokedr_core::BetSizeSpec::PotFraction(0.85),
+            ];
+            abs.turn.donk_bet_sizes = vec![pokedr_core::BetSizeSpec::PotFraction(0.50)];
+            abs.river.first_bet_sizes = vec![pokedr_core::BetSizeSpec::PotFraction(0.75)];
+            abs.river.donk_bet_sizes = Vec::new();
+            abs.raise.max_raises_per_street = 1;
+
+            let pst = PublicState {
+                street: Street::Flop,
+                board: board.clone(),
+                pot,
+                oop_stack: eff_stack,
+                ip_stack: eff_stack,
+                oop_street_commit: 0,
+                ip_street_commit: 0,
+                last_raise_size: 100,
+                raises_this_street: 0,
+                checks_this_street: 0,
+                can_donk,
+                player: Player::Oop,
+            };
+            let cfr_cfg = RealCfrConfig {
+                iterations: 96,
+                variant: RealCfrVariant::DcfrPlus { alpha: 1.5, gamma: 3.5 },
+                average_strategy: RealCfrAverageStrategy::ReachWeighted,
+            };
+
+            // Ground Truth: ZERO-NN Exact 49x48 Full Tree
+            let gt_tree = TreeBuilder::new(TreeTemplate {
+                action_abstraction: abs.clone(),
+                chance_expansion: ChanceExpansion::Isomorphic,
+            })
+            .unwrap()
+            .build_from_state(pst.clone(), oop_rs.clone(), ip_rs.clone(), DepthLimit::None)
+            .unwrap();
+            let mut gt_solver =
+                NodeLocalCfrSolver::new(gt_tree, oop_rs.clone(), ip_rs.clone()).unwrap();
+            gt_solver.run_with_progress(cfr_cfg, |_| {}).unwrap();
+            let (gt_o, gt_i) = gt_solver.root_cfv().unwrap();
+            let gt_root_strat = gt_solver.strategy_at_node(0).unwrap().action_major.clone();
+            let n_root_acts = gt_solver.actions_at_node(0).len();
+            let o_r: Vec<f32> = gt_solver.oop_combos().iter().map(|c| c.weight).collect();
+            let i_r: Vec<f32> = gt_solver.ip_combos().iter().map(|c| c.weight).collect();
+            let z = gt_solver.legal_joint_weight(&o_r, &i_r) as f64;
+            let gt_ev_i: f64 = gt_i
+                .iter()
+                .zip(&i_r)
+                .map(|(&v, &r)| v as f64 * r as f64)
+                .sum::<f64>()
+                / (z * pot as f64);
+
+            // Compute compatible opponent mass per combo for conditional pot-normalized CFV
+            let compat_mass = |own: &[ComboWeight], opp: &[ComboWeight]| -> Vec<f64> {
+                own.iter()
+                    .map(|oc| {
+                        opp.iter()
+                            .filter(|ic| {
+                                ic.first != oc.first
+                                    && ic.first != oc.second
+                                    && ic.second != oc.first
+                                    && ic.second != oc.second
+                            })
+                            .map(|ic| ic.weight as f64)
+                            .sum()
+                    })
+                    .collect()
+            };
+            let o_opp_m = compat_mass(gt_solver.oop_combos(), gt_solver.ip_combos());
+            let i_opp_m = compat_mass(gt_solver.ip_combos(), gt_solver.oop_combos());
+
+            println!("\n[20BB {key:9} | {bstr} | SPR={spr:.2} | pot={pot} eff={eff_stack}]");
+            for (mi, (mname, fe)) in models.iter().enumerate() {
+                let nn_tree = TreeBuilder::new(TreeTemplate {
+                    action_abstraction: abs.clone(),
+                    chance_expansion: ChanceExpansion::Isomorphic,
+                })
+                .unwrap()
+                .build_from_state(
+                    pst.clone(),
+                    oop_rs.clone(),
+                    ip_rs.clone(),
+                    DepthLimit::BeforeChance(Street::Flop),
+                )
+                .unwrap();
+                let mut nn_solver = NodeLocalCfrSolver::new_with_leaf_evaluator(
+                    nn_tree,
+                    oop_rs.clone(),
+                    ip_rs.clone(),
+                    Some(fe.clone()),
+                )
+                .unwrap();
+                nn_solver.run_with_progress(cfr_cfg, |_| {}).unwrap();
+                let (nn_o, nn_i) = nn_solver.root_cfv().unwrap();
+                let nn_root_strat = nn_solver.strategy_at_node(0).unwrap().action_major.clone();
+
+                let nn_ev_i: f64 = nn_i
+                    .iter()
+                    .zip(&i_r)
+                    .map(|(&v, &r)| v as f64 * r as f64)
+                    .sum::<f64>()
+                    / (z * pot as f64);
+                let ip_bias = nn_ev_i - gt_ev_i;
+
+                let mut o_mae_num = 0.0f64;
+                let mut o_mae_den = 0.0f64;
+                let mut max_err = 0.0f64;
+                for (k, &r) in o_r.iter().enumerate() {
+                    let den = pot as f64 * o_opp_m[k];
+                    if den > 1e-9 && r > 0.0 {
+                        let e = ((nn_o[k] - gt_o[k]) as f64 / den).abs();
+                        o_mae_num += r as f64 * o_opp_m[k] * e;
+                        o_mae_den += r as f64 * o_opp_m[k];
+                        max_err = max_err.max(e);
+                    }
+                }
+                let mut i_mae_num = 0.0f64;
+                let mut i_mae_den = 0.0f64;
+                for (k, &r) in i_r.iter().enumerate() {
+                    let den = pot as f64 * i_opp_m[k];
+                    if den > 1e-9 && r > 0.0 {
+                        let e = ((nn_i[k] - gt_i[k]) as f64 / den).abs();
+                        i_mae_num += r as f64 * i_opp_m[k] * e;
+                        i_mae_den += r as f64 * i_opp_m[k];
+                        max_err = max_err.max(e);
+                    }
+                }
+                let o_mae = o_mae_num / o_mae_den.max(1e-9);
+                let i_mae = i_mae_num / i_mae_den.max(1e-9);
+                let avg_cmae = 0.5 * (o_mae + i_mae);
+
+                let n_o = o_r.len();
+                let mut tv_num = 0.0f64;
+                let mut tv_den = 0.0f64;
+                for c in 0..n_o {
+                    let mut l1 = 0.0f64;
+                    for a in 0..n_root_acts {
+                        l1 += (nn_root_strat[a * n_o + c] - gt_root_strat[a * n_o + c]).abs() as f64;
+                    }
+                    tv_num += o_r[c] as f64 * 0.5 * l1;
+                    tv_den += o_r[c] as f64;
+                }
+                let root_tvd = tv_num / tv_den.max(1e-9);
+
+                sum_cmae[mi] += avg_cmae;
+                sum_tvd[mi] += root_tvd;
+                sum_abs_ip_bias[mi] += ip_bias.abs();
+                println!(
+                    "  {mname:34} | IP_Bias={ip_bias:+.4}p | comboMAE O={o_mae:.4}p I={i_mae:.4}p (max={max_err:.3}p) | RootTVD={root_tvd:.3}"
+                );
+            }
+            n_spots += 1;
+        }
+        println!("\n=== Gate B Summary ({n_spots} 20BB 0-ante exact 49x48 spots) ===");
+        for (mi, (mname, _)) in models.iter().enumerate() {
+            println!(
+                "  {mname:34} | MeanComboMAE={:.4}p | Mean|IP_Bias|={:.4}p | MeanRootTVD={:.3}",
+                sum_cmae[mi] / n_spots as f64,
+                sum_abs_ip_bias[mi] / n_spots as f64,
+                sum_tvd[mi] / n_spots as f64,
+            );
+        }
+    }
 }
