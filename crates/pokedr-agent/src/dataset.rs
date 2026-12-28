@@ -1409,7 +1409,7 @@ pub fn generate_cfv_dataset(
     Ok((samples.len(), started.elapsed().as_secs_f64()))
 }
 
-fn write_pdrds_file(
+pub(crate) fn write_pdrds_file(
     out_path: impl AsRef<Path>,
     street_tag: u32,
     samples: &[DatasetSample],
@@ -1487,7 +1487,7 @@ pub struct ExactFlopGenStats {
 /// Build a 100% suit-symmetric class-stratified range (averaging within each 169 hand class so
 /// `ChanceExpansion::Isomorphic` achieves maximal 3-4x collapse on full 49x48 Flop-to-River trees
 /// while internal Flop->Turn chance nodes naturally develop exact suit-specific flush-draw ranges).
-fn build_suit_symmetric_range(
+pub(crate) fn build_suit_symmetric_range(
     belief: &BeliefState,
     seat: Seat,
     board: &Board,

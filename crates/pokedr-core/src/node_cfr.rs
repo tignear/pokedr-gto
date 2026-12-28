@@ -3758,7 +3758,10 @@ impl NodeLocalCfrSolver {
                 &mut ip_cfv,
                 &mut scratch,
             )?;
-            let d_oop_ev_dlog1p_spr = if self.leaf_evaluator.is_none() && node.pot > 0 {
+            let d_oop_ev_dlog1p_spr = if self.leaf_evaluator.is_none()
+                && self.icm.is_none()
+                && node.pot > 0
+            {
                 let legal_z = self.legal_joint_weight(&oop_reach, &ip_reach) as f64;
                 if legal_z > 1e-12 {
                     scratch.side_cache.entries.clear();

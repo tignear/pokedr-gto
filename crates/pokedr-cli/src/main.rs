@@ -422,6 +422,31 @@ enum Command {
         #[arg(long, default_value_t = 10)]
         log_interval: usize,
     },
+    #[command(about = "Generate exact 49x48 non-zero-sum Tournament/ICM/Satellite/Rake-Cap/6-max Flop-End dataset (.pdrds + .pdrtc)")]
+    GenerateTourneyDataset {
+        #[arg(long, default_value_t = 300)]
+        trees: usize,
+        #[arg(long, default_value_t = 96)]
+        iterations: u32,
+        #[arg(long, default_value_t = 20261501)]
+        seed: u64,
+        #[arg(long, default_value_t = 64)]
+        max_combos: usize,
+        #[arg(long, default_value_t = 0.02)]
+        min_reach_frac: f32,
+        #[arg(long, default_value_t = 0.015)]
+        max_nash_conv_pot: f32,
+        #[arg(long, help = "Optional universal selfplay PBS bank (.pdrpbs) to mix with 6-max MTT leaves")]
+        selfplay_pbs: Option<PathBuf>,
+        #[arg(long, help = "Optional PDRPFVN2 (.pdrpfvn) to pre-solve realistic 6-max MTT preflop leaf ranges")]
+        preflop_vnet: Option<PathBuf>,
+        #[arg(long, help = "Output Flop-End .pdrds path")]
+        out: PathBuf,
+        #[arg(long, help = "Output companion .pdrtc curve path (defaults to replacing extension with .pdrtc)")]
+        out_curve: Option<PathBuf>,
+        #[arg(long, default_value_t = 10)]
+        log_interval: usize,
+    },
     #[command(about = "Solve true 1,755-isomorphic-flop 200BB HUNL Preflop GTO blueprint (.pdrpf) using Flop-Root or PreflopFlopAvgNet")]
     SolvePreflopGto {
         #[arg(long, help = "Flop-Root ValueNet (.pdrvn, tag=30) for direct 1,755-flop integration")]
@@ -1110,6 +1135,33 @@ fn main() -> Result<(), String> {
                 sobolev_tree,
                 out_root,
                 out_end,
+                log_interval,
+            )?;
+        }
+        Command::GenerateTourneyDataset {
+            trees,
+            iterations,
+            seed,
+            max_combos,
+            min_reach_frac,
+            max_nash_conv_pot,
+            selfplay_pbs,
+            preflop_vnet,
+            out,
+            out_curve,
+            log_interval,
+        } => {
+            agent_cli::run_generate_tourney_dataset(
+                trees,
+                iterations,
+                seed,
+                max_combos,
+                min_reach_frac,
+                max_nash_conv_pot,
+                selfplay_pbs,
+                preflop_vnet,
+                out,
+                out_curve,
                 log_interval,
             )?;
         }

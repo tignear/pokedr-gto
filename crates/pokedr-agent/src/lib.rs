@@ -13,6 +13,7 @@ pub mod preflop_vnet;
 pub mod selfplay;
 pub mod state;
 pub mod subgame;
+pub mod tourney_dataset;
 pub mod tourney_sizing;
 pub mod value_net;
 
@@ -77,6 +78,10 @@ pub use subgame::{
     TournamentIcmSpec,
     postflop_abstraction_for_spot, solve_postflop_subgame, solve_postflop_subgame_diagnostic,
     solve_postflop_subgame_with_constraint, solve_street_anchored_subgame,
+};
+pub use tourney_dataset::{
+    PDRTC_MAGIC, PDRTC_RECORD_BYTES, TourneyCurveRecord, TourneyDatasetGenConfig,
+    TourneyDatasetGenStats, generate_tourney_flop_end_dataset, write_pdrtc_file,
 };
 pub use tourney_sizing::{
     ScreenedBetSizes, TournamentSizingProfile, TournamentSizingRole,

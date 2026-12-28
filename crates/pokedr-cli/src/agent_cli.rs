@@ -3271,6 +3271,75 @@ pub fn run_generate_exact_flop(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn run_generate_tourney_dataset(
+    trees: usize,
+    iterations: u32,
+    seed: u64,
+    max_combos: usize,
+    min_reach_frac: f32,
+    max_nash_conv_pot: f32,
+    selfplay_pbs: Option<PathBuf>,
+    preflop_vnet: Option<PathBuf>,
+    out: PathBuf,
+    out_curve: Option<PathBuf>,
+    log_interval: usize,
+) -> Result<(), String> {
+    let sp_bank = match selfplay_pbs {
+        Some(p) => {
+            let (tag, recs) = pokedr_agent::load_pdrpbs_records(&p)?;
+            println!(
+                "tourney-dataset loaded selfplay_pbs={} tag={tag} records={}",
+                p.display(),
+                recs.len()
+            );
+            Some(Arc::new(recs))
+        }
+        None => None,
+    };
+    let pfvn = match preflop_vnet {
+        Some(p) => {
+            let loaded = pokedr_agent::PreflopFlopAvgNet::load_file(&p)?;
+            println!("tourney-dataset loaded preflop_vnet={}", p.display());
+            Some(Arc::new(loaded))
+        }
+        None => None,
+    };
+    let curve_path = out_curve.unwrap_or_else(|| out.with_extension("pdrtc"));
+    let cfg = pokedr_agent::TourneyDatasetGenConfig {
+        num_trees: trees,
+        iterations,
+        seed,
+        max_combos,
+        min_chance_reach_frac: min_reach_frac,
+        max_nash_conv_pot,
+        selfplay_pbs: sp_bank,
+        preflop_vnet: pfvn,
+    };
+    let stats = pokedr_agent::generate_tourney_flop_end_dataset(
+        &cfg,
+        &out,
+        &curve_path,
+        log_interval,
+    )?;
+    println!(
+        "Done! attempted={} kept={} exact 49x48 tourney trees in {:.1}s -> samples={} (mean_nc={:.4}p) regimes=[ce={}, icm={}, fgs={}, sat={}, rake={}] -> {}, {}",
+        stats.trees_attempted,
+        stats.trees_kept,
+        stats.elapsed_s,
+        stats.end_samples,
+        stats.mean_nash_conv_pot,
+        stats.regime_counts[0],
+        stats.regime_counts[1],
+        stats.regime_counts[2],
+        stats.regime_counts[3],
+        stats.regime_counts[4],
+        out.display(),
+        curve_path.display(),
+    );
+    Ok(())
+}
+
 pub fn run_gen_flop_sizing_dataset(
     flop_vnet: PathBuf,
     preflop_bp: Option<PathBuf>,

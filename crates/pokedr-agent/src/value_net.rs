@@ -6325,6 +6325,7 @@ impl ValueNetLeafEvaluator {
         self.evaluate_leaf_inner_ex_with_curve(ctx, curve_opt, out_oop, out_ip, allow_iso)
     }
 
+    #[cfg(test)]
     pub(crate) fn evaluate_leaf_inner_ex(
         &self,
         ctx: &LeafEvalContext<'_>,
