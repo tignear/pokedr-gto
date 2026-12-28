@@ -572,8 +572,9 @@ impl TreeBuilder {
             children: Vec::new(),
         });
 
-        let track_paths =
-            !self.node_action_overrides.is_empty() || !self.node_union_extra_actions.is_empty();
+        let track_paths = state.street == root_street
+            && (!self.node_action_overrides.is_empty()
+                || !self.node_union_extra_actions.is_empty());
         let mut actions = if track_paths {
             if let Some(custom) = self.node_action_overrides.get(cur_path) {
                 let tc = to_call(&state);

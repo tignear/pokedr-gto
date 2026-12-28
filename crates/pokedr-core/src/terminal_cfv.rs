@@ -1076,8 +1076,8 @@ fn side_values_strength_scan_sorted_targets_into(
     targets_sorted_by_strength: &[u16],
     values: &mut [f32],
 ) {
-    let mut reach_sum = 0.0f32;
-    let mut card_sums = [0.0f32; 52];
+    let mut reach_sum = 0.0f64;
+    let mut card_sums = [0.0f64; 52];
     let mut opponent_cursor = 0usize;
     for &hero_u16 in targets_sorted_by_strength {
         let hero = hero_u16 as usize;
@@ -1087,19 +1087,20 @@ fn side_values_strength_scan_sorted_targets_into(
             if prepared.strengths[opponent] >= hero_strength {
                 break;
             }
-            add_reach_to_card_sums(
-                prepared.combos[opponent],
-                opponent_reach[opponent],
-                &mut reach_sum,
-                &mut card_sums,
-            );
+            let r = opponent_reach[opponent] as f64;
+            let c = prepared.combos[opponent];
+            reach_sum += r;
+            card_sums[c.first.index()] += r;
+            card_sums[c.second.index()] += r;
             opponent_cursor += 1;
         }
-        values[hero] = non_blocked_reach(prepared.combos[hero], reach_sum, &card_sums);
+        let hc = prepared.combos[hero];
+        let win = reach_sum - (card_sums[hc.first.index()] + card_sums[hc.second.index()]);
+        values[hero] = win as f32;
     }
 
     reach_sum = 0.0;
-    card_sums = [0.0f32; 52];
+    card_sums = [0.0f64; 52];
     opponent_cursor = prepared.order.len();
     for &hero_u16 in targets_sorted_by_strength.iter().rev() {
         let hero = hero_u16 as usize;
@@ -1109,15 +1110,16 @@ fn side_values_strength_scan_sorted_targets_into(
             if prepared.strengths[opponent] <= hero_strength {
                 break;
             }
-            add_reach_to_card_sums(
-                prepared.combos[opponent],
-                opponent_reach[opponent],
-                &mut reach_sum,
-                &mut card_sums,
-            );
+            let r = opponent_reach[opponent] as f64;
+            let c = prepared.combos[opponent];
+            reach_sum += r;
+            card_sums[c.first.index()] += r;
+            card_sums[c.second.index()] += r;
             opponent_cursor -= 1;
         }
-        values[hero] -= non_blocked_reach(prepared.combos[hero], reach_sum, &card_sums);
+        let hc = prepared.combos[hero];
+        let lose = reach_sum - (card_sums[hc.first.index()] + card_sums[hc.second.index()]);
+        values[hero] = ((values[hero] as f64) - lose) as f32;
     }
 }
 

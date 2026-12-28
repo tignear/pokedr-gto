@@ -32,16 +32,88 @@ use crate::tree::{
     PublicState, RaisePolicy, RaiseSizeSpec, Street, StreetTemplate, TreeBuilder, TreeTemplate,
 };
 
-const EPS_TREMBLE: f32 = 1e-4;
+pub(crate) const EPS_TREMBLE: f32 = 1e-4;
 
 #[inline]
-fn log_xi(bet: f32, pot: f32) -> f32 {
+pub(crate) fn log_xi(bet: f32, pot: f32) -> f32 {
     (1.0 + (bet.max(0.0)) / pot.max(1.0)).ln()
 }
 
 #[inline]
-fn bet_from_xi(xi: f32, pot: f32) -> f32 {
+pub(crate) fn bet_from_xi(xi: f32, pot: f32) -> f32 {
     ((xi.exp() - 1.0) * pot.max(1.0)).max(0.0)
+}
+
+/// Map `(board, oop_range, ip_range)` to its lexicographically smallest suit-isomorphic
+/// representative across all 24 suit permutations (Carbon Red-Team `exact_L1 = 0.000000` helper
+/// for fixed-iteration Mode B ValueNet-coupled `ACM-DO`!).
+pub fn canonicalize_board_and_ranges(
+    board: &Board,
+    oop: &RangeSpec,
+    ip: &RangeSpec,
+) -> Result<(Board, RangeSpec, RangeSpec), String> {
+    let perms = crate::isomorphism::all_suit_permutations();
+    let perm_card = |c: Card, p: crate::isomorphism::SuitPermutation| -> Card { p.apply_card(c) };
+    let mut best_key: Option<(Vec<usize>, Vec<(usize, usize, u32)>, Vec<(usize, usize, u32)>)> =
+        None;
+    let mut best_perm = perms[0];
+    for &p in &perms {
+        let mut b_idx: Vec<usize> = board.cards().iter().map(|&c| perm_card(c, p).index()).collect();
+        b_idx.sort_unstable();
+        let mut o_idx: Vec<(usize, usize, u32)> = oop
+            .combos()
+            .iter()
+            .map(|cw| {
+                let a = perm_card(cw.first, p).index();
+                let b = perm_card(cw.second, p).index();
+                let (x, y) = if a < b { (a, b) } else { (b, a) };
+                (x, y, cw.weight.to_bits())
+            })
+            .collect();
+        o_idx.sort_unstable();
+        let mut i_idx: Vec<(usize, usize, u32)> = ip
+            .combos()
+            .iter()
+            .map(|cw| {
+                let a = perm_card(cw.first, p).index();
+                let b = perm_card(cw.second, p).index();
+                let (x, y) = if a < b { (a, b) } else { (b, a) };
+                (x, y, cw.weight.to_bits())
+            })
+            .collect();
+        i_idx.sort_unstable();
+        let key = (b_idx, o_idx, i_idx);
+        if best_key.as_ref().map_or(true, |bk| key < *bk) {
+            best_key = Some(key);
+            best_perm = p;
+        }
+    }
+    let perm_range = |r: &RangeSpec| -> Result<RangeSpec, String> {
+        let mut combos: Vec<ComboWeight> = r
+            .combos()
+            .iter()
+            .map(|cw| {
+                let a = perm_card(cw.first, best_perm);
+                let b = perm_card(cw.second, best_perm);
+                let (first, second) = if a < b { (a, b) } else { (b, a) };
+                ComboWeight {
+                    first,
+                    second,
+                    weight: cw.weight,
+                }
+            })
+            .collect();
+        combos.sort_by_key(|cw| (cw.first.index(), cw.second.index()));
+        RangeSpec::new(combos)
+    };
+    let can_board = Board::new(
+        board
+            .cards()
+            .iter()
+            .map(|&c| perm_card(c, best_perm))
+            .collect(),
+    )?;
+    Ok((can_board, perm_range(oop)?, perm_range(ip)?))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -104,6 +176,8 @@ pub struct RiverProbeContext {
     pub legal_z_root: f32,
     pub icm: Option<IcmConfig>,
     pub rake: RakeConfig,
+    /// Optional 5th-card blocker index (used when instantiated per river card from a Turn solver).
+    pub blocked_card: Option<usize>,
     oop_cards: Vec<(usize, usize)>,
     ip_cards: Vec<(usize, usize)>,
     oop_same_ip: Vec<Option<usize>>,
@@ -120,9 +194,35 @@ impl RiverProbeContext {
         }
         let b = root_state.board.cards();
         let board5 = [b[0], b[1], b[2], b[3], b[4]];
-        let oop_combos = solver.oop_combos();
-        let ip_combos = solver.ip_combos();
+        let (base_oop, base_ip) = solver.effective_root_reaches();
+        let legal_z_root = solver.legal_joint_weight(&base_oop, &base_ip).max(1e-12);
+        Ok(Self::from_board5_and_combos(
+            board5,
+            root_state.pot,
+            root_state.oop_stack,
+            root_state.ip_stack,
+            legal_z_root,
+            solver.icm().cloned(),
+            solver.rake(),
+            solver.oop_combos(),
+            solver.ip_combos(),
+            None,
+        ))
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_board5_and_combos(
+        board5: [Card; 5],
+        root_pot: u32,
+        oop_root_stack: u32,
+        ip_root_stack: u32,
+        legal_z_root: f32,
+        icm: Option<IcmConfig>,
+        rake: RakeConfig,
+        oop_combos: &[ComboWeight],
+        ip_combos: &[ComboWeight],
+        blocked_card: Option<usize>,
+    ) -> Self {
         let oop_holes: Vec<(Card, Card)> = oop_combos.iter().map(|c| (c.first, c.second)).collect();
         let ip_holes: Vec<(Card, Card)> = ip_combos.iter().map(|c| (c.first, c.second)).collect();
         let mut oop_ranks = vec![0u32; oop_holes.len()];
@@ -159,9 +259,21 @@ impl RiverProbeContext {
         let mut group_map: std::collections::BTreeMap<u32, (Vec<usize>, Vec<usize>)> =
             std::collections::BTreeMap::new();
         for (i, &r) in oop_ranks.iter().enumerate() {
+            if let Some(bc) = blocked_card {
+                let (a, b) = oop_cards[i];
+                if a == bc || b == bc {
+                    continue;
+                }
+            }
             group_map.entry(r).or_default().0.push(i);
         }
         for (j, &r) in ip_ranks.iter().enumerate() {
+            if let Some(bc) = blocked_card {
+                let (a, b) = ip_cards[j];
+                if a == bc || b == bc {
+                    continue;
+                }
+            }
             group_map.entry(r).or_default().1.push(j);
         }
         let rank_groups = group_map
@@ -169,23 +281,20 @@ impl RiverProbeContext {
             .map(|(r, (oi, ii))| (r, oi, ii))
             .collect();
 
-        let base_oop: Vec<f32> = oop_combos.iter().map(|c| c.weight).collect();
-        let base_ip: Vec<f32> = ip_combos.iter().map(|c| c.weight).collect();
-        let legal_z_root = solver.legal_joint_weight(&base_oop, &base_ip).max(1e-12);
-
-        Ok(Self {
-            root_pot: root_state.pot,
-            oop_root_stack: root_state.oop_stack,
-            ip_root_stack: root_state.ip_stack,
+        Self {
+            root_pot,
+            oop_root_stack,
+            ip_root_stack,
             legal_z_root,
-            icm: solver.icm().cloned(),
-            rake: solver.rake(),
+            icm,
+            rake,
+            blocked_card,
             oop_cards,
             ip_cards,
             oop_same_ip,
             ip_same_oop,
             rank_groups,
-        })
+        }
     }
 
     pub fn is_non_zero_sum(&self) -> bool {
@@ -316,6 +425,11 @@ impl RiverProbeContext {
         let mut tot = 0.0f64;
         let mut csum = [0.0f64; 52];
         for (j, &(c1, c2)) in opp_cards.iter().enumerate() {
+            if let Some(bc) = self.blocked_card {
+                if c1 == bc || c2 == bc {
+                    continue;
+                }
+            }
             let r = opp_reach[j] as f64;
             if r != 0.0 {
                 tot += r;
@@ -325,6 +439,12 @@ impl RiverProbeContext {
         }
         let pay64 = payoff as f64;
         for (i, &(a, b)) in my_cards.iter().enumerate() {
+            if let Some(bc) = self.blocked_card {
+                if a == bc || b == bc {
+                    out[i] = 0.0;
+                    continue;
+                }
+            }
             let same_r = same_idx[i].map_or(0.0, |j| opp_reach[j] as f64);
             let legal = (tot - (csum[a] + csum[b]) + same_r).max(0.0);
             out[i] = (pay64 * legal) as f32;
@@ -353,12 +473,20 @@ impl RiverProbeContext {
         let mut all_tot = 0.0f64;
         let mut all_card = [0.0f64; 52];
         for (j, &(c1, c2)) in opp_cards.iter().enumerate() {
+            if let Some(bc) = self.blocked_card {
+                if c1 == bc || c2 == bc {
+                    continue;
+                }
+            }
             let r = opp_reach[j] as f64;
             if r != 0.0 {
                 all_tot += r;
                 all_card[c1] += r;
                 all_card[c2] += r;
             }
+        }
+        if self.blocked_card.is_some() {
+            out.fill(0.0);
         }
         let mut pref_tot = 0.0f64;
         let mut pref_card = [0.0f64; 52];
@@ -476,7 +604,7 @@ impl RiverProbeNodeState {
 
 /// Build pot-anchored deterrence raise targets `[r_1, r_2, ...]` for `opp` facing `actor`'s
 /// candidate bet/raise `cand_to`, preventing both no-raise and proportional-raise illusions.
-fn probe_opp_raise_targets(
+pub(crate) fn probe_opp_raise_targets(
     pot_after_cand: u32,
     opp_commit: u32,
     opp_stack: u32,
@@ -961,15 +1089,15 @@ pub fn solve_2action_river_probe(
 
 /// Pre-extracted opponent defense snapshot at one child decision node of `u` (for 1-pass
 /// Defensive Translation Oracle `G_i^def(u, b; T(sigma))`).
-struct ChildDefenseSnap {
-    xi: f32,
-    p_fold: Vec<f32>,
-    p_call: Vec<f32>,
+pub(crate) struct ChildDefenseSnap {
+    pub(crate) xi: f32,
+    pub(crate) p_fold: Vec<f32>,
+    pub(crate) p_call: Vec<f32>,
     /// Opponent's aggregate raise probabilities paired with each raise target's extra-over-call fraction.
-    raises: Vec<(f32, Vec<f32>)>,
+    pub(crate) raises: Vec<(f32, Vec<f32>)>,
 }
 
-fn extract_node_child_defenses(
+pub(crate) fn extract_node_child_defenses(
     solver: &NodeLocalCfrSolver,
     nid: usize,
     pot_ref: f32,
@@ -1119,15 +1247,26 @@ fn eval_defensive_translation_gain(
     let mut tmp_a = vec![0.0f32; n_a];
     let mut tmp_a2 = vec![0.0f32; n_a];
 
-    // 1. Fold branch
+    // 1. Fold & Call branches (with Carbon's MDF-ratio lower extrapolation when `xi_c < defenses[0].xi`
+    // so `b -> 0 => p_fold -> 0`, matching `embed_joint_profile_into_continuum_ref` identically!)
+    let lower_fold_scale = if xi_c < defenses[0].xi {
+        let f_c = (xi_c.exp() - 1.0).max(0.0);
+        let f_0 = (defenses[0].xi.exp() - 1.0).max(1e-6);
+        ((f_c / (1.0 + f_c)) / (f_0 / (1.0 + f_0))).clamp(0.0, 1.0)
+    } else {
+        1.0f32
+    };
     for j in 0..n_o {
-        r_o_b[j] = r_opp[j] * (w_lo * d_lo.p_fold[j] + w_hi * d_hi.p_fold[j]);
+        let pf = (w_lo * d_lo.p_fold[j] + w_hi * d_hi.p_fold[j]) * lower_fold_scale;
+        r_o_b[j] = r_opp[j] * pf;
     }
     ctx.eval_fold_into(pot1, oop_c1, ip_c1, opp, actor, &r_o_b, &mut ev_a);
 
-    // 2. Call branch
+    // 2. Call branch (absorbs any mass freed by MDF-ratio lower extrapolation!)
     for j in 0..n_o {
-        r_o_b[j] = r_opp[j] * (w_lo * d_lo.p_call[j] + w_hi * d_hi.p_call[j]);
+        let pf_raw = w_lo * d_lo.p_fold[j] + w_hi * d_hi.p_fold[j];
+        let pc = w_lo * d_lo.p_call[j] + w_hi * d_hi.p_call[j] + pf_raw * (1.0 - lower_fold_scale);
+        r_o_b[j] = r_opp[j] * pc;
     }
     ctx.eval_showdown_into(pot_call, oop_c_call, ip_c_call, actor, &r_o_b, &mut tmp_a);
     for i in 0..n_a {
@@ -1486,7 +1625,7 @@ pub fn eval_in_continuum_ref(
     })
 }
 
-fn action_to_amount(a: ActionKind) -> Option<u32> {
+pub(crate) fn action_to_amount(a: ActionKind) -> Option<u32> {
     match a {
         ActionKind::Bet { amount } => Some(amount),
         ActionKind::Raise { to } | ActionKind::AllIn { to } => Some(to),
@@ -1494,7 +1633,7 @@ fn action_to_amount(a: ActionKind) -> Option<u32> {
     }
 }
 
-fn min_log_dist(cand_amt: u32, existing: &[ActionKind], pot: f32, opp_commit: u32) -> f32 {
+pub(crate) fn min_log_dist(cand_amt: u32, existing: &[ActionKind], pot: f32, opp_commit: u32) -> f32 {
     let xi_c = log_xi(cand_amt.saturating_sub(opp_commit) as f32, pot);
     let mut best = f32::INFINITY;
     for &a in existing {
@@ -1506,7 +1645,7 @@ fn min_log_dist(cand_amt: u32, existing: &[ActionKind], pot: f32, opp_commit: u3
     best
 }
 
-fn make_aggressive_action(node: RiverProbeNodeState, amt: u32) -> Option<ActionKind> {
+pub(crate) fn make_aggressive_action(node: RiverProbeNodeState, amt: u32) -> Option<ActionKind> {
     let ac = node.actor_commit();
     let oc = node.opp_commit();
     let stack = node.actor_stack();
@@ -2292,9 +2431,12 @@ pub fn solve_river_acm_do(
                             closest_pair = Some((w[0].0, w[1].0, d));
                         }
                     }
-                    if let Some((i0, _i1, dist)) = closest_pair {
+                    if let Some((i0, i1, dist)) = closest_pair {
                         if dist < 0.45 && gain > tau_merge * 2.0 {
-                            cur_acts.remove(i0);
+                            // Carbon Red-Team Guard: NEVER delete the smallest lower-boundary anchor
+                            // (`i0 == agg_idxs[0].0`) — remove the interior partner `i1` instead!
+                            let rm_idx = if i0 == agg_idxs[0].0 { i1 } else { i0 };
+                            cur_acts.remove(rm_idx);
                             merges += 1;
                         } else {
                             continue;

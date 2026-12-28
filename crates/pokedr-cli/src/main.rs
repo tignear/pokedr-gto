@@ -692,6 +692,13 @@ enum Command {
         #[arg(long, default_value_t = 3, help = "Maximum raises per street (tough regime = 3)")]
         max_raises: u8,
     },
+    #[command(about = "Run the Phase 2A-1 Non-Circular Exact 2-Street Turn->44-River Continuum Reference Benchmark for ACM-DO")]
+    BenchAcmDoTurn {
+        #[arg(long, default_value = "150,450,1200", help = "Comma-separated equal wall-clock budgets in ms")]
+        budgets_ms: String,
+        #[arg(long, default_value_t = 2, help = "Maximum raises per Turn street (default = 2)")]
+        max_raises: u8,
+    },
 }
 
 fn main() -> Result<(), String> {
@@ -1504,6 +1511,21 @@ fn main() -> Result<(), String> {
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             pokedr_core::acm_do::run_acm_do_continuum_benchmark(&budgets, max_raises)?;
+        }
+        Command::BenchAcmDoTurn {
+            budgets_ms,
+            max_raises,
+        } => {
+            let budgets: Vec<u64> = budgets_ms
+                .split(',')
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| {
+                    s.trim()
+                        .parse::<u64>()
+                        .map_err(|e| format!("invalid budget_ms '{s}': {e}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            pokedr_core::acm_do_turn::run_acm_do_turn_continuum_benchmark(&budgets, max_raises)?;
         }
     }
     Ok(())

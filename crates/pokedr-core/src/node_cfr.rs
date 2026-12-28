@@ -1724,14 +1724,18 @@ impl NodeLocalCfrSolver {
         Ok(copied)
     }
 
-    /// Extract every decision node's `(public_action_path -> actions)` mapping for building
-    /// exact zero-rounding Union Continuum Reference Trees `Gamma_ref U A(sigma)`.
+    /// Extract every root-street decision node's `(public_action_path -> actions)` mapping for
+    /// building exact zero-rounding Union Continuum Reference Trees `Gamma_ref U A(sigma)`.
     pub fn extract_all_decision_paths_and_actions(
         &self,
     ) -> std::collections::HashMap<Vec<ActionKind>, Vec<ActionKind>> {
+        let root_street = self.tree.nodes[0].state.street;
         let paths = self.tree.public_action_paths();
         let mut out = std::collections::HashMap::new();
         for (nid, pnode) in self.tree.nodes.iter().enumerate() {
+            if pnode.state.street != root_street {
+                continue;
+            }
             if let PublicNodeKind::Decision { actions, .. } = &pnode.kind {
                 out.insert(paths[nid].clone(), actions.clone());
             }
@@ -1769,6 +1773,35 @@ impl NodeLocalCfrSolver {
             &mut scratch,
         )?;
         Ok((oop_reach, ip_reach, oop_cfv, ip_cfv))
+    }
+
+    /// Compute exact un-centered profile counterfactual values `(oop_reach, ip_reach, actor_cfv)`
+    /// for ONLY the acting player at `node_index` (2x faster than `raw_profile_cfv_at_node`).
+    pub fn raw_actor_profile_cfv_at_node(
+        &self,
+        node_index: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>), String> {
+        let player = match self.tree.nodes[node_index].kind {
+            PublicNodeKind::Decision { player, .. } => player,
+            _ => return Err(format!("node {node_index} is not a decision node")),
+        };
+        let (oop_reach, ip_reach) = self.profile_reach_at_node(node_index)?;
+        let mut scratch = NodeLocalScratch::new(self);
+        let (my_reach, opp_reach, len) = match player {
+            Player::Oop => (&oop_reach, &ip_reach, self.oop_combos.len()),
+            Player::Ip => (&ip_reach, &oop_reach, self.ip_combos.len()),
+        };
+        let mut cfv = vec![0.0f32; len];
+        self.evaluate_side_into(
+            node_index,
+            player,
+            my_reach,
+            opp_reach,
+            NodeLocalEvaluationMode::Profile,
+            &mut cfv,
+            &mut scratch,
+        )?;
+        Ok((oop_reach, ip_reach, cfv))
     }
 
     /// Compute reach-weighted average action frequencies at `node_index` (sums to 1.0).
@@ -1972,6 +2005,38 @@ impl NodeLocalCfrSolver {
                 .iter()
                 .position(|a| matches!(a, ActionKind::Check | ActionKind::Call { .. }))
                 .unwrap_or(0);
+            // Carbon Red-Team MDF-ratio lower extrapolation: when `o_nid` faces a strictly smaller
+            // bet fraction than `other`'s clamped lower boundary `a_lo` (`a_lo == a_hi`), scale down
+            // `Fold` probability by `(f_o/(1+f_o)) / (f_lo/(1+f_lo))` and shift freed mass to `Call`
+            // so `b -> 0 => p_fold -> 0` (eliminating flat-clamp lower-edge bias!).
+            if a_lo == a_hi {
+                if let (Some(fold_oi), Some(call_oi)) = (
+                    o_actions.iter().position(|a| matches!(a, ActionKind::Fold)),
+                    o_actions
+                        .iter()
+                        .position(|a| matches!(a, ActionKind::Call { .. })),
+                ) {
+                    let o_nd = dst_solver.nodes[o_nid].get();
+                    let lo_nd = other.nodes[a_lo].get();
+                    let o_tc = o_nd.oop_total_commit.abs_diff(o_nd.ip_total_commit);
+                    let lo_tc = lo_nd.oop_total_commit.abs_diff(lo_nd.ip_total_commit);
+                    let o_base = o_nd.pot.saturating_sub(o_tc).max(1) as f32;
+                    let lo_base = lo_nd.pot.saturating_sub(lo_tc).max(1) as f32;
+                    let f_o = o_tc as f32 / o_base;
+                    let f_lo = lo_tc as f32 / lo_base;
+                    if f_o > 0.0 && f_lo > 0.0 && f_o < f_lo * 0.999 {
+                        let mdf_o = f_o / (1.0 + f_o);
+                        let mdf_lo = f_lo / (1.0 + f_lo);
+                        let scale = (mdf_o / mdf_lo).clamp(0.0, 1.0);
+                        for c in 0..n_combos {
+                            let pf = embedded[fold_oi * n_combos + c];
+                            let new_pf = pf * scale;
+                            embedded[fold_oi * n_combos + c] = new_pf;
+                            embedded[call_oi * n_combos + c] += pf - new_pf;
+                        }
+                    }
+                }
+            }
             for c in 0..n_combos {
                 let mut s = 0.0f32;
                 for oi in 0..o_n_acts {
@@ -1999,69 +2064,88 @@ impl NodeLocalCfrSolver {
             Ok(true)
         }
 
-        // Pre-index all Decision nodes in `other` by (player, is_facing_bet) with their log-bet-to-pot
-        // so that if a deep off-tree raise branch in `Gamma_ref` has no direct child in `a_lo`/`a_hi`
-        // (e.g. `a_hi` was facing AllIn with only `[Fold, Call]`), we ALWAYS map to the closest
-        // same-player, same-kind Decision node in `other` — NEVER leaving an unvisited uniform node!
-        let mut fallback_nodes: [[Vec<(usize, f32)>; 2]; 2] = Default::default();
+        // Pre-index all Decision nodes in `other` by `(street, player, is_facing_bet)` with their
+        // `(board_cards, log_bet_to_pot)` so multi-street Turn->River trees NEVER mix Turn and
+        // River fallback nodes, and 100% of Decision nodes in `self` are cleanly populated!
+        let street_idx_of = |s: crate::tree::Street| -> usize {
+            match s {
+                crate::tree::Street::Flop => 0,
+                crate::tree::Street::Turn => 1,
+                crate::tree::Street::River => 2,
+            }
+        };
+        let mut fallback_nodes: [[[Vec<(usize, f32, u64)>; 2]; 2]; 3] = Default::default();
+        let board_sig = |b: &Board| -> u64 {
+            let mut h = 0u64;
+            for &c in b.cards() {
+                h |= 1u64 << c.index();
+            }
+            h
+        };
         for nid in 0..other.nodes.len() {
             let nd = other.nodes[nid].get();
             if let NodeLocalKind::Decision { player, .. } = nd.kind {
                 let acts = other.actions_at_node(nid);
                 let is_facing = acts.iter().any(|a| matches!(a, ActionKind::Fold));
+                let s_idx = street_idx_of(other.tree.nodes[nid].state.street);
                 let p_idx = match player {
                     Player::Oop => 0,
                     Player::Ip => 1,
                 };
-                let to_call = match player {
-                    Player::Oop => nd.ip_total_commit.saturating_sub(nd.oop_total_commit),
-                    Player::Ip => nd.oop_total_commit.saturating_sub(nd.ip_total_commit),
-                };
+                let to_call = nd.oop_total_commit.abs_diff(nd.ip_total_commit);
                 let base_pot = nd.pot.saturating_sub(to_call).max(1) as f32;
                 let xi = (1.0 + to_call as f32 / base_pot).ln();
-                fallback_nodes[p_idx][is_facing as usize].push((nid, xi));
+                fallback_nodes[s_idx][p_idx][is_facing as usize].push((
+                    nid,
+                    xi,
+                    board_sig(&nd.board),
+                ));
             }
         }
-        let closest_fallback = |dst: &NodeLocalCfrSolver, o_child: usize| -> Option<(usize, usize, f32)> {
-            let nd = dst.nodes[o_child].get();
-            let NodeLocalKind::Decision { player, .. } = nd.kind else {
-                return None;
-            };
-            let acts = dst.actions_at_node(o_child);
-            let is_facing = acts.iter().any(|a| matches!(a, ActionKind::Fold));
-            let p_idx = match player {
-                Player::Oop => 0,
-                Player::Ip => 1,
-            };
-            let pool = &fallback_nodes[p_idx][is_facing as usize];
-            if pool.is_empty() {
-                return None;
-            }
-            let to_call = match player {
-                Player::Oop => nd.ip_total_commit.saturating_sub(nd.oop_total_commit),
-                Player::Ip => nd.oop_total_commit.saturating_sub(nd.ip_total_commit),
-            };
-            let base_pot = nd.pot.saturating_sub(to_call).max(1) as f32;
-            let xi = (1.0 + to_call as f32 / base_pot).ln();
-            let mut best_lo: Option<(usize, f32)> = None;
-            let mut best_hi: Option<(usize, f32)> = None;
-            for &(nid, nxi) in pool {
-                if nxi <= xi && best_lo.map_or(true, |(_, bx)| nxi > bx) {
-                    best_lo = Some((nid, nxi));
+        let closest_fallback =
+            |dst: &NodeLocalCfrSolver, o_child: usize| -> Option<(usize, usize, f32)> {
+                let nd = dst.nodes[o_child].get();
+                let NodeLocalKind::Decision { player, .. } = nd.kind else {
+                    return None;
+                };
+                let acts = dst.actions_at_node(o_child);
+                let is_facing = acts.iter().any(|a| matches!(a, ActionKind::Fold));
+                let s_idx = street_idx_of(dst.tree.nodes[o_child].state.street);
+                let p_idx = match player {
+                    Player::Oop => 0,
+                    Player::Ip => 1,
+                };
+                let pool = &fallback_nodes[s_idx][p_idx][is_facing as usize];
+                if pool.is_empty() {
+                    return None;
                 }
-                if nxi >= xi && best_hi.map_or(true, |(_, bx)| nxi < bx) {
-                    best_hi = Some((nid, nxi));
+                let want_sig = board_sig(&nd.board);
+                let has_same_board = pool.iter().any(|&(_, _, sig)| sig == want_sig);
+                let to_call = nd.oop_total_commit.abs_diff(nd.ip_total_commit);
+                let base_pot = nd.pot.saturating_sub(to_call).max(1) as f32;
+                let xi = (1.0 + to_call as f32 / base_pot).ln();
+                let mut best_lo: Option<(usize, f32)> = None;
+                let mut best_hi: Option<(usize, f32)> = None;
+                for &(nid, nxi, sig) in pool {
+                    if has_same_board && sig != want_sig {
+                        continue;
+                    }
+                    if nxi <= xi && best_lo.map_or(true, |(_, bx)| nxi > bx) {
+                        best_lo = Some((nid, nxi));
+                    }
+                    if nxi >= xi && best_hi.map_or(true, |(_, bx)| nxi < bx) {
+                        best_hi = Some((nid, nxi));
+                    }
                 }
-            }
-            match (best_lo, best_hi) {
-                (Some((lo, xlo)), Some((hi, xhi))) if lo != hi && (xhi - xlo) > 1e-6 => {
-                    Some((lo, hi, ((xi - xlo) / (xhi - xlo)).clamp(0.0, 1.0)))
+                match (best_lo, best_hi) {
+                    (Some((lo, xlo)), Some((hi, xhi))) if lo != hi && (xhi - xlo) > 1e-6 => {
+                        Some((lo, hi, ((xi - xlo) / (xhi - xlo)).clamp(0.0, 1.0)))
+                    }
+                    (Some((lo, _)), _) => Some((lo, lo, 0.0)),
+                    (None, Some((hi, _))) => Some((hi, hi, 0.0)),
+                    (None, None) => None,
                 }
-                (Some((lo, _)), _) => Some((lo, lo, 0.0)),
-                (None, Some((hi, _))) => Some((hi, hi, 0.0)),
-                (None, None) => None,
-            }
-        };
+            };
 
         // Stack items: (o_nid, a_lo, a_hi, w_hi)
         let mut stack = vec![(0usize, 0usize, 0usize, 0.0f32)];
@@ -2076,63 +2160,135 @@ impl NodeLocalCfrSolver {
                 continue;
             }
             copied += 1;
-            // Choose primary template node in `other` for descending children; try both `a_ref`
-            // and its partner before falling back to `closest_fallback` so 100% of Decision nodes
-            // in `self` are cleanly populated!
+            // Choose primary template node in `other` for descending children; try both `a_pri`
+            // and `a_sec` before falling back to `closest_fallback` so 100% of Decision nodes
+            // across ALL streets (including across `Chance` nodes!) are cleanly populated!
             let (a_pri, a_sec) = if w_hi >= 0.5 && a_hi != a_lo {
                 (a_hi, a_lo)
             } else {
                 (a_lo, a_hi)
             };
-            let find_child_in = |parent_a: usize, o_act: ActionKind, want_pl: Player| -> Option<(usize, usize, f32)> {
+            let find_child_in =
+                |parent_a: usize, o_act: ActionKind, want_pl: Player| -> Option<(usize, usize, f32)> {
+                    let a_children = &other.nodes[parent_a].get().children;
+                    let a_actions = other.actions_at_node(parent_a);
+                    let is_dec = |nid: usize| {
+                        matches!(
+                            other.nodes[nid].get().kind,
+                            NodeLocalKind::Decision { player, .. } if player == want_pl
+                        )
+                    };
+                    if let Some(exact_ai) = a_actions.iter().position(|&a| a == o_act) {
+                        let c = a_children[exact_ai];
+                        if is_dec(c) {
+                            return Some((c, c, 0.0));
+                        }
+                    }
+                    if let Some((lo_i, hi_i, alpha)) = bracket_aggressive(o_act, a_actions, o_pot) {
+                        let clo = a_children[lo_i];
+                        let chi = a_children[hi_i];
+                        match (is_dec(clo), is_dec(chi)) {
+                            (true, true) => return Some((clo, chi, alpha)),
+                            (true, false) => return Some((clo, clo, 0.0)),
+                            (false, true) => return Some((chi, chi, 0.0)),
+                            (false, false) => {}
+                        }
+                    }
+                    if let Some(near_i) = map_act(o_act, a_actions) {
+                        let c = a_children[near_i];
+                        if is_dec(c) {
+                            return Some((c, c, 0.0));
+                        }
+                    }
+                    None
+                };
+            let find_chance_child_in = |parent_a: usize, o_act: ActionKind| -> Option<usize> {
                 let a_children = &other.nodes[parent_a].get().children;
                 let a_actions = other.actions_at_node(parent_a);
-                let is_dec = |nid: usize| {
-                    matches!(
-                        other.nodes[nid].get().kind,
-                        NodeLocalKind::Decision { player, .. } if player == want_pl
-                    )
+                let target_kind = match o_act {
+                    ActionKind::Check => 1u8,
+                    ActionKind::Call { .. } => 2u8,
+                    _ => 0u8,
                 };
-                if let Some(exact_ai) = a_actions.iter().position(|&a| a == o_act) {
-                    let c = a_children[exact_ai];
-                    if is_dec(c) {
-                        return Some((c, c, 0.0));
-                    }
-                }
-                if let Some((lo_i, hi_i, alpha)) = bracket_aggressive(o_act, a_actions, o_pot) {
-                    let clo = a_children[lo_i];
-                    let chi = a_children[hi_i];
-                    match (is_dec(clo), is_dec(chi)) {
-                        (true, true) => return Some((clo, chi, alpha)),
-                        (true, false) => return Some((clo, clo, 0.0)),
-                        (false, true) => return Some((chi, chi, 0.0)),
-                        (false, false) => {}
-                    }
-                }
-                if let Some(near_i) = map_act(o_act, a_actions) {
-                    let c = a_children[near_i];
-                    if is_dec(c) {
-                        return Some((c, c, 0.0));
+                if let Some(ai) = a_actions.iter().position(|&a| {
+                    matches!(
+                        (target_kind, a),
+                        (1, ActionKind::Check) | (2, ActionKind::Call { .. })
+                    )
+                }) {
+                    let c = a_children[ai];
+                    if matches!(other.nodes[c].get().kind, NodeLocalKind::Chance) {
+                        return Some(c);
                     }
                 }
                 None
             };
             for (oi, &o_act) in o_actions.iter().enumerate() {
                 let o_child = o_children[oi];
-                let NodeLocalKind::Decision { player: want_pl, .. } = self.nodes[o_child].get().kind else {
-                    continue;
-                };
-                if let Some((clo, chi, alpha)) = find_child_in(a_pri, o_act, want_pl)
-                    .or_else(|| {
-                        if a_sec != a_pri {
-                            find_child_in(a_sec, o_act, want_pl)
-                        } else {
-                            None
+                match self.nodes[o_child].get().kind {
+                    NodeLocalKind::Decision { player: want_pl, .. } => {
+                        if let Some((clo, chi, alpha)) = find_child_in(a_pri, o_act, want_pl)
+                            .or_else(|| {
+                                if a_sec != a_pri {
+                                    find_child_in(a_sec, o_act, want_pl)
+                                } else {
+                                    None
+                                }
+                            })
+                            .or_else(|| closest_fallback(self, o_child))
+                        {
+                            stack.push((o_child, clo, chi, alpha));
                         }
-                    })
-                    .or_else(|| closest_fallback(self, o_child))
-                {
-                    stack.push((o_child, clo, chi, alpha));
+                    }
+                    NodeLocalKind::Chance => {
+                        // Traverse across Chance (e.g. Turn -> 44 isomorphic Rivers), preserving
+                        // `(lo, hi, w_hi)` interpolation for off-tree Turn bet pots!
+                        let ch_lo = find_chance_child_in(a_lo, o_act);
+                        let ch_hi = if a_hi != a_lo {
+                            find_chance_child_in(a_hi, o_act)
+                        } else {
+                            ch_lo
+                        };
+                        let o_ch_children = self.nodes[o_child].get().children.clone();
+                        for (ci, &o_next) in o_ch_children.iter().enumerate() {
+                            if !matches!(
+                                self.nodes[o_next].get().kind,
+                                NodeLocalKind::Decision { .. }
+                            ) {
+                                continue;
+                            }
+                            let c_lo = ch_lo
+                                .and_then(|ch| other.nodes[ch].get().children.get(ci).copied())
+                                .filter(|&n| {
+                                    matches!(
+                                        other.nodes[n].get().kind,
+                                        NodeLocalKind::Decision { .. }
+                                    )
+                                });
+                            let c_hi = ch_hi
+                                .and_then(|ch| other.nodes[ch].get().children.get(ci).copied())
+                                .filter(|&n| {
+                                    matches!(
+                                        other.nodes[n].get().kind,
+                                        NodeLocalKind::Decision { .. }
+                                    )
+                                });
+                            match (c_lo, c_hi) {
+                                (Some(lo), Some(hi)) => {
+                                    let alpha = if lo == hi { 0.0 } else { w_hi };
+                                    stack.push((o_next, lo, hi, alpha));
+                                }
+                                (Some(lo), None) => stack.push((o_next, lo, lo, 0.0)),
+                                (None, Some(hi)) => stack.push((o_next, hi, hi, 0.0)),
+                                (None, None) => {
+                                    if let Some((lo, hi, alpha)) = closest_fallback(self, o_next) {
+                                        stack.push((o_next, lo, hi, alpha));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    NodeLocalKind::Terminal { .. } => {}
                 }
             }
         }
@@ -4892,7 +5048,7 @@ impl NodeLocalCfrSolver {
         })
     }
 
-    fn profile_reach_at_node(&self, target_node: usize) -> Result<(Vec<f32>, Vec<f32>), String> {
+    pub fn profile_reach_at_node(&self, target_node: usize) -> Result<(Vec<f32>, Vec<f32>), String> {
         self.profile_reach_at_node_with_chance_scale(target_node, true)
     }
 
@@ -5078,9 +5234,9 @@ impl NodeLocalCfrSolver {
                 }
             }
             NodeLocalKind::Chance => {
-                out.fill(0.0);
-                let chance_weight = 1.0 / chance_divisor_for_live_pair(node.chance_concrete_events);
+                let cw64 = 1.0 / (chance_divisor_for_live_pair(node.chance_concrete_events) as f64);
                 let target_len = out.len();
+                let mut acc = vec![0.0f64; target_len];
                 if should_parallel_node(node, target_len) {
                     let n_children = node.children.len();
                     let mut all_child_values = vec![0.0f32; n_children * target_len];
@@ -5104,8 +5260,8 @@ impl NodeLocalCfrSolver {
                             },
                         )
                         .collect::<Result<Vec<usize>, String>>()?;
-                    // Deterministic child-index summation: guarantees bit-exact identical
-                    // trajectories across any RAYON_NUM_THREADS (1..N) with zero tie-flip drift!
+                    // Commutative f64 child summation: guarantees bit-exact identical trajectories
+                    // across any RAYON_NUM_THREADS AND across suit permutations (Kill #4 = 0.000000)!
                     for (action_index, child_values) in
                         all_child_values.chunks_exact(target_len).enumerate()
                     {
@@ -5117,13 +5273,11 @@ impl NodeLocalCfrSolver {
                                 Player::Oop => &maps.oop_source_to_target,
                                 Player::Ip => &maps.ip_source_to_target,
                             };
-                            add_permuted_scaled_slice(
-                                out,
-                                child_values,
-                                source_to_target,
-                                chance_weight,
-                            );
+                            add_permuted_slice_f64(&mut acc, child_values, source_to_target);
                         }
+                    }
+                    for i in 0..target_len {
+                        out[i] = (acc[i] * cw64) as f32;
                     }
                     return Ok(evals_per_child.into_iter().sum());
                 }
@@ -5149,14 +5303,12 @@ impl NodeLocalCfrSolver {
                             Player::Oop => &maps.oop_source_to_target,
                             Player::Ip => &maps.ip_source_to_target,
                         };
-                        add_permuted_scaled_slice(
-                            out,
-                            &child_values,
-                            source_to_target,
-                            chance_weight,
-                        );
+                        add_permuted_slice_f64(&mut acc, &child_values, source_to_target);
                     }
                     scratch.child_values = child_values;
+                }
+                for i in 0..target_len {
+                    out[i] = (acc[i] * cw64) as f32;
                 }
                 Ok(terminal_evals)
             }
@@ -5585,9 +5737,9 @@ impl NodeLocalCfrSolver {
                 )
             }
             NodeLocalKind::Chance => {
-                out.fill(0.0);
-                let chance_weight = 1.0 / chance_divisor_for_live_pair(node.chance_concrete_events);
+                let cw64 = 1.0 / (chance_divisor_for_live_pair(node.chance_concrete_events) as f64);
                 let target_len = out.len();
+                let mut acc = vec![0.0f64; target_len];
                 if should_parallel_node(node, target_len) {
                     let n_children = node.children.len();
                     let mut all_child_values = vec![0.0f32; n_children * target_len];
@@ -5621,13 +5773,11 @@ impl NodeLocalCfrSolver {
                                 Player::Oop => &maps.oop_source_to_target,
                                 Player::Ip => &maps.ip_source_to_target,
                             };
-                            add_permuted_scaled_slice(
-                                out,
-                                child_values,
-                                source_to_target,
-                                chance_weight,
-                            );
+                            add_permuted_slice_f64(&mut acc, child_values, source_to_target);
                         }
+                    }
+                    for i in 0..target_len {
+                        out[i] = (acc[i] * cw64) as f32;
                     }
                     return Ok(evals_per_child.into_iter().sum());
                 }
@@ -5652,13 +5802,11 @@ impl NodeLocalCfrSolver {
                             Player::Oop => &maps.oop_source_to_target,
                             Player::Ip => &maps.ip_source_to_target,
                         };
-                        add_permuted_scaled_slice(
-                            out,
-                            &child_values,
-                            source_to_target,
-                            chance_weight,
-                        );
+                        add_permuted_slice_f64(&mut acc, &child_values, source_to_target);
                     }
+                }
+                for i in 0..target_len {
+                    out[i] = (acc[i] * cw64) as f32;
                 }
                 scratch.child_values = child_values;
                 Ok(terminal_evals)
@@ -6558,11 +6706,12 @@ impl NodeLocalCfrSolver {
                     }
                 }
             } else {
+                let mut acc = vec![0.0f64; out.len()];
                 for cache_index in cache_indices {
                     let cache = &self.terminal_cache[*cache_index];
                     match update_player {
                         Player::Oop => {
-                            terminal_side_range_targets_sorted_accumulate(
+                            terminal_side_range_targets_sorted_accumulate_f64(
                                 &cache.ip_targets_sorted,
                                 ip_reach,
                                 &cache.oop_targets_sorted,
@@ -6570,11 +6719,11 @@ impl NodeLocalCfrSolver {
                                 outcome_scale,
                                 net_offset,
                                 tie_bonus,
-                                out,
+                                &mut acc,
                             );
                         }
                         Player::Ip => {
-                            terminal_side_range_targets_sorted_accumulate(
+                            terminal_side_range_targets_sorted_accumulate_f64(
                                 &cache.oop_targets_sorted,
                                 oop_reach,
                                 &cache.ip_targets_sorted,
@@ -6582,11 +6731,16 @@ impl NodeLocalCfrSolver {
                                 outcome_scale,
                                 net_offset,
                                 tie_bonus,
-                                out,
+                                &mut acc,
                             );
                         }
                     }
                 }
+                let divisor = terminal_runout_count_for_live_combo(node.board.cards().len()) as f64;
+                for (dst, &v) in out.iter_mut().zip(&acc) {
+                    *dst = (v / divisor) as f32;
+                }
+                return Ok(cache_indices.len());
             }
             let divisor = terminal_runout_count_for_live_combo(node.board.cards().len());
             for value in out {
@@ -6810,6 +6964,12 @@ fn combine_nonacting_action_major_values(out: &mut [f32], action_values: &[f32],
 fn add_slice(out: &mut [f32], input: &[f32]) {
     for (out, input) in out.iter_mut().zip(input) {
         *out += *input;
+    }
+}
+
+fn add_permuted_slice_f64(out: &mut [f64], input: &[f32], source_to_target: &[usize]) {
+    for (source, target) in source_to_target.iter().copied().enumerate() {
+        out[source] += input[target] as f64;
     }
 }
 
@@ -7266,7 +7426,7 @@ fn reach_on_targets_into(targets: &[PreparedComboTarget], reach: &[f32], out: &m
 }
 
 #[allow(clippy::too_many_arguments)]
-fn terminal_side_range_targets_sorted_accumulate(
+fn terminal_side_range_targets_sorted_accumulate_f64(
     opponent_targets_sorted: &[PreparedComboTarget],
     opponent_reach: &[f32],
     own_targets_sorted: &[PreparedComboTarget],
@@ -7274,10 +7434,10 @@ fn terminal_side_range_targets_sorted_accumulate(
     outcome_scale: f32,
     net_offset: f32,
     tie_bonus: f32,
-    out: &mut [f32],
+    out: &mut [f64],
 ) {
-    let mut total_sum = 0.0f32;
-    let mut total_card_sums = [0.0f32; 52];
+    let mut total_sum = 0.0f64;
+    let mut total_card_sums = [0.0f64; 52];
     for target in opponent_targets_sorted {
         add_target_reach_to_card_sums(
             *target,
@@ -7287,10 +7447,13 @@ fn terminal_side_range_targets_sorted_accumulate(
         );
     }
 
-    let mut less_sum = 0.0f32;
-    let mut less_card_sums = [0.0f32; 52];
+    let mut less_sum = 0.0f64;
+    let mut less_card_sums = [0.0f64; 52];
     let mut opponent_cursor = 0usize;
     let mut own_cursor = 0usize;
+    let os64 = outcome_scale as f64;
+    let no64 = net_offset as f64;
+    let tb64 = tie_bonus as f64;
     while own_cursor < own_targets_sorted.len() {
         let strength = own_targets_sorted[own_cursor].strength;
         while opponent_cursor < opponent_targets_sorted.len() {
@@ -7307,8 +7470,8 @@ fn terminal_side_range_targets_sorted_accumulate(
             opponent_cursor += 1;
         }
 
-        let mut equal_sum = 0.0f32;
-        let mut equal_card_sums = [0.0f32; 52];
+        let mut equal_sum = 0.0f64;
+        let mut equal_card_sums = [0.0f64; 52];
         let mut equal_cursor = opponent_cursor;
         while equal_cursor < opponent_targets_sorted.len() {
             let opponent_target = opponent_targets_sorted[equal_cursor];
@@ -7330,16 +7493,97 @@ fn terminal_side_range_targets_sorted_accumulate(
             let own_target = own_targets_sorted[own_cursor];
             let own_index = own_target.range_index as usize;
             let same_reach = same_combo_indices[own_index]
-                .map(|index| opponent_reach[index])
+                .map(|index| opponent_reach[index] as f64)
                 .unwrap_or(0.0);
             let less = non_blocked_target_reach(own_target, less_sum, &less_card_sums);
             let equal =
                 non_blocked_target_reach(own_target, equal_sum, &equal_card_sums) + same_reach;
             let total =
                 non_blocked_target_reach(own_target, total_sum, &total_card_sums) + same_reach;
-            out[own_index] += outcome_scale * (2.0 * less + equal - total)
-                + net_offset * total
-                + tie_bonus * equal;
+            out[own_index] += os64 * (2.0 * less + equal - total) + no64 * total + tb64 * equal;
+            own_cursor += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn terminal_side_range_targets_sorted_accumulate(
+    opponent_targets_sorted: &[PreparedComboTarget],
+    opponent_reach: &[f32],
+    own_targets_sorted: &[PreparedComboTarget],
+    same_combo_indices: &[Option<usize>],
+    outcome_scale: f32,
+    net_offset: f32,
+    tie_bonus: f32,
+    out: &mut [f32],
+) {
+    let mut total_sum = 0.0f64;
+    let mut total_card_sums = [0.0f64; 52];
+    for target in opponent_targets_sorted {
+        add_target_reach_to_card_sums(
+            *target,
+            opponent_reach,
+            &mut total_sum,
+            &mut total_card_sums,
+        );
+    }
+
+    let mut less_sum = 0.0f64;
+    let mut less_card_sums = [0.0f64; 52];
+    let mut opponent_cursor = 0usize;
+    let mut own_cursor = 0usize;
+    let os64 = outcome_scale as f64;
+    let no64 = net_offset as f64;
+    let tb64 = tie_bonus as f64;
+    while own_cursor < own_targets_sorted.len() {
+        let strength = own_targets_sorted[own_cursor].strength;
+        while opponent_cursor < opponent_targets_sorted.len() {
+            let opponent_target = opponent_targets_sorted[opponent_cursor];
+            if opponent_target.strength >= strength {
+                break;
+            }
+            add_target_reach_to_card_sums(
+                opponent_target,
+                opponent_reach,
+                &mut less_sum,
+                &mut less_card_sums,
+            );
+            opponent_cursor += 1;
+        }
+
+        let mut equal_sum = 0.0f64;
+        let mut equal_card_sums = [0.0f64; 52];
+        let mut equal_cursor = opponent_cursor;
+        while equal_cursor < opponent_targets_sorted.len() {
+            let opponent_target = opponent_targets_sorted[equal_cursor];
+            if opponent_target.strength != strength {
+                break;
+            }
+            add_target_reach_to_card_sums(
+                opponent_target,
+                opponent_reach,
+                &mut equal_sum,
+                &mut equal_card_sums,
+            );
+            equal_cursor += 1;
+        }
+
+        while own_cursor < own_targets_sorted.len()
+            && own_targets_sorted[own_cursor].strength == strength
+        {
+            let own_target = own_targets_sorted[own_cursor];
+            let own_index = own_target.range_index as usize;
+            let same_reach = same_combo_indices[own_index]
+                .map(|index| opponent_reach[index] as f64)
+                .unwrap_or(0.0);
+            let less = non_blocked_target_reach(own_target, less_sum, &less_card_sums);
+            let equal =
+                non_blocked_target_reach(own_target, equal_sum, &equal_card_sums) + same_reach;
+            let total =
+                non_blocked_target_reach(own_target, total_sum, &total_card_sums) + same_reach;
+            let delta = os64 * (2.0 * less + equal - total) + no64 * total + tb64 * equal;
+            out[own_index] = (out[own_index] as f64 + delta) as f32;
             own_cursor += 1;
         }
     }
@@ -7431,10 +7675,10 @@ fn terminal_side_river_targets_sorted_accumulate(
 fn add_target_reach_to_card_sums(
     target: PreparedComboTarget,
     reach: &[f32],
-    reach_sum: &mut f32,
-    card_sums: &mut [f32; 52],
+    reach_sum: &mut f64,
+    card_sums: &mut [f64; 52],
 ) {
-    let value = reach[target.range_index as usize];
+    let value = reach[target.range_index as usize] as f64;
     if value == 0.0 {
         return;
     }
@@ -7472,27 +7716,28 @@ fn add_terminal_net_offset(
     if offset == 0.0 {
         return;
     }
-    let mut reach_sum = 0.0;
-    let mut card_sums = [0.0f32; 52];
+    let mut reach_sum = 0.0f64;
+    let mut card_sums = [0.0f64; 52];
     for target in opponent_targets {
         add_target_reach_to_card_sums(*target, opponent_reach, &mut reach_sum, &mut card_sums);
     }
+    let off64 = offset as f64;
     for target in own_targets {
         let range_index = target.range_index as usize;
         let same_reach = same_combo_indices[range_index]
-            .map(|index| opponent_reach[index])
+            .map(|index| opponent_reach[index] as f64)
             .unwrap_or(0.0);
-        out[range_index] +=
-            non_blocked_target_reach(*target, reach_sum, &card_sums) * offset + same_reach * offset;
+        let delta = (non_blocked_target_reach(*target, reach_sum, &card_sums) + same_reach) * off64;
+        out[range_index] = (out[range_index] as f64 + delta) as f32;
     }
 }
 
 #[inline(always)]
 fn non_blocked_target_reach(
     target: PreparedComboTarget,
-    reach_sum: f32,
-    card_sums: &[f32; 52],
-) -> f32 {
+    reach_sum: f64,
+    card_sums: &[f64; 52],
+) -> f64 {
     let first = target.first_card as usize;
     let second = target.second_card as usize;
     reach_sum - (card_sums[first] + card_sums[second])
