@@ -1705,27 +1705,30 @@ pub fn solve_street_anchored_subgame_with_safe_alt_and_deadline(
                 } else {
                     None
                 };
-                // Villain Flop Snap-Replace: if Villain's observed bet (e.g. Slumbot 0.50p) falls
-                // within |ln(bf/f_obs)| < 0.45 of a grid size, replace that size rather than adding
-                // a value-skewed middle branch that causes BB overfolding and shrinks DCFR+ iters!
+                // Villain Flop Snap-Replace using exact MDF metric `|1/(1+bf) - 1/(1+f_obs)|`:
+                // maps `0.50p` cleanly onto the small merged slot (`[0.50, 0.75]`, preserving
+                // Villain's polarized large slot instead of falsely hyper-polarizing `0.50p`!).
                 if let Some(f_obs) = obs_vil_bet {
                     if f_obs > 0.05 && !vil_bets.is_empty() {
+                        let mdf_obs = 1.0 / (1.0 + f_obs);
                         let mut best_idx = 0usize;
-                        let mut best_diff = f32::INFINITY;
+                        let mut best_mdf_diff = f32::INFINITY;
+                        let mut best_log_diff = f32::INFINITY;
                         for (idx, b) in vil_bets.iter().enumerate() {
                             let bf = match *b {
                                 BetSizeSpec::PotFraction(x) => x,
                                 BetSizeSpec::AllIn => spr,
                                 BetSizeSpec::Geometric { max_pot_fraction, .. } => max_pot_fraction.min(spr),
                             };
-                            let d = (bf.max(0.05) / f_obs).ln().abs();
-                            if d < best_diff {
-                                best_diff = d;
+                            let dm = (1.0 / (1.0 + bf.max(0.05)) - mdf_obs).abs();
+                            if dm < best_mdf_diff {
+                                best_mdf_diff = dm;
+                                best_log_diff = (bf.max(0.05) / f_obs).ln().abs();
                                 best_idx = idx;
                             }
                         }
-                        if best_diff > 0.02
-                            && best_diff < 0.45
+                        if best_log_diff > 0.02
+                            && best_log_diff < 0.45
                             && !matches!(vil_bets[best_idx], BetSizeSpec::AllIn)
                         {
                             vil_bets[best_idx] = BetSizeSpec::PotFraction(f_obs);
@@ -1804,22 +1807,25 @@ pub fn solve_street_anchored_subgame_with_safe_alt_and_deadline(
                 base_flop_first_bets
             };
             if is_villain_bet && f_obs > 0.05 && !bets.is_empty() {
+                let mdf_obs = 1.0 / (1.0 + f_obs);
                 let mut best_idx = 0usize;
-                let mut best_diff = f32::INFINITY;
+                let mut best_mdf_diff = f32::INFINITY;
+                let mut best_log_diff = f32::INFINITY;
                 for (idx, b) in bets.iter().enumerate() {
                     let bf = match *b {
                         BetSizeSpec::PotFraction(x) => x,
                         BetSizeSpec::AllIn => spr,
                         BetSizeSpec::Geometric { max_pot_fraction, .. } => max_pot_fraction.min(spr),
                     };
-                    let d = (bf.max(0.05) / f_obs).ln().abs();
-                    if d < best_diff {
-                        best_diff = d;
+                    let dm = (1.0 / (1.0 + bf.max(0.05)) - mdf_obs).abs();
+                    if dm < best_mdf_diff {
+                        best_mdf_diff = dm;
+                        best_log_diff = (bf.max(0.05) / f_obs).ln().abs();
                         best_idx = idx;
                     }
                 }
-                if best_diff > 0.02
-                    && best_diff < 0.45
+                if best_log_diff > 0.02
+                    && best_log_diff < 0.45
                     && !matches!(bets[best_idx], BetSizeSpec::AllIn)
                 {
                     bets[best_idx] = BetSizeSpec::PotFraction(f_obs);
