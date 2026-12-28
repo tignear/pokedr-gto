@@ -489,6 +489,23 @@ enum Command {
         #[arg(long, default_value_t = 10, help = "Out-of-fold CV folds")]
         folds: usize,
     },
+    #[command(about = "Non-Circular Rich 49x48 Full-Tree Oracle Benchmark: Frequency-Free Asymmetric Minimax Flop Game-Plan vs Fixed & Frequency-Pruned Trees")]
+    BenchFlopGameplan {
+        #[arg(long, help = "BeforeChance(Flop) ValueNet (.pdrvn, tag=3, e.g. V15-Gentle)")]
+        flop_vnet: PathBuf,
+        #[arg(long, default_value = "core", help = "Spot suite: 'core' (8 archetypes) or 'full' (24 spots)")]
+        suite: String,
+        #[arg(long, default_value_t = 96, help = "Max orbit-preserving combos per player for Rich 49x48 Oracle & agents")]
+        max_combos: usize,
+        #[arg(long, default_value_t = 128, help = "DCFR+ iterations for Rich 49x48 Full-Tree Oracle")]
+        oracle_iters: u32,
+        #[arg(long, default_value_t = 650, help = "Equal total wall-clock budget per spot (ms)")]
+        budget_ms: u64,
+        #[arg(long, default_value_t = 0.0012, help = "Complexity penalty kappa_leaf (pot/leaf)")]
+        kappa_leaf: f32,
+        #[arg(long, default_value_t = 36, help = "Fixed Pass 1 scouting DCFR+ iterations")]
+        scout_iters: u32,
+    },
     #[command(about = "Solve true 1,755-isomorphic-flop 200BB HUNL Preflop GTO blueprint (.pdrpf) using Flop-Root or PreflopFlopAvgNet")]
     SolvePreflopGto {
         #[arg(long, help = "Flop-Root ValueNet (.pdrvn, tag=30) for direct 1,755-flop integration")]
@@ -1248,6 +1265,25 @@ fn main() -> Result<(), String> {
             folds,
         } => {
             agent_cli::run_aivat_audit(jsonl, preflop_bp, folds)?;
+        }
+        Command::BenchFlopGameplan {
+            flop_vnet,
+            suite,
+            max_combos,
+            oracle_iters,
+            budget_ms,
+            kappa_leaf,
+            scout_iters,
+        } => {
+            agent_cli::run_bench_flop_gameplan(
+                flop_vnet,
+                suite,
+                max_combos,
+                oracle_iters,
+                budget_ms,
+                kappa_leaf,
+                scout_iters,
+            )?;
         }
         Command::SolvePreflopGto {
             flop_root_vnet,

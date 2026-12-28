@@ -1563,6 +1563,163 @@ impl NodeLocalCfrSolver {
         Ok(copied)
     }
 
+    /// Embed a pruned/asymmetric `hero` Flop strategy from `other` (which may have fewer Hero
+    /// bet/donk/raise branches than `self`) into a richer reference tree `self` (e.g. a 6-size
+    /// 49x48 Full-Tree Rich Oracle) for exact non-circular minimax / NLockBR evaluation.
+    ///
+    /// - At `hero` Flop decision nodes: every `other` Hero action maps to its exact matching
+    ///   action in `self` (or nearest compatible same-kind action if sizes differ slightly);
+    ///   any `self` Hero branch NOT present in `other` receives exact `0.0` probability!
+    /// - At opponent Flop decision nodes: opponent strategies are left untouched and every
+    ///   opponent branch in `self` recurses into the exact (or nearest same-kind) opponent
+    ///   branch in `other` so Hero's defense is evaluated across ALL Rich-Oracle villain attacks.
+    pub fn overwrite_flop_strategy_embedded_from(
+        &mut self,
+        other: &Self,
+        hero: Player,
+    ) -> Result<usize, String> {
+        fn match_action_index(needle: ActionKind, haystack: &[ActionKind]) -> Option<usize> {
+            if let Some(idx) = haystack.iter().position(|&a| a == needle) {
+                return Some(idx);
+            }
+            let amount_of = |a: ActionKind| -> Option<(u8, f32)> {
+                match a {
+                    ActionKind::Fold => Some((0, 0.0)),
+                    ActionKind::Check => Some((1, 0.0)),
+                    ActionKind::Call { amount } => Some((2, amount as f32)),
+                    ActionKind::Bet { amount } => Some((3, amount as f32)),
+                    ActionKind::Raise { to } => Some((4, to as f32)),
+                    ActionKind::AllIn { to } => Some((4, to as f32)),
+                }
+            };
+            let (nk, na) = amount_of(needle)?;
+            let mut best: Option<(usize, f32)> = None;
+            for (i, &cand) in haystack.iter().enumerate() {
+                let Some((ck, ca)) = amount_of(cand) else {
+                    continue;
+                };
+                // Allow Bet <-> AllIn and Raise <-> AllIn fallback when stack commits
+                let compat = ck == nk
+                    || (nk == 3 && matches!(cand, ActionKind::AllIn { .. }))
+                    || (matches!(needle, ActionKind::AllIn { .. }) && (ck == 3 || ck == 4));
+                if !compat {
+                    continue;
+                }
+                let diff = if na > 0.0 && ca > 0.0 {
+                    (ca / na).ln().abs()
+                } else {
+                    (ca - na).abs()
+                };
+                if best.map_or(true, |(_, bd)| diff < bd) {
+                    best = Some((i, diff));
+                }
+            }
+            if let Some((i, _)) = best {
+                return Some(i);
+            }
+            // If `other` had a Raise/3-Bet at a raise-capped Oracle node `[Fold, Call]`,
+            // map that aggressive continuation onto `Call` (NEVER drop it or turn it into Fold!).
+            if nk == 4 {
+                if let Some(ci) = haystack.iter().position(|a| matches!(a, ActionKind::Call { .. })) {
+                    return Some(ci);
+                }
+            }
+            // If `other` had a Bet at a Check-only node, fall back to Check.
+            if nk == 3 {
+                if let Some(ki) = haystack.iter().position(|a| matches!(a, ActionKind::Check)) {
+                    return Some(ki);
+                }
+            }
+            None
+        }
+
+        let mut stack = vec![(0usize, 0usize)];
+        let mut copied = 0usize;
+        while let Some((o_nid, a_nid)) = stack.pop() {
+            let (o_kind, o_board_len, o_children) = {
+                let nd = self.nodes[o_nid].get();
+                (nd.kind, nd.board.cards().len(), nd.children.clone())
+            };
+            let o_actions = self.actions_at_node(o_nid).to_vec();
+            let (a_kind, a_board_len, a_children) = {
+                let nd = other.nodes[a_nid].get();
+                (nd.kind, nd.board.cards().len(), nd.children.clone())
+            };
+            let a_actions = other.actions_at_node(a_nid).to_vec();
+            if o_board_len != 3 || a_board_len != 3 {
+                continue;
+            }
+            if let (
+                NodeLocalKind::Decision {
+                    player: o_pl,
+                    actions: o_n_acts,
+                },
+                NodeLocalKind::Decision {
+                    player: a_pl,
+                    actions: a_n_acts,
+                },
+            ) = (o_kind, a_kind)
+            {
+                if o_pl != a_pl {
+                    return Err(format!(
+                        "Flop embedded player mismatch at ({o_nid}, {a_nid}): {o_pl:?} vs {a_pl:?}"
+                    ));
+                }
+                if o_pl == hero {
+                    let snap = other.strategy_at_node(a_nid)?;
+                    let n_combos = snap.action_major.len() / a_n_acts.max(1);
+                    let mut embedded = vec![0.0f32; o_n_acts * n_combos];
+                    let mut matched_pairs = Vec::with_capacity(a_n_acts);
+                    for (ai, &a_act) in a_actions.iter().enumerate() {
+                        if let Some(oi) = match_action_index(a_act, &o_actions) {
+                            let src = &snap.action_major[ai * n_combos..(ai + 1) * n_combos];
+                            let dst = &mut embedded[oi * n_combos..(oi + 1) * n_combos];
+                            for c in 0..n_combos {
+                                dst[c] += src[c];
+                            }
+                            matched_pairs.push((o_children[oi], a_children[ai]));
+                        }
+                    }
+                    // Guard against any combo ending up all-zero; prefer Check/Call over Fold!
+                    let safe_fallback = o_actions
+                        .iter()
+                        .position(|a| matches!(a, ActionKind::Check | ActionKind::Call { .. }))
+                        .unwrap_or(0);
+                    for c in 0..n_combos {
+                        let mut s = 0.0f32;
+                        for oi in 0..o_n_acts {
+                            s += embedded[oi * n_combos + c];
+                        }
+                        if s <= 1e-12 && o_n_acts > 0 {
+                            embedded[safe_fallback * n_combos + c] = 1.0;
+                        }
+                    }
+                    let nd = self.nodes[o_nid].get_mut();
+                    if nd.strategy_sum.len() != embedded.len() {
+                        return Err(format!(
+                            "embedded strategy_sum len mismatch at node {o_nid}: {} vs {}",
+                            nd.strategy_sum.len(),
+                            embedded.len()
+                        ));
+                    }
+                    nd.strategy_sum.copy_from_slice(&embedded);
+                    nd.regrets.fill(0.0);
+                    copied += 1;
+                    for pair in matched_pairs {
+                        stack.push(pair);
+                    }
+                } else {
+                    for (oi, &o_act) in o_actions.iter().enumerate() {
+                        if let Some(ai) = match_action_index(o_act, &a_actions) {
+                            stack.push((o_children[oi], a_children[ai]));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(copied)
+    }
+
     pub fn strategy_at_node(&self, node_index: usize) -> Result<NodeLocalStrategySnapshot, String> {
         let node = self
             .nodes
@@ -3113,6 +3270,14 @@ impl NodeLocalCfrSolver {
             ip_weight: components.ip_weight,
             terminal_evals: components.terminal_evals,
         })
+    }
+
+    /// Unshifted raw strategy expected values `(oop_raw, ip_raw)` at `node_index`.
+    /// Works identically for zero-sum ChipEV (`oop_raw + ip_raw == pot`) and non-zero-sum
+    /// ICM/Rake games (unlike `strategy_ev_at_node`, which projects onto zero-sum!).
+    pub fn raw_strategy_ev_at_node(&self, node_index: usize) -> Result<(f32, f32), String> {
+        let components = self.strategy_ev_components_at_node(node_index)?;
+        Ok((components.oop_raw, components.ip_raw))
     }
 
     pub fn action_ev_at_node(&self, node_index: usize) -> Result<NodeLocalActionEv, String> {
@@ -5394,7 +5559,7 @@ impl NodeLocalCfrSolver {
                 for child in public.children {
                     children.push(self.collect_node(child, board)?);
                 }
-                if actions.len() > 1 {
+                if !actions.is_empty() {
                     let combos = match player {
                         Player::Oop => self.oop_combos.len(),
                         Player::Ip => self.ip_combos.len(),
@@ -5402,8 +5567,10 @@ impl NodeLocalCfrSolver {
                     let slots = combos * actions.len();
                     regrets.resize(slots, 0.0);
                     strategy_sum.resize(slots, 0.0);
-                    self.action_slots += slots;
-                    self.decision_states += 1;
+                    if actions.len() > 1 {
+                        self.action_slots += slots;
+                        self.decision_states += 1;
+                    }
                 }
             }
         }

@@ -4,6 +4,7 @@ pub mod dataset;
 pub mod equity_features;
 pub mod fgs;
 pub mod flop_sizing;
+pub mod game_plan;
 pub mod icm_preflop;
 pub mod lbr;
 pub mod mtt_preflop;
@@ -40,6 +41,11 @@ pub use flop_sizing::{
     FLOP_SIZING_FEAT_DIM, FlopSizingNet, NUM_FLOP_BASINS, PDRFSZ_MAGIC, PDRFSZD_MAGIC,
     default_flop_basin, extract_flop_sizing_features, flop_hero_basin_bets,
     flop_villain_thick_bets, generate_flop_sizing_dataset,
+};
+pub use game_plan::{
+    FlopGamePlan, GAMEPLAN_BENCH_SPOTS_24, GamePlanBenchSpot, GamePlanConfig,
+    compress_ranges_orbit_preserving, plan_flop_game_tree, plan_flop_game_tree_freq_control,
+    run_bench_flop_gameplan, villain_deterrence_grid,
 };
 pub use fgs::{fgs_equities, tournament_equities};
 pub use icm_preflop::{

@@ -4549,6 +4549,33 @@ pub fn run_aivat_audit(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn run_bench_flop_gameplan(
+    flop_vnet: PathBuf,
+    suite: String,
+    max_combos: usize,
+    oracle_iters: u32,
+    budget_ms: u64,
+    kappa_leaf: f32,
+    scout_iters: u32,
+) -> Result<(), String> {
+    let (eval, tag) = load_leaf_evaluator_with_tag(&flop_vnet)?;
+    if tag != 3 {
+        return Err(format!(
+            "bench-flop-gameplan requires a BeforeChance(Flop) ValueNet (tag=3), got tag={tag}"
+        ));
+    }
+    pokedr_agent::run_bench_flop_gameplan(
+        eval,
+        &suite,
+        max_combos,
+        oracle_iters,
+        budget_ms,
+        kappa_leaf,
+        scout_iters,
+    )
+}
+
 #[cfg(test)]
 mod aivat_tests {
     use super::*;

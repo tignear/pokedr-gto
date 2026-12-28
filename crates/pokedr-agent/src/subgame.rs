@@ -858,7 +858,7 @@ pub fn postflop_abstraction_for_spot(street: Street, mode: AgentMode, spr: f32) 
                 max_raises_per_street: 2,
                 shove_spr_threshold: 0.0,
                 shove_commit_fraction: 1.0,
-                add_all_in_threshold: 1.5,
+                add_all_in_threshold: 2.0,
                 force_all_in_threshold: 0.20,
                 merging_threshold: 0.15,
             },

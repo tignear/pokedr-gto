@@ -200,6 +200,8 @@ pub struct TreeBuilder {
     player_street_bets: Vec<(Street, Player, Vec<BetSizeSpec>, bool)>,
     /// Optional player-specific raise size overrides `(street, player, sizes)`.
     player_street_raises: Vec<(Street, Player, Vec<RaiseSizeSpec>)>,
+    /// Optional player-specific max-raises-per-street cap `(street, player, max_raises)`.
+    player_street_max_raises: Vec<(Street, Player, u8)>,
 }
 
 impl Player {
@@ -340,11 +342,13 @@ impl TreeBuilder {
             template,
             player_street_bets: Vec::new(),
             player_street_raises: Vec::new(),
+            player_street_max_raises: Vec::new(),
         })
     }
 
     /// Override first-bet sizes on `street` specifically for `player` (e.g., asymmetric thick
-    /// Villain attack grid vs crisp Hero proposed sizing basin on Flop).
+    /// Villain attack grid vs crisp Hero proposed sizing basin on Flop). Passing an empty `sizes`
+    /// slice explicitly prunes betting/donking for that player (`Check` only).
     pub fn with_player_street_bets(
         mut self,
         street: Street,
@@ -357,7 +361,8 @@ impl TreeBuilder {
         self
     }
 
-    /// Override raise sizes on `street` specifically for `player`.
+    /// Override raise sizes on `street` specifically for `player`. Passing an empty `sizes` slice
+    /// explicitly prunes raising for that player (`Fold/Call` only).
     pub fn with_player_street_raises(
         mut self,
         street: Street,
@@ -365,6 +370,19 @@ impl TreeBuilder {
         sizes: Vec<RaiseSizeSpec>,
     ) -> Self {
         self.player_street_raises.push((street, player, sizes));
+        self
+    }
+
+    /// Override max raises allowed on `street` specifically for `player` (e.g. pruning Hero's
+    /// Flop 3-bet branch while preserving Villain's full raise deterrence).
+    pub fn with_player_street_max_raises(
+        mut self,
+        street: Street,
+        player: Player,
+        max_raises: u8,
+    ) -> Self {
+        self.player_street_max_raises
+            .push((street, player, max_raises));
         self
     }
 
@@ -708,13 +726,20 @@ impl TreeBuilder {
         if stack == 0 {
             return Vec::new();
         }
-        let max_raises = if state.street > root_street {
+        let base_max_raises = if state.street > root_street {
             future_street_max_raises
                 .unwrap_or(self.template.action_abstraction.raise.max_raises_per_street)
                 .min(self.template.action_abstraction.raise.max_raises_per_street)
         } else {
             self.template.action_abstraction.raise.max_raises_per_street
         };
+        let max_raises = self
+            .player_street_max_raises
+            .iter()
+            .rev()
+            .find(|(st, pl, _)| *st == state.street && *pl == state.player)
+            .map(|(_, _, cap)| *cap)
+            .unwrap_or(base_max_raises);
         if to_call > 0 {
             let mut actions = vec![
                 ActionKind::Fold,
@@ -723,11 +748,21 @@ impl TreeBuilder {
                 },
             ];
             if state.raises_this_street < max_raises && stack > to_call {
-                for raise in self.raise_actions(state) {
+                let raises = self.raise_actions(state);
+                let explicitly_pruned_raises = self
+                    .player_street_raises
+                    .iter()
+                    .rev()
+                    .find(|(st, pl, _)| *st == state.street && *pl == state.player)
+                    .map(|(_, _, s)| s.is_empty())
+                    .unwrap_or(false);
+                for raise in raises {
                     push_unique_action(&mut actions, raise);
                 }
-                if let Some(all_in) = self.threshold_all_in_raise_response(state) {
-                    push_unique_action(&mut actions, all_in);
+                if !explicitly_pruned_raises {
+                    if let Some(all_in) = self.threshold_all_in_raise_response(state) {
+                        push_unique_action(&mut actions, all_in);
+                    }
                 }
                 let opponent_commit = commit_for(state, state.player.other());
                 actions = merge_bet_actions(
@@ -754,6 +789,7 @@ impl TreeBuilder {
                 *st == state.street && *pl == state.player && (!state.can_donk || *apply_on_donk)
             })
             .map(|(_, _, sizes, _)| sizes.as_slice());
+        let explicitly_pruned_bets = matches!(custom_bets, Some(cs) if cs.is_empty());
         let sizes: &[BetSizeSpec] = if let Some(cs) = custom_bets {
             cs
         } else if state.can_donk && !street_template.donk_bet_sizes.is_empty() {
@@ -764,7 +800,7 @@ impl TreeBuilder {
         for size in sizes {
             push_unique_action(&mut actions, self.bet_action(state, *size));
         }
-        if self.add_threshold_all_in_allowed(state) {
+        if !explicitly_pruned_bets && self.add_threshold_all_in_allowed(state) {
             push_unique_action(&mut actions, ActionKind::AllIn { to: stack });
         }
         actions = sort_and_dedup_no_call_actions(actions);
@@ -801,13 +837,25 @@ impl TreeBuilder {
     }
 
     fn raise_actions(&self, state: &PublicState) -> Vec<ActionKind> {
-        let sizes: &[RaiseSizeSpec] = self
+        let custom_raises = self
             .player_street_raises
             .iter()
             .rev()
             .find(|(st, pl, _)| *st == state.street && *pl == state.player)
-            .map(|(_, _, s)| s.as_slice())
-            .unwrap_or(&self.template.action_abstraction.raise.raise_sizes);
+            .map(|(_, _, s)| s.as_slice());
+        if let Some(cs) = custom_raises {
+            if cs.is_empty() {
+                return Vec::new();
+            }
+            let mut actions = Vec::with_capacity(cs.len());
+            for size in cs {
+                if let Some(action) = self.raise_action_for_size(state, *size) {
+                    actions.push(action);
+                }
+            }
+            return actions;
+        }
+        let sizes = &self.template.action_abstraction.raise.raise_sizes;
         let mut actions = Vec::with_capacity(sizes.len().max(1));
         if sizes.is_empty() {
             if let Some(action) = self.raise_action_for_size(
