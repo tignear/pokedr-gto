@@ -45,7 +45,8 @@ pub use flop_sizing::{
 pub use game_plan::{
     FlopGamePlan, GAMEPLAN_BENCH_SPOTS_24, GamePlanBenchSpot, GamePlanConfig,
     compress_ranges_orbit_preserving, plan_flop_game_tree, plan_flop_game_tree_freq_control,
-    run_bench_flop_gameplan, villain_deterrence_grid,
+    plan_flop_game_tree_v1, plan_flop_game_tree_v2, run_bench_flop_gameplan,
+    villain_deterrence_grid,
 };
 pub use fgs::{fgs_equities, tournament_equities};
 pub use icm_preflop::{

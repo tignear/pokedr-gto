@@ -93,6 +93,10 @@ pub struct AntiGoodhartConfig {
     pub max_raises_per_street: u8,
     /// Minimum reach fraction to probe non-root nodes (`0.02`).
     pub min_node_reach: f32,
+    /// Number of log-spaced grid points in `[trust_min_frac, trust_max_frac]` per probe (`8` default; `5` for fast Mode B Flop).
+    pub n_grid: usize,
+    /// Whether to include exact `AllIn` in the candidate grid (`true` default; set `spr <= 6.5` in Mode B Flop).
+    pub include_allin: bool,
 }
 
 impl Default for AntiGoodhartConfig {
@@ -112,6 +116,8 @@ impl Default for AntiGoodhartConfig {
             max_raise_fracs: 2,
             max_raises_per_street: 2,
             min_node_reach: 0.02,
+            n_grid: 8,
+            include_allin: true,
         }
     }
 }
@@ -1414,7 +1420,7 @@ pub fn probe_node_pure_offensive_lcb(
     let xi_min = log_xi(min_extra as f32, pot_ref);
     let xi_max = log_xi(trust_hi_extra.max(min_extra) as f32, pot_ref);
 
-    let n_grid = 8usize;
+    let n_grid = cfg.n_grid.max(2);
     let mut cands: Vec<(f32, ActionKind)> = Vec::with_capacity(n_grid + 3);
     for k in 0..n_grid {
         let frac = if n_grid > 1 {
@@ -1431,10 +1437,12 @@ pub fn probe_node_pure_offensive_lcb(
             }
         }
     }
-    // Always include exact `AllIn` (exempt from trust-region ceiling & zero LCB penalty!)
-    let allin_act = ActionKind::AllIn { to: ac + stack };
-    if !cands.iter().any(|&(_, a)| a == allin_act) {
-        cands.push((log_xi(max_extra as f32, pot_ref), allin_act));
+    // Include exact `AllIn` when enabled (exempt from trust-region ceiling & zero LCB penalty!)
+    if cfg.include_allin {
+        let allin_act = ActionKind::AllIn { to: ac + stack };
+        if !cands.iter().any(|&(_, a)| a == allin_act) {
+            cands.push((log_xi(max_extra as f32, pot_ref), allin_act));
+        }
     }
     // Structural anchors `b_geo,N` and `b_kink,1`
     let streets_left = if ctx.is_flop() { 3 } else { 2 };

@@ -106,13 +106,16 @@ pub fn canonicalize_board_and_ranges(
         combos.sort_by_key(|cw| (cw.first.index(), cw.second.index()));
         RangeSpec::new(combos)
     };
-    let can_board = Board::new(
-        board
-            .cards()
-            .iter()
-            .map(|&c| perm_card(c, best_perm))
-            .collect(),
-    )?;
+    let mut can_cards: Vec<Card> = board
+        .cards()
+        .iter()
+        .map(|&c| perm_card(c, best_perm))
+        .collect();
+    // Canonicalize unordered Flop card order (first 3 cards only, preserving Turn/River street order)
+    // so paired-board suit/card permutations map to the exact same bit-exact `Board`.
+    let flop_len = can_cards.len().min(3);
+    can_cards[..flop_len].sort_unstable_by_key(|c| c.index());
+    let can_board = Board::new(can_cards)?;
     Ok((can_board, perm_range(oop)?, perm_range(ip)?))
 }
 

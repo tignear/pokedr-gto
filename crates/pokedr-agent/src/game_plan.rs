@@ -24,12 +24,18 @@
 
 use crate::belief::combo_index_1326;
 use crate::equity_features::cached_flop_draw_table;
+use pokedr_core::acm_do::{RiverProbeNodeState, canonicalize_board_and_ranges};
+use pokedr_core::acm_do_leaf::{
+    AntiGoodhartConfig, LeafProbeContext, probe_node_pure_offensive_lcb,
+    solve_2action_leaf_vnet_probe,
+};
 use pokedr_core::isomorphism::suit_permutations_preserving_ranges;
 use pokedr_core::{
     ActionAbstraction, ActionKind, BetSizeSpec, Board, Card, ChanceExpansion, ComboWeight,
     DepthLimit, IcmConfig, LeafUtilityCurve, LeafValueEvaluator, NodeLocalCfrSolver, Player,
-    PublicState, RaisePolicy, RaiseSizeSpec, RakeConfig, RangeSpec, RealCfrAverageStrategy,
-    RealCfrConfig, RealCfrVariant, Street, StreetTemplate, TreeBuilder, TreeTemplate,
+    PublicNodeKind, PublicState, RaisePolicy, RaiseSizeSpec, RakeConfig, RangeSpec,
+    RealCfrAverageStrategy, RealCfrConfig, RealCfrVariant, Street, StreetTemplate, TreeBuilder,
+    TreeTemplate,
 };
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
@@ -809,14 +815,16 @@ fn base_flop_template(spr: f32) -> TreeTemplate {
     }
 }
 
-/// Strictly frequency-free **Asymmetric Bilevel Minimax Flop Game-Plan Optimizer**.
+/// Strictly frequency-free **Asymmetric Bilevel Minimax Flop Game-Plan Optimizer** (`v1` discrete
+/// candidate templates; kept for direct A/B benchmarking against Mode B `ACM-DO` `v2`).
 ///
-/// Runs Pass 1 on an exact `G`-orbit-preserving compact range (`K ≈ 96`, `hero_hand = None`)
-/// for fixed deterministic `scout_iterations` across 7–8 orthogonal Hero plans in parallel
-/// against a fixed high-deterrence Villain grid `T_V^det`, selecting:
+/// Runs Pass 1 on an exact `G`-orbit-preserving compact range (`K ≈ 32–44`, `hero_hand = None`)
+/// after canonicalizing the Flop board+ranges (`exact_L1 = xproc_L1 = 0.000000`), evaluating
+/// 6–7 orthogonal discrete Hero templates in parallel against a fixed high-deterrence Villain grid
+/// `T_V^det`, selecting:
 /// `argmax_{T_H} [ V_H*(T_H, T_V^det) - kappa_leaf * N_leaves(T_H, T_V^det) ]`.
 #[allow(clippy::too_many_arguments)]
-pub fn plan_flop_game_tree(
+pub fn plan_flop_game_tree_v1(
     pub_state: &PublicState,
     oop_range: &RangeSpec,
     ip_range: &RangeSpec,
@@ -830,13 +838,20 @@ pub fn plan_flop_game_tree(
     let eff_stack = pub_state.oop_stack.min(pub_state.ip_stack);
     let spr = eff_stack as f32 / pub_state.pot.max(1) as f32;
 
+    // 0. Canonical suit representative (`0.05ms`) so all 24 suit permutations yield bit-exact plans.
+    let (canon_board, canon_oop, canon_ip) =
+        canonicalize_board_and_ranges(&pub_state.board, oop_range, ip_range)?;
+    let mut canon_pub_state = pub_state.clone();
+    canon_pub_state.board = canon_board;
+
     // 1. Compress public ranges strictly along exact G-orbits (hero_hand = None!)
     let (comp_oop, comp_ip) = compress_ranges_orbit_preserving(
-        &pub_state.board,
-        oop_range,
-        ip_range,
+        &canon_pub_state.board,
+        &canon_oop,
+        &canon_ip,
         cfg.scout_target_combos,
     );
+    let pub_state = &canon_pub_state;
 
     // Compute exact utility normalization scale (pot utility for both ChipEV & non-zero-sum ICM!)
     let root_curve = if let Some(icm_cfg) = icm {
@@ -1020,6 +1035,1053 @@ pub fn plan_flop_game_tree(
         villain_flop_bets: vil_bets,
         villain_donk_bets: vil_donks,
         villain_flop_raises: vil_raises,
+        villain_max_raises: vil_max_raises,
+        scout_hero_ev_pot: best_ev,
+        scout_leaves: best_leaves,
+        scout_score: best_score,
+        scout_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        candidate_scores,
+    })
+}
+
+/// Primary production entry point for the online Flop Game-Plan Optimizer.
+/// Delegates to Mode B continuous Pure-Offensive `ACM-DO` (`plan_flop_game_tree_v2`).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_flop_game_tree(
+    pub_state: &PublicState,
+    oop_range: &RangeSpec,
+    ip_range: &RangeSpec,
+    hero: Player,
+    leaf_eval: Arc<dyn LeafValueEvaluator>,
+    icm: Option<&IcmConfig>,
+    rake: RakeConfig,
+    cfg: GamePlanConfig,
+) -> Result<FlopGamePlan, String> {
+    plan_flop_game_tree_v2(
+        pub_state, oop_range, ip_range, hero, leaf_eval, icm, rake, cfg,
+    )
+}
+
+#[inline]
+fn bet_spec_eff_frac(b: BetSizeSpec, spr: f32) -> f32 {
+    match b {
+        BetSizeSpec::PotFraction(f) => f,
+        BetSizeSpec::AllIn => spr.max(0.05),
+        BetSizeSpec::Geometric {
+            max_pot_fraction, ..
+        } => max_pot_fraction.min(spr).max(0.05),
+    }
+}
+
+#[inline]
+fn bet_spec_log_dist(a: BetSizeSpec, b: BetSizeSpec, spr: f32) -> f32 {
+    if matches!(a, BetSizeSpec::AllIn) && matches!(b, BetSizeSpec::AllIn) {
+        return 0.0;
+    }
+    let fa = bet_spec_eff_frac(a, spr);
+    let fb = bet_spec_eff_frac(b, spr);
+    ((1.0 + fa) / (1.0 + fb)).ln().abs()
+}
+
+#[inline]
+fn raise_spec_eff_frac(r: RaiseSizeSpec, spr: f32) -> f32 {
+    match r {
+        RaiseSizeSpec::PotFraction(f) | RaiseSizeSpec::StreetPotFraction(f) => f,
+        RaiseSizeSpec::AllIn => spr.max(0.5),
+        RaiseSizeSpec::PreviousBetMultiplier(m) => (m - 1.0).max(0.45),
+        RaiseSizeSpec::Geometric {
+            max_pot_fraction, ..
+        } => max_pot_fraction.min(spr).max(0.45),
+    }
+}
+
+#[inline]
+fn raise_spec_log_dist(a: RaiseSizeSpec, b: RaiseSizeSpec, spr: f32) -> f32 {
+    if matches!(a, RaiseSizeSpec::AllIn) && matches!(b, RaiseSizeSpec::AllIn) {
+        return 0.0;
+    }
+    let fa = raise_spec_eff_frac(a, spr);
+    let fb = raise_spec_eff_frac(b, spr);
+    ((1.0 + fa) / (1.0 + fb)).ln().abs()
+}
+
+fn fmt_bet_spec(b: BetSizeSpec) -> String {
+    match b {
+        BetSizeSpec::AllIn => "AI".to_string(),
+        BetSizeSpec::PotFraction(f) => format!("{f:.2}"),
+        BetSizeSpec::Geometric { .. } => "Geo".to_string(),
+    }
+}
+
+fn fmt_raise_spec(r: RaiseSizeSpec) -> String {
+    match r {
+        RaiseSizeSpec::AllIn => "AI".to_string(),
+        RaiseSizeSpec::PotFraction(f) | RaiseSizeSpec::StreetPotFraction(f) => format!("{f:.2}"),
+        RaiseSizeSpec::PreviousBetMultiplier(m) => format!("{m:.1}x"),
+        RaiseSizeSpec::Geometric { .. } => "Geo".to_string(),
+    }
+}
+
+fn action_to_bet_spec(act: ActionKind, pot: u32, stack: u32) -> Option<BetSizeSpec> {
+    match act {
+        ActionKind::AllIn { .. } => Some(BetSizeSpec::AllIn),
+        ActionKind::Bet { amount } => {
+            if amount >= stack {
+                Some(BetSizeSpec::AllIn)
+            } else {
+                Some(BetSizeSpec::PotFraction(
+                    (amount as f32 / pot.max(1) as f32).max(0.05),
+                ))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn action_to_raise_spec(act: ActionKind, st: &PublicState) -> Option<RaiseSizeSpec> {
+    let (ac, oc, a_stack) = match st.player {
+        Player::Oop => (st.oop_street_commit, st.ip_street_commit, st.oop_stack),
+        Player::Ip => (st.ip_street_commit, st.oop_street_commit, st.ip_stack),
+    };
+    match act {
+        ActionKind::AllIn { .. } => Some(RaiseSizeSpec::AllIn),
+        ActionKind::Raise { to } => {
+            if to >= ac + a_stack {
+                Some(RaiseSizeSpec::AllIn)
+            } else {
+                let to_call = oc.saturating_sub(ac);
+                let pot_ref = (st.pot + to_call).max(1) as f32;
+                let extra = to.saturating_sub(oc) as f32;
+                Some(RaiseSizeSpec::PotFraction((extra / pot_ref).clamp(0.45, 2.50)))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn canonicalize_bet_list(mut bets: Vec<BetSizeSpec>, spr: f32) -> Vec<BetSizeSpec> {
+    bets.sort_by(|a, b| {
+        let a_ai = matches!(a, BetSizeSpec::AllIn);
+        let b_ai = matches!(b, BetSizeSpec::AllIn);
+        a_ai.cmp(&b_ai)
+            .then_with(|| bet_spec_eff_frac(*a, spr).total_cmp(&bet_spec_eff_frac(*b, spr)))
+    });
+    let mut out: Vec<BetSizeSpec> = Vec::with_capacity(bets.len());
+    for b in bets {
+        if !out.iter().any(|&e| bet_spec_log_dist(e, b, spr) < 0.08) {
+            out.push(b);
+        }
+    }
+    out
+}
+
+fn canonicalize_raise_list(mut raises: Vec<RaiseSizeSpec>, spr: f32) -> Vec<RaiseSizeSpec> {
+    raises.sort_by(|a, b| {
+        let a_ai = matches!(a, RaiseSizeSpec::AllIn);
+        let b_ai = matches!(b, RaiseSizeSpec::AllIn);
+        a_ai.cmp(&b_ai)
+            .then_with(|| raise_spec_eff_frac(*a, spr).total_cmp(&raise_spec_eff_frac(*b, spr)))
+    });
+    let mut out: Vec<RaiseSizeSpec> = Vec::with_capacity(raises.len());
+    for r in raises {
+        if !out.iter().any(|&e| raise_spec_log_dist(e, r, spr) < 0.12) {
+            out.push(r);
+        }
+    }
+    out
+}
+
+#[inline]
+fn has_small_bet(bets: &[BetSizeSpec]) -> bool {
+    bets.iter()
+        .any(|b| matches!(*b, BetSizeSpec::PotFraction(f) if f <= 0.35))
+}
+
+#[inline]
+fn build_and_solve_plan_candidate(
+    pub_state: &PublicState,
+    comp_oop: &RangeSpec,
+    comp_ip: &RangeSpec,
+    tmpl: &TreeTemplate,
+    spr: f32,
+    hero: Player,
+    cand: &CandidatePlanSpec,
+    vil_bets: &[BetSizeSpec],
+    vil_donks: &[BetSizeSpec],
+    vil_raises: &[RaiseSizeSpec],
+    scout_max_raises: u8,
+    scout_iterations: u32,
+    pot_scale: f32,
+    kappa_leaf: f32,
+    leaf_eval: Arc<dyn LeafValueEvaluator>,
+    icm: Option<&IcmConfig>,
+    rake: RakeConfig,
+) -> Result<(NodeLocalCfrSolver, f32, usize, f32), String> {
+    let plan_stub = FlopGamePlan {
+        name: cand.name.clone(),
+        hero,
+        hero_flop_bets: cand.hero_bets.clone(),
+        hero_apply_on_donk: cand.hero_apply_on_donk,
+        hero_flop_raises: cand.hero_raises.clone(),
+        hero_max_raises: scout_max_raises,
+        villain_flop_bets: vil_bets.to_vec(),
+        villain_donk_bets: vil_donks.to_vec(),
+        villain_flop_raises: vil_raises.to_vec(),
+        villain_max_raises: scout_max_raises,
+        scout_hero_ev_pot: 0.0,
+        scout_leaves: 0,
+        scout_score: 0.0,
+        scout_ms: 0.0,
+        candidate_scores: Vec::new(),
+    };
+    let tb = TreeBuilder::new(tmpl.clone())
+        .map_err(|e| format!("TreeBuilder::new failed in game_plan_v2: {e:?}"))?;
+    let tb = plan_stub.apply_to_tree_builder(tb, spr, None);
+    let tree = tb
+        .build_from_state(
+            pub_state.clone(),
+            comp_oop.clone(),
+            comp_ip.clone(),
+            DepthLimit::BeforeChance(Street::Flop),
+        )
+        .map_err(|e| format!("build_from_state failed in game_plan_v2: {e:?}"))?;
+    let n_leaves = tree
+        .nodes
+        .iter()
+        .filter(|n| {
+            matches!(
+                n.kind,
+                PublicNodeKind::Terminal {
+                    reason: pokedr_core::TerminalReason::Leaf
+                }
+            )
+        })
+        .count();
+    let mut solver = NodeLocalCfrSolver::new_with_leaf_evaluator(
+        tree,
+        comp_oop.clone(),
+        comp_ip.clone(),
+        Some(leaf_eval),
+    )?;
+    if let Some(icm_cfg) = icm {
+        solver.set_icm(icm_cfg.clone())?;
+    } else if rake.is_raked() {
+        solver.set_rake(rake)?;
+    }
+    solver.run_with_progress(
+        RealCfrConfig {
+            iterations: scout_iterations,
+            variant: RealCfrVariant::DcfrPlus {
+                alpha: 1.5,
+                gamma: 3.5,
+            },
+            average_strategy: RealCfrAverageStrategy::ReachWeighted,
+        },
+        |_| {},
+    )?;
+    let hero_ev = solver.raw_player_strategy_ev_at_root(hero)?;
+    let hero_ev_pot = hero_ev / pot_scale;
+    // Gentle Astra (1 + 2b/P) overbet Anti-Goodhart regularization in Bilevel scoring:
+    // zero penalty for bets <= 1.0P and exact AllIn; guards against OOD neural leaf amplification
+    // on large non-AllIn Flop overbets (`b > 1.0P`).
+    let max_non_ai_bet = cand
+        .hero_bets
+        .iter()
+        .filter_map(|b| match *b {
+            BetSizeSpec::PotFraction(f) => Some(f),
+            _ => None,
+        })
+        .fold(0.0f32, f32::max);
+    let overbet_lcb_pen = 0.0012 * (max_non_ai_bet - 1.0).max(0.0);
+    let score = hero_ev_pot - kappa_leaf * (n_leaves as f32) - overbet_lcb_pen;
+    Ok((solver, hero_ev_pot, n_leaves, score))
+}
+
+/// One-Way Add-Only Villain Counter-Check (`Astra & Carbon Phase 2B Section 6.1`):
+/// Whenever Hero uses a small bet `<= 0.35P`, probe Villain's facing-small-bet node over
+/// `{1.50P, 2.50P, AllIn}` using `solve_2action_leaf_vnet_probe` and return the top profitable
+/// counter-raise (`g_lcb > tau_add_vn * pot_scale`) to ADD to `T_V^det` (never shrinking `T_V^det`!).
+#[allow(clippy::too_many_arguments)]
+fn villain_small_bet_counter_check(
+    ctx: &LeafProbeContext,
+    solver: &NodeLocalCfrSolver,
+    hero: Player,
+    existing_vil_raises: &[RaiseSizeSpec],
+    spr: f32,
+    min_bet: u32,
+    pot_scale: f32,
+    ag_cfg: &AntiGoodhartConfig,
+) -> Result<Option<RaiseSizeSpec>, String> {
+    let vil = hero.other();
+    let tree = solver.tree();
+    // Locate Villain's facing-small-bet decision node (`raises_this_street == 0`, bet `<= 0.36P`).
+    let mut target_nid: Option<usize> = None;
+    for (nid, node) in tree.nodes.iter().enumerate() {
+        let PublicNodeKind::Decision { player, .. } = node.kind else {
+            continue;
+        };
+        if player != vil || node.state.raises_this_street > 0 {
+            continue;
+        }
+        let (vc, hc, v_stack, h_stack) = match vil {
+            Player::Oop => (
+                node.state.oop_street_commit,
+                node.state.ip_street_commit,
+                node.state.oop_stack,
+                node.state.ip_stack,
+            ),
+            Player::Ip => (
+                node.state.ip_street_commit,
+                node.state.oop_street_commit,
+                node.state.ip_stack,
+                node.state.oop_stack,
+            ),
+        };
+        let to_call = hc.saturating_sub(vc);
+        if to_call == 0 || v_stack <= to_call || h_stack == 0 {
+            continue;
+        }
+        let prev_pot = node.state.pot.saturating_sub(to_call).max(1) as f32;
+        let bet_frac = to_call as f32 / prev_pot;
+        if bet_frac <= 0.36 {
+            target_nid = Some(nid);
+            break;
+        }
+    }
+    let Some(nid) = target_nid else {
+        return Ok(None);
+    };
+    let st = &tree.nodes[nid].state;
+    let pnode_st = RiverProbeNodeState::from_public_state(st, ag_cfg.max_raises_per_street, min_bet);
+    let (oop_r, ip_r, v_base) = solver.raw_actor_profile_cfv_at_node(nid)?;
+    let (r_vil, r_hero) = match vil {
+        Player::Oop => (&oop_r[..], &ip_r[..]),
+        Player::Ip => (&ip_r[..], &oop_r[..]),
+    };
+    let vc = pnode_st.actor_commit();
+    let hc = pnode_st.opp_commit();
+    let v_stack = pnode_st.actor_stack();
+    let pot_ref = (st.pot + pnode_st.to_call()).max(1) as f32;
+    let max_to = vc + v_stack;
+    let min_r_to = (hc + st.last_raise_size.max(min_bet)).min(max_to);
+
+    let mut probe_specs: Vec<(RaiseSizeSpec, ActionKind)> = Vec::new();
+    for frac in [1.50f32, 2.50f32] {
+        let spec = RaiseSizeSpec::PotFraction(frac);
+        if existing_vil_raises
+            .iter()
+            .any(|&e| raise_spec_log_dist(e, spec, spr) < 0.18)
+        {
+            continue;
+        }
+        let extra = (frac * pot_ref).round() as u32;
+        let to = (hc + extra).clamp(min_r_to, max_to);
+        if to > hc && to < max_to {
+            probe_specs.push((spec, ActionKind::Raise { to }));
+        }
+    }
+    if !existing_vil_raises
+        .iter()
+        .any(|e| matches!(e, RaiseSizeSpec::AllIn))
+        && spr <= 6.5
+        && max_to > hc
+    {
+        probe_specs.push((RaiseSizeSpec::AllIn, ActionKind::AllIn { to: max_to }));
+    }
+    if probe_specs.is_empty() {
+        return Ok(None);
+    }
+
+    let scored: Vec<(RaiseSizeSpec, f32)> = probe_specs
+        .par_iter()
+        .map(|&(spec, act)| {
+            let sc = solve_2action_leaf_vnet_probe(
+                ctx, pnode_st, r_vil, r_hero, &v_base, act, ag_cfg,
+            )?;
+            Ok((spec, sc.g_lcb))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    // Only trigger One-Way Add-Only Villain Counter-Check when Villain has a genuine high-leverage
+    // exploitative counter-raise (`>= 9 mPot`, e.g. `0.25p -> 4x XR` collapse), avoiding Pass-2
+    // tree bloat on benign `3-4 mPot` sizing noise!
+    let tau = (ag_cfg.tau_add_vn_frac * 2.5).max(0.009) * pot_scale;
+    let best = scored
+        .into_iter()
+        .filter(|&(_, g)| g > tau)
+        .max_by(|a, b| {
+            a.1.total_cmp(&b.1).then_with(|| {
+                raise_spec_eff_frac(a.0, spr).total_cmp(&raise_spec_eff_frac(b.0, spr))
+            })
+        })
+        .map(|(spec, _)| spec);
+    Ok(best)
+}
+
+/// Phase 2B **Mode B Online Continuous Pure-Offensive `ACM-DO` Flop Game-Plan Optimizer (`v2`)**.
+///
+/// Architecture (Astra & Carbon unanimous Phase 2B spec):
+/// 1. **Canonical Suit Representative**: Permutes `(board, oop_range, ip_range)` to its unique
+///    lexicographically smallest suit-isomorphic representative (`canonicalize_board_and_ranges`)
+///    BEFORE `G`-orbit-preserving `K`-compression, guaranteeing `exact_L1 = xproc_L1 = 0.000000`
+///    across all 24 suit permutations and all paired-board card orderings.
+/// 2. **Strict Mode B Pure-Offensive Hero-Only Probing**: Uses `probe_node_pure_offensive_lcb`
+///    (Simultaneous 2-Leaf Exact VNet Probe + Astra's `(1 + 2b/P)` Anti-Goodhart LCB penalty +
+///    exact `0.0` penalty on `AllIn`, NEVER `G_def`) over `[0.18P, 2.50P] U {b_geo,3, b_kink,1, AllIn}`
+///    to directly discover Hero's continuous optimal 1-size, 2-size, Donk, and XR sizings.
+/// 3. **Fixed High-Deterrence Villain Grid + One-Way Add-Only Counter-Check**: Villain keeps
+///    `T_V^det` intact; whenever Hero proposes a small bet `<= 0.35P`, Villain's facing-small-bet
+///    raises `{1.50P, 2.50P, AllIn}` are probed and any profitable deterrent is added add-only to
+///    `T_V^det+`, structurally preventing `0.25p -> 4x XR` LBR collapse.
+/// 4. **Exact Bilevel Verification & Fixed Deterministic Iterations**: The top 3–5 continuous
+///    ACM-DO proposals are verified in parallel under fixed `cfg.scout_iterations` DCFR+ iterations
+///    using `V_H*(T_H, T_V^det+) - kappa_leaf * N_leaves` (zero frequency pruning!).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_flop_game_tree_v2(
+    pub_state: &PublicState,
+    oop_range: &RangeSpec,
+    ip_range: &RangeSpec,
+    hero: Player,
+    leaf_eval: Arc<dyn LeafValueEvaluator>,
+    icm: Option<&IcmConfig>,
+    rake: RakeConfig,
+    cfg: GamePlanConfig,
+) -> Result<FlopGamePlan, String> {
+    let t0 = Instant::now();
+    let eff_stack = pub_state.oop_stack.min(pub_state.ip_stack);
+    let spr = eff_stack as f32 / pub_state.pot.max(1) as f32;
+
+    // 0. Canonical suit representative so all 24 suit permutations produce bit-exact plans.
+    let (canon_board, canon_oop, canon_ip) =
+        canonicalize_board_and_ranges(&pub_state.board, oop_range, ip_range)?;
+    let mut canon_pub_state = pub_state.clone();
+    canon_pub_state.board = canon_board;
+
+    // 1. Orbit-preserving K-compression (`hero_hand = None`, mass & symmetry preserved!).
+    let (comp_oop, comp_ip) = compress_ranges_orbit_preserving(
+        &canon_pub_state.board,
+        &canon_oop,
+        &canon_ip,
+        cfg.scout_target_combos,
+    );
+    let _ = crate::equity_features::prewarm_active_plan(
+        &canon_pub_state.board,
+        comp_oop.combos(),
+        comp_ip.combos(),
+    );
+
+    let root_curve = if let Some(icm_cfg) = icm {
+        LeafUtilityCurve::from_icm(
+            icm_cfg,
+            canon_pub_state.pot,
+            canon_pub_state.oop_stack,
+            canon_pub_state.ip_stack,
+        )
+    } else {
+        LeafUtilityCurve::from_rake(
+            rake,
+            canon_pub_state.pot,
+            canon_pub_state.oop_stack,
+            canon_pub_state.ip_stack,
+            0,
+            0,
+        )
+    };
+    let pot_scale = match hero {
+        Player::Oop => root_curve.delta_u_pot_oop as f32,
+        Player::Ip => root_curve.delta_u_pot_ip as f32,
+    }
+    .max(1e-4);
+
+    let (vil_bets, vil_donks, base_vil_raises, _) =
+        villain_deterrence_grid(spr, hero, canon_pub_state.can_donk);
+    let scout_max_raises = cfg.max_raises.min(1);
+    let vil_max_raises = cfg.max_raises;
+    let mut tmpl = base_flop_template(spr);
+    tmpl.action_abstraction.raise.max_raises_per_street = scout_max_raises;
+    let min_bet = tmpl.action_abstraction.min_bet;
+
+    let std_raise = if spr <= 4.5 {
+        vec![RaiseSizeSpec::PotFraction(0.85), RaiseSizeSpec::AllIn]
+    } else {
+        vec![RaiseSizeSpec::PotFraction(0.85)]
+    };
+    let make_raise_vec = |r: RaiseSizeSpec| -> Vec<RaiseSizeSpec> {
+        if spr <= 4.5 && !matches!(r, RaiseSizeSpec::AllIn) {
+            canonicalize_raise_list(vec![r, RaiseSizeSpec::AllIn], spr)
+        } else {
+            vec![r]
+        }
+    };
+
+    // Calibrated Anti-Goodhart Mode B Flop config (lambda=1.5 from Phase 2A-2 Kill #5!)
+    // Trust regions strictly stay inside `v14_champ` / `v15_tourney_gentle` trained Flop support
+    // (`[0.18P, 1.65P]` C-bet, `[0.18P, 1.00P]` Donk, `[0.45P, 1.55P]` Raise; exact AllIn when SPR <= 6.5).
+    // Compact `n_grid=4..5, probe_iters=3` keeps total Pass-1 latency <= GP-v1!
+    let allow_flop_allin = spr <= 6.5;
+    let ag_bet = AntiGoodhartConfig {
+        lambda_good: 1.5,
+        sigma_vn_base: 0.008,
+        tau_add_vn_frac: 0.0035,
+        delta_min_vn: 0.24,
+        trust_min_frac: 0.18,
+        trust_max_frac: 1.65,
+        l1_drift_skip: 0.05,
+        probe_iters: 3,
+        max_raises_per_street: scout_max_raises,
+        n_grid: 5,
+        include_allin: allow_flop_allin,
+        ..AntiGoodhartConfig::default()
+    };
+    let ag_donk = AntiGoodhartConfig {
+        trust_max_frac: 1.00,
+        n_grid: 4,
+        ..ag_bet
+    };
+    let ag_raise = AntiGoodhartConfig {
+        delta_min_vn: 0.19,
+        trust_max_frac: 1.55,
+        n_grid: 4,
+        ..ag_bet
+    };
+    let r0_scout_iters = 4u32.min(cfg.scout_iterations.max(1));
+
+    let mut candidate_plans: Vec<CandidatePlanSpec> = Vec::new();
+    let mut pre_solved: Vec<(CandidatePlanSpec, NodeLocalCfrSolver, f32, usize, f32)> = Vec::new();
+
+    // Helper to deduplicate candidate plans before parallel Bilevel evaluation
+    let push_unique_cand = |list: &mut Vec<CandidatePlanSpec>,
+                            already: &[(CandidatePlanSpec, NodeLocalCfrSolver, f32, usize, f32)],
+                            cand: CandidatePlanSpec| {
+        let same_plan = |a: &CandidatePlanSpec, b: &CandidatePlanSpec| -> bool {
+            if a.hero_apply_on_donk != b.hero_apply_on_donk
+                || a.hero_bets.len() != b.hero_bets.len()
+                || a.hero_raises.len() != b.hero_raises.len()
+            {
+                return false;
+            }
+            let bets_match = a
+                .hero_bets
+                .iter()
+                .zip(b.hero_bets.iter())
+                .all(|(&x, &y)| bet_spec_log_dist(x, y, spr) < 0.06);
+            let raises_match = a
+                .hero_raises
+                .iter()
+                .zip(b.hero_raises.iter())
+                .all(|(&x, &y)| raise_spec_log_dist(x, y, spr) < 0.10);
+            bets_match && raises_match
+        };
+        if !list.iter().any(|c| same_plan(c, &cand))
+            && !already.iter().any(|(c, _, _, _, _)| same_plan(c, &cand))
+        {
+            list.push(cand);
+        }
+    };
+
+    let ctx: LeafProbeContext;
+
+    if hero == Player::Oop && canon_pub_state.can_donk {
+        // --- Role 1: OOP facing IP preflop aggressor (Continuous Donk + Continuous XR) ---
+        let base_cand = CandidatePlanSpec {
+            name: "OOPv2:NoDonk+XR0.85".into(),
+            hero_bets: Vec::new(),
+            hero_apply_on_donk: true,
+            hero_raises: std_raise.clone(),
+            hero_max_raises: cfg.max_raises,
+        };
+        let (base_solver, base_ev, base_lf, base_sc) = build_and_solve_plan_candidate(
+            &canon_pub_state,
+            &comp_oop,
+            &comp_ip,
+            &tmpl,
+            spr,
+            hero,
+            &base_cand,
+            &vil_bets,
+            &vil_donks,
+            &base_vil_raises,
+            scout_max_raises,
+            cfg.scout_iterations,
+            pot_scale,
+            cfg.kappa_leaf,
+            Arc::clone(&leaf_eval),
+            icm,
+            rake,
+        )?;
+        ctx = LeafProbeContext::from_solver(&base_solver, Arc::clone(&leaf_eval))?;
+
+        // Locate OOP's single highest-reach facing-IP-bet node after Check
+        let mut top_face_nid: Option<(usize, f64)> = None;
+        if let Some(chk_idx) = base_solver
+            .actions_at_node(0)
+            .iter()
+            .position(|a| matches!(a, ActionKind::Check))
+        {
+            if let Some(ip_nid) = base_solver.child_at_node(0, chk_idx) {
+                for (ai, act) in base_solver.actions_at_node(ip_nid).iter().enumerate() {
+                    if matches!(act, ActionKind::Bet { .. }) {
+                        if let Some(fnid) = base_solver.child_at_node(ip_nid, ai) {
+                            let st = &base_solver.tree().nodes[fnid].state;
+                            if st.player == Player::Oop
+                                && st.ip_street_commit > st.oop_street_commit
+                                && st.oop_stack > st.ip_street_commit - st.oop_street_commit
+                            {
+                                if let Ok((ro, ri)) = base_solver.reach_at_node(fnid) {
+                                    let mass = ro.iter().map(|&x| x as f64).sum::<f64>()
+                                        * ri.iter().map(|&x| x as f64).sum::<f64>();
+                                    if top_face_nid.map_or(true, |(bn, bm)| {
+                                        mass > bm || (mass == bm && fnid < bn)
+                                    }) {
+                                        top_face_nid = Some((fnid, mass));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Run Root Donk LCB probe AND Top-Reach XR LCB probe IN PARALLEL (1 barrier!)
+        let (donk_res, xr_res) = rayon::join(
+            || probe_node_pure_offensive_lcb(&ctx, &base_solver, 0, min_bet, &ag_donk),
+            || {
+                if let Some((fnid, _)) = top_face_nid {
+                    probe_node_pure_offensive_lcb(&ctx, &base_solver, fnid, min_bet, &ag_raise)
+                        .map(|(v, _, _)| Some((fnid, v)))
+                } else {
+                    Ok(None)
+                }
+            },
+        );
+        let (donk_scores, _, _) = donk_res?;
+        let tau_donk = ag_donk.tau_add_vn_frac * 0.5 * pot_scale;
+        let mut donk_picks: Vec<(f32, BetSizeSpec, f32)> = Vec::new();
+        for (xi, act, sc) in donk_scores {
+            if sc.g_lcb <= tau_donk {
+                break;
+            }
+            if let Some(bs) =
+                action_to_bet_spec(act, canon_pub_state.pot, canon_pub_state.oop_stack)
+            {
+                if matches!(bs, BetSizeSpec::AllIn) && !allow_flop_allin {
+                    continue;
+                }
+                if donk_picks
+                    .iter()
+                    .all(|&(pxi, _, _)| (xi - pxi).abs() >= ag_donk.delta_min_vn)
+                {
+                    donk_picks.push((xi, bs, sc.g_lcb));
+                    if donk_picks.len() >= 2 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut best_small_xr: Option<(RaiseSizeSpec, f32)> = None;
+        let mut best_large_xr: Option<(RaiseSizeSpec, f32)> = None;
+        if let Some((fnid, r_scores)) = xr_res? {
+            let st_f = &base_solver.tree().nodes[fnid].state;
+            for (_, act, sc) in r_scores {
+                if sc.g_lcb <= 0.0 {
+                    break;
+                }
+                let Some(rs) = action_to_raise_spec(act, st_f) else {
+                    continue;
+                };
+                if matches!(rs, RaiseSizeSpec::AllIn) && !allow_flop_allin {
+                    continue;
+                }
+                let rf = raise_spec_eff_frac(rs, spr);
+                if rf < 0.72 {
+                    if best_small_xr.map_or(true, |(_, bg)| sc.g_lcb > bg) {
+                        best_small_xr = Some((rs, sc.g_lcb));
+                    }
+                } else if rf > 1.02 || matches!(rs, RaiseSizeSpec::AllIn) {
+                    if best_large_xr.map_or(true, |(_, bg)| sc.g_lcb > bg) {
+                        best_large_xr = Some((rs, sc.g_lcb));
+                    }
+                }
+            }
+        }
+
+        pre_solved.push((base_cand, base_solver, base_ev, base_lf, base_sc));
+
+        if let Some((rs, _)) = best_small_xr {
+            push_unique_cand(
+                &mut candidate_plans,
+                &pre_solved,
+                CandidatePlanSpec {
+                    name: format!("OOPv2:NoDonk+XR{}", fmt_raise_spec(rs)),
+                    hero_bets: Vec::new(),
+                    hero_apply_on_donk: true,
+                    hero_raises: make_raise_vec(rs),
+                    hero_max_raises: cfg.max_raises,
+                },
+            );
+        }
+        if let Some((rl, _)) = best_large_xr {
+            push_unique_cand(
+                &mut candidate_plans,
+                &pre_solved,
+                CandidatePlanSpec {
+                    name: format!("OOPv2:NoDonk+XR{}", fmt_raise_spec(rl)),
+                    hero_bets: Vec::new(),
+                    hero_apply_on_donk: true,
+                    hero_raises: make_raise_vec(rl),
+                    hero_max_raises: cfg.max_raises,
+                },
+            );
+        }
+
+        let best_alt_xr = match (best_small_xr, best_large_xr) {
+            (Some(a), Some(b)) => Some(if a.1 >= b.1 { a.0 } else { b.0 }),
+            (Some(a), None) => Some(a.0),
+            (None, Some(b)) => Some(b.0),
+            (None, None) => None,
+        };
+        if let Some(&(_, bd1, _)) = donk_picks.first() {
+            push_unique_cand(
+                &mut candidate_plans,
+                &pre_solved,
+                CandidatePlanSpec {
+                    name: format!("OOPv2:Donk{}+XR0.85", fmt_bet_spec(bd1)),
+                    hero_bets: vec![bd1],
+                    hero_apply_on_donk: true,
+                    hero_raises: std_raise.clone(),
+                    hero_max_raises: cfg.max_raises,
+                },
+            );
+            if let Some(rx) = best_alt_xr {
+                push_unique_cand(
+                    &mut candidate_plans,
+                    &pre_solved,
+                    CandidatePlanSpec {
+                        name: format!("OOPv2:Donk{}+XR{}", fmt_bet_spec(bd1), fmt_raise_spec(rx)),
+                        hero_bets: vec![bd1],
+                        hero_apply_on_donk: true,
+                        hero_raises: make_raise_vec(rx),
+                        hero_max_raises: cfg.max_raises,
+                    },
+                );
+            }
+        }
+    } else {
+        // --- Role 2: IP C-Bettor OR OOP 3BP/4BP Aggressor (`!can_donk`) ---
+        // Single-stage continuous LCB discovery + 1 parallel Bilevel verification batch (`<= v1` ms!).
+        let tag = if hero == Player::Ip { "IPv2" } else { "OOPv2" };
+        let hero_stack = match hero {
+            Player::Oop => canon_pub_state.oop_stack,
+            Player::Ip => canon_pub_state.ip_stack,
+        };
+
+        // Fast 4-iter Check-only base solve (~10ms) -> exact unpolluted Pure-Offensive LCB sweep!
+        let r0_cand = CandidatePlanSpec {
+            name: format!("{tag}:CheckOnly"),
+            hero_bets: Vec::new(),
+            hero_apply_on_donk: false,
+            hero_raises: std_raise.clone(),
+            hero_max_raises: cfg.max_raises,
+        };
+        let (r0_solver, r0_ev, r0_lf, r0_sc) = build_and_solve_plan_candidate(
+            &canon_pub_state,
+            &comp_oop,
+            &comp_ip,
+            &tmpl,
+            spr,
+            hero,
+            &r0_cand,
+            &vil_bets,
+            &vil_donks,
+            &base_vil_raises,
+            scout_max_raises,
+            r0_scout_iters,
+            pot_scale,
+            cfg.kappa_leaf,
+            Arc::clone(&leaf_eval),
+            icm,
+            rake,
+        )?;
+        ctx = LeafProbeContext::from_solver(&r0_solver, Arc::clone(&leaf_eval))?;
+
+        let bet_nid_opt = if hero == Player::Ip {
+            r0_solver
+                .actions_at_node(0)
+                .iter()
+                .position(|a| matches!(a, ActionKind::Check))
+                .and_then(|chk_idx| r0_solver.child_at_node(0, chk_idx))
+        } else {
+            Some(0)
+        };
+
+        // Extract up to 3 well-separated continuous LCB peaks:
+        //   - `b_sm`: highest-LCB small/medium continuous size `<= 0.58P` (guarantees DryA/3BP/ICM small bets!)
+        //   - `b_lg`: highest-LCB well-separated size (`>= delta_min_vn` from `b_sm`)
+        //   - `b_3rd`: third well-separated continuous peak (if positive LCB)
+        let mut b_sm: Option<(f32, BetSizeSpec, f32)> = None;
+        let mut b_lg: Option<(f32, BetSizeSpec, f32)> = None;
+        let mut b_3rd: Option<(f32, BetSizeSpec, f32)> = None;
+        let mut top_any_lcb = f32::NEG_INFINITY;
+
+        if let Some(bet_nid) = bet_nid_opt {
+            let (r0_scores, _, _) =
+                probe_node_pure_offensive_lcb(&ctx, &r0_solver, bet_nid, min_bet, &ag_bet)?;
+            let mut valid: Vec<(f32, BetSizeSpec, f32)> = Vec::with_capacity(r0_scores.len());
+            for (xi, act, sc) in r0_scores {
+                if let Some(bs) = action_to_bet_spec(act, canon_pub_state.pot, hero_stack) {
+                    if matches!(bs, BetSizeSpec::AllIn) && !allow_flop_allin {
+                        continue;
+                    }
+                    top_any_lcb = top_any_lcb.max(sc.g_lcb);
+                    valid.push((xi, bs, sc.g_lcb));
+                }
+            }
+            // 1. Best small/medium continuous size (<= 0.58P)
+            for &(xi, bs, g) in &valid {
+                if !matches!(bs, BetSizeSpec::AllIn) && bet_spec_eff_frac(bs, spr) <= 0.58 {
+                    b_sm = Some((xi, bs, g));
+                    break;
+                }
+            }
+            // 2. Best well-separated companion continuous size (usually medium/large/overbet/geo/kink/AllIn)
+            for &(xi, bs, g) in &valid {
+                let sep_ok = b_sm.map_or(true, |(x0, _, _)| (xi - x0).abs() >= ag_bet.delta_min_vn);
+                if sep_ok {
+                    b_lg = Some((xi, bs, g));
+                    break;
+                }
+            }
+            // 3. Optional 3rd well-separated peak if positive LCB (captures 3-basin landscapes!)
+            for &(xi, bs, g) in &valid {
+                if g <= 0.0 {
+                    break;
+                }
+                let sep_sm = b_sm.map_or(true, |(x0, _, _)| (xi - x0).abs() >= ag_bet.delta_min_vn);
+                let sep_lg = b_lg.map_or(true, |(x1, _, _)| (xi - x1).abs() >= ag_bet.delta_min_vn);
+                if sep_sm && sep_lg {
+                    b_3rd = Some((xi, bs, g));
+                    break;
+                }
+            }
+        }
+
+        if top_any_lcb <= 0.0 {
+            pre_solved.push((r0_cand, r0_solver, r0_ev, r0_lf, r0_sc));
+        }
+
+        let mut single_peaks: Vec<(f32, BetSizeSpec, f32)> = Vec::new();
+        if let Some(p) = b_sm {
+            single_peaks.push(p);
+        }
+        if let Some(p) = b_lg {
+            single_peaks.push(p);
+        }
+        if let Some(p) = b_3rd {
+            single_peaks.push(p);
+        }
+        if single_peaks.is_empty() {
+            single_peaks.push((0.285, BetSizeSpec::PotFraction(0.33), 0.0));
+        }
+
+        // Propose up to 3 continuous 1-size plans + up to 2 continuous 2-size polarized pairs (max 5 trees!)
+        for &(_, bs, _) in &single_peaks {
+            push_unique_cand(
+                &mut candidate_plans,
+                &pre_solved,
+                CandidatePlanSpec {
+                    name: format!("{tag}:1S({})", fmt_bet_spec(bs)),
+                    hero_bets: vec![bs],
+                    hero_apply_on_donk: false,
+                    hero_raises: std_raise.clone(),
+                    hero_max_raises: cfg.max_raises,
+                },
+            );
+        }
+        if let (Some((_, b0, _)), Some((_, b1, g1))) = (b_sm, b_lg) {
+            if g1 > 0.0 {
+                let pair = canonicalize_bet_list(vec![b0, b1], spr);
+                if pair.len() == 2 {
+                    push_unique_cand(
+                        &mut candidate_plans,
+                        &pre_solved,
+                        CandidatePlanSpec {
+                            name: format!(
+                                "{tag}:2S({},{})",
+                                fmt_bet_spec(pair[0]),
+                                fmt_bet_spec(pair[1])
+                            ),
+                            hero_bets: pair,
+                            hero_apply_on_donk: false,
+                            hero_raises: std_raise.clone(),
+                            hero_max_raises: cfg.max_raises,
+                        },
+                    );
+                }
+            }
+        }
+        if let Some((_, b2, g2)) = b_3rd {
+            if g2 > 0.0 {
+                // Pair b_3rd with whichever of b_sm / b_lg gives the widest complementary pair!
+                let anchor = match (b_sm, b_lg) {
+                    (Some((_, bs, _)), Some((_, bl, _))) => {
+                        if bet_spec_log_dist(bs, b2, spr) >= bet_spec_log_dist(bl, b2, spr) {
+                            bs
+                        } else {
+                            bl
+                        }
+                    }
+                    (Some((_, bs, _)), None) => bs,
+                    (None, Some((_, bl, _))) => bl,
+                    (None, None) => b2,
+                };
+                if bet_spec_log_dist(anchor, b2, spr) >= ag_bet.delta_min_vn {
+                    let pair = canonicalize_bet_list(vec![anchor, b2], spr);
+                    if pair.len() == 2 {
+                        push_unique_cand(
+                            &mut candidate_plans,
+                            &pre_solved,
+                            CandidatePlanSpec {
+                                name: format!(
+                                    "{tag}:2S({},{})",
+                                    fmt_bet_spec(pair[0]),
+                                    fmt_bet_spec(pair[1])
+                                ),
+                                hero_bets: pair,
+                                hero_apply_on_donk: false,
+                                hero_raises: std_raise.clone(),
+                                hero_max_raises: cfg.max_raises,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Single parallel exact Bilevel Verification of the 2-5 continuous ACM-DO candidates!
+    let par_solved: Result<Vec<(CandidatePlanSpec, NodeLocalCfrSolver, f32, usize, f32)>, String> =
+        candidate_plans
+            .into_par_iter()
+            .map(|cand| {
+                let (s, ev, lf, sc) = build_and_solve_plan_candidate(
+                    &canon_pub_state,
+                    &comp_oop,
+                    &comp_ip,
+                    &tmpl,
+                    spr,
+                    hero,
+                    &cand,
+                    &vil_bets,
+                    &vil_donks,
+                    &base_vil_raises,
+                    scout_max_raises,
+                    cfg.scout_iterations,
+                    pot_scale,
+                    cfg.kappa_leaf,
+                    Arc::clone(&leaf_eval),
+                    icm,
+                    rake,
+                )?;
+                Ok((cand, s, ev, lf, sc))
+            })
+            .collect();
+
+    let mut all_solved = pre_solved;
+    all_solved.extend(par_solved?);
+    all_solved.sort_by(|a, b| {
+        b.4.total_cmp(&a.4)
+            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| a.0.name.cmp(&b.0.name))
+    });
+
+    // 3. One-Way Add-Only Villain Counter-Check (`<= 0.35P` small-bet anti-collapse guard!)
+    // Inspect the top candidate if it uses a small bet `<= 0.35P`; if Villain genuinely discovers a
+    // high-leverage counter-raise (`>= 9 mPot`), re-score ONLY that small-bet candidate under
+    // `T_V^det+` (1 tree!) and compare directly against #2!
+    let mut final_vil_raises = base_vil_raises.clone();
+    let mut added_vil_counter: Option<RaiseSizeSpec> = None;
+    if let Some((top_cand, top_solver, _, _, _)) = all_solved.first() {
+        if has_small_bet(&top_cand.hero_bets) {
+            if let Some(counter_r) = villain_small_bet_counter_check(
+                &ctx,
+                top_solver,
+                hero,
+                &final_vil_raises,
+                spr,
+                min_bet,
+                pot_scale,
+                &ag_raise,
+            )? {
+                final_vil_raises.push(counter_r);
+                final_vil_raises = canonicalize_raise_list(final_vil_raises, spr);
+                added_vil_counter = Some(counter_r);
+            }
+        }
+    }
+
+    let mut ranked: Vec<(CandidatePlanSpec, f32, usize, f32)> = all_solved
+        .into_iter()
+        .map(|(c, _, ev, lf, sc)| (c, ev, lf, sc))
+        .collect();
+    if added_vil_counter.is_some() && !ranked.is_empty() {
+        let top_cand = ranked[0].0.clone();
+        let (_, ev_new, lf_new, sc_new) = build_and_solve_plan_candidate(
+            &canon_pub_state,
+            &comp_oop,
+            &comp_ip,
+            &tmpl,
+            spr,
+            hero,
+            &top_cand,
+            &vil_bets,
+            &vil_donks,
+            &final_vil_raises,
+            scout_max_raises,
+            cfg.scout_iterations,
+            pot_scale,
+            cfg.kappa_leaf,
+            Arc::clone(&leaf_eval),
+            icm,
+            rake,
+        )?;
+        ranked[0] = (top_cand, ev_new, lf_new, sc_new);
+        ranked.sort_by(|a, b| {
+            b.3.total_cmp(&a.3)
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.0.name.cmp(&b.0.name))
+        });
+    }
+
+    let candidate_scores: Vec<(String, f32, usize, f32)> = ranked
+        .iter()
+        .map(|(c, ev, lf, sc)| (c.name.clone(), *ev, *lf, *sc))
+        .collect();
+    let (mut best_cand, best_ev, best_leaves, best_score) = ranked
+        .drain(..1)
+        .next()
+        .ok_or_else(|| "no candidate game plans generated in plan_flop_game_tree_v2".to_string())?;
+    // Only attach the extra small-bet Villain counter-raise to Pass 2 if the winning Hero plan
+    // actually keeps a small bet `<= 0.35P` (otherwise keep clean `T_V^det` with zero bloat!).
+    if has_small_bet(&best_cand.hero_bets) {
+        if let Some(cr) = added_vil_counter {
+            best_cand.name = format!("{}+V{}", best_cand.name, fmt_raise_spec(cr));
+        }
+    } else {
+        final_vil_raises = base_vil_raises;
+    }
+
+    Ok(FlopGamePlan {
+        name: best_cand.name,
+        hero,
+        hero_flop_bets: best_cand.hero_bets,
+        hero_apply_on_donk: best_cand.hero_apply_on_donk,
+        hero_flop_raises: best_cand.hero_raises,
+        hero_max_raises: best_cand.hero_max_raises,
+        villain_flop_bets: vil_bets,
+        villain_donk_bets: vil_donks,
+        villain_flop_raises: final_vil_raises,
         villain_max_raises: vil_max_raises,
         scout_hero_ev_pot: best_ev,
         scout_leaves: best_leaves,
@@ -1332,11 +2394,12 @@ pub const GAMEPLAN_BENCH_SPOTS_24: &[GamePlanBenchSpot] = &[
     GamePlanBenchSpot { name: "icm_bub_q94", archetype: "ICM", board: "Qh9d4d", pot: 550, oop_stack: 4750, ip_stack: 1750, can_donk: false, oop_range: THREEBP_BB_OOP, ip_range: THREEBP_SB_IP, other_stacks: &[3000.0], payouts: &[0.65, 0.35] },
 ];
 
-/// Run the Non-Circular Equal-Budget (`budget_ms`) 4-Way Rich 49x48 Full-Tree Oracle Benchmark:
+/// Run the Non-Circular Equal-Budget (`budget_ms`) 5-Way Unified Rich 49x48 Full-Tree Oracle Benchmark:
 ///   1. `Baseline-0`: Current static Flop tree (`[0.33, 0.75]`, donk `[0.33]`, raise `2.5x`)
 ///   2. `Baseline-1`: Static Flop tree + `PotFraction(0.85)` raise fix alone
 ///   3. `Control-Freq`: Naive frequency-based pruning from a single thick tree
-///   4. `Proposed-GP`: Frequency-free Asymmetric Minimax Game-Plan Optimizer (`Pass 1 + Pass 2`)
+///   4. `GP-v1`: Discrete-template Asymmetric Bilevel Minimax Game-Plan (`plan_flop_game_tree_v1`)
+///   5. `GP-v2`: Phase 2B Mode B Continuous Pure-Offensive `ACM-DO` (`plan_flop_game_tree_v2`)
 #[allow(clippy::too_many_arguments)]
 pub fn run_bench_flop_gameplan(
     flop_eval: Arc<dyn LeafValueEvaluator>,
@@ -1353,13 +2416,25 @@ pub fn run_bench_flop_gameplan(
         kappa_leaf,
         max_raises: 1,
     };
+    let supports_curve = flop_eval.supports_utility_curve();
     let spots: Vec<&GamePlanBenchSpot> = match suite {
         "plan-only" => {
-            println!("\n=== FAST GAME-PLAN DIAGNOSTIC (24 spots, scout_k={}, scout_it={}, kappa={:.4}) ===", gp_cfg.scout_target_combos, gp_cfg.scout_iterations, gp_cfg.kappa_leaf);
-            println!("{:<14} {:<6} | {:>6} | {:<24} {:>5} | {:<20} {:>5} | Top-2 IP Gap", "Spot", "Type", "ms", "OOP Plan", "lf", "IP Plan", "lf");
-            println!("{}", "-".repeat(110));
-            let mut tot_ms = 0.0;
+            println!(
+                "\n=== FAST GAME-PLAN v1 vs v2 DIAGNOSTIC (scout_k={}, scout_it={}, kappa={:.4}) ===",
+                gp_cfg.scout_target_combos, gp_cfg.scout_iterations, gp_cfg.kappa_leaf
+            );
+            println!(
+                "{:<14} {:<6} | {:>11} | {:<24} | {:<28} | {:<18} | {:<24}",
+                "Spot", "Type", "ms(v1/v2)", "OOP v1", "OOP v2 (ACM-DO)", "IP v1", "IP v2 (ACM-DO)"
+            );
+            println!("{}", "-".repeat(138));
+            let mut tot_v1 = 0.0;
+            let mut tot_v2 = 0.0;
+            let mut n_ran = 0usize;
             for s in GAMEPLAN_BENCH_SPOTS_24 {
+                if !s.payouts.is_empty() && !supports_curve {
+                    continue;
+                }
                 let board = Board::from_str(s.board)?;
                 let raw_oop = RangeSpec::from_str(s.oop_range)?.without_board_conflicts(&board);
                 let raw_ip = RangeSpec::from_str(s.ip_range)?.without_board_conflicts(&board);
@@ -1378,35 +2453,98 @@ pub fn run_bench_flop_gameplan(
                     player: Player::Oop,
                 };
                 let icm_opt = if !s.payouts.is_empty() {
-                    Some(IcmConfig::new(s.pot, s.oop_stack, s.ip_stack, s.other_stacks.to_vec(), s.payouts.to_vec())?)
+                    Some(IcmConfig::new(
+                        s.pot,
+                        s.oop_stack,
+                        s.ip_stack,
+                        s.other_stacks.to_vec(),
+                        s.payouts.to_vec(),
+                    )?)
                 } else {
                     None
                 };
-                let po = plan_flop_game_tree(&pub_state, &raw_oop, &raw_ip, Player::Oop, Arc::clone(&flop_eval), icm_opt.as_ref(), RakeConfig::NONE, gp_cfg)?;
-                let pi = plan_flop_game_tree(&pub_state, &raw_oop, &raw_ip, Player::Ip, Arc::clone(&flop_eval), icm_opt.as_ref(), RakeConfig::NONE, gp_cfg)?;
-                let avg_ms = 0.5 * (po.scout_ms + pi.scout_ms);
-                tot_ms += avg_ms;
-                let ip_gap = if pi.candidate_scores.len() >= 2 {
-                    format!("{} ({:+.4}p) vs {} ({:+.4}p)", pi.candidate_scores[0].0, pi.candidate_scores[0].1, pi.candidate_scores[1].0, pi.candidate_scores[1].1)
-                } else {
-                    String::new()
-                };
-                println!("{:<14} {:<6} | {:>5.1}ms | {:<24} {:>5} | {:<20} {:>5} | {}", s.name, s.archetype, avg_ms, po.name, po.scout_leaves, pi.name, pi.scout_leaves, ip_gap);
+                let p1o = plan_flop_game_tree_v1(
+                    &pub_state,
+                    &raw_oop,
+                    &raw_ip,
+                    Player::Oop,
+                    Arc::clone(&flop_eval),
+                    icm_opt.as_ref(),
+                    RakeConfig::NONE,
+                    gp_cfg,
+                )?;
+                let p1i = plan_flop_game_tree_v1(
+                    &pub_state,
+                    &raw_oop,
+                    &raw_ip,
+                    Player::Ip,
+                    Arc::clone(&flop_eval),
+                    icm_opt.as_ref(),
+                    RakeConfig::NONE,
+                    gp_cfg,
+                )?;
+                let p2o = plan_flop_game_tree_v2(
+                    &pub_state,
+                    &raw_oop,
+                    &raw_ip,
+                    Player::Oop,
+                    Arc::clone(&flop_eval),
+                    icm_opt.as_ref(),
+                    RakeConfig::NONE,
+                    gp_cfg,
+                )?;
+                let p2i = plan_flop_game_tree_v2(
+                    &pub_state,
+                    &raw_oop,
+                    &raw_ip,
+                    Player::Ip,
+                    Arc::clone(&flop_eval),
+                    icm_opt.as_ref(),
+                    RakeConfig::NONE,
+                    gp_cfg,
+                )?;
+                let ms1 = 0.5 * (p1o.scout_ms + p1i.scout_ms);
+                let ms2 = 0.5 * (p2o.scout_ms + p2i.scout_ms);
+                tot_v1 += ms1;
+                tot_v2 += ms2;
+                n_ran += 1;
+                println!(
+                    "{:<14} {:<6} | {:>5.1}/{:<5.1} | {:<24} | {:<28} | {:<18} | {:<24}",
+                    s.name, s.archetype, ms1, ms2, p1o.name, p2o.name, p1i.name, p2i.name
+                );
             }
-            println!("Average Pass-1 planning latency across 24 spots: {:.1}ms", tot_ms / 24.0);
+            println!(
+                "Average Pass-1 planning latency ({} spots): v1={:.1}ms | v2(ACM-DO)={:.1}ms",
+                n_ran,
+                tot_v1 / n_ran.max(1) as f64,
+                tot_v2 / n_ran.max(1) as f64
+            );
             return Ok(());
         }
         "smoke" => GAMEPLAN_BENCH_SPOTS_24.iter().take(1).collect(),
+        "chipev" => GAMEPLAN_BENCH_SPOTS_24
+            .iter()
+            .filter(|s| s.payouts.is_empty())
+            .step_by(3)
+            .collect(),
+        "icm" => GAMEPLAN_BENCH_SPOTS_24
+            .iter()
+            .filter(|s| !s.payouts.is_empty())
+            .collect(),
         "core" => GAMEPLAN_BENCH_SPOTS_24
             .iter()
-            .step_by(3) // 1 canonical spot per each of the 8 archetypes!
+            .step_by(3)
+            .filter(|s| s.payouts.is_empty() || supports_curve)
             .collect(),
-        _ => GAMEPLAN_BENCH_SPOTS_24.iter().collect(),
+        _ => GAMEPLAN_BENCH_SPOTS_24
+            .iter()
+            .filter(|s| s.payouts.is_empty() || supports_curve)
+            .collect(),
     };
 
-    println!("\n=========================================================================================================");
+    println!("\n==================================================================================================================================");
     println!(
-        "NON-CIRCULAR RICH 49x48 ORACLE GAME-PLAN BENCHMARK (suite={}, spots={}, max_combos={}, oracle_it={}, budget={}ms, kappa={:.4})",
+        "NON-CIRCULAR UNIFIED 49x48 ORACLE GAME-PLAN BENCHMARK (suite={}, spots={}, max_combos={}, oracle_it={}, budget={}ms, kappa={:.4})",
         suite,
         spots.len(),
         max_combos,
@@ -1414,22 +2552,26 @@ pub fn run_bench_flop_gameplan(
         budget_ms,
         kappa_leaf
     );
-    println!("=========================================================================================================");
+    println!("==================================================================================================================================");
     println!(
-        "{:<14} {:<6} | {:>5} | {:>9} {:>9} {:>9} {:>9} | {:>11} | {:<24} | {:<20}",
-        "Spot", "Type", "Orc%", "Base0%", "Base1%", "Freq%", "PropGP%", "It(B1/GP)", "OOP Plan", "IP Plan"
+        "{:<14} {:<6} | {:>5} | {:>7} {:>7} {:>7} {:>7} {:>7} | {:>9} | {:<25} | {:<24}",
+        "Spot", "Type", "Orc%", "Base0%", "Base1%", "Freq%", "GPv1%", "GPv2%", "ms(1/2)", "OOP GP-v2", "IP GP-v2"
     );
-    println!("{}", "-".repeat(124));
+    println!("{}", "-".repeat(138));
 
     let mut b0_losses = Vec::new();
     let mut b1_losses = Vec::new();
     let mut fr_losses = Vec::new();
-    let mut gp_losses = Vec::new();
+    let mut g1_losses = Vec::new();
+    let mut g2_losses = Vec::new();
     let mut b1_iters_all = Vec::new();
-    let mut gp_iters_all = Vec::new();
-    let mut gp_plan_ms_all = Vec::new();
+    let mut g1_iters_all = Vec::new();
+    let mut g2_iters_all = Vec::new();
+    let mut g1_plan_ms_all = Vec::new();
+    let mut g2_plan_ms_all = Vec::new();
 
-    let mut by_arch: HashMap<&str, (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)> = HashMap::new();
+    let mut by_arch: HashMap<&str, (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)> =
+        HashMap::new();
 
     for s in spots {
         let board = Board::from_str(s.board)?;
@@ -1470,26 +2612,80 @@ pub fn run_bench_flop_gameplan(
         };
         let avg_d_pot = 0.5 * (root_curve.delta_u_pot_oop + root_curve.delta_u_pot_ip);
 
-        // 1. Build & solve Rich 49x48 Full-Tree Reference Oracle (5 bets x 2 donks x 3 raises!)
+        // Precompute GP-v2 plans first so we can build the NON-CIRCULAR UNIFIED 49x48 Oracle
+        // (`Rich U GP-v2`), guaranteeing zero snap-rounding distortion for continuous GP-v2 sizes
+        // while ALL 5 methods face the exact same rich Oracle!
+        let gp2_plan_o = plan_flop_game_tree_v2(
+            &pub_state,
+            &oop,
+            &ip,
+            Player::Oop,
+            Arc::clone(&flop_eval),
+            icm_opt.as_ref(),
+            RakeConfig::NONE,
+            gp_cfg,
+        )?;
+        let gp2_plan_i = plan_flop_game_tree_v2(
+            &pub_state,
+            &oop,
+            &ip,
+            Player::Ip,
+            Arc::clone(&flop_eval),
+            icm_opt.as_ref(),
+            RakeConfig::NONE,
+            gp_cfg,
+        )?;
+
+        // 1. Build & solve Unified Rich 49x48 Full-Tree Reference Oracle (`Rich U GP-v2`)!
         let big_bet = if spr <= 3.0 {
             BetSizeSpec::AllIn
         } else {
             BetSizeSpec::PotFraction(1.35)
         };
+        let mut oracle_first_bets = vec![
+            BetSizeSpec::PotFraction(0.25),
+            BetSizeSpec::PotFraction(0.33),
+            BetSizeSpec::PotFraction(0.50),
+            BetSizeSpec::PotFraction(0.75),
+            big_bet,
+        ];
+        let mut oracle_donks = vec![
+            BetSizeSpec::PotFraction(0.33),
+            BetSizeSpec::PotFraction(0.65),
+        ];
+        let mut oracle_raises = vec![
+            RaiseSizeSpec::PotFraction(0.45),
+            RaiseSizeSpec::PotFraction(0.85),
+            RaiseSizeSpec::PotFraction(1.25),
+        ];
+        for &b in &gp2_plan_i.hero_flop_bets {
+            oracle_first_bets.push(b);
+        }
+        if gp2_plan_o.hero_apply_on_donk && s.can_donk {
+            for &b in &gp2_plan_o.hero_flop_bets {
+                oracle_donks.push(b);
+            }
+        } else {
+            for &b in &gp2_plan_o.hero_flop_bets {
+                oracle_first_bets.push(b);
+            }
+        }
+        for &r in gp2_plan_o
+            .hero_flop_raises
+            .iter()
+            .chain(gp2_plan_i.hero_flop_raises.iter())
+        {
+            oracle_raises.push(r);
+        }
+        oracle_first_bets = canonicalize_bet_list(oracle_first_bets, spr);
+        oracle_donks = canonicalize_bet_list(oracle_donks, spr);
+        oracle_raises = canonicalize_raise_list(oracle_raises, spr);
+
         let rich_abs = ActionAbstraction {
             min_bet: 100,
             flop: StreetTemplate {
-                first_bet_sizes: vec![
-                    BetSizeSpec::PotFraction(0.25),
-                    BetSizeSpec::PotFraction(0.33),
-                    BetSizeSpec::PotFraction(0.50),
-                    BetSizeSpec::PotFraction(0.75),
-                    big_bet,
-                ],
-                donk_bet_sizes: vec![
-                    BetSizeSpec::PotFraction(0.33),
-                    BetSizeSpec::PotFraction(0.65),
-                ],
+                first_bet_sizes: oracle_first_bets,
+                donk_bet_sizes: oracle_donks,
             },
             turn: StreetTemplate {
                 first_bet_sizes: vec![
@@ -1508,17 +2704,13 @@ pub fn run_bench_flop_gameplan(
             },
             raise: RaisePolicy {
                 raise_multiplier: 2.5,
-                raise_sizes: vec![
-                    RaiseSizeSpec::PotFraction(0.45),
-                    RaiseSizeSpec::PotFraction(0.85),
-                    RaiseSizeSpec::PotFraction(1.25),
-                ],
+                raise_sizes: oracle_raises,
                 max_raises_per_street: 1,
                 shove_spr_threshold: 0.0,
                 shove_commit_fraction: 1.0,
                 add_all_in_threshold: 0.40,
                 force_all_in_threshold: 0.18,
-                merging_threshold: 0.12,
+                merging_threshold: 0.09,
             },
         };
         let rich_tree = TreeBuilder::new(TreeTemplate {
@@ -1716,8 +2908,8 @@ pub fn run_bench_flop_gameplan(
         )?;
         let fr_avg = 0.5 * (fr_o + fr_i);
 
-        // --- Method 4: Proposed-GP (Frequency-Free Asymmetric Minimax Game-Plan!) ---
-        let gp_plan_o = plan_flop_game_tree(
+        // --- Method 4: GP-v1 (Discrete-Template Asymmetric Bilevel Minimax Game-Plan) ---
+        let gp1_plan_o = plan_flop_game_tree_v1(
             &pub_state,
             &oop,
             &ip,
@@ -1727,19 +2919,21 @@ pub fn run_bench_flop_gameplan(
             RakeConfig::NONE,
             gp_cfg,
         )?;
-        let gp_rem_o = budget_ms.saturating_sub(gp_plan_o.scout_ms.round() as u64).max(50);
-        let (gp_o, gp_it_o) = eval_hero_tree(
+        let gp1_rem_o = budget_ms
+            .saturating_sub(gp1_plan_o.scout_ms.round() as u64)
+            .max(50);
+        let (gp1_o, gp1_it_o) = eval_hero_tree(
             &mut oracle,
-            gp_plan_o.apply_to_tree_builder(
+            gp1_plan_o.apply_to_tree_builder(
                 TreeBuilder::new(b1_tmpl.clone()).map_err(|e| format!("{e:?}"))?,
                 spr,
                 None,
             ),
             Player::Oop,
-            gp_rem_o,
+            gp1_rem_o,
             if budget_ms == 0 { Some(160) } else { None },
         )?;
-        let gp_plan_i = plan_flop_game_tree(
+        let gp1_plan_i = plan_flop_game_tree_v1(
             &pub_state,
             &oop,
             &ip,
@@ -1749,53 +2943,94 @@ pub fn run_bench_flop_gameplan(
             RakeConfig::NONE,
             gp_cfg,
         )?;
-        let gp_rem_i = budget_ms.saturating_sub(gp_plan_i.scout_ms.round() as u64).max(50);
-        let (gp_i, gp_it_i) = eval_hero_tree(
+        let gp1_rem_i = budget_ms
+            .saturating_sub(gp1_plan_i.scout_ms.round() as u64)
+            .max(50);
+        let (gp1_i, gp1_it_i) = eval_hero_tree(
             &mut oracle,
-            gp_plan_i.apply_to_tree_builder(
+            gp1_plan_i.apply_to_tree_builder(
+                TreeBuilder::new(b1_tmpl.clone()).map_err(|e| format!("{e:?}"))?,
+                spr,
+                None,
+            ),
+            Player::Ip,
+            gp1_rem_i,
+            if budget_ms == 0 { Some(160) } else { None },
+        )?;
+        let gp1_avg = 0.5 * (gp1_o + gp1_i);
+
+        // --- Method 5: GP-v2 (Phase 2B Mode B Continuous Pure-Offensive ACM-DO!) ---
+        let gp2_rem_o = budget_ms
+            .saturating_sub(gp2_plan_o.scout_ms.round() as u64)
+            .max(50);
+        let (gp2_o, gp2_it_o) = eval_hero_tree(
+            &mut oracle,
+            gp2_plan_o.apply_to_tree_builder(
+                TreeBuilder::new(b1_tmpl.clone()).map_err(|e| format!("{e:?}"))?,
+                spr,
+                None,
+            ),
+            Player::Oop,
+            gp2_rem_o,
+            if budget_ms == 0 { Some(160) } else { None },
+        )?;
+        let gp2_rem_i = budget_ms
+            .saturating_sub(gp2_plan_i.scout_ms.round() as u64)
+            .max(50);
+        let (gp2_i, gp2_it_i) = eval_hero_tree(
+            &mut oracle,
+            gp2_plan_i.apply_to_tree_builder(
                 TreeBuilder::new(b1_tmpl).map_err(|e| format!("{e:?}"))?,
                 spr,
                 None,
             ),
             Player::Ip,
-            gp_rem_i,
+            gp2_rem_i,
             if budget_ms == 0 { Some(160) } else { None },
         )?;
-        let gp_avg = 0.5 * (gp_o + gp_i);
+        let gp2_avg = 0.5 * (gp2_o + gp2_i);
 
         let b1_it_m = (b1_it_o + b1_it_i) / 2;
-        let gp_it_m = (gp_it_o + gp_it_i) / 2;
+        let g1_it_m = (gp1_it_o + gp1_it_i) / 2;
+        let g2_it_m = (gp2_it_o + gp2_it_i) / 2;
+        let ms1 = 0.5 * (gp1_plan_o.scout_ms + gp1_plan_i.scout_ms);
+        let ms2 = 0.5 * (gp2_plan_o.scout_ms + gp2_plan_i.scout_ms);
         println!(
-            "{:<14} {:<6} | {:>4.2}% | {:>8.2}% {:>8.2}% {:>8.2}% {:>8.2}% | {:>4}/{:<6} | {:<24} | {:<20}",
+            "{:<14} {:<6} | {:>4.2}% | {:>6.2}% {:>6.2}% {:>6.2}% {:>6.2}% {:>6.2}% | {:>4.0}/{:<4.0} | {:<25} | {:<24}",
             s.name,
             s.archetype,
             orc_nc_pot,
             b0_avg,
             b1_avg,
             fr_avg,
-            gp_avg,
-            b1_it_m,
-            gp_it_m,
-            gp_plan_o.name,
-            gp_plan_i.name,
+            gp1_avg,
+            gp2_avg,
+            ms1,
+            ms2,
+            gp2_plan_o.name,
+            gp2_plan_i.name,
         );
         let _ = std::io::Write::flush(&mut std::io::stdout());
 
         b0_losses.push(b0_avg);
         b1_losses.push(b1_avg);
         fr_losses.push(fr_avg);
-        gp_losses.push(gp_avg);
+        g1_losses.push(gp1_avg);
+        g2_losses.push(gp2_avg);
         b1_iters_all.push(b1_it_m as f64);
-        gp_iters_all.push(gp_it_m as f64);
-        gp_plan_ms_all.push(0.5 * (gp_plan_o.scout_ms + gp_plan_i.scout_ms));
+        g1_iters_all.push(g1_it_m as f64);
+        g2_iters_all.push(g2_it_m as f64);
+        g1_plan_ms_all.push(ms1);
+        g2_plan_ms_all.push(ms2);
 
         let entry = by_arch
             .entry(s.archetype)
-            .or_insert_with(|| (Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+            .or_insert_with(|| (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()));
         entry.0.push(b0_avg);
         entry.1.push(b1_avg);
         entry.2.push(fr_avg);
-        entry.3.push(gp_avg);
+        entry.3.push(gp1_avg);
+        entry.4.push(gp2_avg);
     }
 
     let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
@@ -1803,45 +3038,51 @@ pub fn run_bench_flop_gameplan(
     let m_b0 = mean(&b0_losses);
     let m_b1 = mean(&b1_losses);
     let m_fr = mean(&fr_losses);
-    let m_gp = mean(&gp_losses);
+    let m_g1 = mean(&g1_losses);
+    let m_g2 = mean(&g2_losses);
 
-    println!("{}", "-".repeat(124));
+    println!("{}", "-".repeat(138));
     println!(
-        "OVERALL MEAN ({} spots) | Base0={:.2}% | Base1={:.2}% | Control-Freq={:.2}% | Proposed-GP={:.2}% (vs B0: {:+.1}%, vs B1: {:+.1}%)",
+        "OVERALL MEAN ({} spots) | Base0={:.2}% | Base1={:.2}% | Freq={:.2}% | GP-v1={:.2}% | GP-v2={:.2}% (vs B0: {:+.1}%, B1: {:+.1}%, v1: {:+.1}%)",
         b0_losses.len(),
         m_b0,
         m_b1,
         m_fr,
-        m_gp,
-        100.0 * (m_gp - m_b0) / m_b0.max(1e-9),
-        100.0 * (m_gp - m_b1) / m_b1.max(1e-9),
+        m_g1,
+        m_g2,
+        100.0 * (m_g2 - m_b0) / m_b0.max(1e-9),
+        100.0 * (m_g2 - m_b1) / m_b1.max(1e-9),
+        100.0 * (m_g2 - m_g1) / m_g1.max(1e-9),
     );
     println!(
-        "WORST-SPOT MAX LOSS     | Base0={:.2}% | Base1={:.2}% | Control-Freq={:.2}% | Proposed-GP={:.2}%",
+        "WORST-SPOT MAX LOSS     | Base0={:.2}% | Base1={:.2}% | Freq={:.2}% | GP-v1={:.2}% | GP-v2={:.2}%",
         max_v(&b0_losses),
         max_v(&b1_losses),
         max_v(&fr_losses),
-        max_v(&gp_losses),
+        max_v(&g1_losses),
+        max_v(&g2_losses),
     );
     println!(
-        "PASS 1/2 SPEED TELEMETRY| Avg Scout={:.1}ms | Avg Pass2 Iters: Base1={:.1} -> Proposed-GP={:.1} ({:+.1}%)",
-        mean(&gp_plan_ms_all),
+        "PASS 1/2 SPEED TELEMETRY| Avg Scout: v1={:.1}ms, v2={:.1}ms | Avg Pass2 Iters: B1={:.1}, v1={:.1}, v2={:.1}",
+        mean(&g1_plan_ms_all),
+        mean(&g2_plan_ms_all),
         mean(&b1_iters_all),
-        mean(&gp_iters_all),
-        100.0 * (mean(&gp_iters_all) - mean(&b1_iters_all)) / mean(&b1_iters_all).max(1e-9),
+        mean(&g1_iters_all),
+        mean(&g2_iters_all),
     );
-    println!("\nBy Archetype (Rich 49x48 Oracle True-Game Loss % of pot):");
+    println!("\nBy Archetype (Unified 49x48 Oracle True-Game Loss % of pot):");
     let mut keys: Vec<&str> = by_arch.keys().copied().collect();
     keys.sort_unstable();
     for k in keys {
-        let (v0, v1, vf, vg) = &by_arch[k];
+        let (v0, v1, vf, vg1, vg2) = &by_arch[k];
         println!(
-            "  {:<8}: Base0={:>6.2}% | Base1={:>6.2}% | Freq={:>6.2}% | Proposed-GP={:>6.2}%",
+            "  {:<8}: Base0={:>6.2}% | Base1={:>6.2}% | Freq={:>6.2}% | GP-v1={:>6.2}% | GP-v2={:>6.2}%",
             k,
             mean(v0),
             mean(v1),
             mean(vf),
-            mean(vg)
+            mean(vg1),
+            mean(vg2),
         );
     }
     Ok(())
@@ -1975,5 +3216,214 @@ mod tests {
             .unwrap();
         let ev = solver.strategy_ev_at_node(0).unwrap();
         assert!(ev.oop_value.is_finite() && ev.ip_value.is_finite());
+    }
+
+    /// Deliberately suit-index-sensitive mock LeafValueEvaluator (simulating ~1e-3 f32 SIMD
+    /// suit-order non-associativity in neural ValueNets!) to prove `canonicalize_board_and_ranges`
+    /// makes `plan_flop_game_tree_v2` 100% BIT-EXACT across ALL suit permutations & paired card orders!
+    #[derive(Debug)]
+    struct SuitNoisyLinearFlopEval;
+
+    impl LeafValueEvaluator for SuitNoisyLinearFlopEval {
+        fn evaluate_leaf(
+            &self,
+            req: &pokedr_core::LeafEvalContext<'_>,
+            out: &mut [f32],
+        ) -> Result<(), String> {
+            let pot = req.pot as f32;
+            let b_bias: f32 = req
+                .board
+                .cards()
+                .iter()
+                .enumerate()
+                .map(|(k, c)| ((k + 1) as f32) * (c.suit as usize as f32) * 1e-4)
+                .sum();
+            let (my_combos, opp_combos, opp_reach) = match req.update_player {
+                Player::Oop => (req.oop_combos, req.ip_combos, req.ip_reach),
+                Player::Ip => (req.ip_combos, req.oop_combos, req.oop_reach),
+            };
+            let opp_total: f32 = opp_reach.iter().copied().sum();
+            for (i, cw) in my_combos.iter().enumerate() {
+                let s = (cw.first.rank as u8 as f32 + cw.second.rank as u8 as f32) / 24.0;
+                let mut blocked = 0.0f32;
+                for (j, ocw) in opp_combos.iter().enumerate() {
+                    if ocw.first == cw.first
+                        || ocw.first == cw.second
+                        || ocw.second == cw.first
+                        || ocw.second == cw.second
+                    {
+                        blocked += opp_reach[j];
+                    }
+                }
+                let legal_opp = (opp_total - blocked).max(0.0);
+                // Smooth pot-sensitive value with suit-order bias `b_bias`
+                let eq = (0.35f32 + 0.30 * s + b_bias).clamp(0.05, 0.95);
+                out[i] = legal_opp * pot * (eq - 0.5);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn plan_flop_game_tree_v2_bit_exact_suit_symmetry_kill4() {
+        let eval: Arc<dyn LeafValueEvaluator> = Arc::new(SuitNoisyLinearFlopEval);
+        let cfg = GamePlanConfig {
+            scout_target_combos: 28,
+            scout_iterations: 10,
+            kappa_leaf: 0.0012,
+            max_raises: 2,
+        };
+        let base_oop = RangeSpec::from_str(SRP_BB_DEF).unwrap();
+        let base_ip = RangeSpec::from_str(SRP_SB_OPEN).unwrap();
+
+        // Test BOTH rainbow AND paired boards with swapped paired-card orderings!
+        let cases: &[(&str, &str, bool)] = &[
+            ("As7d2c", "Ah7s2d", true),
+            ("QdQs6h", "QsQd6c", true),
+            ("QhQc6s", "QdQs6h", false),
+            ("JhTd8d", "JsTc8c", true),
+        ];
+        for &(b1_str, b2_str, can_donk) in cases {
+            let b1 = Board::from_str(b1_str).unwrap();
+            let b2 = Board::from_str(b2_str).unwrap();
+            let o1 = base_oop.without_board_conflicts(&b1);
+            let i1 = base_ip.without_board_conflicts(&b1);
+            let o2 = base_oop.without_board_conflicts(&b2);
+            let i2 = base_ip.without_board_conflicts(&b2);
+            let mk_state = |board: Board| PublicState {
+                street: Street::Flop,
+                board,
+                pot: 450,
+                oop_stack: 19775,
+                ip_stack: 19775,
+                oop_street_commit: 0,
+                ip_street_commit: 0,
+                last_raise_size: 0,
+                raises_this_street: 0,
+                checks_this_street: 0,
+                can_donk,
+                player: Player::Oop,
+            };
+            for hero in [Player::Oop, Player::Ip] {
+                let p1 = plan_flop_game_tree_v2(
+                    &mk_state(b1.clone()),
+                    &o1,
+                    &i1,
+                    hero,
+                    Arc::clone(&eval),
+                    None,
+                    RakeConfig::NONE,
+                    cfg,
+                )
+                .unwrap();
+                let p2 = plan_flop_game_tree_v2(
+                    &mk_state(b2.clone()),
+                    &o2,
+                    &i2,
+                    hero,
+                    Arc::clone(&eval),
+                    None,
+                    RakeConfig::NONE,
+                    cfg,
+                )
+                .unwrap();
+                assert_eq!(
+                    p1.name, p2.name,
+                    "Suit-symmetry name mismatch on {b1_str} vs {b2_str} ({hero:?})"
+                );
+                assert_eq!(
+                    p1.hero_flop_bets, p2.hero_flop_bets,
+                    "Suit-symmetry hero_flop_bets mismatch on {b1_str} vs {b2_str} ({hero:?})"
+                );
+                assert_eq!(
+                    p1.hero_flop_raises, p2.hero_flop_raises,
+                    "Suit-symmetry hero_flop_raises mismatch on {b1_str} vs {b2_str} ({hero:?})"
+                );
+                assert_eq!(
+                    p1.villain_flop_raises, p2.villain_flop_raises,
+                    "Suit-symmetry villain_flop_raises mismatch on {b1_str} vs {b2_str} ({hero:?})"
+                );
+                assert_eq!(
+                    (p1.scout_score - p2.scout_score).abs(),
+                    0.0,
+                    "Suit-symmetry score must be bit-exact 0.0 on {b1_str} vs {b2_str} ({hero:?}): {} vs {}",
+                    p1.scout_score,
+                    p2.scout_score
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn plan_flop_game_tree_v2_preserves_villain_deterrence_and_builds_valid_trees() {
+        let eval: Arc<dyn LeafValueEvaluator> = Arc::new(SuitNoisyLinearFlopEval);
+        let cfg = GamePlanConfig {
+            scout_target_combos: 28,
+            scout_iterations: 10,
+            kappa_leaf: 0.0012,
+            max_raises: 2,
+        };
+        let board = Board::from_str("7h6d5c").unwrap();
+        let oop = RangeSpec::from_str(SRP_BB_DEF)
+            .unwrap()
+            .without_board_conflicts(&board);
+        let ip = RangeSpec::from_str(SRP_SB_OPEN)
+            .unwrap()
+            .without_board_conflicts(&board);
+        let st = PublicState {
+            street: Street::Flop,
+            board,
+            pot: 450,
+            oop_stack: 19775,
+            ip_stack: 19775,
+            oop_street_commit: 0,
+            ip_street_commit: 0,
+            last_raise_size: 0,
+            raises_this_street: 0,
+            checks_this_street: 0,
+            can_donk: true,
+            player: Player::Oop,
+        };
+        let spr = 19775.0 / 450.0;
+        for hero in [Player::Oop, Player::Ip] {
+            let (base_vb, base_vd, base_vr, _) = villain_deterrence_grid(spr, hero, true);
+            let plan = plan_flop_game_tree_v2(
+                &st,
+                &oop,
+                &ip,
+                hero,
+                Arc::clone(&eval),
+                None,
+                RakeConfig::NONE,
+                cfg,
+            )
+            .unwrap();
+            assert_eq!(
+                plan.villain_flop_bets, base_vb,
+                "Villain deterrence bets must NEVER be pruned ({hero:?})"
+            );
+            assert_eq!(
+                plan.villain_donk_bets, base_vd,
+                "Villain deterrence donks must NEVER be pruned ({hero:?})"
+            );
+            assert!(
+                plan.villain_flop_raises.len() >= base_vr.len(),
+                "Villain deterrence raises must be add-only ({hero:?}): {:?} vs {:?}",
+                plan.villain_flop_raises,
+                base_vr
+            );
+            // Verify resulting plan cleanly builds a Pass-2 BeforeChance(Flop) tree!
+            let tmpl = base_flop_template(spr);
+            let tb = plan.apply_to_tree_builder(TreeBuilder::new(tmpl).unwrap(), spr, None);
+            let tree = tb
+                .build_from_state(
+                    st.clone(),
+                    oop.clone(),
+                    ip.clone(),
+                    DepthLimit::BeforeChance(Street::Flop),
+                )
+                .unwrap();
+            assert!(tree.nodes.len() >= 3);
+        }
     }
 }
