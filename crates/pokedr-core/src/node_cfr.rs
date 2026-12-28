@@ -1,5 +1,5 @@
 use crate::cards::{Board, Card};
-use crate::icm::IcmConfig;
+use crate::icm::{IcmConfig, LeafUtilityCurve};
 use crate::isomorphism::{all_suit_permutations, private_combo_permutation_indices};
 use crate::range::{ComboWeight, RangeSpec};
 use crate::terminal_cfv::{
@@ -142,6 +142,44 @@ pub trait LeafValueEvaluator: Send + Sync + std::fmt::Debug {
         let mut ip_ctx = *ctx;
         ip_ctx.update_player = Player::Ip;
         self.evaluate_leaf(&ip_ctx, out_ip)
+    }
+
+    /// Whether this evaluator supports general non-zero-sum `LeafUtilityCurve` conditioning
+    /// (e.g. `PDRVN015-Tourney` for ICM / FGS / Satellite / Cash Rake Cap).
+    fn supports_utility_curve(&self) -> bool {
+        false
+    }
+
+    /// Evaluate a single player's counterfactual values under an explicit `LeafUtilityCurve`.
+    fn evaluate_leaf_with_curve(
+        &self,
+        ctx: &LeafEvalContext<'_>,
+        curve: &LeafUtilityCurve,
+        out: &mut [f32],
+    ) -> Result<(), String> {
+        if curve.is_chipev {
+            return self.evaluate_leaf(ctx, out);
+        }
+        let mut oop_tmp = vec![0.0f32; ctx.oop_combos.len()];
+        let mut ip_tmp = vec![0.0f32; ctx.ip_combos.len()];
+        self.evaluate_leaf_both_with_curve(ctx, curve, &mut oop_tmp, &mut ip_tmp)?;
+        match ctx.update_player {
+            Player::Oop => out.copy_from_slice(&oop_tmp),
+            Player::Ip => out.copy_from_slice(&ip_tmp),
+        }
+        Ok(())
+    }
+
+    /// Evaluate both OOP and IP counterfactual values simultaneously under an explicit
+    /// `LeafUtilityCurve`, returning values directly in the solver's native utility scale.
+    fn evaluate_leaf_both_with_curve(
+        &self,
+        ctx: &LeafEvalContext<'_>,
+        _curve: &LeafUtilityCurve,
+        out_oop: &mut [f32],
+        out_ip: &mut [f32],
+    ) -> Result<(), String> {
+        self.evaluate_leaf_both(ctx, out_oop, out_ip)
     }
 }
 
@@ -614,6 +652,9 @@ pub struct NodeLocalCfrSolver {
     safe_gadget: Option<SafeGadgetState>,
     rake: RakeConfig,
     icm: Option<IcmConfig>,
+    /// Precomputed per-node `LeafUtilityCurve` for curve-capable evaluators (`PDRVN015-Tourney`),
+    /// eliminating per-iteration `O(N 2^N)` ICM DP overhead inside CFR!
+    leaf_utility_curves: Vec<Option<LeafUtilityCurve>>,
 }
 
 #[derive(Debug, Default)]
@@ -1031,6 +1072,7 @@ impl NodeLocalCfrSolver {
             safe_gadget: None,
             rake: RakeConfig::NONE,
             icm: None,
+            leaf_utility_curves: Vec::new(),
         };
         let board = solver.tree.spot.board.clone();
         solver.collect_node(0, &board)?;
@@ -1048,6 +1090,7 @@ impl NodeLocalCfrSolver {
             return Err("cannot combine non-zero rake with tournament ICM".into());
         }
         self.rake = rake;
+        self.rebuild_leaf_utility_curves();
         Ok(())
     }
 
@@ -1060,8 +1103,47 @@ impl NodeLocalCfrSolver {
         self.rake
     }
 
-    /// Attach an exact Malmuth-Harville tournament ICM payoff model to this exact subgame solver.
-    /// Requires `completed_iterations == 0`, zero rake, and exact terminal leaves (no ChipEV neural leaf).
+    fn rebuild_leaf_utility_curves(&mut self) {
+        let supports = self
+            .leaf_evaluator
+            .as_ref()
+            .is_some_and(|e| e.supports_utility_curve());
+        if !supports || (self.icm.is_none() && !self.rake.is_raked()) {
+            self.leaf_utility_curves.clear();
+            return;
+        }
+        let n = self.nodes.len();
+        let mut curves = vec![None; n];
+        for (nid, cell) in self.nodes.iter().enumerate() {
+            let node = cell.get();
+            if matches!(
+                node.kind,
+                NodeLocalKind::Terminal {
+                    reason: TerminalReason::Leaf,
+                    ..
+                }
+            ) {
+                let c = if let Some(ref icm) = self.icm {
+                    LeafUtilityCurve::from_icm(icm, node.pot, node.oop_stack, node.ip_stack)
+                } else {
+                    LeafUtilityCurve::from_rake(
+                        self.rake,
+                        node.pot,
+                        node.oop_stack,
+                        node.ip_stack,
+                        node.oop_total_commit,
+                        node.ip_total_commit,
+                    )
+                };
+                curves[nid] = Some(c);
+            }
+        }
+        self.leaf_utility_curves = curves;
+    }
+
+    /// Attach an exact Malmuth-Harville tournament ICM payoff model to this subgame solver.
+    /// Requires `completed_iterations == 0`, zero rake, no zero-sum safe subgame gadget, and either
+    /// `DepthLimit::None` or a curve-capable tournament ValueNet (`supports_utility_curve() == true`).
     pub fn set_icm(&mut self, icm: IcmConfig) -> Result<(), String> {
         icm.validate()?;
         if self.completed_iterations > 0 {
@@ -1072,9 +1154,14 @@ impl NodeLocalCfrSolver {
         if self.rake.is_raked() {
             return Err("cannot combine tournament ICM with non-zero cash-game rake".into());
         }
-        if self.has_leaf_nodes {
+        if self.has_leaf_nodes
+            && !self
+                .leaf_evaluator
+                .as_ref()
+                .is_some_and(|e| e.supports_utility_curve())
+        {
             return Err(
-                "exact ICM currently requires DepthLimit::None (no ChipEV neural leaf evaluator)"
+                "exact ICM requires DepthLimit::None or a utility-curve-capable ValueNet (PDRVN015-Tourney)"
                     .into(),
             );
         }
@@ -1085,6 +1172,7 @@ impl NodeLocalCfrSolver {
             );
         }
         self.icm = Some(icm);
+        self.rebuild_leaf_utility_curves();
         Ok(())
     }
 
@@ -1919,7 +2007,15 @@ impl NodeLocalCfrSolver {
                                         oop_reach: &oop_reaches[nid],
                                         ip_reach: &ip_reaches[nid],
                                     };
-                                    evaluator.evaluate_leaf_both(&ctx, out_oop, out_ip)?;
+                                    if let Some(curve) =
+                                        self.leaf_utility_curves.get(nid).and_then(|c| c.as_ref())
+                                    {
+                                        evaluator.evaluate_leaf_both_with_curve(
+                                            &ctx, curve, out_oop, out_ip,
+                                        )?;
+                                    } else {
+                                        evaluator.evaluate_leaf_both(&ctx, out_oop, out_ip)?;
+                                    }
                                     1
                                 } else {
                                     let c1 = self.terminal_side_into(
@@ -1985,7 +2081,15 @@ impl NodeLocalCfrSolver {
                                 oop_reach: &oop_reaches[nid],
                                 ip_reach: &ip_reaches[nid],
                             };
-                            evaluator.evaluate_leaf_both(&ctx, out_oop, out_ip)?;
+                            if let Some(curve) =
+                                self.leaf_utility_curves.get(nid).and_then(|c| c.as_ref())
+                            {
+                                evaluator.evaluate_leaf_both_with_curve(
+                                    &ctx, curve, out_oop, out_ip,
+                                )?;
+                            } else {
+                                evaluator.evaluate_leaf_both(&ctx, out_oop, out_ip)?;
+                            }
                             1
                         } else {
                             let c1 = self.terminal_side_into(
@@ -5215,7 +5319,15 @@ impl NodeLocalCfrSolver {
                         oop_reach,
                         ip_reach,
                     };
-                    evaluator.evaluate_leaf(&ctx, out)?;
+                    if let Some(curve) = self
+                        .leaf_utility_curves
+                        .get(node_index)
+                        .and_then(|c| c.as_ref())
+                    {
+                        evaluator.evaluate_leaf_with_curve(&ctx, curve, out)?;
+                    } else {
+                        evaluator.evaluate_leaf(&ctx, out)?;
+                    }
                     Ok(1)
                 } else {
                     self.showdown_side_into(

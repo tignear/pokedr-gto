@@ -86,8 +86,9 @@ pub use tourney_sizing::{
 };
 pub use value_net::{
     BlockerAttnValueNetModel, EquitySetValueNetModel, PDRVN_MAGIC, PDRVN2_MAGIC, PDRVN3_MAGIC,
-    PDRVN4_MAGIC, PDRVN13_MAGIC, PDRVN14_MAGIC, PDRVNQ_MAGIC, TwoRoundDeepSetValueNetModel,
-    VNET_IN_DIM, VNET_OUT_DIM, ValueNetLeafEvaluator, ValueNetModel, WeightCodec, encode_pbs_input,
+    PDRVN4_MAGIC, PDRVN13_MAGIC, PDRVN14_MAGIC, PDRVN15_MAGIC, PDRVNQ_MAGIC, TourneyAdapterV15,
+    TwoRoundDeepSetValueNetModel, VNET_IN_DIM, VNET_OUT_DIM, ValueNetLeafEvaluator, ValueNetModel,
+    WeightCodec, encode_pbs_input,
 };
 
 use pokedr_core::{

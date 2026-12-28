@@ -1110,9 +1110,12 @@ fn solve_postflop_subgame_inner(
     let mut solver =
         NodeLocalCfrSolver::new_with_leaf_evaluator(tree, oop_range, ip_range, leaf_eval.clone())?;
     if let Some(ref icm_spec) = config.icm {
-        if leaf_eval.is_some() {
+        if leaf_eval
+            .as_ref()
+            .is_some_and(|e| !e.supports_utility_curve())
+        {
             return Err(
-                "cannot evaluate depth-limited neural leaves under ICM with a zero-sum ChipEV ValueNet; use DepthLimit::None (exact River/Turn) or load an ICM-conditioned ValueNet"
+                "cannot evaluate depth-limited neural leaves under ICM with a zero-sum ChipEV ValueNet; use DepthLimit::None (exact River/Turn) or load a PDRVN015-Tourney ValueNet"
                     .to_string(),
             );
         }
@@ -1124,7 +1127,11 @@ fn solve_postflop_subgame_inner(
             icm_spec.payouts.clone(),
         )?;
         solver.set_icm(icm_cfg)?;
-    } else if leaf_eval.is_none() && config.rake.is_raked() {
+    } else if config.rake.is_raked()
+        && leaf_eval
+            .as_ref()
+            .is_none_or(|e| e.supports_utility_curve())
+    {
         solver.set_rake(config.rake)?;
     }
     if leaf_eval.is_some()
@@ -1728,9 +1735,12 @@ pub fn solve_street_anchored_subgame_with_safe_alt_and_deadline(
     let mut solver =
         NodeLocalCfrSolver::new_with_leaf_evaluator(tree, oop_range, ip_range, leaf_eval.clone())?;
     if let Some(ref icm_spec) = config.icm {
-        if leaf_eval.is_some() {
+        if leaf_eval
+            .as_ref()
+            .is_some_and(|e| !e.supports_utility_curve())
+        {
             return Err(
-                "cannot evaluate depth-limited neural leaves under ICM with a zero-sum ChipEV ValueNet; use DepthLimit::None (exact River/Turn) or load an ICM-conditioned ValueNet"
+                "cannot evaluate depth-limited neural leaves under ICM with a zero-sum ChipEV ValueNet; use DepthLimit::None (exact River/Turn) or load a PDRVN015-Tourney ValueNet"
                     .to_string(),
             );
         }
@@ -1742,7 +1752,11 @@ pub fn solve_street_anchored_subgame_with_safe_alt_and_deadline(
             icm_spec.payouts.clone(),
         )?;
         solver.set_icm(icm_cfg)?;
-    } else if leaf_eval.is_none() && config.rake.is_raked() {
+    } else if config.rake.is_raked()
+        && leaf_eval
+            .as_ref()
+            .is_none_or(|e| e.supports_utility_curve())
+    {
         solver.set_rake(config.rake)?;
     }
     // Brown & Sandholm (NIPS-17) / DeepStack / ReBeL Exact Per-Card Safe Continual Re-Solving:
