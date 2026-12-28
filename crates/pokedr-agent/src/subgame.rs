@@ -1618,6 +1618,8 @@ pub fn solve_street_anchored_subgame_with_safe_alt_and_deadline(
     let use_thick_flop =
         is_flop_before_chance && hero_seat.is_some() && config.use_thick_flop_villain_grid;
 
+    let base_flop_first_bets = abstraction.flop.first_bet_sizes.clone();
+    let base_flop_donk_bets = abstraction.flop.donk_bet_sizes.clone();
     let template = TreeTemplate {
         action_abstraction: abstraction,
         chance_expansion: ChanceExpansion::Isomorphic,
@@ -1685,12 +1687,52 @@ pub fn solve_street_anchored_subgame_with_safe_alt_and_deadline(
                 tb = tb.with_player_street_bets(Street::Flop, hero_p, hero_bets, false);
             }
             if use_thick_flop {
-                tb = tb.with_player_street_bets(
-                    Street::Flop,
-                    vil_p,
-                    crate::flop_sizing::flop_villain_thick_bets(spr),
-                    false,
-                );
+                let mut vil_bets = crate::flop_sizing::flop_villain_thick_bets(spr);
+                let obs_vil_bet = if vil_p == Player::Oop && !pub_state.can_donk {
+                    match forced_path.first() {
+                        Some(ActionKind::Bet { amount }) => {
+                            Some(*amount as f32 / pub_state.pot.max(1) as f32)
+                        }
+                        _ => None,
+                    }
+                } else if vil_p == Player::Ip && matches!(forced_path.first(), Some(ActionKind::Check)) {
+                    match forced_path.get(1) {
+                        Some(ActionKind::Bet { amount }) => {
+                            Some(*amount as f32 / pub_state.pot.max(1) as f32)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                // Villain Flop Snap-Replace: if Villain's observed bet (e.g. Slumbot 0.50p) falls
+                // within |ln(bf/f_obs)| < 0.45 of a grid size, replace that size rather than adding
+                // a value-skewed middle branch that causes BB overfolding and shrinks DCFR+ iters!
+                if let Some(f_obs) = obs_vil_bet {
+                    if f_obs > 0.05 && !vil_bets.is_empty() {
+                        let mut best_idx = 0usize;
+                        let mut best_diff = f32::INFINITY;
+                        for (idx, b) in vil_bets.iter().enumerate() {
+                            let bf = match *b {
+                                BetSizeSpec::PotFraction(x) => x,
+                                BetSizeSpec::AllIn => spr,
+                                BetSizeSpec::Geometric { max_pot_fraction, .. } => max_pot_fraction.min(spr),
+                            };
+                            let d = (bf.max(0.05) / f_obs).ln().abs();
+                            if d < best_diff {
+                                best_diff = d;
+                                best_idx = idx;
+                            }
+                        }
+                        if best_diff > 0.02
+                            && best_diff < 0.45
+                            && !matches!(vil_bets[best_idx], BetSizeSpec::AllIn)
+                        {
+                            vil_bets[best_idx] = BetSizeSpec::PotFraction(f_obs);
+                        }
+                    }
+                }
+                tb = tb.with_player_street_bets(Street::Flop, vil_p, vil_bets, false);
             }
         }
     } else if config.icm.is_some() || config.enable_tournament_sizing {
@@ -1735,6 +1777,56 @@ pub fn solve_street_anchored_subgame_with_safe_alt_and_deadline(
             &profile,
             screened.as_ref(),
         );
+    } else if street == Street::Flop {
+        // Standard ChipEV Flop Snap-Replace for Villain's observed first bet (e.g. Slumbot 0.50p
+        // vs [0.33p, 0.75p]): prevents a value-skewed 3rd middle branch and boosts live DCFR+
+        // iteration count by ~30% without ever mutating Hero's own bet grid.
+        let hero_p_opt = hero_seat.map(|hs| hs.postflop_player());
+        let obs_bet_info: Option<(Player, f32, bool)> = match forced_path.first() {
+            Some(ActionKind::Bet { amount }) => Some((
+                Player::Oop,
+                *amount as f32 / pub_state.pot.max(1) as f32,
+                pub_state.can_donk,
+            )),
+            Some(ActionKind::Check) => match forced_path.get(1) {
+                Some(ActionKind::Bet { amount }) => {
+                    Some((Player::Ip, *amount as f32 / pub_state.pot.max(1) as f32, false))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((bettor, f_obs, is_donk)) = obs_bet_info {
+            let is_villain_bet = hero_p_opt.map_or(true, |hp| bettor != hp);
+            let mut bets = if is_donk && !base_flop_donk_bets.is_empty() {
+                base_flop_donk_bets
+            } else {
+                base_flop_first_bets
+            };
+            if is_villain_bet && f_obs > 0.05 && !bets.is_empty() {
+                let mut best_idx = 0usize;
+                let mut best_diff = f32::INFINITY;
+                for (idx, b) in bets.iter().enumerate() {
+                    let bf = match *b {
+                        BetSizeSpec::PotFraction(x) => x,
+                        BetSizeSpec::AllIn => spr,
+                        BetSizeSpec::Geometric { max_pot_fraction, .. } => max_pot_fraction.min(spr),
+                    };
+                    let d = (bf.max(0.05) / f_obs).ln().abs();
+                    if d < best_diff {
+                        best_diff = d;
+                        best_idx = idx;
+                    }
+                }
+                if best_diff > 0.02
+                    && best_diff < 0.45
+                    && !matches!(bets[best_idx], BetSizeSpec::AllIn)
+                {
+                    bets[best_idx] = BetSizeSpec::PotFraction(f_obs);
+                    tb = tb.with_player_street_bets(Street::Flop, bettor, bets, is_donk);
+                }
+            }
+        }
     }
     let (root_pot, root_oop_stack, root_ip_stack) =
         (pub_state.pot, pub_state.oop_stack, pub_state.ip_stack);
