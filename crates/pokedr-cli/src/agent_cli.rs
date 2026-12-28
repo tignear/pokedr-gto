@@ -1320,6 +1320,9 @@ pub fn run_generate_dataset(
     selfplay_pbs_path: Option<PathBuf>,
     selfplay_frac: f32,
     sobolev_tree: bool,
+    sizing_prior_path: Option<PathBuf>,
+    harvest_end_out: Option<PathBuf>,
+    min_harvest_reach: f32,
     out_path: PathBuf,
     log_interval: usize,
 ) -> Result<(), String> {
@@ -1377,6 +1380,14 @@ pub fn run_generate_dataset(
         }
         None => None,
     };
+    let sizing_prior = match sizing_prior_path {
+        Some(path) => {
+            let sp = Arc::new(pokedr_agent::AcmSizingPriorNet::load_file(&path)?);
+            println!("loaded sizing_prior={}", path.display());
+            Some(sp)
+        }
+        None => None,
+    };
     let cfg = DatasetGenConfig {
         street,
         before_chance,
@@ -1389,6 +1400,9 @@ pub fn run_generate_dataset(
         selfplay_pbs,
         selfplay_frac,
         sobolev_tree,
+        sizing_prior,
+        harvest_end_path: harvest_end_out,
+        min_harvest_reach_frac: min_harvest_reach,
     };
     let (count, elapsed) = generate_cfv_dataset(&cfg, &out_path, log_interval)?;
     println!(
@@ -3388,6 +3402,7 @@ pub fn run_generate_exact_flop(
     selfplay_frac: f32,
     preflop_bp: Option<PathBuf>,
     sobolev_tree: bool,
+    sizing_prior_path: Option<PathBuf>,
     out_root: PathBuf,
     out_end: PathBuf,
     log_interval: usize,
@@ -3412,6 +3427,14 @@ pub fn run_generate_exact_flop(
         }
         None => None,
     };
+    let sizing_prior = match sizing_prior_path {
+        Some(p) => {
+            let sp = Arc::new(pokedr_agent::AcmSizingPriorNet::load_file(&p)?);
+            println!("exact-flop loaded sizing_prior={}", p.display());
+            Some(sp)
+        }
+        None => None,
+    };
     let cfg = pokedr_agent::ExactFlopGenConfig {
         num_trees: trees,
         iterations,
@@ -3422,6 +3445,7 @@ pub fn run_generate_exact_flop(
         selfplay_frac,
         preflop_bp: bp,
         sobolev_tree,
+        sizing_prior,
     };
     let stats = pokedr_agent::generate_exact_flop_ground_truth(
         &cfg,

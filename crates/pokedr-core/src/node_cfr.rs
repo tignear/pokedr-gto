@@ -4788,6 +4788,18 @@ impl NodeLocalCfrSolver {
         &self,
         min_reach_frac: f32,
     ) -> Result<Vec<FlopChanceNodeCfv>, String> {
+        self.street_chance_nodes_cfv(3, min_reach_frac)
+    }
+
+    /// Extract exact converged Nash CFVs and reach distributions at every reached street-closing
+    /// `Chance` node with `board.cards().len() == target_board_len` (`3` = Flop->Turn `Flop-End`,
+    /// `4` = Turn->River `Turn-End`) where both stacks remain positive (`oop_stack > 0 && ip_stack > 0`).
+    /// Enables zero-extra-solve Intermediate-Node CFV Harvesting (`3-5x` free samples per tree!).
+    pub fn street_chance_nodes_cfv(
+        &self,
+        target_board_len: usize,
+        min_reach_frac: f32,
+    ) -> Result<Vec<FlopChanceNodeCfv>, String> {
         let root_oop_sum: f32 = self.oop_combos.iter().map(|c| c.weight).sum();
         let root_ip_sum: f32 = self.ip_combos.iter().map(|c| c.weight).sum();
         let min_oop = root_oop_sum * min_reach_frac.max(1e-6);
@@ -4800,7 +4812,7 @@ impl NodeLocalCfrSolver {
         for node_index in 0..self.nodes.len() {
             let node = self.nodes[node_index].get();
             if !matches!(node.kind, NodeLocalKind::Chance)
-                || node.board.cards().len() != 3
+                || node.board.cards().len() != target_board_len
                 || node.oop_stack == 0
                 || node.ip_stack == 0
             {

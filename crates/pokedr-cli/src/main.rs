@@ -445,6 +445,8 @@ enum Command {
         preflop_bp: Option<PathBuf>,
         #[arg(long, default_value_t = false, help = "Use threshold-free pot-frac + explicit AllIn tree and write exact 1-pass .pdrsob Sobolev labels")]
         sobolev_tree: bool,
+        #[arg(long, help = "Optional Phase 3B Mode C Distilled Sizing-Prior / v3 Critic (.pdrsp1/.pdrsp2/.pdrcr1) for continuous Flop trees + Micro-Turn-Lead")]
+        sizing_prior: Option<PathBuf>,
         #[arg(long, help = "Output Flop-Root (tag=30) exact ground-truth .pdrds")]
         out_root: PathBuf,
         #[arg(long, help = "Output Flop-End (tag=3) exact ground-truth .pdrds")]
@@ -550,6 +552,15 @@ enum Command {
         bb_ante: u32,
         #[arg(long, default_value_t = 0, help = "Extra dead pot chips (e.g., folded blinds/antes)")]
         dead_pot: u32,
+    },
+    #[command(about = "Compare two 200BB HUNL Preflop Blueprints (.pdrpf) across 169 hand classes, archetypes, action shifts, and EV deltas")]
+    DiffPreflopBp {
+        #[arg(long, help = "Baseline PreflopBlueprint (.pdrpf, e.g. PFv4 static-tree GTO)")]
+        base: PathBuf,
+        #[arg(long, help = "New PreflopBlueprint (.pdrpf, e.g. PFv5 continuous-sizing GTO)")]
+        new: PathBuf,
+        #[arg(long, default_value_t = 15, help = "Number of top individual 169-hand movers to print per node")]
+        top: usize,
     },
     #[command(about = "Solve an exact N-player (2..=9) Malmuth-Harville ICM Push/Fold Nash Equilibrium")]
     SolveIcmPreflop {
@@ -675,6 +686,12 @@ enum Command {
         selfplay_frac: f32,
         #[arg(long, default_value_t = false, help = "Use threshold-free pot-frac + explicit AllIn tree and write exact 1-pass .pdrsob Sobolev labels")]
         sobolev_tree: bool,
+        #[arg(long, help = "Optional Phase 3B Mode C Distilled Sizing-Prior / v3 Critic (.pdrsp1/.pdrsp2/.pdrcr1) for continuous Flop/Turn trees")]
+        sizing_prior: Option<PathBuf>,
+        #[arg(long, help = "Optional output .pdrds path for free Intermediate-Node CFV Harvesting of reached street-closing chance nodes")]
+        harvest_end_out: Option<PathBuf>,
+        #[arg(long, default_value_t = 0.03, help = "Minimum per-player reach fraction required to harvest an intermediate chance node")]
+        min_harvest_reach: f32,
         #[arg(long)]
         out: PathBuf,
         #[arg(long, default_value_t = 100)]
@@ -1300,6 +1317,7 @@ fn main() -> Result<(), String> {
             selfplay_frac,
             preflop_bp,
             sobolev_tree,
+            sizing_prior,
             out_root,
             out_end,
             log_interval,
@@ -1314,6 +1332,7 @@ fn main() -> Result<(), String> {
                 selfplay_frac,
                 preflop_bp,
                 sobolev_tree,
+                sizing_prior,
                 out_root,
                 out_end,
                 log_interval,
@@ -1423,6 +1442,19 @@ fn main() -> Result<(), String> {
                 bb_ante,
                 dead_pot,
             )?;
+        }
+        Command::DiffPreflopBp { base, new, top } => {
+            let base_bp = pokedr_agent::PreflopBlueprint::load_file(&base)?;
+            let new_bp = pokedr_agent::PreflopBlueprint::load_file(&new)?;
+            let base_lbl = base
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("base");
+            let new_lbl = new
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("new");
+            pokedr_agent::print_preflop_blueprint_diff(&base_bp, &new_bp, base_lbl, new_lbl, top)?;
         }
         Command::SolveIcmPreflop {
             stacks,
@@ -1541,6 +1573,9 @@ fn main() -> Result<(), String> {
             selfplay_pbs,
             selfplay_frac,
             sobolev_tree,
+            sizing_prior,
+            harvest_end_out,
+            min_harvest_reach,
             out,
             log_interval,
         } => {
@@ -1554,6 +1589,9 @@ fn main() -> Result<(), String> {
                 selfplay_pbs,
                 selfplay_frac,
                 sobolev_tree,
+                sizing_prior,
+                harvest_end_out,
+                min_harvest_reach,
                 out,
                 log_interval,
             )?;

@@ -173,6 +173,16 @@ pub struct DatasetGenConfig {
     /// Use threshold-free, non-geometric fixed-pot-fraction + explicit-AllIn trees (`max_raises=2`)
     /// and write exact 1-pass `dV_O*/d[ln(1+s)]` Sobolev sidecar (`.pdrsob`).
     pub sobolev_tree: bool,
+    /// Optional Phase 3B Mode C Distilled Sizing-Prior / v3 Critic (`PDRSP001`/`PDRSP002`/`PDRCR001`)
+    /// generating continuous, spot-adaptive symmetric Flop/Turn trees (including Micro-Turn-Lead)
+    /// at ~0.5 ms overhead per sample.
+    pub sizing_prior: Option<Arc<crate::sizing_prior::AcmSizingPriorNet>>,
+    /// Optional output path for free Intermediate-Node CFV Harvesting of reached street-closing
+    /// chance nodes (`Turn-End` tag=40 when solving exact 48-River Turn-Root, or `Flop-End` tag=3
+    /// when solving 1-hop/exact Flop-Root).
+    pub harvest_end_path: Option<std::path::PathBuf>,
+    /// Minimum per-player reach fraction of root mass required to harvest an intermediate chance node.
+    pub min_harvest_reach_frac: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -230,7 +240,7 @@ fn sample_pbs(
     let eff_stack = ((pot as f32 * spr).round() as u32).clamp(200, 120_000);
 
     let mut belief = BeliefState::uniform();
-    let mut can_donk = false;
+    let can_donk;
     if rng.next_f32() < 0.70 {
         // Realistic preflop line: SRP (50%), 3-bet pot (30%), 4-bet pot (10%), Limp pot (10%)
         let u = rng.next_f32();
@@ -274,6 +284,7 @@ fn sample_pbs(
         }
     } else {
         // Pure diversified Dirichlet-like range over live combos
+        can_donk = rng.next_f32() < 0.50;
         for seat in [Seat::Bb, Seat::Sb] {
             let keep_rate = 0.08 + rng.next_f32() * 0.70;
             let power = 0.5 + rng.next_f32() * 2.5;
@@ -534,7 +545,120 @@ fn sample_flop_root_pbs(
     (board, pot, eff_stack, oop, ip, can_donk)
 }
 
+/// Install symmetric continuous Mode C Sizing-Prior / v3 Critic Hero menus for BOTH OOP and IP
+/// onto `tb` on `street` (`Street::Flop` or `Street::Turn`), preserving counter-raises against
+/// micro-bets (`<= 0.35P`) and exact suit-symmetry (`exact_L1 = 0.000000`).
+fn apply_sizing_prior_symmetric_tree_builder(
+    mut tb: TreeBuilder,
+    street: Street,
+    root_state: &pokedr_core::PublicState,
+    oop_range: &RangeSpec,
+    ip_range: &RangeSpec,
+    sizing_prior: &crate::sizing_prior::AcmSizingPriorNet,
+    max_raises: u8,
+) -> Result<TreeBuilder, String> {
+    use pokedr_core::{BetSizeSpec, RaiseSizeSpec, RakeConfig};
+    let ensure_micro_counter =
+        |bets: &[BetSizeSpec], opp_raises: &mut Vec<RaiseSizeSpec>, counter_frac: f32| {
+            let has_small = bets
+                .iter()
+                .any(|b| matches!(*b, BetSizeSpec::PotFraction(f) if f <= 0.35));
+            if has_small
+                && !opp_raises
+                    .iter()
+                    .any(|r| matches!(*r, RaiseSizeSpec::PotFraction(f) if f >= counter_frac - 0.15))
+            {
+                opp_raises.push(RaiseSizeSpec::PotFraction(counter_frac));
+            }
+        };
+
+    match street {
+        Street::Flop => {
+            let oop_plan = sizing_prior.propose_flop_plan(
+                root_state,
+                oop_range,
+                ip_range,
+                Player::Oop,
+                None,
+                RakeConfig::NONE,
+                max_raises,
+            )?;
+            let ip_plan = sizing_prior.propose_flop_plan(
+                root_state,
+                oop_range,
+                ip_range,
+                Player::Ip,
+                None,
+                RakeConfig::NONE,
+                max_raises,
+            )?;
+            let mut oop_raises = oop_plan.hero_flop_raises;
+            let mut ip_raises = ip_plan.hero_flop_raises;
+            ensure_micro_counter(&oop_plan.hero_flop_bets, &mut ip_raises, 1.50);
+            ensure_micro_counter(&ip_plan.hero_flop_bets, &mut oop_raises, 1.50);
+            tb = tb
+                .with_player_street_bets(
+                    Street::Flop,
+                    Player::Oop,
+                    oop_plan.hero_flop_bets,
+                    root_state.can_donk,
+                )
+                .with_player_street_raises(Street::Flop, Player::Oop, oop_raises)
+                .with_player_street_max_raises(Street::Flop, Player::Oop, max_raises)
+                .with_player_street_bets(Street::Flop, Player::Ip, ip_plan.hero_flop_bets, true)
+                .with_player_street_raises(Street::Flop, Player::Ip, ip_raises)
+                .with_player_street_max_raises(Street::Flop, Player::Ip, max_raises);
+        }
+        Street::Turn => {
+            let oop_plan = sizing_prior.propose_turn_plan(
+                root_state,
+                oop_range,
+                ip_range,
+                Player::Oop,
+                None,
+                RakeConfig::NONE,
+                max_raises,
+            )?;
+            let ip_plan = sizing_prior.propose_turn_plan(
+                root_state,
+                oop_range,
+                ip_range,
+                Player::Ip,
+                None,
+                RakeConfig::NONE,
+                max_raises,
+            )?;
+            let mut oop_raises = oop_plan.hero_turn_raises;
+            let mut ip_raises = ip_plan.hero_turn_raises;
+            ensure_micro_counter(&oop_plan.hero_turn_bets, &mut ip_raises, 1.25);
+            ensure_micro_counter(&ip_plan.hero_turn_bets, &mut oop_raises, 1.25);
+            tb = tb
+                .with_player_street_bets(
+                    Street::Turn,
+                    Player::Oop,
+                    oop_plan.hero_turn_bets,
+                    root_state.can_donk,
+                )
+                .with_player_street_raises(Street::Turn, Player::Oop, oop_raises)
+                .with_player_street_max_raises(Street::Turn, Player::Oop, max_raises)
+                .with_player_street_bets(Street::Turn, Player::Ip, ip_plan.hero_turn_bets, true)
+                .with_player_street_raises(Street::Turn, Player::Ip, ip_raises)
+                .with_player_street_max_raises(Street::Turn, Player::Ip, max_raises);
+        }
+        Street::River => {}
+    }
+    Ok(tb)
+}
+
+#[allow(dead_code)]
 fn solve_single_sample(cfg: &DatasetGenConfig, sample_idx: usize) -> Result<DatasetSample, String> {
+    solve_single_sample_with_harvest(cfg, sample_idx).map(|(s, _)| s)
+}
+
+fn solve_single_sample_with_harvest(
+    cfg: &DatasetGenConfig,
+    sample_idx: usize,
+) -> Result<(DatasetSample, Vec<DatasetSample>), String> {
     let mut rng = FastRng::new(
         cfg.seed
             .wrapping_mul(6_364_136_223_846_793_005)
@@ -763,18 +887,21 @@ fn solve_single_sample(cfg: &DatasetGenConfig, sample_idx: usize) -> Result<Data
             for (i, card) in board.cards().iter().enumerate() {
                 board_cards[i] = card.index() as u8;
             }
-            return Ok(DatasetSample {
-                board_len: board_len as u8,
-                board_cards,
-                can_donk,
-                pot: pot as f32,
-                eff_stack: eff_stack as f32,
-                oop_range: oop_range_1326,
-                ip_range: ip_range_1326,
-                oop_cfv: oop_cfv_1326,
-                ip_cfv: ip_cfv_1326,
-                d_oop_ev_dlog1p_spr: f32::NAN,
-            });
+            return Ok((
+                DatasetSample {
+                    board_len: board_len as u8,
+                    board_cards,
+                    can_donk,
+                    pot: pot as f32,
+                    eff_stack: eff_stack as f32,
+                    oop_range: oop_range_1326,
+                    ip_range: ip_range_1326,
+                    oop_cfv: oop_cfv_1326,
+                    ip_cfv: ip_cfv_1326,
+                    d_oop_ev_dlog1p_spr: f32::NAN,
+                },
+                Vec::new(),
+            ));
         } else if cfg.street == Street::Flop && cfg.sobolev_tree {
             return solve_exact_flop_end_sobolev(
                 &board,
@@ -784,7 +911,8 @@ fn solve_single_sample(cfg: &DatasetGenConfig, sample_idx: usize) -> Result<Data
                 &oop_range,
                 &ip_range,
                 cfg.iterations,
-            );
+            )
+            .map(|s| (s, Vec::new()));
         }
     }
 
@@ -876,16 +1004,31 @@ fn solve_single_sample(cfg: &DatasetGenConfig, sample_idx: usize) -> Result<Data
         last_raise_size: 0,
         raises_this_street: 0,
         checks_this_street: 0,
-        can_donk: cfg.street == Street::Flop && can_donk,
+        can_donk: matches!(cfg.street, Street::Flop | Street::Turn) && can_donk,
         player: Player::Oop,
     };
-    let tree = TreeBuilder::new(TreeTemplate {
+    let max_raises_cap = abstraction.raise.max_raises_per_street.max(1);
+    let mut tb = TreeBuilder::new(TreeTemplate {
         action_abstraction: abstraction,
         chance_expansion: ChanceExpansion::Isomorphic,
     })
-    .map_err(|e| format!("TreeBuilder::new failed: {e:?}"))?
-    .build_from_state(root_state, oop_range.clone(), ip_range.clone(), depth_limit)
-    .map_err(|e| format!("TreeBuilder::build_from_state failed: {e:?}"))?;
+    .map_err(|e| format!("TreeBuilder::new failed: {e:?}"))?;
+    if let Some(ref sp) = cfg.sizing_prior {
+        if matches!(cfg.street, Street::Flop | Street::Turn) {
+            tb = apply_sizing_prior_symmetric_tree_builder(
+                tb,
+                cfg.street,
+                &root_state,
+                &oop_range,
+                &ip_range,
+                sp.as_ref(),
+                max_raises_cap.min(2),
+            )?;
+        }
+    }
+    let tree = tb
+        .build_from_state(root_state, oop_range.clone(), ip_range.clone(), depth_limit)
+        .map_err(|e| format!("TreeBuilder::build_from_state failed: {e:?}"))?;
 
     let mut solver =
         NodeLocalCfrSolver::new_with_leaf_evaluator(tree, oop_range, ip_range, leaf_eval.clone())?;
@@ -984,18 +1127,64 @@ fn solve_single_sample(cfg: &DatasetGenConfig, sample_idx: usize) -> Result<Data
         board_cards[i] = card.index() as u8;
     }
 
-    Ok(DatasetSample {
-        board_len: board_len as u8,
-        board_cards,
-        can_donk,
-        pot: pot_f,
-        eff_stack: eff_stack as f32,
-        oop_range: oop_range_1326,
-        ip_range: ip_range_1326,
-        oop_cfv: oop_cfv_1326,
-        ip_cfv: ip_cfv_1326,
-        d_oop_ev_dlog1p_spr,
-    })
+    let mut harvested = Vec::new();
+    let can_harvest_chance = cfg.harvest_end_path.is_some()
+        && matches!(cfg.street, Street::Flop | Street::Turn)
+        && !cfg.before_chance
+        && !matches!(
+            depth_limit,
+            DepthLimit::BeforeChance(Street::Flop) | DepthLimit::BeforeChance(Street::Turn)
+        );
+    if can_harvest_chance {
+        let min_rf = if cfg.min_harvest_reach_frac > 0.0 {
+            cfg.min_harvest_reach_frac
+        } else {
+            0.03
+        };
+        let chance_nodes = solver.street_chance_nodes_cfv(board_len, min_rf)?;
+        harvested.reserve(chance_nodes.len());
+        for cn in chance_nodes {
+            let eff = cn.oop_stack.min(cn.ip_stack);
+            let cn_sob = if cfg.sobolev_tree && leaf_eval.is_none() {
+                cn.d_oop_ev_dlog1p_spr
+            } else {
+                f32::NAN
+            };
+            if let Some(hs) = pack_node_cfv_sample(
+                &cn.board,
+                cn.pot,
+                eff,
+                cn.can_donk,
+                cn.oop_total_commit,
+                cn.ip_total_commit,
+                solver.oop_combos(),
+                solver.ip_combos(),
+                &cn.oop_reach,
+                &cn.ip_reach,
+                &cn.oop_cfv,
+                &cn.ip_cfv,
+                cn_sob,
+            ) {
+                harvested.push(hs);
+            }
+        }
+    }
+
+    Ok((
+        DatasetSample {
+            board_len: board_len as u8,
+            board_cards,
+            can_donk,
+            pot: pot_f,
+            eff_stack: eff_stack as f32,
+            oop_range: oop_range_1326,
+            ip_range: ip_range_1326,
+            oop_cfv: oop_cfv_1326,
+            ip_cfv: ip_cfv_1326,
+            d_oop_ev_dlog1p_spr,
+        },
+        harvested,
+    ))
 }
 
 /// Threshold-free, non-geometric fixed-pot-fraction + overbet + explicit-AllIn abstraction
@@ -1339,31 +1528,45 @@ pub fn generate_cfv_dataset(
     }
 
     let progress = AtomicUsize::new(0);
-    let samples: Vec<DatasetSample> = (0..cfg.num_samples)
+    let harvest_count = AtomicUsize::new(0);
+    let results: Vec<(DatasetSample, Vec<DatasetSample>)> = (0..cfg.num_samples)
         .into_par_iter()
         .map(|idx| {
-            let sample = solve_single_sample(cfg, idx)?;
+            let (sample, harvested) = solve_single_sample_with_harvest(cfg, idx)?;
             let done = progress.fetch_add(1, Ordering::Relaxed) + 1;
+            let h_tot = harvest_count.fetch_add(harvested.len(), Ordering::Relaxed) + harvested.len();
             if log_interval > 0 && (done % log_interval == 0 || done == cfg.num_samples) {
                 let elapsed = started.elapsed().as_secs_f64();
-                println!(
-                    "dataset street={:?} samples={done}/{} rate={:.2}/s elapsed_s={:.1}",
-                    cfg.street,
-                    cfg.num_samples,
-                    done as f64 / elapsed.max(1e-3),
-                    elapsed
-                );
+                if cfg.harvest_end_path.is_some() {
+                    println!(
+                        "dataset street={:?} samples={done}/{} harvested_end={h_tot} rate={:.2}/s elapsed_s={:.1}",
+                        cfg.street,
+                        cfg.num_samples,
+                        done as f64 / elapsed.max(1e-3),
+                        elapsed
+                    );
+                } else {
+                    println!(
+                        "dataset street={:?} samples={done}/{} rate={:.2}/s elapsed_s={:.1}",
+                        cfg.street,
+                        cfg.num_samples,
+                        done as f64 / elapsed.max(1e-3),
+                        elapsed
+                    );
+                }
                 let _ = std::io::stdout().flush();
             }
-            Ok::<_, String>(sample)
+            Ok::<_, String>((sample, harvested))
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    let file = File::create(out_path.as_ref())
-        .map_err(|e| format!("failed to create {}: {e}", out_path.as_ref().display()))?;
-    let mut w = BufWriter::new(file);
-    w.write_all(PDRDS_MAGIC)
-        .map_err(|e| format!("write error: {e}"))?;
+    let mut samples = Vec::with_capacity(results.len());
+    let mut harvested_all = Vec::with_capacity(harvest_count.load(Ordering::Relaxed));
+    for (s, hs) in results {
+        samples.push(s);
+        harvested_all.extend(hs);
+    }
+
     let street_tag: u32 = match (cfg.street, cfg.before_chance) {
         (Street::Flop, true) => 3,
         (Street::Flop, false) => 30,
@@ -1371,40 +1574,25 @@ pub fn generate_cfv_dataset(
         (Street::Turn, false) => 4,
         (Street::River, _) => 5,
     };
-    w.write_all(&street_tag.to_le_bytes())
-        .map_err(|e| format!("write error: {e}"))?;
-    w.write_all(&(samples.len() as u64).to_le_bytes())
-        .map_err(|e| format!("write error: {e}"))?;
-
-    let mut f32_buf = Vec::with_capacity(NUM_PRIVATE_COMBOS * 4);
-    for s in &samples {
-        let header = [
-            s.board_len,
-            s.board_cards[0],
-            s.board_cards[1],
-            s.board_cards[2],
-            s.board_cards[3],
-            s.board_cards[4],
-            if s.can_donk { 1u8 } else { 0u8 },
-            0u8,
-        ];
-        w.write_all(&header).map_err(|e| format!("write error: {e}"))?;
-        w.write_all(&s.pot.to_le_bytes())
-            .map_err(|e| format!("write error: {e}"))?;
-        w.write_all(&s.eff_stack.to_le_bytes())
-            .map_err(|e| format!("write error: {e}"))?;
-        for slice in [&s.oop_range, &s.ip_range, &s.oop_cfv, &s.ip_cfv] {
-            f32_buf.clear();
-            for &v in slice {
-                f32_buf.extend_from_slice(&v.to_le_bytes());
-            }
-            w.write_all(&f32_buf)
-                .map_err(|e| format!("write error: {e}"))?;
-        }
-    }
-    w.flush().map_err(|e| format!("flush error: {e}"))?;
+    write_pdrds_file(&out_path, street_tag, &samples)?;
     if cfg.sobolev_tree && cfg.turn_leaf_evaluator.is_none() {
         write_pdrsob_file(pdrsob_path_for(&out_path), street_tag, &samples)?;
+    }
+    if let Some(ref h_path) = cfg.harvest_end_path {
+        let h_tag: u32 = match cfg.street {
+            Street::Flop => 3,
+            Street::Turn => 40,
+            Street::River => 5,
+        };
+        write_pdrds_file(h_path, h_tag, &harvested_all)?;
+        if cfg.sobolev_tree && cfg.turn_leaf_evaluator.is_none() {
+            write_pdrsob_file(pdrsob_path_for(h_path), h_tag, &harvested_all)?;
+        }
+        println!(
+            "harvested_end_done street_tag={h_tag} samples={} out={}",
+            harvested_all.len(),
+            h_path.display()
+        );
     }
     Ok((samples.len(), started.elapsed().as_secs_f64()))
 }
@@ -1474,6 +1662,9 @@ pub struct ExactFlopGenConfig {
     /// Use threshold-free, non-geometric fixed-pot-fraction + overbet + explicit-AllIn trees
     /// (with no stack thresholds) and emit `.pdrsob` sidecar Sobolev labels `dV_O*/d[ln(1+s)]`.
     pub sobolev_tree: bool,
+    /// Optional Phase 3B Mode C Distilled Sizing-Prior / v3 Critic generating continuous Flop
+    /// sizings and enabling Micro-Turn-Lead (`0.15P`) in Exact 49x48 anchors.
+    pub sizing_prior: Option<Arc<crate::sizing_prior::AcmSizingPriorNet>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1753,7 +1944,7 @@ fn solve_single_exact_flop_tree(
     };
 
     let spr = eff_stack as f32 / pot.max(1) as f32;
-    let (pot, eff_stack, abs) = if cfg.sobolev_tree {
+    let (pot, eff_stack, mut abs) = if cfg.sobolev_tree {
         // Threshold-free, non-geometric fixed-pot-fraction + explicit-AllIn tree with `pot=10_000`
         // so every Flop->Turn chance node emits exact 1-pass `dV_O*/d[ln(1+s)]` Sobolev labels AND
         // richer Turn/River overbet+AllIn continuation values.
@@ -1818,6 +2009,18 @@ fn solve_single_exact_flop_tree(
         (pot, eff_stack, abs)
     };
 
+    if cfg.sizing_prior.is_some()
+        && !abs
+            .turn
+            .donk_bet_sizes
+            .iter()
+            .any(|b| matches!(*b, pokedr_core::BetSizeSpec::PotFraction(f) if f <= 0.25))
+    {
+        abs.turn
+            .donk_bet_sizes
+            .insert(0, pokedr_core::BetSizeSpec::PotFraction(0.15));
+    }
+
     let root_state = pokedr_core::PublicState {
         street: Street::Flop,
         board: board.clone(),
@@ -1832,13 +2035,26 @@ fn solve_single_exact_flop_tree(
         can_donk,
         player: Player::Oop,
     };
-    let tree = TreeBuilder::new(TreeTemplate {
+    let max_raises_cap = abs.raise.max_raises_per_street.max(1);
+    let mut tb = TreeBuilder::new(TreeTemplate {
         action_abstraction: abs,
         chance_expansion: ChanceExpansion::Isomorphic,
     })
-    .map_err(|e| format!("exact flop TreeBuilder::new failed: {e:?}"))?
-    .build_from_state(root_state, oop_range.clone(), ip_range.clone(), DepthLimit::None)
-    .map_err(|e| format!("exact flop build failed: {e:?}"))?;
+    .map_err(|e| format!("exact flop TreeBuilder::new failed: {e:?}"))?;
+    if let Some(ref sp) = cfg.sizing_prior {
+        tb = apply_sizing_prior_symmetric_tree_builder(
+            tb,
+            Street::Flop,
+            &root_state,
+            &oop_range,
+            &ip_range,
+            sp.as_ref(),
+            max_raises_cap,
+        )?;
+    }
+    let tree = tb
+        .build_from_state(root_state, oop_range.clone(), ip_range.clone(), DepthLimit::None)
+        .map_err(|e| format!("exact flop build failed: {e:?}"))?;
 
     let mut solver = NodeLocalCfrSolver::new(tree, oop_range, ip_range)?;
     let cfr_cfg = RealCfrConfig {
@@ -2001,6 +2217,9 @@ mod tests {
             selfplay_pbs: None,
             selfplay_frac: 0.0,
             sobolev_tree: false,
+            sizing_prior: None,
+            harvest_end_path: None,
+            min_harvest_reach_frac: 0.03,
         };
         let sample = solve_single_sample(&cfg, 0).unwrap();
         assert_eq!(sample.board_len, 5);
@@ -2069,6 +2288,9 @@ mod tests {
             selfplay_pbs: None,
             selfplay_frac: 0.0,
             sobolev_tree: false,
+            sizing_prior: None,
+            harvest_end_path: None,
+            min_harvest_reach_frac: 0.03,
         };
         let sample = solve_single_sample(&cfg, 0).unwrap();
         assert_eq!(sample.board_len, 3);
@@ -2125,6 +2347,9 @@ mod tests {
             selfplay_pbs: None,
             selfplay_frac: 0.0,
             sobolev_tree: false,
+            sizing_prior: None,
+            harvest_end_path: None,
+            min_harvest_reach_frac: 0.03,
         };
         let sample = solve_single_sample(&cfg, 0).unwrap();
         assert_eq!(sample.board_len, 4);
@@ -2175,6 +2400,7 @@ mod tests {
             selfplay_frac: 0.0,
             preflop_bp: None,
             sobolev_tree: true,
+            sizing_prior: None,
         };
         let (root_s, end_s) = solve_single_exact_flop_tree(&cfg, 0).unwrap();
         assert!(root_s.d_oop_ev_dlog1p_spr.is_finite());
@@ -2291,6 +2517,196 @@ mod tests {
         assert!(
             err < 5e-3,
             "49-Turn Flop-End Sobolev mismatch: fd={fd} anal={anal} err={err}"
+        );
+    }
+
+    #[test]
+    fn harvested_turn_end_chance_nodes_are_zero_sum_and_match_standalone_48river() {
+        let cfg = DatasetGenConfig {
+            street: Street::Turn,
+            before_chance: false,
+            num_samples: 1,
+            iterations: 96,
+            seed: 20261229,
+            max_range_combos: Some(40),
+            turn_leaf_evaluator: None,
+            turn_leaf_before_chance: false,
+            selfplay_pbs: None,
+            selfplay_frac: 0.0,
+            sobolev_tree: true,
+            sizing_prior: None,
+            harvest_end_path: Some(std::path::PathBuf::from("/tmp/unused_harvest_test.pdrds")),
+            min_harvest_reach_frac: 0.03,
+        };
+        let (root_s, harvested) = solve_single_sample_with_harvest(&cfg, 0).unwrap();
+        assert_eq!(root_s.board_len, 4);
+        assert!(
+            !harvested.is_empty(),
+            "exact 48-river Turn-Root must harvest at least 1 Turn->River Turn-End chance node"
+        );
+        let all = all_1326_combos();
+        for (hi, sample) in harvested.iter().enumerate() {
+            assert_eq!(sample.board_len, 4);
+            assert!(sample.d_oop_ev_dlog1p_spr.is_finite());
+            let mut oop_c = [0.0f32; 52];
+            let mut ip_c = [0.0f32; 52];
+            for (idx, &(c1, c2)) in all.iter().enumerate() {
+                if sample.oop_range[idx] > 0.0 {
+                    oop_c[c1.index()] += sample.oop_range[idx];
+                    oop_c[c2.index()] += sample.oop_range[idx];
+                }
+                if sample.ip_range[idx] > 0.0 {
+                    ip_c[c1.index()] += sample.ip_range[idx];
+                    ip_c[c2.index()] += sample.ip_range[idx];
+                }
+            }
+            let mut mass = 0.0f32;
+            let mut ev_o = 0.0f32;
+            let mut ev_i = 0.0f32;
+            for (idx, &(c1, c2)) in all.iter().enumerate() {
+                let rw = sample.oop_range[idx];
+                if rw > 0.0 {
+                    let m_ip = (1.0 - ip_c[c1.index()] - ip_c[c2.index()] + sample.ip_range[idx])
+                        .max(0.0);
+                    mass += rw * m_ip;
+                    ev_o += rw * m_ip * sample.oop_cfv[idx];
+                }
+                let iw = sample.ip_range[idx];
+                if iw > 0.0 {
+                    let m_oop = (1.0 - oop_c[c1.index()] - oop_c[c2.index()] + sample.oop_range[idx])
+                        .max(0.0);
+                    ev_i += iw * m_oop * sample.ip_cfv[idx];
+                }
+            }
+            assert!(
+                (ev_o + ev_i - mass).abs() < 0.02,
+                "harvested Turn-End[{hi}] must be zero-sum: ev_o={ev_o} ev_i={ev_i} mass={mass}"
+            );
+        }
+
+        // Cross-check harvested[0] EV against a standalone exact 48-River solve of that child state!
+        let h0 = &harvested[0];
+        let deck = Card::deck();
+        let b4 = Board::new(
+            h0.board_cards[..4]
+                .iter()
+                .map(|&idx| deck[idx as usize])
+                .collect(),
+        )
+        .unwrap();
+        let oop_cws: Vec<ComboWeight> = all
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &(c1, c2))| {
+                (h0.oop_range[idx] > 1e-7).then_some(ComboWeight {
+                    first: c1,
+                    second: c2,
+                    weight: h0.oop_range[idx],
+                })
+            })
+            .collect();
+        let ip_cws: Vec<ComboWeight> = all
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &(c1, c2))| {
+                (h0.ip_range[idx] > 1e-7).then_some(ComboWeight {
+                    first: c1,
+                    second: c2,
+                    weight: h0.ip_range[idx],
+                })
+            })
+            .collect();
+        let abs = threshold_free_sobolev_abstraction();
+        let tb = TreeBuilder::new(TreeTemplate {
+            action_abstraction: abs,
+            chance_expansion: ChanceExpansion::Isomorphic,
+        })
+        .unwrap();
+        let mut num_ev = 0.0f64;
+        let mut den_z = 0.0f64;
+        for rc in b4.remaining_deck() {
+            let b5 = b4.push(rc).unwrap();
+            let oc: Vec<ComboWeight> = oop_cws
+                .iter()
+                .copied()
+                .filter(|cw| cw.first != rc && cw.second != rc)
+                .collect();
+            let ic: Vec<ComboWeight> = ip_cws
+                .iter()
+                .copied()
+                .filter(|cw| cw.first != rc && cw.second != rc)
+                .collect();
+            if oc.is_empty() || ic.is_empty() {
+                continue;
+            }
+            let or = RangeSpec::new(oc).unwrap();
+            let ir = RangeSpec::new(ic).unwrap();
+            let st = pokedr_core::PublicState {
+                street: Street::River,
+                board: b5,
+                pot: h0.pot.round() as u32,
+                oop_stack: h0.eff_stack.round() as u32,
+                ip_stack: h0.eff_stack.round() as u32,
+                oop_street_commit: 0,
+                ip_street_commit: 0,
+                last_raise_size: 0,
+                raises_this_street: 0,
+                checks_this_street: 0,
+                can_donk: h0.can_donk,
+                player: Player::Oop,
+            };
+            let tree = tb
+                .build_from_state(st, or.clone(), ir.clone(), DepthLimit::None)
+                .unwrap();
+            let mut s = NodeLocalCfrSolver::new(tree, or, ir).unwrap();
+            s.run_with_progress(
+                RealCfrConfig {
+                    iterations: 128,
+                    variant: RealCfrVariant::DcfrPlus {
+                        alpha: 1.5,
+                        gamma: 2.0,
+                    },
+                    average_strategy: RealCfrAverageStrategy::ReachWeighted,
+                },
+                |_| {},
+            )
+            .unwrap();
+            let (ocfv, _) = s.root_cfv().unwrap();
+            let oreach: Vec<f32> = s.oop_combos().iter().map(|c| c.weight).collect();
+            let ireach: Vec<f32> = s.ip_combos().iter().map(|c| c.weight).collect();
+            let z = s.legal_joint_weight(&oreach, &ireach) as f64;
+            let ev_chips: f64 = oreach
+                .iter()
+                .zip(&ocfv)
+                .map(|(&r, &v)| (r as f64) * (v as f64))
+                .sum();
+            num_ev += ev_chips / (h0.pot as f64);
+            den_z += z;
+        }
+        let standalone_oop_ev = num_ev / den_z.max(1e-12);
+        let mut ip_c = [0.0f64; 52];
+        for (idx, &(c1, c2)) in all.iter().enumerate() {
+            let w = h0.ip_range[idx] as f64;
+            if w > 0.0 {
+                ip_c[c1.index()] += w;
+                ip_c[c2.index()] += w;
+            }
+        }
+        let mut h_num = 0.0f64;
+        let mut h_den = 0.0f64;
+        for (idx, &(c1, c2)) in all.iter().enumerate() {
+            let rw = h0.oop_range[idx] as f64;
+            if rw > 0.0 {
+                let m_ip = (1.0 - ip_c[c1.index()] - ip_c[c2.index()] + h0.ip_range[idx] as f64)
+                    .max(0.0);
+                h_num += rw * m_ip * (h0.oop_cfv[idx] as f64);
+                h_den += rw * m_ip;
+            }
+        }
+        let harvested_oop_ev = h_num / h_den.max(1e-12);
+        assert!(
+            (harvested_oop_ev - standalone_oop_ev).abs() < 0.015,
+            "harvested Turn-End EV ({harvested_oop_ev:.5}) must match standalone exact 48-River ({standalone_oop_ev:.5})"
         );
     }
 

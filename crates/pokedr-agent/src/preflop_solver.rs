@@ -3872,6 +3872,293 @@ pub fn default_preflop_blueprint() -> Arc<PreflopBlueprint> {
         .clone()
 }
 
+fn hand_archetype_169(c: usize) -> (&'static str, usize) {
+    let h = class169_from_index(c);
+    if h.is_pair() {
+        if h.high >= 8 {
+            ("Pairs TT-AA", 0)
+        } else if h.high >= 4 {
+            ("Pairs 66-99", 1)
+        } else {
+            ("Pairs 22-55", 2)
+        }
+    } else if h.suited {
+        if h.high == 12 && h.low >= 8 {
+            ("Suited Bway Ax", 3)
+        } else if h.high == 12 {
+            ("Suited Wheel/A9s-A2s", 4)
+        } else if h.high >= 8 && h.low >= 8 {
+            ("Suited Bway KQs-JTs", 5)
+        } else if h.high - h.low <= 2 && h.low >= 2 {
+            ("Suited Conn/Gap", 6)
+        } else {
+            ("Suited Low/Kx", 7)
+        }
+    } else if h.high == 12 && h.low >= 8 {
+        ("Offsuit Bway Ax", 8)
+    } else if h.high == 12 {
+        ("Offsuit A9o-A2o", 9)
+    } else if h.high >= 8 && h.low >= 8 {
+        ("Offsuit Bway KQo-JTo", 10)
+    } else {
+        ("Offsuit Low/Trash", 11)
+    }
+}
+
+/// Print a comprehensive side-by-side comparison of two solved Preflop Blueprints
+/// (e.g. `PFv4` Static-Tree GTO vs `PFv5` Continuous-Sizing GTO):
+/// 1. Macro frequency & exploitability / Root SB EV summary
+/// 2. Archetype-level strategy & Root EV shifts (mBB/hand) across `""`, `"b250"`, `"b250b1000"`
+/// 3. Top-N individual 169-hand strategy movers and Root EV gainers/losers.
+pub fn print_preflop_blueprint_diff(
+    base: &PreflopBlueprint,
+    new_bp: &PreflopBlueprint,
+    base_label: &str,
+    new_label: &str,
+    top_n: usize,
+) -> Result<(), String> {
+    let sb = base.summary_stats();
+    let sn = new_bp.summary_stats();
+    let bb_chips = base.big_blind.max(1) as f64;
+    let root_ev_bb100 = |bp: &PreflopBlueprint| -> Option<(f64, f64)> {
+        let (vs, vb) = bp.node_cfvs.get("")?;
+        let total_pairs = 1326.0 * 1225.0;
+        let sb_chips: f64 = vs.iter().map(|&x| x as f64).sum::<f64>() / total_pairs;
+        let bb_chips_ev: f64 = vb.iter().map(|&x| x as f64).sum::<f64>() / total_pairs;
+        Some((sb_chips * 100.0 / bb_chips, bb_chips_ev * 100.0 / bb_chips))
+    };
+
+    println!("\n==============================================================================================");
+    println!("PREFLOP BLUEPRINT RANGE-SHIFT DIFF: {base_label}  -->  {new_label}");
+    println!("==============================================================================================");
+    println!(
+        "  Exploitability : {:6.2} -> {:6.2} BB/100 (iters: {} -> {}, stack: {} -> {})",
+        base.exploitability_bb100,
+        new_bp.exploitability_bb100,
+        base.iterations,
+        new_bp.iterations,
+        base.stack,
+        new_bp.stack
+    );
+    if let (Some((bs, bb)), Some((ns, nb))) = (root_ev_bb100(base), root_ev_bb100(new_bp)) {
+        println!(
+            "  Root Eq EV     : SB {:+6.2} -> {:+6.2} ({:+5.2}) | BB {:+6.2} -> {:+6.2} ({:+5.2}) BB/100",
+            bs,
+            ns,
+            ns - bs,
+            bb,
+            nb,
+            nb - bb
+        );
+    }
+    println!(
+        "  SB Root \"\"     : Open {:5.1}% -> {:5.1}% ({:+5.1}%) | Limp {:5.1}% -> {:5.1}% ({:+5.1}%) | Fold {:5.1}% -> {:5.1}% ({:+5.1}%)",
+        sb.sb_open_rate * 100.0,
+        sn.sb_open_rate * 100.0,
+        (sn.sb_open_rate - sb.sb_open_rate) * 100.0,
+        sb.sb_limp_rate * 100.0,
+        sn.sb_limp_rate * 100.0,
+        (sn.sb_limp_rate - sb.sb_limp_rate) * 100.0,
+        sb.sb_fold_rate * 100.0,
+        sn.sb_fold_rate * 100.0,
+        (sn.sb_fold_rate - sb.sb_fold_rate) * 100.0,
+    );
+    println!(
+        "  BB vs 2.5x     : 3-Bet {:5.1}% -> {:5.1}% ({:+5.1}%) | Call {:5.1}% -> {:5.1}% ({:+5.1}%) | Fold {:5.1}% -> {:5.1}% ({:+5.1}%)",
+        sb.bb_vs_250_3bet_rate * 100.0,
+        sn.bb_vs_250_3bet_rate * 100.0,
+        (sn.bb_vs_250_3bet_rate - sb.bb_vs_250_3bet_rate) * 100.0,
+        sb.bb_vs_250_call_rate * 100.0,
+        sn.bb_vs_250_call_rate * 100.0,
+        (sn.bb_vs_250_call_rate - sb.bb_vs_250_call_rate) * 100.0,
+        sb.bb_vs_250_fold_rate * 100.0,
+        sn.bb_vs_250_fold_rate * 100.0,
+        (sn.bb_vs_250_fold_rate - sb.bb_vs_250_fold_rate) * 100.0,
+    );
+    println!(
+        "  SB vs 3-Bet    : 4-Bet {:5.1}% -> {:5.1}% ({:+5.1}%) | Call {:5.1}% -> {:5.1}% ({:+5.1}%) | Fold {:5.1}% -> {:5.1}% ({:+5.1}%)",
+        sb.sb_vs_3bet_4bet_rate * 100.0,
+        sn.sb_vs_3bet_4bet_rate * 100.0,
+        (sn.sb_vs_3bet_4bet_rate - sb.sb_vs_3bet_4bet_rate) * 100.0,
+        sb.sb_vs_3bet_call_rate * 100.0,
+        sn.sb_vs_3bet_call_rate * 100.0,
+        (sn.sb_vs_3bet_call_rate - sb.sb_vs_3bet_call_rate) * 100.0,
+        sb.sb_vs_3bet_fold_rate * 100.0,
+        sn.sb_vs_3bet_fold_rate * 100.0,
+        (sn.sb_vs_3bet_fold_rate - sb.sb_vs_3bet_fold_rate) * 100.0,
+    );
+
+    let bucket_probs = |bp: &PreflopBlueprint, key: &str, c: usize| -> Option<(f64, f64, f64)> {
+        let (acts, probs) = bp.nodes.get(key)?;
+        let mut r = 0.0f64;
+        let mut ca = 0.0f64;
+        let mut f = 0.0f64;
+        for (ai, &a) in acts.iter().enumerate() {
+            let p = probs[ai * NUM_CLASSES_169 + c] as f64;
+            match a {
+                HunlAction::BetTo(_) => r += p,
+                HunlAction::Call | HunlAction::Check => ca += p,
+                HunlAction::Fold => f += p,
+            }
+        }
+        Some((r, ca, f))
+    };
+
+    let nodes_to_check = [
+        ("", "SB Root \"\" (Open/Limp/Fold)", true),
+        ("b250", "BB vs 2.5x \"b250\" (3B/Call/Fold)", false),
+        ("b250b1000", "SB vs 3B \"b250b1000\" (4B/Call/Fold)", false),
+    ];
+
+    for (key, title, show_root_ev) in nodes_to_check {
+        if !base.nodes.contains_key(key) || !new_bp.nodes.contains_key(key) {
+            continue;
+        }
+        println!("\n--- {title} ---");
+        println!(
+            "  {:<21} | {:>16} | {:>16} | {:>7} | {}",
+            "Archetype",
+            "Aggr% (B->N, d)",
+            "Pass% (B->N, d)",
+            "Avg L1",
+            if show_root_ev {
+                "dEV_SB / dEV_BB (mBB/h)"
+            } else {
+                ""
+            }
+        );
+        let mut arch_name = [""; 12];
+        let mut w_sum = [0.0f64; 12];
+        let mut b_aggr = [0.0f64; 12];
+        let mut n_aggr = [0.0f64; 12];
+        let mut b_pass = [0.0f64; 12];
+        let mut n_pass = [0.0f64; 12];
+        let mut l1_sum = [0.0f64; 12];
+        let mut dev_sb = [0.0f64; 12];
+        let mut dev_bb = [0.0f64; 12];
+
+        let mut movers: Vec<(usize, f64, f64, f64, f64, f64)> = Vec::with_capacity(169);
+        for c in 0..NUM_CLASSES_169 {
+            let (nm, ai) = hand_archetype_169(c);
+            arch_name[ai] = nm;
+            let w = class169_combo_count(c) as f64;
+            let (br, bc, bf) = bucket_probs(base, key, c).unwrap();
+            let (nr, nc, nf) = bucket_probs(new_bp, key, c).unwrap();
+            let l1 = 0.5 * ((nr - br).abs() + (nc - bc).abs() + (nf - bf).abs());
+            w_sum[ai] += w;
+            b_aggr[ai] += w * br;
+            n_aggr[ai] += w * nr;
+            b_pass[ai] += w * bc;
+            n_pass[ai] += w * nc;
+            l1_sum[ai] += w * l1;
+            let mut d_s_mbb = 0.0f64;
+            let mut d_b_mbb = 0.0f64;
+            if show_root_ev {
+                if let (Some((bvs, bvb)), Some((nvs, nvb))) =
+                    (base.node_cfvs.get(""), new_bp.node_cfvs.get(""))
+                {
+                    let denom = w * 1225.0 * bb_chips;
+                    d_s_mbb = ((nvs[c] - bvs[c]) as f64 / denom) * 1000.0;
+                    d_b_mbb = ((nvb[c] - bvb[c]) as f64 / denom) * 1000.0;
+                    dev_sb[ai] += w * d_s_mbb;
+                    dev_bb[ai] += w * d_b_mbb;
+                }
+            }
+            movers.push((c, l1, nr - br, nc - bc, d_s_mbb, d_b_mbb));
+        }
+
+        for ai in 0..12 {
+            if w_sum[ai] <= 0.0 {
+                continue;
+            }
+            let ba = 100.0 * b_aggr[ai] / w_sum[ai];
+            let na = 100.0 * n_aggr[ai] / w_sum[ai];
+            let bp_v = 100.0 * b_pass[ai] / w_sum[ai];
+            let np_v = 100.0 * n_pass[ai] / w_sum[ai];
+            let l1 = 100.0 * l1_sum[ai] / w_sum[ai];
+            if show_root_ev {
+                println!(
+                    "  {:<21} | {:4.1}->{:4.1} ({:+5.1}) | {:4.1}->{:4.1} ({:+5.1}) | {:6.1}% | {:+7.1} / {:+7.1}",
+                    arch_name[ai],
+                    ba,
+                    na,
+                    na - ba,
+                    bp_v,
+                    np_v,
+                    np_v - bp_v,
+                    l1,
+                    dev_sb[ai] / w_sum[ai],
+                    dev_bb[ai] / w_sum[ai],
+                );
+            } else {
+                println!(
+                    "  {:<21} | {:4.1}->{:4.1} ({:+5.1}) | {:4.1}->{:4.1} ({:+5.1}) | {:6.1}% |",
+                    arch_name[ai],
+                    ba,
+                    na,
+                    na - ba,
+                    bp_v,
+                    np_v,
+                    np_v - bp_v,
+                    l1,
+                );
+            }
+        }
+
+        if top_n > 0 {
+            movers.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let line: Vec<String> = movers
+                .iter()
+                .take(top_n)
+                .map(|&(c, l1, dr, dc, _, _)| {
+                    format!(
+                        "{}(L1:{:4.1}%,dAg:{:+4.0}%,dPs:{:+4.0}%)",
+                        class169_label(c),
+                        l1 * 100.0,
+                        dr * 100.0,
+                        dc * 100.0
+                    )
+                })
+                .collect();
+            println!("  Top strategy movers: {}", line.join(", "));
+            if show_root_ev && base.node_cfvs.contains_key("") && new_bp.node_cfvs.contains_key("") {
+                let mut by_ev_sb = movers.clone();
+                by_ev_sb.sort_by(|a, b| b.4.total_cmp(&a.4));
+                let gain_sb: Vec<String> = by_ev_sb
+                    .iter()
+                    .take(top_n.min(8))
+                    .map(|&(c, _, _, _, ds, _)| format!("{}({:+.1})", class169_label(c), ds))
+                    .collect();
+                let lose_sb: Vec<String> = by_ev_sb
+                    .iter()
+                    .rev()
+                    .take(top_n.min(8))
+                    .map(|&(c, _, _, _, ds, _)| format!("{}({:+.1})", class169_label(c), ds))
+                    .collect();
+                println!("  Top SB EV gain (mBB/h): {}", gain_sb.join(", "));
+                println!("  Top SB EV drop (mBB/h): {}", lose_sb.join(", "));
+
+                let mut by_ev_bb = movers;
+                by_ev_bb.sort_by(|a, b| b.5.total_cmp(&a.5));
+                let gain_bb: Vec<String> = by_ev_bb
+                    .iter()
+                    .take(top_n.min(8))
+                    .map(|&(c, _, _, _, _, db)| format!("{}({:+.1})", class169_label(c), db))
+                    .collect();
+                let lose_bb: Vec<String> = by_ev_bb
+                    .iter()
+                    .rev()
+                    .take(top_n.min(8))
+                    .map(|&(c, _, _, _, _, db)| format!("{}({:+.1})", class169_label(c), db))
+                    .collect();
+                println!("  Top BB EV gain (mBB/h): {}", gain_bb.join(", "));
+                println!("  Top BB EV drop (mBB/h): {}", lose_bb.join(", "));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
