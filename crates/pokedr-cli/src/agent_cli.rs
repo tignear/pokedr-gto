@@ -125,6 +125,19 @@ pub fn build_agent_config(
             }
         }
     }
+    if let Ok(sp_path) = std::env::var("POKEDR_SIZING_PRIOR") {
+        if !sp_path.is_empty() && sp_path != "none" {
+            cfg.sizing_prior_net = Some(Arc::new(
+                pokedr_agent::AcmSizingPriorNet::load_file(&sp_path)?,
+            ));
+        }
+    }
+    if matches!(
+        std::env::var("POKEDR_SIZING_PRIOR_ALL_FORMATS").ok().as_deref(),
+        Some("1") | Some("true")
+    ) {
+        cfg.sizing_prior_fallback_non_chipev = false;
+    }
     if let Some(path) = turn_vnet {
         let (eval, street_tag) = load_leaf_evaluator_with_tag(path)?;
         cfg.turn_leaf_evaluator = Some(eval);
@@ -4648,6 +4661,7 @@ pub fn run_aivat_audit(
 #[allow(clippy::too_many_arguments)]
 pub fn run_bench_flop_gameplan(
     flop_vnet: PathBuf,
+    sizing_prior: Option<PathBuf>,
     suite: String,
     max_combos: usize,
     oracle_iters: u32,
@@ -4661,8 +4675,13 @@ pub fn run_bench_flop_gameplan(
             "bench-flop-gameplan requires a BeforeChance(Flop) ValueNet (tag=3), got tag={tag}"
         ));
     }
-    pokedr_agent::run_bench_flop_gameplan(
+    let sp = match sizing_prior {
+        Some(p) => Some(Arc::new(pokedr_agent::AcmSizingPriorNet::load_file(&p)?)),
+        None => None,
+    };
+    pokedr_agent::game_plan::run_bench_flop_gameplan_with_prior(
         eval,
+        sp,
         &suite,
         max_combos,
         oracle_iters,

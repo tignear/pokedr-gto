@@ -295,16 +295,35 @@ impl HunlAgent {
         } else {
             None
         };
-        let plan = crate::game_plan::plan_flop_game_tree(
-            &pub_st,
-            &oop_r,
-            &ip_r,
-            hs.postflop_player(),
-            std::sync::Arc::clone(leaf_eval),
-            icm_cfg_opt.as_ref(),
-            self.config.rake,
-            self.config.flop_game_plan_config,
-        )?;
+        let use_mode_c_prior = self.config.sizing_prior_net.is_some()
+            && (!self.config.sizing_prior_fallback_non_chipev
+                || (self.config.icm.is_none() && !self.config.rake.is_raked()));
+        let plan = if use_mode_c_prior {
+            self.config
+                .sizing_prior_net
+                .as_ref()
+                .unwrap()
+                .propose_flop_plan(
+                    &pub_st,
+                    &oop_r,
+                    &ip_r,
+                    hs.postflop_player(),
+                    icm_cfg_opt.as_ref(),
+                    self.config.rake,
+                    self.config.flop_game_plan_config.max_raises,
+                )?
+        } else {
+            crate::game_plan::plan_flop_game_tree(
+                &pub_st,
+                &oop_r,
+                &ip_r,
+                hs.postflop_player(),
+                std::sync::Arc::clone(leaf_eval),
+                icm_cfg_opt.as_ref(),
+                self.config.rake,
+                self.config.flop_game_plan_config,
+            )?
+        };
         let fresh_scout_ms = plan.scout_ms.round() as u64;
         self.flop_game_plan_cache.insert(gp_key, plan.clone());
         Ok((Some(plan), fresh_scout_ms))
@@ -382,16 +401,35 @@ impl HunlAgent {
         } else {
             None
         };
-        let plan = crate::turn_game_plan::plan_turn_game_tree(
-            &pub_st,
-            &oop_r,
-            &ip_r,
-            hs.postflop_player(),
-            neural_eval,
-            icm_cfg_opt.as_ref(),
-            self.config.rake,
-            self.config.turn_game_plan_config,
-        )?;
+        let use_mode_c_prior = self.config.sizing_prior_net.is_some()
+            && (!self.config.sizing_prior_fallback_non_chipev
+                || (self.config.icm.is_none() && !self.config.rake.is_raked()));
+        let plan = if use_mode_c_prior {
+            self.config
+                .sizing_prior_net
+                .as_ref()
+                .unwrap()
+                .propose_turn_plan(
+                    &pub_st,
+                    &oop_r,
+                    &ip_r,
+                    hs.postflop_player(),
+                    icm_cfg_opt.as_ref(),
+                    self.config.rake,
+                    self.config.turn_game_plan_config.max_raises,
+                )?
+        } else {
+            crate::turn_game_plan::plan_turn_game_tree(
+                &pub_st,
+                &oop_r,
+                &ip_r,
+                hs.postflop_player(),
+                neural_eval,
+                icm_cfg_opt.as_ref(),
+                self.config.rake,
+                self.config.turn_game_plan_config,
+            )?
+        };
         let fresh_scout_ms = plan.scout_ms.round() as u64;
         self.turn_game_plan_cache.insert(gp_key, plan.clone());
         Ok((Some(plan), fresh_scout_ms))

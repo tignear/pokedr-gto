@@ -513,6 +513,8 @@ enum Command {
     BenchFlopGameplan {
         #[arg(long, help = "BeforeChance(Flop) ValueNet (.pdrvn, tag=3, e.g. V15-Gentle)")]
         flop_vnet: PathBuf,
+        #[arg(long, help = "Optional Phase 3B Mode C Distilled Sizing-Prior MLP (.pdrsp1)")]
+        sizing_prior: Option<PathBuf>,
         #[arg(long, default_value = "core", help = "Spot suite: 'core' (8 archetypes) or 'full' (24 spots)")]
         suite: String,
         #[arg(long, default_value_t = 96, help = "Max orbit-preserving combos per player for Rich 49x48 Oracle & agents")]
@@ -722,6 +724,8 @@ enum Command {
     BenchTurnGameplan {
         #[arg(long, help = "Optional BeforeChance(Turn) ValueNet (.pdrvn, e.g. turn_end_v7) to compare Neural vs Exact backend")]
         turn_vnet: Option<PathBuf>,
+        #[arg(long, help = "Optional Phase 3B Mode C Distilled Sizing-Prior MLP (.pdrsp1)")]
+        sizing_prior: Option<PathBuf>,
         #[arg(long, default_value_t = 96, help = "Pass-2 DCFR+ iterations when budget_ms=0")]
         pass2_iters: u32,
         #[arg(long, default_value_t = 0, help = "Equal total wall-clock budget in ms (0 = fixed pass2_iters)")]
@@ -732,6 +736,36 @@ enum Command {
         scout_iters: u32,
         #[arg(long, default_value = "all", help = "Spot suite: 'all' (16 spots), 'micro' (4 OOP micro-lead spots), or 'stress12'")]
         suite: String,
+    },
+    #[command(about = "Generate Phase 3B Mode C Flop+Turn ACM-DO distillation dataset (PDRSPD01)")]
+    GenSizingPriorData {
+        #[arg(long, help = "BeforeChance(Flop) ValueNet (.pdrvn, tag=3, e.g. V15-Gentle)")]
+        flop_vnet: PathBuf,
+        #[arg(long, help = "Optional PreflopBlueprint (.pdrpf) for realistic Flop/Turn ranges")]
+        preflop_bp: Option<PathBuf>,
+        #[arg(long, default_value_t = 1200, help = "Number of Flop spots (x2 OOP/IP = 2400 records)")]
+        flop_spots: usize,
+        #[arg(long, default_value_t = 1200, help = "Number of Turn spots (x2 OOP/IP = 2400 records)")]
+        turn_spots: usize,
+        #[arg(long, default_value_t = 20261229)]
+        seed: u64,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    #[command(about = "Generate Phase 3B v3 Candidate-Scoring Critic dataset (PDRCRD01) with all Mode B + contrastive plans")]
+    GenCriticData {
+        #[arg(long, help = "BeforeChance(Flop) ValueNet (.pdrvn, tag=3, e.g. V15-Gentle)")]
+        flop_vnet: PathBuf,
+        #[arg(long, help = "Optional PreflopBlueprint (.pdrpf) for realistic Flop/Turn ranges")]
+        preflop_bp: Option<PathBuf>,
+        #[arg(long, default_value_t = 1600, help = "Number of Flop spots (x2 OOP/IP)")]
+        flop_spots: usize,
+        #[arg(long, default_value_t = 1600, help = "Number of Turn spots (x2 OOP/IP)")]
+        turn_spots: usize,
+        #[arg(long, default_value_t = 20261230)]
+        seed: u64,
+        #[arg(long)]
+        out: PathBuf,
     },
 }
 
@@ -1346,6 +1380,7 @@ fn main() -> Result<(), String> {
         }
         Command::BenchFlopGameplan {
             flop_vnet,
+            sizing_prior,
             suite,
             max_combos,
             oracle_iters,
@@ -1355,6 +1390,7 @@ fn main() -> Result<(), String> {
         } => {
             agent_cli::run_bench_flop_gameplan(
                 flop_vnet,
+                sizing_prior,
                 suite,
                 max_combos,
                 oracle_iters,
@@ -1592,6 +1628,7 @@ fn main() -> Result<(), String> {
         }
         Command::BenchTurnGameplan {
             turn_vnet,
+            sizing_prior,
             pass2_iters,
             budget_ms,
             scout_k,
@@ -1602,13 +1639,76 @@ fn main() -> Result<(), String> {
                 Some(p) => Some(pokedr_agent::load_leaf_evaluator(&p)?),
                 None => None,
             };
-            pokedr_agent::run_bench_turn_gameplan(
+            let sp = match sizing_prior {
+                Some(p) => Some(std::sync::Arc::new(
+                    pokedr_agent::AcmSizingPriorNet::load_file(&p)?,
+                )),
+                None => None,
+            };
+            pokedr_agent::turn_game_plan::run_bench_turn_gameplan_with_prior(
                 eval,
+                sp,
                 pass2_iters,
                 budget_ms,
                 scout_k,
                 scout_iters,
                 &suite,
+            )?;
+        }
+        Command::GenSizingPriorData {
+            flop_vnet,
+            preflop_bp,
+            flop_spots,
+            turn_spots,
+            seed,
+            out,
+        } => {
+            let (eval, tag) = pokedr_agent::load_leaf_evaluator_with_tag(&flop_vnet)?;
+            if tag != 3 {
+                return Err(format!(
+                    "gen-sizing-prior-data requires BeforeChance(Flop) ValueNet (tag=3), got tag={tag}"
+                ));
+            }
+            let bp = match preflop_bp {
+                Some(p) => Some(std::sync::Arc::new(pokedr_agent::PreflopBlueprint::load_file(&p)?)),
+                None => None,
+            };
+            pokedr_agent::generate_sizing_prior_dataset(
+                eval,
+                bp,
+                flop_spots,
+                turn_spots,
+                seed,
+                out,
+            )?;
+        }
+        Command::GenCriticData {
+            flop_vnet,
+            preflop_bp,
+            flop_spots,
+            turn_spots,
+            seed,
+            out,
+        } => {
+            let (eval, tag) = pokedr_agent::load_leaf_evaluator_with_tag(&flop_vnet)?;
+            if tag != 3 {
+                return Err(format!(
+                    "gen-critic-data requires BeforeChance(Flop) ValueNet (tag=3), got tag={tag}"
+                ));
+            }
+            let bp = match preflop_bp {
+                Some(p) => Some(std::sync::Arc::new(
+                    pokedr_agent::PreflopBlueprint::load_file(&p)?,
+                )),
+                None => None,
+            };
+            pokedr_agent::generate_plan_critic_dataset(
+                eval,
+                bp,
+                flop_spots,
+                turn_spots,
+                seed,
+                out,
             )?;
         }
     }

@@ -144,6 +144,12 @@ pub struct SubgameConfig {
     pub enable_turn_game_plan: bool,
     /// Hyperparameters for Pass 1 Turn Game-Plan optimization (`K`, fixed `scout_iterations`, `kappa_leaf`).
     pub turn_game_plan_config: crate::turn_game_plan::TurnGamePlanConfig,
+    /// Optional Phase 3B Mode C Distilled `ACM-DO` Continuous Sizing-Prior MLP (`.pdrsp1`)
+    /// replacing online Pass-1 scouting (`~300ms Flop / ~60ms Turn`) with `< 0.15ms` inference!
+    pub sizing_prior_net: Option<Arc<crate::sizing_prior::AcmSizingPriorNet>>,
+    /// When true (default), automatically falls back from Mode C Sizing-Prior to full online
+    /// Mode B `ACM-DO` on non-ChipEV (ICM / Capped Rake) utility kinks!
+    pub sizing_prior_fallback_non_chipev: bool,
 }
 
 impl SubgameConfig {
@@ -201,6 +207,8 @@ impl SubgameConfig {
                 flop_game_plan_config: crate::game_plan::GamePlanConfig::default(),
                 enable_turn_game_plan: false,
                 turn_game_plan_config: crate::turn_game_plan::TurnGamePlanConfig::default(),
+                sizing_prior_net: None,
+                sizing_prior_fallback_non_chipev: true,
             },
             AgentMode::Match => Self {
                 mode,
@@ -243,6 +251,8 @@ impl SubgameConfig {
                 flop_game_plan_config: crate::game_plan::GamePlanConfig::default(),
                 enable_turn_game_plan: false,
                 turn_game_plan_config: crate::turn_game_plan::TurnGamePlanConfig::default(),
+                sizing_prior_net: None,
+                sizing_prior_fallback_non_chipev: true,
             },
         }
     }

@@ -29,6 +29,7 @@
 //!    Turn card `f3`, compresses ranges strictly along exact `G`-orbits (`hero_hand = None`), and
 //!    runs strictly FIXED deterministic DCFR+ iterations -> `exact_L1 = xproc_L1 = 0.000000`.
 
+use crate::game_plan::EvaluatedPlanCandidate;
 use pokedr_core::acm_do::{RiverProbeNodeState, canonicalize_board_and_ranges};
 use pokedr_core::acm_do_leaf::{
     AntiGoodhartConfig, LeafProbeContext, probe_node_pure_offensive_lcb,
@@ -1185,6 +1186,27 @@ pub fn plan_turn_game_tree(
     rake: RakeConfig,
     cfg: TurnGamePlanConfig,
 ) -> Result<TurnGamePlan, String> {
+    let (plan, _) = plan_turn_game_tree_with_evals(
+        pub_state, oop_range, ip_range, hero, leaf_eval, icm, rake, cfg, false,
+    )?;
+    Ok(plan)
+}
+
+/// Same as [`plan_turn_game_tree`], optionally evaluating diverse contrastive reference plans on
+/// the exact same canonicalized compact ranges & `T_V^det` to train the Phase 3B v3 Candidate-
+/// Scoring Critic `Q_theta(s, T_H)` with full action-space coverage!
+#[allow(clippy::too_many_arguments)]
+pub fn plan_turn_game_tree_with_evals(
+    pub_state: &PublicState,
+    oop_range: &RangeSpec,
+    ip_range: &RangeSpec,
+    hero: Player,
+    leaf_eval: Option<Arc<dyn LeafValueEvaluator>>,
+    icm: Option<&IcmConfig>,
+    rake: RakeConfig,
+    cfg: TurnGamePlanConfig,
+    add_contrastive_for_critic: bool,
+) -> Result<(TurnGamePlan, Vec<EvaluatedPlanCandidate>), String> {
     if pub_state.street != Street::Turn || pub_state.board.cards().len() != 4 {
         return Err(format!(
             "plan_turn_game_tree requires Street::Turn with 4 board cards (got {:?}, len={})",
@@ -1859,6 +1881,99 @@ pub fn plan_turn_game_tree(
         }
     }
 
+    // Optional contrastive negative/diverse plans for v3 Critic dataset generation (0 overhead live!)
+    if add_contrastive_for_critic {
+        let extras = if hero == Player::Oop && canon_pub_state.can_donk {
+            vec![
+                TurnCandidateSpec {
+                    name: "TC:NoDonk+XR0.55".into(),
+                    hero_bets: Vec::new(),
+                    hero_apply_on_donk: true,
+                    hero_raises: make_raise_vec(RaiseSizeSpec::PotFraction(0.55)),
+                    hero_max_raises: cfg.max_raises,
+                },
+                TurnCandidateSpec {
+                    name: "TC:MicroDonk0.15+XR0.85".into(),
+                    hero_bets: vec![BetSizeSpec::PotFraction(0.15)],
+                    hero_apply_on_donk: true,
+                    hero_raises: std_raise.clone(),
+                    hero_max_raises: cfg.max_raises,
+                },
+                TurnCandidateSpec {
+                    name: "TC:Donk0.67+XR0.85".into(),
+                    hero_bets: vec![BetSizeSpec::PotFraction(0.67)],
+                    hero_apply_on_donk: true,
+                    hero_raises: std_raise.clone(),
+                    hero_max_raises: cfg.max_raises,
+                },
+                TurnCandidateSpec {
+                    name: "TC:2Donk(0.15,0.75)+XR0.85".into(),
+                    hero_bets: vec![
+                        BetSizeSpec::PotFraction(0.15),
+                        BetSizeSpec::PotFraction(0.75),
+                    ],
+                    hero_apply_on_donk: true,
+                    hero_raises: std_raise.clone(),
+                    hero_max_raises: cfg.max_raises,
+                },
+            ]
+        } else {
+            let mut v = vec![
+                TurnCandidateSpec {
+                    name: "TC:1S(0.33)".into(),
+                    hero_bets: vec![BetSizeSpec::PotFraction(0.33)],
+                    hero_apply_on_donk: false,
+                    hero_raises: std_raise.clone(),
+                    hero_max_raises: cfg.max_raises,
+                },
+                TurnCandidateSpec {
+                    name: "TC:2S(0.15,1.25)".into(),
+                    hero_bets: vec![
+                        BetSizeSpec::PotFraction(0.15),
+                        BetSizeSpec::PotFraction(1.25),
+                    ],
+                    hero_apply_on_donk: false,
+                    hero_raises: std_raise.clone(),
+                    hero_max_raises: cfg.max_raises,
+                },
+                TurnCandidateSpec {
+                    name: "TC:2S(0.50,1.25)".into(),
+                    hero_bets: vec![
+                        BetSizeSpec::PotFraction(0.50),
+                        BetSizeSpec::PotFraction(1.25),
+                    ],
+                    hero_apply_on_donk: false,
+                    hero_raises: std_raise.clone(),
+                    hero_max_raises: cfg.max_raises,
+                },
+                TurnCandidateSpec {
+                    name: "TC:3S(0.15,0.75,1.80)".into(),
+                    hero_bets: vec![
+                        BetSizeSpec::PotFraction(0.15),
+                        BetSizeSpec::PotFraction(0.75),
+                        BetSizeSpec::PotFraction(1.80),
+                    ],
+                    hero_apply_on_donk: false,
+                    hero_raises: std_raise.clone(),
+                    hero_max_raises: cfg.max_raises,
+                },
+            ];
+            if allow_turn_allin {
+                v.push(TurnCandidateSpec {
+                    name: "TC:2S(0.25,AI)".into(),
+                    hero_bets: vec![BetSizeSpec::PotFraction(0.25), BetSizeSpec::AllIn],
+                    hero_apply_on_donk: false,
+                    hero_raises: std_raise.clone(),
+                    hero_max_raises: cfg.max_raises,
+                });
+            }
+            v
+        };
+        for c in extras {
+            push_unique_cand(&mut candidate_plans, &pre_solved, c);
+        }
+    }
+
     // 2. Parallel exact Bilevel Verification of all 2-5 continuous Turn candidates!
     let par_solved: Result<Vec<(TurnCandidateSpec, NodeLocalCfrSolver, f32, usize, f32)>, String> =
         candidate_plans
@@ -1956,6 +2071,18 @@ pub fn plan_turn_game_tree(
         .iter()
         .map(|(c, ev, lf, sc)| (c.name.clone(), *ev, *lf, *sc))
         .collect();
+    let evaluated_candidates: Vec<EvaluatedPlanCandidate> = ranked
+        .iter()
+        .map(|(c, ev, lf, sc)| EvaluatedPlanCandidate {
+            name: c.name.clone(),
+            hero_bets: c.hero_bets.clone(),
+            hero_apply_on_donk: c.hero_apply_on_donk,
+            hero_raises: c.hero_raises.clone(),
+            ev_pot: *ev,
+            n_leaves: *lf,
+            score: *sc,
+        })
+        .collect();
     let (mut best_cand, best_ev, best_leaves, best_score) = ranked
         .drain(..1)
         .next()
@@ -1968,7 +2095,7 @@ pub fn plan_turn_game_tree(
         final_vil_raises = base_vil_raises;
     }
 
-    Ok(TurnGamePlan {
+    let plan = TurnGamePlan {
         name: best_cand.name,
         hero,
         hero_turn_bets: best_cand.hero_bets,
@@ -1984,7 +2111,8 @@ pub fn plan_turn_game_tree(
         scout_score: best_score,
         scout_ms: t0.elapsed().as_secs_f64() * 1000.0,
         candidate_scores,
-    })
+    };
+    Ok((plan, evaluated_candidates))
 }
 
 /// Dedicated 4-spot OOP Called-Flop-Cbet (`can_donk = true`) Micro-Turn-Lead stress suite!
@@ -2163,6 +2291,27 @@ pub fn run_bench_turn_gameplan(
     scout_iters: u32,
     suite: &str,
 ) -> Result<(), String> {
+    run_bench_turn_gameplan_with_prior(
+        turn_vnet,
+        None,
+        pass2_iters,
+        budget_ms,
+        scout_k,
+        scout_iters,
+        suite,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_bench_turn_gameplan_with_prior(
+    turn_vnet: Option<Arc<dyn LeafValueEvaluator>>,
+    sizing_prior: Option<Arc<crate::sizing_prior::AcmSizingPriorNet>>,
+    pass2_iters: u32,
+    budget_ms: u64,
+    scout_k: usize,
+    scout_iters: u32,
+    suite: &str,
+) -> Result<(), String> {
     let mut spots: Vec<(
         String,
         String,
@@ -2211,6 +2360,9 @@ pub fn run_bench_turn_gameplan(
     let mut gp_ex_sum = 0.0f64;
     let mut gp_vn_sum = 0.0f64;
     let mut gp_vn_n = 0usize;
+    let mut gp_mc_sum = 0.0f64;
+    let mut gp_mc_ms_sum = 0.0f64;
+    let mut gp_mc_n = 0usize;
     let mut gp_ex_ms_sum = 0.0f64;
     let mut micro_lead_spots = 0usize;
     let mut micro_lead_discovered = 0usize;
@@ -2456,8 +2608,44 @@ pub fn run_bench_turn_gameplan(
             }
         }
 
+        let mut mc_tag = String::new();
+        if let Some(ref sp) = sizing_prior {
+            let po_mc = sp.propose_turn_plan(
+                pub_st,
+                oop_r,
+                ip_r,
+                Player::Oop,
+                icm.as_ref(),
+                *rake,
+                gp_cfg.max_raises,
+            )?;
+            let pi_mc = sp.propose_turn_plan(
+                pub_st,
+                oop_r,
+                ip_r,
+                Player::Ip,
+                icm.as_ref(),
+                *rake,
+                gp_cfg.max_raises,
+            )?;
+            let mc_ms = 0.5 * (po_mc.scout_ms + pi_mc.scout_ms);
+            let (mp_mc, _) = solve_and_eval_turn(
+                pub_st,
+                oop_r,
+                ip_r,
+                icm.as_ref(),
+                *rake,
+                Some(&po_mc),
+                Some(&pi_mc),
+            )?;
+            gp_mc_sum += mp_mc as f64;
+            gp_mc_ms_sum += mc_ms;
+            gp_mc_n += 1;
+            mc_tag = format!(" | MC={mp_mc:6.2} ({mc_ms:.2}m) [{}/{}]", po_mc.name, pi_mc.name);
+        }
+
         println!(
-            "{:<21} {:<9} | {:8.2} {:9.2} {} | {:6.1}m | {:<26} | {:<24}",
+            "{:<21} {:<9} | {:8.2} {:9.2} {} | {:6.1}m | {:<26} | {:<24}{}",
             name,
             cat,
             base_mp,
@@ -2466,6 +2654,7 @@ pub fn run_bench_turn_gameplan(
             avg_ex_ms,
             &po_ex.name[..po_ex.name.len().min(26)],
             &pi_ex.name[..pi_ex.name.len().min(24)],
+            mc_tag,
         );
     }
 
@@ -2487,6 +2676,17 @@ pub fn run_bench_turn_gameplan(
             "NEURAL BACKEND ({} spots) | TurnGP-VN={:.2} mPot",
             gp_vn_n,
             gp_vn_sum / gp_vn_n as f64,
+        );
+    }
+    if gp_mc_n > 0 {
+        let mc_mean = gp_mc_sum / gp_mc_n as f64;
+        println!(
+            "MODE C DISTILLED PRIOR ({} spots) | TurnGP-MC={:.2} mPot (vs Base: {:+.1}%, vs ModeB-Ex: {:+.1}%) | Avg Scout={:.2} ms",
+            gp_mc_n,
+            mc_mean,
+            (mc_mean - base_mean) / base_mean.max(1e-6) * 100.0,
+            (mc_mean - ex_mean) / ex_mean.max(1e-6) * 100.0,
+            gp_mc_ms_sum / gp_mc_n as f64,
         );
     }
     if micro_lead_spots > 0 {

@@ -12,6 +12,7 @@ pub mod preflop;
 pub mod preflop_solver;
 pub mod preflop_vnet;
 pub mod selfplay;
+pub mod sizing_prior;
 pub mod state;
 pub mod subgame;
 pub mod tourney_dataset;
@@ -32,6 +33,13 @@ pub use dataset::{
     save_pdrpbs_records, solve_exact_flop_end_sobolev,
 };
 pub use selfplay::{SelfPlayConfig, SelfPlayPbsBank, collect_selfplay_pbs};
+pub use sizing_prior::{
+    AcmSizingPriorNet, CAND_FEAT_DIM, MlpSizingPriorModel, PDRCR_MAGIC, PDRCRD_MAGIC, PDRSP_MAGIC,
+    PDRSP2_MAGIC, PDRSPD_MAGIC, PlanCriticModel, SIZING_PRIOR_FEAT_DIM, SIZING_PRIOR_OUT_DIM,
+    SIZING_PRIOR_V2_OUT_DIM, SizingPriorRecord, encode_candidate_plan_features,
+    encode_plan_targets, extract_sizing_prior_features, generate_plan_critic_dataset,
+    generate_sizing_prior_dataset,
+};
 pub use equity_features::{
     EQV2_COMBO_DIM, EQV2_COMBO_DIM_V14, EQV2_GLOBAL_DIM, EQV2_GLOBAL_DIM_V14, ExactEquityFeatures,
     FlopDrawTable, OpponentRemovalStats, PDREQ_MAGIC, cached_flop_draw_table,
@@ -44,10 +52,10 @@ pub use flop_sizing::{
     flop_villain_thick_bets, generate_flop_sizing_dataset,
 };
 pub use game_plan::{
-    FlopGamePlan, GAMEPLAN_BENCH_SPOTS_24, GamePlanBenchSpot, GamePlanConfig,
-    compress_ranges_orbit_preserving, plan_flop_game_tree, plan_flop_game_tree_freq_control,
-    plan_flop_game_tree_v1, plan_flop_game_tree_v2, run_bench_flop_gameplan,
-    villain_deterrence_grid,
+    EvaluatedPlanCandidate, FlopGamePlan, GAMEPLAN_BENCH_SPOTS_24, GamePlanBenchSpot,
+    GamePlanConfig, compress_ranges_orbit_preserving, plan_flop_game_tree,
+    plan_flop_game_tree_freq_control, plan_flop_game_tree_v1, plan_flop_game_tree_v2,
+    run_bench_flop_gameplan, villain_deterrence_grid,
 };
 pub use fgs::{fgs_equities, tournament_equities};
 pub use icm_preflop::{
