@@ -59,7 +59,8 @@ pub fn canonicalize_board_and_ranges(
     let mut best_perm = perms[0];
     for &p in &perms {
         let mut b_idx: Vec<usize> = board.cards().iter().map(|&c| perm_card(c, p).index()).collect();
-        b_idx.sort_unstable();
+        let fl = b_idx.len().min(3);
+        b_idx[..fl].sort_unstable();
         let mut o_idx: Vec<(usize, usize, u32)> = oop
             .combos()
             .iter()

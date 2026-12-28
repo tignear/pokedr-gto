@@ -1965,6 +1965,18 @@ impl NodeLocalCfrSolver {
     /// After calling this, `self.exploitability(1)` yields exact non-circular `E_ref` (zero-sum)
     /// and `NashConv_ref` (ICM / Capped Rake).
     pub fn embed_joint_profile_into_continuum_ref(&mut self, other: &Self) -> Result<usize, String> {
+        self.embed_player_profile_into_continuum_ref(other, None)
+    }
+
+    /// Embed either both players (`only_player = None`) or a single player's live strategy
+    /// (`only_player = Some(Player::Oop | Player::Ip)`) from `other` into this Continuum Reference
+    /// solver, enabling exact zero-artifact evaluation of Mode B Asymmetric Minimax Game-Plans
+    /// `(T_OOP*, T_V^det)` and `(T_V^det, T_IP*)`!
+    pub fn embed_player_profile_into_continuum_ref(
+        &mut self,
+        other: &Self,
+        only_player: Option<Player>,
+    ) -> Result<usize, String> {
         fn action_amt(a: ActionKind) -> Option<(u8, f32)> {
             match a {
                 ActionKind::Fold => Some((0, 0.0)),
@@ -2066,6 +2078,7 @@ impl NodeLocalCfrSolver {
             a_lo: usize,
             a_hi: usize,
             w_hi: f32,
+            only_player: Option<Player>,
         ) -> Result<bool, String> {
             let (o_kind, o_actions) = {
                 let nd = dst_solver.nodes[o_nid].get();
@@ -2078,6 +2091,11 @@ impl NodeLocalCfrSolver {
             else {
                 return Ok(false);
             };
+            if let Some(want_pl) = only_player {
+                if o_pl != want_pl {
+                    return Ok(true);
+                }
+            }
             let lo_kind = other.nodes[a_lo].get().kind;
             let NodeLocalKind::Decision {
                 player: lo_pl,
@@ -2278,7 +2296,7 @@ impl NodeLocalCfrSolver {
                 (nd.pot as f32, nd.children.clone())
             };
             let o_actions = self.actions_at_node(o_nid).to_vec();
-            if !write_embedded_node(self, o_nid, other, a_lo, a_hi, w_hi)? {
+            if !write_embedded_node(self, o_nid, other, a_lo, a_hi, w_hi, only_player)? {
                 continue;
             }
             copied += 1;

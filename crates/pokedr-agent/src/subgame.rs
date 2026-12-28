@@ -139,6 +139,11 @@ pub struct SubgameConfig {
     pub enable_flop_game_plan: bool,
     /// Hyperparameters for Pass 1 Flop Game-Plan optimization (`K`, fixed `scout_iterations`, `kappa_leaf`).
     pub flop_game_plan_config: crate::game_plan::GamePlanConfig,
+    /// Enable Mode B Live Turn Continuous Sizing + Micro-Turn-Lead (`0.12P–0.20P`) Game-Plan
+    /// optimization (`Pass 1` against fixed high-deterrence Turn grid `T_V^det+`).
+    pub enable_turn_game_plan: bool,
+    /// Hyperparameters for Pass 1 Turn Game-Plan optimization (`K`, fixed `scout_iterations`, `kappa_leaf`).
+    pub turn_game_plan_config: crate::turn_game_plan::TurnGamePlanConfig,
 }
 
 impl SubgameConfig {
@@ -194,6 +199,8 @@ impl SubgameConfig {
                 enable_online_size_pruning: false,
                 enable_flop_game_plan: false,
                 flop_game_plan_config: crate::game_plan::GamePlanConfig::default(),
+                enable_turn_game_plan: false,
+                turn_game_plan_config: crate::turn_game_plan::TurnGamePlanConfig::default(),
             },
             AgentMode::Match => Self {
                 mode,
@@ -234,6 +241,8 @@ impl SubgameConfig {
                 enable_online_size_pruning: false,
                 enable_flop_game_plan: false,
                 flop_game_plan_config: crate::game_plan::GamePlanConfig::default(),
+                enable_turn_game_plan: false,
+                turn_game_plan_config: crate::turn_game_plan::TurnGamePlanConfig::default(),
             },
         }
     }
@@ -1520,6 +1529,7 @@ pub fn solve_street_anchored_subgame_with_safe_alt_and_deadline(
         use_safe_resolving,
         parent_safe_alt_1326,
         None,
+        None,
         0,
         deadline,
     )
@@ -1538,6 +1548,7 @@ pub fn solve_street_anchored_subgame_with_plan_and_deadline(
     use_safe_resolving: bool,
     parent_safe_alt_1326: Option<(Player, &[f32], f32)>,
     precomputed_flop_plan: Option<&crate::game_plan::FlopGamePlan>,
+    precomputed_turn_plan: Option<&crate::turn_game_plan::TurnGamePlan>,
     budget_deduct_ms: u64,
     deadline: Option<std::time::Instant>,
 ) -> Result<SolvedStreetTree, String> {
@@ -1702,6 +1713,42 @@ pub fn solve_street_anchored_subgame_with_plan_and_deadline(
             .filter(|(p, _, _)| *p == vil_p)
             .map(|(_, f, d)| (f, d));
         tb = plan.apply_to_tree_builder_with_observed(
+            tb,
+            spr,
+            obs_hero_bet,
+            obs_vil_bet,
+            None,
+            needed_raises,
+        );
+    } else if let (Street::Turn, Some(tplan)) = (street, precomputed_turn_plan) {
+        // Phase 3A Mode B Live Turn Continuous Sizing + Micro-Turn-Lead Game-Plan:
+        // Applies Hero's continuous Turn plan `T_H*` (including `0.12P–0.35P` Micro-Turn-Lead
+        // when `can_donk == true`) against Villain's fixed high-deterrence Turn grid `T_V^det+`,
+        // preserving exact MDF Snap-Replace on observed Turn bets!
+        let vil_p = tplan.hero.other();
+        let obs_first_bet: Option<(Player, f32, bool)> = match forced_path.first() {
+            Some(ActionKind::Bet { amount }) => Some((
+                Player::Oop,
+                *amount as f32 / pub_state.pot.max(1) as f32,
+                pub_state.can_donk,
+            )),
+            Some(ActionKind::Check) => match forced_path.get(1) {
+                Some(ActionKind::Bet { amount }) => Some((
+                    Player::Ip,
+                    *amount as f32 / pub_state.pot.max(1) as f32,
+                    false,
+                )),
+                _ => None,
+            },
+            _ => None,
+        };
+        let obs_hero_bet = obs_first_bet
+            .filter(|(p, _, _)| *p == tplan.hero)
+            .map(|(_, f, d)| (f, d));
+        let obs_vil_bet = obs_first_bet
+            .filter(|(p, _, _)| *p == vil_p)
+            .map(|(_, f, d)| (f, d));
+        tb = tplan.apply_to_tree_builder_with_observed(
             tb,
             spr,
             obs_hero_bet,

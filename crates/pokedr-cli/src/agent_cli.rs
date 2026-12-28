@@ -98,6 +98,33 @@ pub fn build_agent_config(
         let pvn = Arc::new(pokedr_agent::PreflopFlopAvgNet::load_file(path)?);
         cfg.preflop_vnet = Some(pvn);
     }
+    if matches!(
+        std::env::var("POKEDR_TURN_GAME_PLAN").ok().as_deref(),
+        Some("1") | Some("true")
+    ) {
+        cfg.enable_turn_game_plan = true;
+    }
+    if let Ok(s) = std::env::var("POKEDR_TGP_SCOUT_K") {
+        if let Ok(v) = s.parse::<usize>() {
+            if v >= 16 {
+                cfg.turn_game_plan_config.scout_target_combos = v;
+            }
+        }
+    }
+    if let Ok(s) = std::env::var("POKEDR_TGP_SCOUT_ITERS") {
+        if let Ok(v) = s.parse::<u32>() {
+            if v >= 4 {
+                cfg.turn_game_plan_config.scout_iterations = v;
+            }
+        }
+    }
+    if let Ok(s) = std::env::var("POKEDR_TGP_KAPPA") {
+        if let Ok(v) = s.parse::<f32>() {
+            if v >= 0.0 {
+                cfg.turn_game_plan_config.kappa_leaf = v;
+            }
+        }
+    }
     if let Some(path) = turn_vnet {
         let (eval, street_tag) = load_leaf_evaluator_with_tag(path)?;
         cfg.turn_leaf_evaluator = Some(eval);
@@ -408,6 +435,7 @@ pub fn run_agent_stdio(
     tourney_sizing: bool,
     online_size_pruning: bool,
     flop_game_plan: bool,
+    turn_game_plan: bool,
 ) -> Result<(), String> {
     let mut cfg = build_agent_config(
         mode,
@@ -420,6 +448,9 @@ pub fn run_agent_stdio(
     )?;
     if flop_game_plan {
         cfg.enable_flop_game_plan = true;
+    }
+    if turn_game_plan {
+        cfg.enable_turn_game_plan = true;
     }
     if stack < 200 {
         return Err(format!("invalid --stack {stack} (must be >= 200 chips)"));
@@ -1376,6 +1407,8 @@ pub fn run_duplicate_arena(
     villain_safe_river_vnet: Option<PathBuf>,
     flop_game_plan: bool,
     villain_flop_game_plan: bool,
+    turn_game_plan: bool,
+    villain_turn_game_plan: bool,
 ) -> Result<(), String> {
     pokedr_agent::subgame::reset_safe_gadget_stats();
     let mut hero_cfg = build_agent_config(
@@ -1390,6 +1423,9 @@ pub fn run_duplicate_arena(
     if flop_game_plan {
         hero_cfg.enable_flop_game_plan = true;
     }
+    if turn_game_plan {
+        hero_cfg.enable_turn_game_plan = true;
+    }
     let mut hero = ArenaBot::Pokedr(HunlAgent::with_config(hero_cfg, seed));
     let mut villain = if villain_preflop_bp.is_some()
         || villain_preflop_vnet.is_some()
@@ -1398,6 +1434,7 @@ pub fn run_duplicate_arena(
         || villain_safe_turn_vnet.is_some()
         || villain_safe_river_vnet.is_some()
         || villain_flop_game_plan
+        || villain_turn_game_plan
     {
         let mut v_cfg = build_agent_config(
             villain_name,
@@ -1410,6 +1447,9 @@ pub fn run_duplicate_arena(
         )?;
         if villain_flop_game_plan {
             v_cfg.enable_flop_game_plan = true;
+        }
+        if villain_turn_game_plan {
+            v_cfg.enable_turn_game_plan = true;
         }
         ArenaBot::Pokedr(HunlAgent::with_config(v_cfg, seed.wrapping_add(1_000_003)))
     } else {
@@ -1663,6 +1703,7 @@ pub fn run_eval_exploitability(
     safe_turn_vnet: Option<PathBuf>,
     safe_river_vnet: Option<PathBuf>,
     flop_game_plan: bool,
+    turn_game_plan: bool,
 ) -> Result<(), String> {
     let mut cfg = build_agent_config(
         mode,
@@ -1675,6 +1716,9 @@ pub fn run_eval_exploitability(
     )?;
     if flop_game_plan {
         cfg.enable_flop_game_plan = true;
+    }
+    if turn_game_plan {
+        cfg.enable_turn_game_plan = true;
     }
     println!(
         "=== Eval Exploitability & Leak Audit (mode={mode}, safe={}, preflop_rt={}, flop_depth={:?}, turn_depth={:?}, flop_iters={}/{}ms, turn_iters={}/{}ms, river_iters={}/{}ms) ===",
@@ -2160,6 +2204,7 @@ pub fn run_eval_lbr(
     safe_turn_vnet: Option<PathBuf>,
     safe_river_vnet: Option<PathBuf>,
     flop_game_plan: bool,
+    turn_game_plan: bool,
 ) -> Result<(), String> {
     let mut cfg = build_agent_config(
         mode,
@@ -2172,6 +2217,9 @@ pub fn run_eval_lbr(
     )?;
     if flop_game_plan {
         cfg.enable_flop_game_plan = true;
+    }
+    if turn_game_plan {
+        cfg.enable_turn_game_plan = true;
     }
     if let Some(spec) = fixed_iters {
         let parts: Vec<u32> = spec

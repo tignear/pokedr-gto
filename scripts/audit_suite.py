@@ -275,6 +275,21 @@ def run_gate_3_symmetry_and_non_leakage(
             failures.append(f"Gate3: Exact Monotone Flop suit symmetry violated: L1={l1_mono_exact:.6f}")
         if l1_mono_xproc > xproc_tol_flp:
             failures.append(f"Gate3: Cross-process Monotone Flop symmetry violated: L1={l1_mono_xproc:.6f}")
+
+        # 3d. Turn off-board suit symmetry (`Jh 4d 3d 8d`, OOP called Flop C-Bet -> can_donk=true): AcKs vs AsKc (S_2)
+        t1 = a1.query(0, ["Ac", "Ks"], ["Jh", "4d", "3d", "8d"], "b225c/kb225c/", "sym_t1")
+        t1_twin = a1.query(0, ["As", "Kc"], ["Jh", "4d", "3d", "8d"], "b225c/kb225c/", "sym_t1")
+        t2 = a2.query(0, ["As", "Kc"], ["Jh", "4d", "3d", "8d"], "b225c/kb225c/", "sym_t2")
+        l1_trn_exact = l1_dist(t1["distribution"], t1_twin["distribution"])
+        l1_trn_xproc = l1_dist(t1["distribution"], t2["distribution"])
+        print(
+            f"  Turn can_donk suit symmetry   (AcKs vs AsKc on Jh4d3d8d)  : "
+            f"exact_L1={l1_trn_exact:.6f} | xproc_L1={l1_trn_xproc:.6f} (it={t1['iterations']} vs {t2['iterations']})"
+        )
+        if l1_trn_exact > 1e-4:
+            failures.append(f"Gate3: Exact Turn suit symmetry violated: L1={l1_trn_exact:.6f}")
+        if l1_trn_xproc > xproc_tol_flp:
+            failures.append(f"Gate3: Cross-process Turn symmetry violated: L1={l1_trn_xproc:.6f}")
     finally:
         a1.close()
         a2.close()

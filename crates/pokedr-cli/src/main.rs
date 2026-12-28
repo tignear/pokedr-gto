@@ -274,6 +274,8 @@ enum Command {
         online_size_pruning: bool,
         #[arg(long, default_value_t = false, help = "Enable strictly frequency-free Asymmetric Minimax Flop Game-Plan optimization")]
         flop_game_plan: bool,
+        #[arg(long, default_value_t = false, help = "Enable Mode B Live Turn Continuous Sizing + Micro-Turn-Lead Game-Plan optimization")]
+        turn_game_plan: bool,
     },
     #[command(about = "Run a local duplicate HUNL 200BB match arena with BB/100, All-In EV, and 95% CI")]
     Arena {
@@ -315,6 +317,10 @@ enum Command {
         flop_game_plan: bool,
         #[arg(long, default_value_t = false, help = "Enable Asymmetric Minimax Flop Game-Plan optimization for villain")]
         villain_flop_game_plan: bool,
+        #[arg(long, default_value_t = false, help = "Enable Mode B Live Turn Continuous Sizing + Micro-Turn-Lead Game-Plan for hero")]
+        turn_game_plan: bool,
+        #[arg(long, default_value_t = false, help = "Enable Mode B Live Turn Continuous Sizing + Micro-Turn-Lead Game-Plan for villain")]
+        villain_turn_game_plan: bool,
     },
     #[command(about = "Evaluate subgame exploitability (BB/100) and leak-audit metrics across 14 benchmark spots + preflop")]
     EvalExploitability {
@@ -334,6 +340,8 @@ enum Command {
         safe_river_vnet: Option<PathBuf>,
         #[arg(long, default_value_t = false, help = "Enable Asymmetric Minimax Flop Game-Plan optimization")]
         flop_game_plan: bool,
+        #[arg(long, default_value_t = false, help = "Enable Mode B Live Turn Continuous Sizing + Micro-Turn-Lead Game-Plan optimization")]
+        turn_game_plan: bool,
     },
     #[command(about = "Evaluate HUNL agent against Lisý & Bowling (2017) Local Best Response (LBR)")]
     EvalLbr {
@@ -384,6 +392,8 @@ enum Command {
         safe_river_vnet: Option<PathBuf>,
         #[arg(long, default_value_t = false, help = "Enable Asymmetric Minimax Flop Game-Plan optimization")]
         flop_game_plan: bool,
+        #[arg(long, default_value_t = false, help = "Enable Mode B Live Turn Continuous Sizing + Micro-Turn-Lead Game-Plan optimization")]
+        turn_game_plan: bool,
     },
     #[command(about = "Evaluate Flop ValueNet(s) directly against Exact Full-Tree Flop-to-River Nash equilibria (zero variance)")]
     EvalFlopOracle {
@@ -707,6 +717,21 @@ enum Command {
         lambdas: String,
         #[arg(long, default_value_t = 2, help = "Maximum raises per Turn street (default = 2)")]
         max_raises: u8,
+    },
+    #[command(about = "Run Phase 3A Exact 44-River Turn Continuum Benchmark for Live TurnGamePlan + Micro-Turn-Lead")]
+    BenchTurnGameplan {
+        #[arg(long, help = "Optional BeforeChance(Turn) ValueNet (.pdrvn, e.g. turn_end_v7) to compare Neural vs Exact backend")]
+        turn_vnet: Option<PathBuf>,
+        #[arg(long, default_value_t = 96, help = "Pass-2 DCFR+ iterations when budget_ms=0")]
+        pass2_iters: u32,
+        #[arg(long, default_value_t = 0, help = "Equal total wall-clock budget in ms (0 = fixed pass2_iters)")]
+        budget_ms: u64,
+        #[arg(long, default_value_t = 28, help = "Pass-1 orbit-preserving compressed combo count K")]
+        scout_k: usize,
+        #[arg(long, default_value_t = 14, help = "Pass-1 fixed deterministic DCFR+ iterations")]
+        scout_iters: u32,
+        #[arg(long, default_value = "all", help = "Spot suite: 'all' (16 spots), 'micro' (4 OOP micro-lead spots), or 'stress12'")]
+        suite: String,
     },
 }
 
@@ -1066,6 +1091,7 @@ fn main() -> Result<(), String> {
             tourney_sizing,
             online_size_pruning,
             flop_game_plan,
+            turn_game_plan,
         } => {
             agent_cli::run_agent_stdio(
                 &mode,
@@ -1089,6 +1115,7 @@ fn main() -> Result<(), String> {
                 tourney_sizing,
                 online_size_pruning,
                 flop_game_plan,
+                turn_game_plan,
             )?;
         }
         Command::Arena {
@@ -1111,6 +1138,8 @@ fn main() -> Result<(), String> {
             villain_safe_river_vnet,
             flop_game_plan,
             villain_flop_game_plan,
+            turn_game_plan,
+            villain_turn_game_plan,
         } => {
             agent_cli::run_duplicate_arena(
                 pairs,
@@ -1132,6 +1161,8 @@ fn main() -> Result<(), String> {
                 villain_safe_river_vnet,
                 flop_game_plan,
                 villain_flop_game_plan,
+                turn_game_plan,
+                villain_turn_game_plan,
             )?;
         }
         Command::EvalExploitability {
@@ -1143,6 +1174,7 @@ fn main() -> Result<(), String> {
             safe_turn_vnet,
             safe_river_vnet,
             flop_game_plan,
+            turn_game_plan,
         } => {
             agent_cli::run_eval_exploitability(
                 &mode,
@@ -1153,6 +1185,7 @@ fn main() -> Result<(), String> {
                 safe_turn_vnet,
                 safe_river_vnet,
                 flop_game_plan,
+                turn_game_plan,
             )?;
         }
         Command::EvalLbr {
@@ -1172,6 +1205,7 @@ fn main() -> Result<(), String> {
             safe_turn_vnet,
             safe_river_vnet,
             flop_game_plan,
+            turn_game_plan,
         } => {
             agent_cli::run_eval_lbr(
                 &mode,
@@ -1190,6 +1224,7 @@ fn main() -> Result<(), String> {
                 safe_turn_vnet,
                 safe_river_vnet,
                 flop_game_plan,
+                turn_game_plan,
             )?;
         }
         Command::EvalFlopOracle {
@@ -1553,6 +1588,27 @@ fn main() -> Result<(), String> {
             let eval = pokedr_agent::load_leaf_evaluator(&turn_vnet)?;
             pokedr_core::acm_do_leaf::run_acm_do_turn_vnet_kill5_benchmark(
                 eval, &lam_vec, max_raises,
+            )?;
+        }
+        Command::BenchTurnGameplan {
+            turn_vnet,
+            pass2_iters,
+            budget_ms,
+            scout_k,
+            scout_iters,
+            suite,
+        } => {
+            let eval = match turn_vnet {
+                Some(p) => Some(pokedr_agent::load_leaf_evaluator(&p)?),
+                None => None,
+            };
+            pokedr_agent::run_bench_turn_gameplan(
+                eval,
+                pass2_iters,
+                budget_ms,
+                scout_k,
+                scout_iters,
+                &suite,
             )?;
         }
     }

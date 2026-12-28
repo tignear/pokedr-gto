@@ -183,7 +183,7 @@ impl TurnExactProbeContext {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn from_parts(
+    pub fn from_parts(
         board: &Board,
         root_pot: u32,
         oop_root_stack: u32,
@@ -1705,18 +1705,185 @@ pub fn solve_2action_turn_exact_probe(
     (gain_sum / (ctx.legal_z_root as f64)) as f32
 }
 
+/// Pure-Offensive Hero-Only Mode B exact Turn probe for a single decision node (NEVER uses `G_def`!).
+/// Evaluates candidate actions inside `[trust_min_frac, trust_max_frac] U {b_geo,2, b_kink,1, AllIn}`
+/// in parallel using `solve_2action_turn_exact_probe` (exact 48-river showdown + suit-symmetric
+/// Control-Variate River continuation, 100% exact for ChipEV, ICM, and Capped Rake, zero neural bias!).
+#[allow(clippy::too_many_arguments)]
+pub fn probe_turn_node_pure_offensive_exact(
+    ctx: &TurnExactProbeContext,
+    solver: &NodeLocalCfrSolver,
+    nid: usize,
+    min_bet: u32,
+    max_raises_per_street: u8,
+    trust_min_frac: f32,
+    trust_max_frac: f32,
+    delta_min: f32,
+    n_grid: usize,
+    include_allin: bool,
+    probe_iters: u32,
+) -> Result<Vec<(f32, ActionKind, f32)>, String> {
+    let pnode = &solver.tree().nodes[nid];
+    let PublicNodeKind::Decision {
+        player: actor,
+        actions,
+    } = &pnode.kind
+    else {
+        return Ok(Vec::new());
+    };
+    let st = &pnode.state;
+    let pnode_st = RiverProbeNodeState::from_public_state(st, max_raises_per_street, min_bet);
+    let is_facing_bet = pnode_st.to_call() > 0;
+    let (oop_r, ip_r, v_base) = solver.raw_actor_profile_cfv_at_node(nid)?;
+    let (r_actor, r_opp) = match *actor {
+        Player::Oop => (&oop_r[..], &ip_r[..]),
+        Player::Ip => (&ip_r[..], &oop_r[..]),
+    };
+    let pot_ref = (st.pot + pnode_st.to_call()) as f32;
+    let oc = pnode_st.opp_commit();
+    let ac = pnode_st.actor_commit();
+    let stack = pnode_st.actor_stack();
+    let max_extra = if is_facing_bet {
+        stack.saturating_sub(pnode_st.to_call())
+    } else {
+        stack
+    };
+    if max_extra < min_bet {
+        return Ok(Vec::new());
+    }
+    let min_extra = if is_facing_bet {
+        st.last_raise_size
+            .max(min_bet)
+            .max((pot_ref * 0.45).round() as u32)
+            .min(max_extra)
+    } else {
+        min_bet
+            .max((pot_ref * trust_min_frac).round() as u32)
+            .min(max_extra)
+    };
+    let trust_hi_extra = ((pot_ref * trust_max_frac).round() as u32).min(max_extra);
+    let xi_min = log_xi(min_extra as f32, pot_ref);
+    let xi_max = log_xi(trust_hi_extra.max(min_extra) as f32, pot_ref);
+
+    let ng = n_grid.max(2);
+    let mut cands: Vec<(f32, ActionKind)> = Vec::with_capacity(ng + 3);
+    for k in 0..ng {
+        let frac = k as f32 / (ng - 1) as f32;
+        let xi = xi_min + frac * (xi_max - xi_min);
+        let extra = bet_from_xi(xi, pot_ref).round() as u32;
+        let target = if is_facing_bet { oc + extra } else { extra };
+        if let Some(act) = make_aggressive_action(pnode_st, target) {
+            if !cands.iter().any(|&(_, a)| a == act) {
+                cands.push((xi, act));
+            }
+        }
+    }
+    if include_allin {
+        let allin_act = ActionKind::AllIn { to: ac + stack };
+        if !cands.iter().any(|&(_, a)| a == allin_act) {
+            cands.push((log_xi(max_extra as f32, pot_ref), allin_act));
+        }
+    }
+    let mut geo_act = None;
+    let mut kink_act = None;
+    if !is_facing_bet {
+        if let Some(bg) = geometric_2street_bet(st.pot, stack, min_bet) {
+            let b_frac = bg as f32 / pot_ref.max(1.0);
+            if b_frac >= trust_min_frac && b_frac <= trust_max_frac {
+                if let Some(ga) = make_aggressive_action(pnode_st, bg) {
+                    geo_act = Some(ga);
+                    if !cands.iter().any(|&(_, a)| a == ga) {
+                        cands.push((log_xi(bg as f32, pot_ref), ga));
+                    }
+                }
+            }
+        }
+        if let Some(bk) = ctx.rake_kink_bet(st.pot, stack, min_bet) {
+            let b_frac = bk as f32 / pot_ref.max(1.0);
+            if b_frac >= trust_min_frac && b_frac <= trust_max_frac {
+                if let Some(ka) = make_aggressive_action(pnode_st, bk) {
+                    kink_act = Some(ka);
+                    if !cands.iter().any(|&(_, a)| a == ka) {
+                        cands.push((log_xi(bk as f32, pot_ref), ka));
+                    }
+                }
+            }
+        }
+    }
+
+    let filtered: Vec<(f32, ActionKind)> = cands
+        .into_iter()
+        .filter(|&(_, act)| {
+            if matches!(act, ActionKind::AllIn { .. }) {
+                return !actions.iter().any(|a| matches!(a, ActionKind::AllIn { .. }));
+            }
+            let is_anchor = geo_act == Some(act) || kink_act == Some(act);
+            let req = if is_anchor {
+                (delta_min * 0.65).max(0.12)
+            } else {
+                delta_min
+            };
+            action_to_amount(act).map_or(true, |amt| min_log_dist(amt, actions, pot_ref, oc) >= req)
+        })
+        .collect();
+
+    let mut results: Vec<(f32, ActionKind, f32)> = filtered
+        .par_iter()
+        .map(|&(xi, act)| {
+            let mut scratch = RiverMiniScratch::new(ctx.n_oop, ctx.n_ip);
+            let g_off = solve_2action_turn_exact_probe(
+                ctx,
+                pnode_st,
+                r_actor,
+                r_opp,
+                &v_base,
+                act,
+                probe_iters,
+                &mut scratch,
+            );
+            (xi, act, g_off)
+        })
+        .collect();
+    results.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.total_cmp(&b.0)));
+    Ok(results)
+}
+
 /// Zero-chance `BeforeChance(Turn)` leaf evaluator backed by `TurnExactProbeContext`'s
-/// suit-symmetric 8-river Control-Variate River continuation (zero bias vs Tier-1/Tier-2 probes,
+/// suit-symmetric 4-river Control-Variate River continuation (zero bias vs Tier-1/Tier-2 probes,
 /// ~20-node Turn scouting trees with ZERO 44-river subtree construction!).
-struct TurnProbeLeafEvaluator {
+pub struct TurnProbeLeafEvaluator {
     ctx: Arc<TurnExactProbeContext>,
     min_bet: u32,
+    river_iters: u32,
+}
+
+impl TurnProbeLeafEvaluator {
+    pub fn new(ctx: Arc<TurnExactProbeContext>, min_bet: u32) -> Self {
+        Self {
+            ctx,
+            min_bet,
+            river_iters: 2,
+        }
+    }
+
+    pub fn new_with_river_iters(
+        ctx: Arc<TurnExactProbeContext>,
+        min_bet: u32,
+        river_iters: u32,
+    ) -> Self {
+        Self {
+            ctx,
+            min_bet,
+            river_iters: river_iters.max(1),
+        }
+    }
 }
 
 impl std::fmt::Debug for TurnProbeLeafEvaluator {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TurnProbeLeafEvaluator")
             .field("min_bet", &self.min_bet)
+            .field("river_iters", &self.river_iters)
             .finish()
     }
 }
@@ -1760,7 +1927,7 @@ impl LeafValueEvaluator for TurnProbeLeafEvaluator {
                 self.min_bet,
                 ctx.oop_reach,
                 ctx.ip_reach,
-                2,
+                self.river_iters,
                 scratch,
                 out_oop,
                 out_ip,
@@ -2048,6 +2215,183 @@ pub fn eval_in_turn_continuum_ref(
     ))
 }
 
+/// Evaluate ANY 2-street `Turn -> 44-River` candidate solver from an arbitrary `PublicState`
+/// (including `can_donk = true` OOP Micro-Turn-Lead spots!) inside the strictly richer Non-Circular
+/// 12-Log-Point `[0.12P, max_frac]` Turn + 4-Bet River Continuum Reference Union Tree.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_turn_public_state_in_continuum_ref(
+    root_state: &PublicState,
+    oop_range: &RangeSpec,
+    ip_range: &RangeSpec,
+    icm: Option<&IcmConfig>,
+    rake: RakeConfig,
+    min_bet: u32,
+    candidate: &NodeLocalCfrSolver,
+    turn_max_raises: u8,
+) -> Result<(ContinuumRefEval, usize), String> {
+    eval_turn_asymmetric_pair_in_continuum_ref(
+        root_state,
+        oop_range,
+        ip_range,
+        icm,
+        rake,
+        min_bet,
+        candidate,
+        candidate,
+        turn_max_raises,
+    )
+}
+
+/// Evaluate an asymmetric Mode B live Turn agent pair — OOP's live strategy from `oop_solver`
+/// (`(T_OOP*, T_V^det(IP))`) paired with IP's live strategy from `ip_solver` (`(T_V^det(OOP), T_IP*)`)
+/// — inside the strictly richer Non-Circular 12-Log-Point `[0.12P, max_frac]` Turn + 4-Bet River
+/// Continuum Reference Union Tree `Gamma_Turn^ref U A(oop) U A(ip)`.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_turn_asymmetric_pair_in_continuum_ref(
+    root_state: &PublicState,
+    oop_range: &RangeSpec,
+    ip_range: &RangeSpec,
+    icm: Option<&IcmConfig>,
+    rake: RakeConfig,
+    min_bet: u32,
+    oop_solver: &NodeLocalCfrSolver,
+    ip_solver: &NodeLocalCfrSolver,
+    turn_max_raises: u8,
+) -> Result<(ContinuumRefEval, usize), String> {
+    let eff_stack = root_state.oop_stack.min(root_state.ip_stack);
+    let spr = eff_stack as f32 / root_state.pot.max(1) as f32;
+    let max_frac = spr.min(5.0).max(0.20);
+    let xi_lo = (1.0f32 + 0.12).ln();
+    let xi_hi = (1.0f32 + max_frac).ln();
+    let n_grid = 12usize;
+    let mut ref_turn_bets = Vec::with_capacity(n_grid + 3);
+    for k in 0..n_grid {
+        let t = k as f32 / (n_grid - 1) as f32;
+        let xi = xi_lo + t * (xi_hi - xi_lo);
+        let frac = (xi.exp() - 1.0).max(0.12);
+        ref_turn_bets.push(BetSizeSpec::PotFraction(frac));
+    }
+    if let Some(bg) = geometric_2street_bet(root_state.pot, eff_stack, min_bet) {
+        ref_turn_bets.push(BetSizeSpec::PotFraction(
+            bg as f32 / root_state.pot.max(1) as f32,
+        ));
+    }
+    if rake.is_raked() && rake.cap.is_finite() {
+        let cap_pot = (rake.cap as f64) / (rake.rate as f64);
+        let b = ((cap_pot - root_state.pot as f64) * 0.5) / root_state.pot.max(1) as f64;
+        if b > 0.12 && b < spr as f64 {
+            ref_turn_bets.push(BetSizeSpec::PotFraction(b as f32));
+        }
+    }
+    ref_turn_bets.push(BetSizeSpec::AllIn);
+
+    let ref_turn_raises = vec![
+        RaiseSizeSpec::PotFraction(0.50),
+        RaiseSizeSpec::PotFraction(1.15),
+        RaiseSizeSpec::AllIn,
+    ];
+    let ref_river_bets = vec![
+        BetSizeSpec::PotFraction(0.33),
+        BetSizeSpec::PotFraction(0.80),
+        BetSizeSpec::PotFraction(1.60),
+        BetSizeSpec::AllIn,
+    ];
+    let ref_river_raises = vec![RaiseSizeSpec::PotFraction(0.80), RaiseSizeSpec::AllIn];
+
+    let mut extras = oop_solver.extract_all_decision_paths_and_actions();
+    if !std::ptr::eq(oop_solver, ip_solver) {
+        for (path, acts) in ip_solver.extract_all_decision_paths_and_actions() {
+            let entry = extras.entry(path).or_default();
+            for a in acts {
+                if !entry.contains(&a) {
+                    entry.push(a);
+                }
+            }
+        }
+    }
+    let abs = ActionAbstraction {
+        min_bet,
+        flop: StreetTemplate {
+            first_bet_sizes: vec![BetSizeSpec::PotFraction(0.5)],
+            donk_bet_sizes: Vec::new(),
+        },
+        turn: StreetTemplate {
+            first_bet_sizes: ref_turn_bets.clone(),
+            // Preserve the exact same 12-log-point continuum grid on OOP Donk nodes too!
+            donk_bet_sizes: if root_state.can_donk {
+                ref_turn_bets
+            } else {
+                Vec::new()
+            },
+        },
+        river: StreetTemplate {
+            first_bet_sizes: ref_river_bets,
+            donk_bet_sizes: Vec::new(),
+        },
+        raise: RaisePolicy {
+            raise_multiplier: 2.0,
+            raise_sizes: ref_turn_raises,
+            max_raises_per_street: turn_max_raises,
+            shove_spr_threshold: 0.0,
+            shove_commit_fraction: 1.0,
+            add_all_in_threshold: 0.0,
+            force_all_in_threshold: 0.0,
+            merging_threshold: 0.02,
+        },
+    };
+    let mut tb = TreeBuilder::new(TreeTemplate {
+        action_abstraction: abs,
+        chance_expansion: ChanceExpansion::Isomorphic,
+    })
+    .map_err(|e| format!("TreeBuilder::new(ref): {e:?}"))?
+    .with_node_union_extra_actions(extras);
+    tb = tb
+        .with_player_street_raises(Street::River, Player::Oop, ref_river_raises.clone())
+        .with_player_street_raises(Street::River, Player::Ip, ref_river_raises);
+    let (tree, _) = tb
+        .build_from_state_with_forced_path(
+            root_state.clone(),
+            oop_range.clone(),
+            ip_range.clone(),
+            DepthLimit::None,
+            &[],
+            Some(1),
+        )
+        .map_err(|e| format!("TreeBuilder::build_from_state(Turn ref): {e:?}"))?;
+    let mut ref_solver = NodeLocalCfrSolver::new(tree, oop_range.clone(), ip_range.clone())?;
+    if let Some(icm_cfg) = icm {
+        ref_solver.set_icm(icm_cfg.clone())?;
+    } else if rake.is_raked() {
+        ref_solver.set_rake(rake)?;
+    }
+
+    let copied = if std::ptr::eq(oop_solver, ip_solver) {
+        ref_solver.embed_joint_profile_into_continuum_ref(oop_solver)?
+    } else {
+        let c_o = ref_solver.embed_player_profile_into_continuum_ref(oop_solver, Some(Player::Oop))?;
+        let c_i = ref_solver.embed_player_profile_into_continuum_ref(ip_solver, Some(Player::Ip))?;
+        c_o.min(c_i)
+    };
+    let total_dec = ref_solver.tree().stats().decisions;
+    let exp = ref_solver.exploitability(1)?;
+    let ctx = TurnExactProbeContext::from_solver(oop_solver)?;
+    let scale = ctx.pot_utility_scale();
+    let raw_metric = if ctx.is_non_zero_sum() {
+        exp.nash_conv_chips
+    } else {
+        exp.exploitability_chips
+    };
+    Ok((
+        ContinuumRefEval {
+            metric_mpot: (raw_metric / scale) * 1000.0,
+            exploitability_raw: exp.exploitability_chips,
+            nash_conv_raw: exp.nash_conv_chips,
+            ref_decisions: total_dec,
+        },
+        copied,
+    ))
+}
+
 #[derive(Debug)]
 pub struct TurnAcmDoResult {
     pub solver: NodeLocalCfrSolver,
@@ -2106,10 +2450,8 @@ pub fn solve_turn_exact_acm_do(
 
     // Precompute all 48 river contexts + suit-symmetric 8-river Control-Variate subset ONCE (~0.7 ms!).
     let ctx = Arc::new(TurnExactProbeContext::from_spot(spot)?);
-    let scout_eval: Arc<dyn LeafValueEvaluator> = Arc::new(TurnProbeLeafEvaluator {
-        ctx: Arc::clone(&ctx),
-        min_bet: spot.min_bet(),
-    });
+    let scout_eval: Arc<dyn LeafValueEvaluator> =
+        Arc::new(TurnProbeLeafEvaluator::new(Arc::clone(&ctx), spot.min_bet()));
     let pot_scale = ctx.pot_utility_scale();
     let tau_add = cfg.tau_add_frac * pot_scale;
     let tau_merge = cfg.tau_merge_frac * pot_scale;

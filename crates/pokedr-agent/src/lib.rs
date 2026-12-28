@@ -17,6 +17,7 @@ pub mod subgame;
 pub mod tourney_dataset;
 pub mod tourney_eval;
 pub mod tourney_sizing;
+pub mod turn_game_plan;
 pub mod value_net;
 
 pub use agent::{AgentDecision, HunlAgent};
@@ -100,6 +101,10 @@ pub use tourney_sizing::{
     apply_tournament_sizing_to_tree_builder, screen_and_prune_street_bets,
     tournament_candidate_bet_grid, tournament_player_street_bets,
     tournament_player_street_raises,
+};
+pub use turn_game_plan::{
+    TurnGamePlan, TurnGamePlanConfig, compress_turn_ranges_orbit_preserving, plan_turn_game_tree,
+    run_bench_turn_gameplan, turn_villain_deterrence_grid,
 };
 pub use value_net::{
     BlockerAttnValueNetModel, EquitySetValueNetModel, PDRVN_MAGIC, PDRVN2_MAGIC, PDRVN3_MAGIC,
