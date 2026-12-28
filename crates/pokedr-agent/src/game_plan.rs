@@ -56,8 +56,8 @@ pub struct GamePlanConfig {
 impl Default for GamePlanConfig {
     fn default() -> Self {
         Self {
-            scout_target_combos: 96,
-            scout_iterations: 36,
+            scout_target_combos: 32,
+            scout_iterations: 14,
             kappa_leaf: 0.0012,
             max_raises: 2,
         }
@@ -98,24 +98,56 @@ impl FlopGamePlan {
     /// Villain grid), optionally applying exact MDF Snap-Replace to Villain's observed first bet.
     pub fn apply_to_tree_builder(
         &self,
-        mut tb: TreeBuilder,
+        tb: TreeBuilder,
         spr: f32,
         observed_villain_bet: Option<(f32, bool)>,
     ) -> TreeBuilder {
+        self.apply_to_tree_builder_with_min_raises(tb, spr, observed_villain_bet, 0)
+    }
+
+    /// Like [`apply_to_tree_builder`], ensuring both Hero and Villain `max_raises` are at least
+    /// `min_max_raises` and snap-replacing any observed live/audit off-grid Hero bet, Villain bet,
+    /// or Villain raise so `forced_path` never injects a low-reach twin ghost branch!
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_to_tree_builder_with_observed(
+        &self,
+        mut tb: TreeBuilder,
+        spr: f32,
+        observed_hero_bet: Option<(f32, bool)>,
+        observed_villain_bet: Option<(f32, bool)>,
+        observed_villain_raise_frac: Option<f32>,
+        min_max_raises: u8,
+    ) -> TreeBuilder {
         let vil = self.hero.other();
 
-        // 1. Apply Hero's optimized Game Plan
+        // 1. Apply Hero's optimized Game Plan (snap-replacing only if an external/audit forced
+        // Hero bet is off-plan; live Hero bets already match on-tree within <2% so stay untouched!).
+        let mut hero_bets = self.hero_flop_bets.clone();
+        let mut hero_on_donk = self.hero_apply_on_donk;
+        if let Some((f_obs, is_donk)) = observed_hero_bet {
+            if f_obs > 0.05 {
+                if hero_bets.is_empty() {
+                    if is_donk == hero_on_donk {
+                        hero_bets.push(BetSizeSpec::PotFraction(f_obs));
+                    }
+                } else if is_donk == hero_on_donk {
+                    snap_replace_mdf_ex(&mut hero_bets, f_obs, spr, f32::INFINITY);
+                } else {
+                    hero_on_donk = is_donk;
+                    snap_replace_mdf_ex(&mut hero_bets, f_obs, spr, f32::INFINITY);
+                }
+            }
+        }
         tb = tb
-            .with_player_street_bets(
+            .with_player_street_bets(Street::Flop, self.hero, hero_bets, hero_on_donk)
+            .with_player_street_raises(Street::Flop, self.hero, self.hero_flop_raises.clone())
+            .with_player_street_max_raises(
                 Street::Flop,
                 self.hero,
-                self.hero_flop_bets.clone(),
-                self.hero_apply_on_donk,
-            )
-            .with_player_street_raises(Street::Flop, self.hero, self.hero_flop_raises.clone())
-            .with_player_street_max_raises(Street::Flop, self.hero, self.hero_max_raises);
+                self.hero_max_raises.max(min_max_raises),
+            );
 
-        // 2. Apply Villain's fixed high-deterrence grid (with optional MDF Snap-Replace on live bet)
+        // 2. Apply Villain's fixed high-deterrence grid (with MDF Snap-Replace on live bet/raise)
         let mut vil_bets = self.villain_flop_bets.clone();
         let mut vil_donks = self.villain_donk_bets.clone();
         if let Some((f_obs, is_donk)) = observed_villain_bet {
@@ -133,15 +165,44 @@ impl FlopGamePlan {
         } else {
             tb = tb.with_player_street_bets(Street::Flop, vil, vil_bets, false);
         }
+        let mut vil_raises = self.villain_flop_raises.clone();
+        if let Some(r_obs) = observed_villain_raise_frac {
+            snap_replace_raise(&mut vil_raises, r_obs);
+        }
         tb = tb
-            .with_player_street_raises(Street::Flop, vil, self.villain_flop_raises.clone())
-            .with_player_street_max_raises(Street::Flop, vil, self.villain_max_raises);
+            .with_player_street_raises(Street::Flop, vil, vil_raises)
+            .with_player_street_max_raises(
+                Street::Flop,
+                vil,
+                self.villain_max_raises.max(min_max_raises),
+            );
         tb
+    }
+
+    pub fn apply_to_tree_builder_with_min_raises(
+        &self,
+        tb: TreeBuilder,
+        spr: f32,
+        observed_villain_bet: Option<(f32, bool)>,
+        min_max_raises: u8,
+    ) -> TreeBuilder {
+        self.apply_to_tree_builder_with_observed(
+            tb,
+            spr,
+            None,
+            observed_villain_bet,
+            None,
+            min_max_raises,
+        )
     }
 }
 
 /// Exact MDF-metric Snap-Replace (`|1/(1+bf) - 1/(1+f_obs)|`) for Villain's observed off-grid bet.
 fn snap_replace_mdf(bets: &mut [BetSizeSpec], f_obs: f32, spr: f32) {
+    snap_replace_mdf_ex(bets, f_obs, spr, 0.45);
+}
+
+fn snap_replace_mdf_ex(bets: &mut [BetSizeSpec], f_obs: f32, spr: f32, max_log_diff: f32) {
     if f_obs <= 0.05 || bets.is_empty() {
         return;
     }
@@ -165,10 +226,34 @@ fn snap_replace_mdf(bets: &mut [BetSizeSpec], f_obs: f32, spr: f32) {
         }
     }
     if best_log_diff > 0.02
-        && best_log_diff < 0.45
+        && best_log_diff < max_log_diff
         && !matches!(bets[best_idx], BetSizeSpec::AllIn)
     {
         bets[best_idx] = BetSizeSpec::PotFraction(f_obs);
+    }
+}
+
+/// Snap-Replace Villain's closest `PotFraction` raise slot onto an observed off-grid Flop raise
+/// (eliminating redundant twin raise branches like `0.85p` vs `1.00p` that starve DCFR+ reach!).
+fn snap_replace_raise(raises: &mut [RaiseSizeSpec], r_obs: f32) {
+    if r_obs <= 0.10 || raises.is_empty() {
+        return;
+    }
+    let mut best_idx: Option<usize> = None;
+    let mut best_log_diff = f32::INFINITY;
+    for (idx, r) in raises.iter().enumerate() {
+        if let RaiseSizeSpec::PotFraction(rf) = *r {
+            let d = (rf.max(0.10) / r_obs).ln().abs();
+            if d < best_log_diff {
+                best_log_diff = d;
+                best_idx = Some(idx);
+            }
+        }
+    }
+    if let Some(idx) = best_idx {
+        if best_log_diff > 0.02 && best_log_diff < 0.60 {
+            raises[idx] = RaiseSizeSpec::PotFraction(r_obs);
+        }
     }
 }
 
@@ -390,30 +475,33 @@ pub fn compress_ranges_orbit_preserving(
             t.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.canon.cmp(&b.canon)));
         }
 
-        // Allocate combo budget across active tiers with guaranteed minimum floor for Tier 3
-        // (sets/two-pair/straights/flushes) and Tier 1 (strong draws) so rare nut combos survive!
+        // Allocate combo budget across active tiers with proportional minimum floor so rare
+        // nut/draw combos survive while genuinely respecting small `target_k` (e.g. K=28..36)!
         let tot_mass: f64 = tier_mass.iter().sum::<f64>().max(1e-12);
         let mut tier_budget = [0usize; 4];
+        let floor_scale = (target_k as f64 / 96.0).clamp(0.25, 1.0);
         for ti in 0..4 {
             if tier_combos[ti] == 0 {
                 continue;
             }
             let min_floor = match ti {
-                3 => 16, // Strong Made (sets/two-pair/flushes/straights)
-                1 => 12, // Strong Draws
-                2 => 20, // One Pair
-                _ => 12, // Air / High Card
-            };
+                3 => (16.0 * floor_scale).round() as usize, // Strong Made
+                1 => (12.0 * floor_scale).round() as usize, // Strong Draws
+                2 => (20.0 * floor_scale).round() as usize, // One Pair
+                _ => (12.0 * floor_scale).round() as usize, // Air / High Card
+            }
+            .max(4);
             let prop = ((tier_mass[ti] / tot_mass) * target_k as f64).round() as usize;
             tier_budget[ti] = prop.max(min_floor).min(tier_combos[ti]);
         }
-        // Trim proportionally from largest tier if sum exceeds target_k + 12
+        // Trim proportionally from largest tier if sum exceeds target_k
         let max_tot = target_k;
+        let trim_floor = (4usize).min(target_k / 4);
         while tier_budget.iter().sum::<usize>() > max_tot {
             if let Some((ti, _)) = tier_budget
                 .iter()
                 .enumerate()
-                .filter(|&(i, &b)| b > 10 && tier_combos[i] > 10)
+                .filter(|&(i, &b)| b > trim_floor && tier_combos[i] > trim_floor)
                 .max_by_key(|&(_, &b)| b)
             {
                 tier_budget[ti] -= 1;
@@ -771,13 +859,16 @@ pub fn plan_flop_game_tree(
 
     let (vil_bets, vil_donks, vil_raises, _) =
         villain_deterrence_grid(spr, hero, pub_state.can_donk);
+    // Pass 1 scouts with `max_raises = 1` (proven on the 24-spot Rich Oracle and 1.6x faster on
+    // 3BP!), while the returned `FlopGamePlan` preserves full `cfg.max_raises` (`2`) for Pass 2!
+    let scout_max_raises = cfg.max_raises.min(1);
     let vil_max_raises = cfg.max_raises;
     let mut candidates = candidate_hero_plans(hero, pub_state.can_donk, spr);
     for c in &mut candidates {
         c.hero_max_raises = cfg.max_raises;
     }
     let mut tmpl = base_flop_template(spr);
-    tmpl.action_abstraction.raise.max_raises_per_street = cfg.max_raises;
+    tmpl.action_abstraction.raise.max_raises_per_street = scout_max_raises;
 
     // Build candidate trees first and pre-warm any FlopAllInMatrix cache ONCE on the main thread
     // so parallel candidate solves never race on duplicate FlopAllInMatrix computation.
@@ -790,11 +881,11 @@ pub fn plan_flop_game_tree(
                 hero_flop_bets: cand.hero_bets.clone(),
                 hero_apply_on_donk: cand.hero_apply_on_donk,
                 hero_flop_raises: cand.hero_raises.clone(),
-                hero_max_raises: cand.hero_max_raises,
+                hero_max_raises: scout_max_raises,
                 villain_flop_bets: vil_bets.clone(),
                 villain_donk_bets: vil_donks.clone(),
                 villain_flop_raises: vil_raises.clone(),
-                villain_max_raises: vil_max_raises,
+                villain_max_raises: scout_max_raises,
                 scout_hero_ev_pot: 0.0,
                 scout_leaves: 0,
                 scout_score: 0.0,
@@ -828,6 +919,16 @@ pub fn plan_flop_game_tree(
         })
         .collect::<Result<Vec<_>, String>>()?;
 
+    // Pre-warm compact `FlopActivePlan` ONCE on the main thread (parallel=true) before spawning
+    // parallel candidate solves, eliminating the 6-7 thread cold-cache thundering herd.
+    let t_pre = Instant::now();
+    let _ = crate::equity_features::prewarm_active_plan(
+        &pub_state.board,
+        comp_oop.combos(),
+        comp_ip.combos(),
+    );
+    let pre_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+
     // Pre-warm `FlopAllInMatrix` once if any candidate tree contains a Flop AllIn terminal.
     if let Some((_, first_ai_tree, _)) = built_candidates.iter().find(|(_, t, _)| {
         t.nodes.iter().any(|n| {
@@ -846,6 +947,7 @@ pub fn plan_flop_game_tree(
             Some(Arc::clone(&leaf_eval)),
         )?;
     }
+    let t_par = Instant::now();
 
     // 2. Evaluate all orthogonal Hero Game-Plan candidates in parallel on fixed `scout_iterations`.
     let eval_results: Result<Vec<(CandidatePlanSpec, f32, usize, f32)>, String> = built_candidates
@@ -873,17 +975,24 @@ pub fn plan_flop_game_tree(
                 },
                 |_| {},
             )?;
-            // Exact unshifted raw utility `(oop_raw, ip_raw)` — exact for BOTH ChipEV & ICM!
-            let (oop_raw, ip_raw) = solver.raw_strategy_ev_at_node(0)?;
-            let hero_ev = match hero {
-                Player::Oop => oop_raw,
-                Player::Ip => ip_raw,
-            };
+            // Exact unshifted single-side Hero raw utility (2x faster than evaluating both sides!).
+            let hero_ev = solver.raw_player_strategy_ev_at_root(hero)?;
             let hero_ev_pot = hero_ev / pot_scale;
             let score = hero_ev_pot - cfg.kappa_leaf * (n_leaves as f32);
             Ok((cand, hero_ev_pot, n_leaves, score))
         })
         .collect();
+    if std::env::var_os("POKEDR_GP_PROFILE").is_some() {
+        eprintln!(
+            "  GP_PROFILE hero={hero:?} k=({},{}) it={} prewarm={:.1}ms par_cfr={:.1}ms total={:.1}ms",
+            comp_oop.combos().len(),
+            comp_ip.combos().len(),
+            cfg.scout_iterations,
+            pre_ms,
+            t_par.elapsed().as_secs_f64() * 1000.0,
+            t0.elapsed().as_secs_f64() * 1000.0,
+        );
+    }
 
     let mut ranked = eval_results?;
     ranked.sort_by(|a, b| {

@@ -146,6 +146,33 @@ pub fn build_agent_config(
                     Some("1") | Some("true") => true,
                     _ => false,
                 };
+                if matches!(
+                    std::env::var("POKEDR_FLOP_GAME_PLAN").ok().as_deref(),
+                    Some("1") | Some("true")
+                ) {
+                    cfg.enable_flop_game_plan = true;
+                }
+                if let Ok(s) = std::env::var("POKEDR_GP_SCOUT_K") {
+                    if let Ok(v) = s.parse::<usize>() {
+                        if v >= 16 {
+                            cfg.flop_game_plan_config.scout_target_combos = v;
+                        }
+                    }
+                }
+                if let Ok(s) = std::env::var("POKEDR_GP_SCOUT_ITERS") {
+                    if let Ok(v) = s.parse::<u32>() {
+                        if v >= 4 {
+                            cfg.flop_game_plan_config.scout_iterations = v;
+                        }
+                    }
+                }
+                if let Ok(s) = std::env::var("POKEDR_GP_KAPPA") {
+                    if let Ok(v) = s.parse::<f32>() {
+                        if v >= 0.0 {
+                            cfg.flop_game_plan_config.kappa_leaf = v;
+                        }
+                    }
+                }
                 if let Ok(sz_path) = std::env::var("POKEDR_FLOP_SIZING_NET") {
                     if !sz_path.is_empty() && sz_path != "none" {
                         cfg.flop_sizing_net = Some(Arc::new(
@@ -380,6 +407,7 @@ pub fn run_agent_stdio(
     fgs_depth: u8,
     tourney_sizing: bool,
     online_size_pruning: bool,
+    flop_game_plan: bool,
 ) -> Result<(), String> {
     let mut cfg = build_agent_config(
         mode,
@@ -390,6 +418,9 @@ pub fn run_agent_stdio(
         safe_turn_vnet.as_ref(),
         safe_river_vnet.as_ref(),
     )?;
+    if flop_game_plan {
+        cfg.enable_flop_game_plan = true;
+    }
     if stack < 200 {
         return Err(format!("invalid --stack {stack} (must be >= 200 chips)"));
     }
@@ -1343,9 +1374,11 @@ pub fn run_duplicate_arena(
     villain_flop_vnet: Option<PathBuf>,
     villain_safe_turn_vnet: Option<PathBuf>,
     villain_safe_river_vnet: Option<PathBuf>,
+    flop_game_plan: bool,
+    villain_flop_game_plan: bool,
 ) -> Result<(), String> {
     pokedr_agent::subgame::reset_safe_gadget_stats();
-    let hero_cfg = build_agent_config(
+    let mut hero_cfg = build_agent_config(
         hero_mode,
         preflop_bp.as_ref(),
         preflop_vnet.as_ref(),
@@ -1354,6 +1387,9 @@ pub fn run_duplicate_arena(
         safe_turn_vnet.as_ref(),
         safe_river_vnet.as_ref(),
     )?;
+    if flop_game_plan {
+        hero_cfg.enable_flop_game_plan = true;
+    }
     let mut hero = ArenaBot::Pokedr(HunlAgent::with_config(hero_cfg, seed));
     let mut villain = if villain_preflop_bp.is_some()
         || villain_preflop_vnet.is_some()
@@ -1361,8 +1397,9 @@ pub fn run_duplicate_arena(
         || villain_flop_vnet.is_some()
         || villain_safe_turn_vnet.is_some()
         || villain_safe_river_vnet.is_some()
+        || villain_flop_game_plan
     {
-        let v_cfg = build_agent_config(
+        let mut v_cfg = build_agent_config(
             villain_name,
             villain_preflop_bp.as_ref(),
             villain_preflop_vnet.as_ref(),
@@ -1371,6 +1408,9 @@ pub fn run_duplicate_arena(
             villain_safe_turn_vnet.as_ref(),
             villain_safe_river_vnet.as_ref(),
         )?;
+        if villain_flop_game_plan {
+            v_cfg.enable_flop_game_plan = true;
+        }
         ArenaBot::Pokedr(HunlAgent::with_config(v_cfg, seed.wrapping_add(1_000_003)))
     } else {
         ArenaBot::from_name(villain_name, seed.wrapping_add(1_000_003))?
@@ -1622,8 +1662,9 @@ pub fn run_eval_exploitability(
     flop_vnet: Option<PathBuf>,
     safe_turn_vnet: Option<PathBuf>,
     safe_river_vnet: Option<PathBuf>,
+    flop_game_plan: bool,
 ) -> Result<(), String> {
-    let cfg = build_agent_config(
+    let mut cfg = build_agent_config(
         mode,
         preflop_bp.as_ref(),
         preflop_vnet.as_ref(),
@@ -1632,6 +1673,9 @@ pub fn run_eval_exploitability(
         safe_turn_vnet.as_ref(),
         safe_river_vnet.as_ref(),
     )?;
+    if flop_game_plan {
+        cfg.enable_flop_game_plan = true;
+    }
     println!(
         "=== Eval Exploitability & Leak Audit (mode={mode}, safe={}, preflop_rt={}, flop_depth={:?}, turn_depth={:?}, flop_iters={}/{}ms, turn_iters={}/{}ms, river_iters={}/{}ms) ===",
         cfg.enable_safe_resolving,
@@ -2115,6 +2159,7 @@ pub fn run_eval_lbr(
     flop_vnet: Option<PathBuf>,
     safe_turn_vnet: Option<PathBuf>,
     safe_river_vnet: Option<PathBuf>,
+    flop_game_plan: bool,
 ) -> Result<(), String> {
     let mut cfg = build_agent_config(
         mode,
@@ -2125,6 +2170,9 @@ pub fn run_eval_lbr(
         safe_turn_vnet.as_ref(),
         safe_river_vnet.as_ref(),
     )?;
+    if flop_game_plan {
+        cfg.enable_flop_game_plan = true;
+    }
     if let Some(spec) = fixed_iters {
         let parts: Vec<u32> = spec
             .split(',')

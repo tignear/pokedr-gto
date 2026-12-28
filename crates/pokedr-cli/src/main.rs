@@ -272,6 +272,8 @@ enum Command {
         tourney_sizing: bool,
         #[arg(long, default_value_t = false, help = "Enable online compact-range bet-size screening & pruning")]
         online_size_pruning: bool,
+        #[arg(long, default_value_t = false, help = "Enable strictly frequency-free Asymmetric Minimax Flop Game-Plan optimization")]
+        flop_game_plan: bool,
     },
     #[command(about = "Run a local duplicate HUNL 200BB match arena with BB/100, All-In EV, and 95% CI")]
     Arena {
@@ -309,6 +311,10 @@ enum Command {
         villain_safe_turn_vnet: Option<PathBuf>,
         #[arg(long, help = "Optional River-Root Safe Re-Solving ValueNet (.pdrvn, tag=5) for villain")]
         villain_safe_river_vnet: Option<PathBuf>,
+        #[arg(long, default_value_t = false, help = "Enable Asymmetric Minimax Flop Game-Plan optimization for hero")]
+        flop_game_plan: bool,
+        #[arg(long, default_value_t = false, help = "Enable Asymmetric Minimax Flop Game-Plan optimization for villain")]
+        villain_flop_game_plan: bool,
     },
     #[command(about = "Evaluate subgame exploitability (BB/100) and leak-audit metrics across 14 benchmark spots + preflop")]
     EvalExploitability {
@@ -326,6 +332,8 @@ enum Command {
         safe_turn_vnet: Option<PathBuf>,
         #[arg(long, help = "Optional River-Root Safe Re-Solving ValueNet (.pdrvn, tag=5)")]
         safe_river_vnet: Option<PathBuf>,
+        #[arg(long, default_value_t = false, help = "Enable Asymmetric Minimax Flop Game-Plan optimization")]
+        flop_game_plan: bool,
     },
     #[command(about = "Evaluate HUNL agent against Lisý & Bowling (2017) Local Best Response (LBR)")]
     EvalLbr {
@@ -374,6 +382,8 @@ enum Command {
         safe_turn_vnet: Option<PathBuf>,
         #[arg(long, help = "Optional River-Root Safe Re-Solving ValueNet (.pdrvn, tag=5)")]
         safe_river_vnet: Option<PathBuf>,
+        #[arg(long, default_value_t = false, help = "Enable Asymmetric Minimax Flop Game-Plan optimization")]
+        flop_game_plan: bool,
     },
     #[command(about = "Evaluate Flop ValueNet(s) directly against Exact Full-Tree Flop-to-River Nash equilibria (zero variance)")]
     EvalFlopOracle {
@@ -1032,6 +1042,7 @@ fn main() -> Result<(), String> {
             fgs_depth,
             tourney_sizing,
             online_size_pruning,
+            flop_game_plan,
         } => {
             agent_cli::run_agent_stdio(
                 &mode,
@@ -1054,6 +1065,7 @@ fn main() -> Result<(), String> {
                 fgs_depth,
                 tourney_sizing,
                 online_size_pruning,
+                flop_game_plan,
             )?;
         }
         Command::Arena {
@@ -1074,6 +1086,8 @@ fn main() -> Result<(), String> {
             villain_flop_vnet,
             villain_safe_turn_vnet,
             villain_safe_river_vnet,
+            flop_game_plan,
+            villain_flop_game_plan,
         } => {
             agent_cli::run_duplicate_arena(
                 pairs,
@@ -1093,6 +1107,8 @@ fn main() -> Result<(), String> {
                 villain_flop_vnet,
                 villain_safe_turn_vnet,
                 villain_safe_river_vnet,
+                flop_game_plan,
+                villain_flop_game_plan,
             )?;
         }
         Command::EvalExploitability {
@@ -1103,6 +1119,7 @@ fn main() -> Result<(), String> {
             flop_vnet,
             safe_turn_vnet,
             safe_river_vnet,
+            flop_game_plan,
         } => {
             agent_cli::run_eval_exploitability(
                 &mode,
@@ -1112,6 +1129,7 @@ fn main() -> Result<(), String> {
                 flop_vnet,
                 safe_turn_vnet,
                 safe_river_vnet,
+                flop_game_plan,
             )?;
         }
         Command::EvalLbr {
@@ -1130,6 +1148,7 @@ fn main() -> Result<(), String> {
             flop_vnet,
             safe_turn_vnet,
             safe_river_vnet,
+            flop_game_plan,
         } => {
             agent_cli::run_eval_lbr(
                 &mode,
@@ -1147,6 +1166,7 @@ fn main() -> Result<(), String> {
                 flop_vnet,
                 safe_turn_vnet,
                 safe_river_vnet,
+                flop_game_plan,
             )?;
         }
         Command::EvalFlopOracle {

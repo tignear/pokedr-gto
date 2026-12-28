@@ -134,6 +134,11 @@ pub struct SubgameConfig {
     /// Enable fast online compact-range bet-size screening & pruning (`~10–30ms`) at street roots
     /// to dynamically select the top 2–3 equilibrium sizes from a 5–6 size tournament candidate grid.
     pub enable_online_size_pruning: bool,
+    /// Enable strictly frequency-free Asymmetric Minimax Flop Game-Plan optimization (`Pass 1` on
+    /// `G`-orbit-preserving compact ranges against fixed high-deterrence Villain grid `T_V^det`).
+    pub enable_flop_game_plan: bool,
+    /// Hyperparameters for Pass 1 Flop Game-Plan optimization (`K`, fixed `scout_iterations`, `kappa_leaf`).
+    pub flop_game_plan_config: crate::game_plan::GamePlanConfig,
 }
 
 impl SubgameConfig {
@@ -187,6 +192,8 @@ impl SubgameConfig {
                 icm: None,
                 enable_tournament_sizing: false,
                 enable_online_size_pruning: false,
+                enable_flop_game_plan: false,
+                flop_game_plan_config: crate::game_plan::GamePlanConfig::default(),
             },
             AgentMode::Match => Self {
                 mode,
@@ -225,6 +232,8 @@ impl SubgameConfig {
                 icm: None,
                 enable_tournament_sizing: false,
                 enable_online_size_pruning: false,
+                enable_flop_game_plan: false,
+                flop_game_plan_config: crate::game_plan::GamePlanConfig::default(),
             },
         }
     }
@@ -879,7 +888,9 @@ pub fn postflop_abstraction_for_spot(street: Street, mode: AgentMode, spr: f32) 
             },
             raise: RaisePolicy {
                 raise_multiplier: 2.5,
-                raise_sizes: vec![RaiseSizeSpec::PreviousBetMultiplier(2.5)],
+                // PotFraction(0.85) replaces PreviousBetMultiplier(2.5), which produced tiny
+                // ~0.35p check-raises vs 0.25p-0.33p Flop c-bets (-27.3% Rich 49x48 Oracle loss!).
+                raise_sizes: vec![RaiseSizeSpec::PotFraction(0.85)],
                 max_raises_per_street: 1,
                 shove_spr_threshold: 0.0,
                 shove_commit_fraction: 1.0,
@@ -1320,7 +1331,7 @@ fn solve_postflop_subgame_inner(
     )?;
     if std::env::var_os("POKEDR_NODE_CFR_PROFILE").is_some() {
         eprintln!(
-            "  PROFILE st={street:?} states={} dec={} it={} ms={:.1} term_calls={} term_ms={:.1} allin_calls={} allin_flop_ms={:.1} allin_turn_ms={:.1}",
+            "  PROFILE st={street:?} fb_safe={safe_gadget_active} states={} dec={} it={} ms={:.1} term_calls={} term_ms={:.1} allin_calls={} allin_flop_ms={:.1} allin_turn_ms={:.1}",
             summary.states,
             summary.decision_states,
             summary.iterations,
@@ -1492,6 +1503,39 @@ pub fn solve_street_anchored_subgame_with_safe_alt_and_deadline(
     parent_safe_alt_1326: Option<(Player, &[f32], f32)>,
     deadline: Option<std::time::Instant>,
 ) -> Result<SolvedStreetTree, String> {
+    solve_street_anchored_subgame_with_plan_and_deadline(
+        street_start_state,
+        street_start_belief,
+        street_actions,
+        hero_seat,
+        hero_hand,
+        config,
+        override_iterations,
+        compute_exploitability,
+        use_safe_resolving,
+        parent_safe_alt_1326,
+        None,
+        0,
+        deadline,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn solve_street_anchored_subgame_with_plan_and_deadline(
+    street_start_state: &HunlState,
+    street_start_belief: &BeliefState,
+    street_actions: &[HunlAction],
+    hero_seat: Option<Seat>,
+    hero_hand: Option<(Card, Card)>,
+    config: &SubgameConfig,
+    override_iterations: Option<u32>,
+    compute_exploitability: bool,
+    use_safe_resolving: bool,
+    parent_safe_alt_1326: Option<(Player, &[f32], f32)>,
+    precomputed_flop_plan: Option<&crate::game_plan::FlopGamePlan>,
+    budget_deduct_ms: u64,
+    deadline: Option<std::time::Instant>,
+) -> Result<SolvedStreetTree, String> {
     let pub_state = street_start_state.to_postflop_public_state()?;
     let street = pub_state.street;
     let eff_stack = pub_state.oop_stack.min(pub_state.ip_stack);
@@ -1626,7 +1670,41 @@ pub fn solve_street_anchored_subgame_with_safe_alt_and_deadline(
     };
     let mut tb = TreeBuilder::new(template)
         .map_err(|e| format!("TreeBuilder::new failed: {e:?}"))?;
-    if use_hero_flop_sizing || use_thick_flop {
+    if let (true, Some(plan)) = (is_flop_before_chance, precomputed_flop_plan) {
+        // Strictly frequency-free Asymmetric Minimax Flop Game-Plan:
+        // Applies Hero's optimized Flop plan `T_H*` against Villain's fixed high-deterrence grid
+        // `T_V^det`, preserving exact MDF Snap-Replace on observed Villain bets/raises AND
+        // preventing ghost branches on externally-observed Hero bets!
+        let vil_p = plan.hero.other();
+        let obs_first_bet: Option<(Player, f32, bool)> = match forced_path.first() {
+            Some(ActionKind::Bet { amount }) => Some((
+                Player::Oop,
+                *amount as f32 / pub_state.pot.max(1) as f32,
+                pub_state.can_donk,
+            )),
+            Some(ActionKind::Check) => match forced_path.get(1) {
+                Some(ActionKind::Bet { amount }) => {
+                    Some((Player::Ip, *amount as f32 / pub_state.pot.max(1) as f32, false))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let obs_hero_bet = obs_first_bet
+            .filter(|(p, _, _)| *p == plan.hero)
+            .map(|(_, f, d)| (f, d));
+        let obs_vil_bet = obs_first_bet
+            .filter(|(p, _, _)| *p == vil_p)
+            .map(|(_, f, d)| (f, d));
+        tb = plan.apply_to_tree_builder_with_observed(
+            tb,
+            spr,
+            obs_hero_bet,
+            obs_vil_bet,
+            None,
+            needed_raises,
+        );
+    } else if use_hero_flop_sizing || use_thick_flop {
         if let Some(hs) = hero_seat {
             let hero_p = hs.postflop_player();
             let vil_p = hero_p.other();
@@ -2102,14 +2180,19 @@ pub fn solve_street_anchored_subgame_with_safe_alt_and_deadline(
     } else {
         iterations.min(16)
     };
+    let adjusted_budget_ms = if budget_deduct_ms > 0 && budget_ms < 30_000 {
+        budget_ms.saturating_sub(budget_deduct_ms).max(320)
+    } else {
+        budget_ms
+    };
     let effective_budget_ms = match deadline {
         Some(dl) => {
             let rem_ms = dl
                 .saturating_duration_since(std::time::Instant::now())
                 .as_millis() as u64;
-            budget_ms.min(rem_ms)
+            adjusted_budget_ms.min(rem_ms)
         }
-        None => budget_ms,
+        None => adjusted_budget_ms,
     };
     let summary = solver.run_for_budget_with_deadline(
         cfr_config,
@@ -2121,7 +2204,7 @@ pub fn solve_street_anchored_subgame_with_safe_alt_and_deadline(
     )?;
     if std::env::var_os("POKEDR_NODE_CFR_PROFILE").is_some() {
         eprintln!(
-            "  PROFILE st={street:?} states={} dec={} it={} ms={:.1} term_calls={} term_ms={:.1} allin_calls={} allin_flop_ms={:.1} allin_turn_ms={:.1}",
+            "  PROFILE st={street:?} fb_safe={safe_gadget_active} states={} dec={} it={} ms={:.1} term_calls={} term_ms={:.1} allin_calls={} allin_flop_ms={:.1} allin_turn_ms={:.1}",
             summary.states,
             summary.decision_states,
             summary.iterations,
@@ -2334,6 +2417,20 @@ pub fn solve_street_anchored_subgame_with_safe_alt_and_deadline(
         None
     };
 
+    if std::env::var_os("POKEDR_NODE_CFR_PROFILE").is_some() {
+        let tgt_orm = path_steps
+            .get(street_actions.len())
+            .map(|s| s.opp_reach_mass)
+            .unwrap_or(-1.0);
+        let plan_nm = precomputed_flop_plan
+            .map(|p| p.name.as_str())
+            .unwrap_or("none");
+        eprintln!(
+            "  PROFILE_ANCHORED plan={plan_nm} tgt_orm={tgt_orm:.5} parent_safe={} steps={}",
+            parent_safe_br_u1326.is_some(),
+            path_steps.len(),
+        );
+    }
     Ok(SolvedStreetTree {
         street,
         path_steps,

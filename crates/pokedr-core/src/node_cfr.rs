@@ -3280,6 +3280,29 @@ impl NodeLocalCfrSolver {
         Ok((components.oop_raw, components.ip_raw))
     }
 
+    /// Unshifted raw average-strategy EV at the root for a single `player` (2x faster than
+    /// `raw_strategy_ev_at_node(0)` when only Hero's root EV is needed, e.g. Pass-1 Game-Plan!).
+    pub fn raw_player_strategy_ev_at_root(&self, player: Player) -> Result<f32, String> {
+        let (oop_reach, ip_reach) = self.profile_reach_at_node(0)?;
+        let (own_r, opp_r) = match player {
+            Player::Oop => (&oop_reach, &ip_reach),
+            Player::Ip => (&ip_reach, &oop_reach),
+        };
+        let mut scratch = NodeLocalScratch::new(self);
+        let mut profile = vec![0.0f32; own_r.len()];
+        self.evaluate_side_into(
+            0,
+            player,
+            own_r,
+            opp_r,
+            NodeLocalEvaluationMode::Profile,
+            &mut profile,
+            &mut scratch,
+        )?;
+        let legal_z = self.legal_joint_weight(&oop_reach, &ip_reach);
+        Ok(reach_weighted_average_z(&profile, own_r, legal_z))
+    }
+
     pub fn action_ev_at_node(&self, node_index: usize) -> Result<NodeLocalActionEv, String> {
         let node = self
             .nodes

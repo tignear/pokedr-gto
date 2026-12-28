@@ -10,7 +10,7 @@ use crate::state::{HandOutcome, HandStreet, HunlAction, HunlState, Seat, parse_s
 use crate::subgame::{
     AgentMode, SolvedStreetTree, SolvedSubgameRoot, SubgameConfig, TurnRiverBridge,
     solve_postflop_subgame_with_constraint, solve_postflop_subgame_with_constraint_and_deadline,
-    solve_street_anchored_subgame_with_safe_alt_and_deadline,
+    solve_street_anchored_subgame_with_plan_and_deadline,
 };
 use pokedr_core::{Card, ComboWeight};
 use std::collections::HashMap;
@@ -68,6 +68,13 @@ struct StreetTreeCacheKey {
     solve_purpose: u8,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FlopGamePlanCacheKey {
+    board_cards: Vec<u8>,
+    street_start_prefix: String,
+    hero_seat: Seat,
+}
+
 /// Minimum fraction of opponent's street-start reach mass required to trust the in-tree
 /// equilibrium child node directly (below this threshold, opponent took an off-equilibrium
 /// zero-reach line so we fall back safely to solving from the mid-street node).
@@ -83,6 +90,9 @@ pub struct HunlAgent {
     rng: SplitMix64,
     /// Per-hand cache of solved street-anchored equilibrium trees.
     street_tree_cache: HashMap<StreetTreeCacheKey, SolvedStreetTree>,
+    /// Per-hand cache of Flop-root Game Plans keyed by `(board, street_start_prefix, hero_seat)`
+    /// (strictly public-range only, `hero_hand = None` -> zero mid-Flop re-planning & zero leakage).
+    flop_game_plan_cache: HashMap<FlopGamePlanCacheKey, crate::game_plan::FlopGamePlan>,
     /// Per-hand cache of mid-street fallback roots keyed by `(board, action_prefix)`.
     solved_cache: HashMap<BeliefCacheKey, SolvedSubgameRoot>,
     /// Executed-policy ledger (Astra Round-2): stores Hero's EXACT executed purified postflop
@@ -114,6 +124,7 @@ impl HunlAgent {
             config,
             rng: SplitMix64::new(seed),
             street_tree_cache: HashMap::new(),
+            flop_game_plan_cache: HashMap::new(),
             solved_cache: HashMap::new(),
             executed_hero_policy: HashMap::new(),
             preflop_offtree_cache: HashMap::new(),
@@ -197,15 +208,104 @@ impl HunlAgent {
 
     pub fn clear_hand_cache(&mut self) {
         self.street_tree_cache.clear();
+        self.flop_game_plan_cache.clear();
         self.solved_cache.clear();
         self.executed_hero_policy.clear();
         self.last_hand_key = None;
+    }
+
+    /// Inspect the number of cached Flop Game Plans in the current hand (for unit tests / telemetry).
+    pub fn cached_flop_game_plan_count(&self) -> usize {
+        self.flop_game_plan_cache.len()
+    }
+
+    /// Retrieve or compute (once per Flop root `(board, street_start_prefix, hero_seat)`) the
+    /// strictly frequency-free Asymmetric Minimax [`crate::game_plan::FlopGamePlan`].
+    /// Strictly public-range only (`hero_hand = None`), preserving exact suit symmetry & zero leakage.
+    fn get_or_compute_flop_game_plan(
+        &mut self,
+        state: &HunlState,
+        belief: &BeliefState,
+        board_key: &[u8],
+        street_start_prefix: &str,
+        hero_seat: Option<Seat>,
+    ) -> Result<(Option<crate::game_plan::FlopGamePlan>, u64), String> {
+        if !self.config.enable_flop_game_plan
+            || state.street != HandStreet::Flop
+            || self.config.flop_depth_limit
+                != pokedr_core::DepthLimit::BeforeChance(pokedr_core::Street::Flop)
+        {
+            return Ok((None, 0));
+        }
+        let (Some(hs), Some(leaf_eval)) = (hero_seat, &self.config.flop_leaf_evaluator) else {
+            return Ok((None, 0));
+        };
+        if (self.config.icm.is_some() || self.config.rake.is_raked())
+            && !leaf_eval.supports_utility_curve()
+        {
+            return Ok((None, 0));
+        }
+        let norm_prefix = street_start_prefix.trim_end_matches('/').to_string();
+        let gp_key = FlopGamePlanCacheKey {
+            board_cards: board_key.to_vec(),
+            street_start_prefix: norm_prefix,
+            hero_seat: hs,
+        };
+        if let Some(hit) = self.flop_game_plan_cache.get(&gp_key) {
+            return Ok((Some(hit.clone()), 0));
+        }
+        let pub_st = state.to_postflop_public_state()?;
+        let min_rel_gp = if self.config.max_range_combos_flop.is_none() {
+            1e-4
+        } else {
+            self.config.min_relative_weight
+        };
+        let oop_r = belief.to_range_spec(
+            Seat::Bb,
+            &pub_st.board,
+            min_rel_gp,
+            self.config.max_range_combos_flop,
+            None,
+        );
+        let ip_r = belief.to_range_spec(
+            Seat::Sb,
+            &pub_st.board,
+            min_rel_gp,
+            self.config.max_range_combos_flop,
+            None,
+        );
+        let icm_cfg_opt = if let Some(ref icm_spec) = self.config.icm {
+            Some(pokedr_core::IcmConfig::new(
+                pub_st.pot,
+                pub_st.oop_stack,
+                pub_st.ip_stack,
+                icm_spec.other_stacks.clone(),
+                icm_spec.payouts.clone(),
+            )?)
+        } else {
+            None
+        };
+        let plan = crate::game_plan::plan_flop_game_tree(
+            &pub_st,
+            &oop_r,
+            &ip_r,
+            hs.postflop_player(),
+            std::sync::Arc::clone(leaf_eval),
+            icm_cfg_opt.as_ref(),
+            self.config.rake,
+            self.config.flop_game_plan_config,
+        )?;
+        let fresh_scout_ms = plan.scout_ms.round() as u64;
+        self.flop_game_plan_cache.insert(gp_key, plan.clone());
+        Ok((Some(plan), fresh_scout_ms))
     }
 
     /// Prune per-hand postflop caches strictly above `max_board_len` cards (e.g. `3` to keep Flop
     /// solves while clearing Turn/River branches between multi-runout LBR rollouts).
     pub(crate) fn prune_hand_cache_above_board_len(&mut self, max_board_len: usize) {
         self.street_tree_cache
+            .retain(|k, _| k.board_cards.len() <= max_board_len);
+        self.flop_game_plan_cache
             .retain(|k, _| k.board_cards.len() <= max_board_len);
         self.solved_cache
             .retain(|k, _| k.board_cards.len() <= max_board_len);
@@ -261,6 +361,7 @@ impl HunlAgent {
         };
         if reset {
             self.street_tree_cache.clear();
+            self.flop_game_plan_cache.clear();
             self.solved_cache.clear();
             self.executed_hero_policy.clear();
             self.last_hand_key = hand_id.map(str::to_string);
@@ -687,7 +788,14 @@ impl HunlAgent {
                 let river_parent_safe_slice = river_parent_safe
                     .as_ref()
                     .map(|(p, v)| (*p, v.as_slice(), 0.75f32));
-                let st = solve_street_anchored_subgame_with_safe_alt_and_deadline(
+                let (precomputed_flop_plan, fresh_scout_ms) = self.get_or_compute_flop_game_plan(
+                    &state,
+                    &belief,
+                    &board_key,
+                    &prefix,
+                    hero_seat,
+                )?;
+                let st = solve_street_anchored_subgame_with_plan_and_deadline(
                     &state,
                     &belief,
                     street_actions,
@@ -698,6 +806,8 @@ impl HunlAgent {
                     is_last_street && compute_exploitability,
                     is_last_street && hero_seat.is_some(),
                     river_parent_safe_slice,
+                    precomputed_flop_plan.as_ref(),
+                    fresh_scout_ms,
                     step_deadline,
                 )?;
                 if !compute_exploitability {
@@ -730,13 +840,19 @@ impl HunlAgent {
                                 0.0,
                             );
                         } else {
-                            let p = step.combo_probs_for_observed_action_purified(act, 0.05);
+                            // Cold external replay (no live `executed_hero_policy` entry):
+                            // Use raw solver probabilities with a tiny `1e-3` public floor so
+                            // low-frequency Hero combos (`< 5%` purification) are NOT deleted from
+                            // mid-street fallback solves (preventing nearest-neighbor suit-blocker
+                            // aliasing like `KsQd` copying `KhQd`!) while remaining 100% public
+                            // (`hero_hand`-independent, exact suit symmetry preserved).
+                            let p = step.combo_probs_for_observed_action(act);
                             end_belief.update_with_combo_probs_on_board(
                                 step.actor,
                                 Some(&state.board),
                                 &step.combos,
                                 &p,
-                                0.0,
+                                0.001,
                             );
                         }
                     } else {
@@ -872,9 +988,10 @@ impl HunlAgent {
             Some(Seat::Sb) => 1u8,
             Some(Seat::Bb) => 2u8,
         };
+        let board_key: Vec<u8> = state.board.cards().iter().map(|c| c.index() as u8).collect();
         let cache_key = StreetTreeCacheKey {
-            board_cards: state.board.cards().iter().map(|c| c.index() as u8).collect(),
-            street_start_prefix: prefix,
+            board_cards: board_key.clone(),
+            street_start_prefix: prefix.clone(),
             street_actions_str: String::new(),
             solve_purpose,
         };
@@ -901,7 +1018,14 @@ impl HunlAgent {
             if let Some(cached) = self.street_tree_cache.get(&cache_key) {
                 cached.clone()
             } else {
-                let st = solve_street_anchored_subgame_with_safe_alt_and_deadline(
+                let (precomputed_flop_plan, fresh_scout_ms) = self.get_or_compute_flop_game_plan(
+                    &state,
+                    &belief,
+                    &board_key,
+                    &prefix,
+                    hero_seat,
+                )?;
+                let st = solve_street_anchored_subgame_with_plan_and_deadline(
                     &state,
                     &belief,
                     &[],
@@ -912,13 +1036,22 @@ impl HunlAgent {
                     false,
                     hero_seat.is_some(),
                     river_parent_safe_slice,
+                    precomputed_flop_plan.as_ref(),
+                    fresh_scout_ms,
                     deadline,
                 )?;
                 self.street_tree_cache.insert(cache_key, st.clone());
                 st
             }
         } else {
-            solve_street_anchored_subgame_with_safe_alt_and_deadline(
+            let (precomputed_flop_plan, fresh_scout_ms) = self.get_or_compute_flop_game_plan(
+                &state,
+                &belief,
+                &board_key,
+                &prefix,
+                hero_seat,
+            )?;
+            solve_street_anchored_subgame_with_plan_and_deadline(
                 &state,
                 &belief,
                 &[],
@@ -929,6 +1062,8 @@ impl HunlAgent {
                 true,
                 hero_seat.is_some(),
                 river_parent_safe_slice,
+                precomputed_flop_plan.as_ref(),
+                fresh_scout_ms,
                 deadline,
             )?
         };
@@ -2164,6 +2299,121 @@ mod tests {
         assert!(
             err.contains("ICM"),
             "expected explicit ICM safety guard error for zero-sum ValueNet, got: {err}"
+        );
+    }
+
+    #[test]
+    fn flop_game_plan_caches_per_root_and_preserves_exact_suit_symmetry() {
+        // Deterministic, strictly G-invariant Flop leaf evaluator (pure half-pot + rank-sum signal).
+        #[derive(Debug)]
+        struct SymFlopEval;
+        impl pokedr_core::LeafValueEvaluator for SymFlopEval {
+            fn evaluate_leaf(
+                &self,
+                ctx: &pokedr_core::LeafEvalContext<'_>,
+                out: &mut [f32],
+            ) -> Result<(), String> {
+                let (mine, opp, opp_r) = match ctx.update_player {
+                    pokedr_core::Player::Oop => (ctx.oop_combos, ctx.ip_combos, ctx.ip_reach),
+                    pokedr_core::Player::Ip => (ctx.ip_combos, ctx.oop_combos, ctx.oop_reach),
+                };
+                let pot_f = ctx.pot as f32;
+                let commit = match ctx.update_player {
+                    pokedr_core::Player::Oop => ctx.oop_total_commit as f32,
+                    pokedr_core::Player::Ip => ctx.ip_total_commit as f32,
+                };
+                let mut opp_tot = 0.0f32;
+                let mut opp_c = [0.0f32; 52];
+                for (j, cw) in opp.iter().enumerate() {
+                    let r = if j < opp_r.len() { opp_r[j] } else { cw.weight };
+                    opp_tot += r;
+                    opp_c[cw.first.index()] += r;
+                    opp_c[cw.second.index()] += r;
+                }
+                for (i, cw) in mine.iter().enumerate() {
+                    let m = (opp_tot - opp_c[cw.first.index()] - opp_c[cw.second.index()]).max(0.0);
+                    let s = ((cw.first.rank.index() + cw.second.rank.index()) as f32) / 24.0;
+                    out[i] = m * ((0.35 + 0.30 * s) * pot_f - commit);
+                }
+                Ok(())
+            }
+        }
+
+        let make_agent = || {
+            let mut cfg = SubgameConfig::for_mode(AgentMode::FastEval);
+            cfg.flop_depth_limit = pokedr_core::DepthLimit::BeforeChance(pokedr_core::Street::Flop);
+            cfg.flop_leaf_evaluator = Some(std::sync::Arc::new(SymFlopEval));
+            cfg.max_range_combos_flop = Some(80);
+            cfg.flop_iterations = 24;
+            cfg.flop_budget_ms = 60_000;
+            cfg.decision_budget_ms = 60_000;
+            cfg.enable_flop_game_plan = true;
+            cfg.flop_game_plan_config = crate::game_plan::GamePlanConfig {
+                scout_target_combos: 28,
+                scout_iterations: 8,
+                kappa_leaf: 0.0012,
+                max_raises: 2,
+            };
+            HunlAgent::with_config(cfg, 101)
+        };
+
+        // Two-Tone Flop Jh 4d 3d: c <-> s is an exact off-board symmetry!
+        let board = vec![
+            Card::from_str("Jh").unwrap(),
+            Card::from_str("4d").unwrap(),
+            Card::from_str("3d").unwrap(),
+        ];
+        let mut a1 = make_agent();
+        let mut a2 = make_agent();
+        let d_root = a1
+            .act_slumbot(
+                0,
+                (Card::from_str("Ac").unwrap(), Card::from_str("Ks").unwrap()),
+                &board,
+                "b225c/",
+                Some("gp_sym_h1"),
+            )
+            .unwrap();
+        assert_eq!(d_root.street, HandStreet::Flop);
+        assert_eq!(a1.cached_flop_game_plan_count(), 1);
+
+        // Follow-up action on the same Flop (after OOP checks and IP bets 0.50p) MUST reuse the
+        // exact cached FlopGamePlan (count remains 1 -> 0ms re-planning!).
+        let d_face_bet_1 = a1
+            .act_slumbot(
+                0,
+                (Card::from_str("Ac").unwrap(), Card::from_str("Ks").unwrap()),
+                &board,
+                "b225c/kb225",
+                Some("gp_sym_h1"),
+            )
+            .unwrap();
+        assert_eq!(a1.cached_flop_game_plan_count(), 1);
+
+        // Separate agent queried with suit-twin hand AsKc MUST produce bit-identical distribution
+        // (`xproc_L1 < 1e-5`, proving exact G-symmetry and zero private-hand leakage!).
+        let d_face_bet_2 = a2
+            .act_slumbot(
+                0,
+                (Card::from_str("As").unwrap(), Card::from_str("Kc").unwrap()),
+                &board,
+                "b225c/kb225",
+                Some("gp_sym_h2"),
+            )
+            .unwrap();
+        assert_eq!(d_face_bet_1.distribution.len(), d_face_bet_2.distribution.len());
+        let l1: f32 = d_face_bet_1
+            .distribution
+            .iter()
+            .zip(d_face_bet_2.distribution.iter())
+            .map(|((a, p1), (b, p2))| {
+                assert_eq!(a, b);
+                (p1 - p2).abs()
+            })
+            .sum();
+        assert!(
+            l1 < 1e-5,
+            "Flop Game-Plan violated cross-agent off-board suit symmetry / non-leakage: L1={l1:.6}"
         );
     }
 }
