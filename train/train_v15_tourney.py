@@ -564,14 +564,13 @@ def main() -> int:
                             combo_cards,
                             return_deriv=True,
                         )
-                        _, _, dpo_sp, _ = project_box_zs_with_deriv(
+                        _, _, dv_o, _ = project_box_zs_with_deriv(
                             po_s, pi_s, dpo_s, dpi_s,
                             wo_c.index_select(0, sidx).float(),
                             wi_c.index_select(0, sidx).float(),
                             pm_c.index_select(0, sidx).float(),
                             spr_s,
                         )
-                        dv_o = (wo_c.index_select(0, sidx).float() * dpo_sp).sum(dim=1) / pm_c.index_select(0, sidx).float().clamp_min(1e-8)
                         loss_sob = F.huber_loss(dv_o, sob_c.index_select(0, sidx).float(), delta=0.05)
 
             loss = (

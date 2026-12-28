@@ -1205,7 +1205,12 @@ impl NodeLocalCfrSolver {
                 }
             ) {
                 let c = if let Some(ref icm) = self.icm {
-                    LeafUtilityCurve::from_icm(icm, node.pot, node.oop_stack, node.ip_stack)
+                    LeafUtilityCurve::from_icm_at_commit(
+                        icm,
+                        node.pot,
+                        node.oop_total_commit,
+                        node.ip_total_commit,
+                    )
                 } else {
                     LeafUtilityCurve::from_rake(
                         self.rake,

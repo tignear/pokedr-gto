@@ -487,6 +487,29 @@ impl LeafUtilityCurve {
         })
     }
 
+    /// Precompute exact Malmuth-Harville ICM `LeafUtilityCurve` at a node with total commits
+    /// `(oop_total_commit, ip_total_commit)` using the TRUE unclamped tournament stacks
+    /// `(icm.oop_root_stack - oc, icm.ip_root_stack - ic)`.
+    ///
+    /// CRITICAL: `PublicTree` clamps `node.oop_stack / node.ip_stack` to the effective stack
+    /// `min(oop, ip)` for betting actions, so callers inside `NodeLocalCfrSolver` or dataset
+    /// generators MUST use this method (never `node.oop_stack / node.ip_stack`) so `u_fold_p`,
+    /// `delta_u_pot_p`, `w_p`, and `kappa_p` match the exact unclamped terminal utilities!
+    pub fn from_icm_at_commit(
+        icm: &IcmConfig,
+        leaf_pot: u32,
+        oop_total_commit: u32,
+        ip_total_commit: u32,
+    ) -> Self {
+        let true_oop_stack = (icm.oop_root_stack - oop_total_commit as f64)
+            .max(0.0)
+            .round() as u32;
+        let true_ip_stack = (icm.ip_root_stack - ip_total_commit as f64)
+            .max(0.0)
+            .round() as u32;
+        Self::from_icm(icm, leaf_pot, true_oop_stack, true_ip_stack)
+    }
+
     /// Precompute exact Cash-Game Rake-Cap `LeafUtilityCurve` for a specific leaf node.
     pub fn from_rake(
         rake: crate::RakeConfig,

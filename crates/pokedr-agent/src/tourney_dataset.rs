@@ -446,7 +446,12 @@ fn pack_tourney_node_sample(
     let mean_u_o = (sum_u_o / pair_mass) as f32;
     let mean_u_i = (sum_u_i / pair_mass) as f32;
     let c_sd_true = curve.c_sd(mean_eq_o, mean_eq_i);
-    let actual_sum = (curve.w_oop * mean_u_o + curve.w_ip * mean_u_i).clamp(curve.s_min, curve.s_max);
+    let raw_sum = curve.w_oop * mean_u_o + curve.w_ip * mean_u_i;
+    // Strict conservation guard: reject any misaligned stack/curve sample instead of poisoning training!
+    if !raw_sum.is_finite() || raw_sum < curve.s_min - 0.08 || raw_sum > curve.s_max + 0.08 {
+        return None;
+    }
+    let actual_sum = raw_sum.clamp(curve.s_min, curve.s_max);
     let tau_true = if curve.is_chipev {
         0.0
     } else {
@@ -663,9 +668,12 @@ fn solve_single_tourney_tree(
                 cn.oop_total_commit,
                 cn.ip_total_commit,
             ),
-            UtilityRegime::Icm(icm) => {
-                LeafUtilityCurve::from_icm(icm, cn.pot, cn.oop_stack, cn.ip_stack)
-            }
+            UtilityRegime::Icm(icm) => LeafUtilityCurve::from_icm_at_commit(
+                icm,
+                cn.pot,
+                cn.oop_total_commit,
+                cn.ip_total_commit,
+            ),
             UtilityRegime::Rake(rake) => LeafUtilityCurve::from_rake(
                 *rake,
                 cn.pot,
