@@ -699,6 +699,15 @@ enum Command {
         #[arg(long, default_value_t = 2, help = "Maximum raises per Turn street (default = 2)")]
         max_raises: u8,
     },
+    #[command(about = "Run Phase 2A-2 Kill #5 Anti-Goodhart Calibration for LeafValueEvaluator ACM-DO on Turn->44-River Reference")]
+    BenchAcmDoTurnVnet {
+        #[arg(long, default_value = "work/models/turn_end_v7_r2_100k_c48.pdrvn", help = "BeforeChance(Turn) ValueNet (.pdrvn, tag=2)")]
+        turn_vnet: PathBuf,
+        #[arg(long, default_value = "0.0,0.5,1.0,1.5,2.0", help = "Comma-separated lambda_good values to calibrate against Kill #5")]
+        lambdas: String,
+        #[arg(long, default_value_t = 2, help = "Maximum raises per Turn street (default = 2)")]
+        max_raises: u8,
+    },
 }
 
 fn main() -> Result<(), String> {
@@ -1526,6 +1535,25 @@ fn main() -> Result<(), String> {
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             pokedr_core::acm_do_turn::run_acm_do_turn_continuum_benchmark(&budgets, max_raises)?;
+        }
+        Command::BenchAcmDoTurnVnet {
+            turn_vnet,
+            lambdas,
+            max_raises,
+        } => {
+            let lam_vec: Vec<f32> = lambdas
+                .split(',')
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| {
+                    s.trim()
+                        .parse::<f32>()
+                        .map_err(|e| format!("invalid lambda '{s}': {e}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let eval = pokedr_agent::load_leaf_evaluator(&turn_vnet)?;
+            pokedr_core::acm_do_leaf::run_acm_do_turn_vnet_kill5_benchmark(
+                eval, &lam_vec, max_raises,
+            )?;
         }
     }
     Ok(())

@@ -411,7 +411,7 @@ pub struct FlopChanceNodeCfv {
 }
 
 #[derive(Debug)]
-struct FlopAllInMatrix {
+pub(crate) struct FlopAllInMatrix {
     n_o: usize,
     n_i: usize,
     oop_live: Vec<bool>,
@@ -425,7 +425,11 @@ struct FlopAllInMatrix {
 }
 
 impl FlopAllInMatrix {
-    fn cached(board: &Board, oop_combos: &[ComboWeight], ip_combos: &[ComboWeight]) -> Arc<Self> {
+    pub(crate) fn cached(
+        board: &Board,
+        oop_combos: &[ComboWeight],
+        ip_combos: &[ComboWeight],
+    ) -> Arc<Self> {
         let board_key = board
             .cards()
             .iter()
@@ -620,6 +624,124 @@ impl FlopAllInMatrix {
             ip_cards,
             eq_oop,
             tie_oop,
+        }
+    }
+
+    /// Commutative `f64` exact 990-runout Flop All-In CFV evaluation (ChipEV, ICM, or Capped Rake).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_side_f64_into(
+        &self,
+        target: Player,
+        opp_reach: &[f32],
+        same_combo_indices: &[Option<usize>],
+        outcome_scale: f32,
+        net_offset: f32,
+        tie_bonus: f32,
+        out: &mut [f32],
+    ) {
+        let n_o = self.n_o;
+        let n_i = self.n_i;
+        let os64 = outcome_scale as f64;
+        let no64 = net_offset as f64;
+        let tb64 = tie_bonus as f64;
+        let win_scale = 2.0 * os64;
+        match target {
+            Player::Oop => {
+                let lose_pay = no64 - os64;
+                let mut ip_tot = 0.0f64;
+                let mut ip_card = [0.0f64; 52];
+                for j in 0..n_i {
+                    if !self.ip_live[j] {
+                        continue;
+                    }
+                    let w = opp_reach[j] as f64;
+                    if w != 0.0 {
+                        let (c1, c2) = self.ip_cards[j];
+                        ip_tot += w;
+                        ip_card[c1] += w;
+                        ip_card[c2] += w;
+                    }
+                }
+                if ip_tot <= 0.0 {
+                    out.fill(0.0);
+                    return;
+                }
+                for i in 0..n_o {
+                    if !self.oop_live[i] {
+                        out[i] = 0.0;
+                        continue;
+                    }
+                    let (c1, c2) = self.oop_cards[i];
+                    let same = same_combo_indices[i].map_or(0.0, |j| opp_reach[j] as f64);
+                    let compat = (ip_tot - (ip_card[c1] + ip_card[c2]) + same).max(0.0);
+                    let e_row = &self.eq_oop[i * n_i..(i + 1) * n_i];
+                    let mut eq_sum = 0.0f64;
+                    for j in 0..n_i {
+                        eq_sum += (e_row[j] as f64) * (opp_reach[j] as f64);
+                    }
+                    let mut val = lose_pay * compat + win_scale * eq_sum;
+                    if tb64 != 0.0 {
+                        let t_row = &self.tie_oop[i * n_i..(i + 1) * n_i];
+                        let mut tie_sum = 0.0f64;
+                        for j in 0..n_i {
+                            tie_sum += (t_row[j] as f64) * (opp_reach[j] as f64);
+                        }
+                        val += tb64 * tie_sum;
+                    }
+                    out[i] = val as f32;
+                }
+            }
+            Player::Ip => {
+                let win_pay = os64 + no64;
+                let mut oop_tot = 0.0f64;
+                let mut oop_card = [0.0f64; 52];
+                let mut eq_acc = vec![0.0f64; n_i];
+                let mut tie_acc = if tb64 != 0.0 {
+                    vec![0.0f64; n_i]
+                } else {
+                    Vec::new()
+                };
+                for i in 0..n_o {
+                    if !self.oop_live[i] {
+                        continue;
+                    }
+                    let w = opp_reach[i] as f64;
+                    if w != 0.0 {
+                        let (c1, c2) = self.oop_cards[i];
+                        oop_tot += w;
+                        oop_card[c1] += w;
+                        oop_card[c2] += w;
+                        let e_row = &self.eq_oop[i * n_i..(i + 1) * n_i];
+                        for j in 0..n_i {
+                            eq_acc[j] += (e_row[j] as f64) * w;
+                        }
+                        if tb64 != 0.0 {
+                            let t_row = &self.tie_oop[i * n_i..(i + 1) * n_i];
+                            for j in 0..n_i {
+                                tie_acc[j] += (t_row[j] as f64) * w;
+                            }
+                        }
+                    }
+                }
+                if oop_tot <= 0.0 {
+                    out.fill(0.0);
+                    return;
+                }
+                for j in 0..n_i {
+                    if !self.ip_live[j] {
+                        out[j] = 0.0;
+                        continue;
+                    }
+                    let (c1, c2) = self.ip_cards[j];
+                    let same = same_combo_indices[j].map_or(0.0, |i| opp_reach[i] as f64);
+                    let compat = (oop_tot - (oop_card[c1] + oop_card[c2]) + same).max(0.0);
+                    let mut val = win_pay * compat - win_scale * eq_acc[j];
+                    if tb64 != 0.0 {
+                        val += tb64 * tie_acc[j];
+                    }
+                    out[j] = val as f32;
+                }
+            }
         }
     }
 }
