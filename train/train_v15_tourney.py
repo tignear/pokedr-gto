@@ -29,7 +29,7 @@ from model_v15 import (
     project_tourney_cons_torch,
 )
 from model_v2 import compute_eqv2_features_v14_gpu
-from suit_aug import build_combo_tables
+from suit_aug import build_24_suit_permutations, build_combo_tables
 from train_v4 import load_weighted_shards_to_gpu, weighted_eqv2_loss
 
 PDRTC_MAGIC = b"PDRTC001"
@@ -50,6 +50,7 @@ PDRTC_DTYPE = np.dtype(
         ("tau_true", "<f4"),
         ("nash_conv_pot", "<f4"),
         ("regime_tag", "<u4"),
+        ("pad", "<u8"),
     ]
 )
 assert PDRTC_DTYPE.itemsize == 144, f"Unexpected PDRTC record size {PDRTC_DTYPE.itemsize}"
@@ -147,6 +148,72 @@ def unpack_split_batch(split_t, idx: torch.Tensor):
     )
 
 
+def build_suit_aug_gpu_tables(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return `(card_fwd[24, 52] int64, combo_gather[24, 1326] int64)` on `device`.
+
+    Applying permutation `p`:
+      - board card `old_c` -> `card_fwd[p, old_c]`
+      - combo vector `x[new_combo]` = `x_old[combo_gather[p, new_combo]]`
+    """
+    card_gather_np, combo_gather_np = build_24_suit_permutations()
+    # Invert card_gather so card_fwd[p, card_gather[p, c]] == c
+    card_fwd_np = np.zeros_like(card_gather_np)
+    for p in range(24):
+        for new_c in range(52):
+            card_fwd_np[p, card_gather_np[p, new_c]] = new_c
+    return (
+        torch.from_numpy(card_fwd_np).to(device=device, dtype=torch.long),
+        torch.from_numpy(combo_gather_np).to(device=device, dtype=torch.long),
+    )
+
+
+def apply_suit_aug_batch(
+    card_fwd: torch.Tensor,
+    combo_gather: torch.Tensor,
+    oop_r: torch.Tensor,
+    ip_r: torch.Tensor,
+    oop_y: torch.Tensor,
+    ip_y: torch.Tensor,
+    eq_oop: torch.Tensor,
+    eq_ip: torch.Tensor,
+    std_oop: torch.Tensor,
+    std_ip: torch.Tensor,
+    nut_oop: torch.Tensor,
+    nut_ip: torch.Tensor,
+    eq6_oop: torch.Tensor,
+    eq6_ip: torch.Tensor,
+    boards_b: torch.Tensor,
+):
+    """Exact random 24-way suit permutation per sample on GPU (zero host sync)."""
+    bsz = oop_r.shape[0]
+    p_idx = torch.randint(0, 24, (bsz,), device=oop_r.device)
+    kg = combo_gather.index_select(0, p_idx)  # [B, 1326]
+    cf = card_fwd.index_select(0, p_idx)      # [B, 52]
+
+    # Permute board card slots 1..6 where card < 52; keep col 0 (board_len) intact
+    cards = boards_b[:, 1:6].long()
+    valid = cards < 52
+    mapped = cf.gather(1, cards.clamp(0, 51))
+    new_cards = torch.where(valid, mapped, cards).to(boards_b.dtype)
+    boards_aug = torch.cat([boards_b[:, :1], new_cards], dim=1)
+
+    return (
+        oop_r.gather(1, kg),
+        ip_r.gather(1, kg),
+        oop_y.gather(1, kg),
+        ip_y.gather(1, kg),
+        eq_oop.gather(1, kg),
+        eq_ip.gather(1, kg),
+        std_oop.gather(1, kg),
+        std_ip.gather(1, kg),
+        nut_oop.gather(1, kg),
+        nut_ip.gather(1, kg),
+        eq6_oop.gather(1, kg),
+        eq6_ip.gather(1, kg),
+        boards_aug,
+    )
+
+
 def impute_can_donk(meta_b: torch.Tensor, training: bool) -> torch.Tensor:
     if meta_b.shape[1] >= 6:
         unobs = meta_b[:, 5] < 0.0
@@ -189,6 +256,8 @@ def main() -> int:
     parser.add_argument("--huber-delta", type=float, default=0.05)
     parser.add_argument("--tau-weight", type=float, default=2.0)
     parser.add_argument("--sobolev-weight", type=float, default=0.25)
+    parser.add_argument("--r-own-mask-prob", type=float, default=0.08)
+    parser.add_argument("--no-suit-aug", action="store_true")
     parser.add_argument("--val-frac", type=float, default=0.10)
     parser.add_argument("--chipev-val-frac", type=float, default=0.05)
     parser.add_argument("--ema-decay", type=float, default=0.992)
@@ -236,6 +305,11 @@ def main() -> int:
     tn_tr_n = tn_tr[0].shape[0]
     tn_va_n = tn_va[0].shape[0]
     combo_cards = torch.from_numpy(build_combo_tables()[0]).to(device)
+    card_fwd, combo_gather = build_suit_aug_gpu_tables(device)
+    ce_probs = ce_tr[11].float().clamp_min(1e-6)
+    ce_probs = ce_probs / ce_probs.sum()
+    tn_probs = tn_tr[11].float().clamp_min(1e-6)
+    tn_probs = tn_probs / tn_probs.sum()
 
     model = TourneySobolevNet(
         global_h=args.global_h,
@@ -392,17 +466,28 @@ def main() -> int:
         tr_loss_acc = 0.0
         tr_tau_acc = 0.0
         for step in range(args.steps_per_epoch):
-            idx_tn = torch.randint(0, tn_tr_n, (bsz_tn,), device=device)
-            idx_ce = torch.randint(0, ce_tr_n, (bsz_ce,), device=device)
+            idx_tn = torch.multinomial(tn_probs, bsz_tn, replacement=True)
+            idx_ce = torch.multinomial(ce_probs, bsz_ce, replacement=True)
 
             # 1. Tournament forward + KKT projection + tau supervision (Sobolev strictly OFF!)
             m_t, or_t, ir_t, oy_t, iy_t, eqo_t, eqi_t, so_t, si_t, no_t, ni_t, sw_t, _, eq6o_t, eq6i_t, bd_t = unpack_split_batch(tn_tr, idx_tn)
             r23_t = tc_tr[0].index_select(0, idx_tn)
             aux_t = tc_tr[1].index_select(0, idx_tn)
+            if not args.no_suit_aug:
+                or_t, ir_t, oy_t, iy_t, eqo_t, eqi_t, so_t, si_t, no_t, ni_t, eq6o_t, eq6i_t, bd_t = apply_suit_aug_batch(
+                    card_fwd, combo_gather, or_t, ir_t, oy_t, iy_t, eqo_t, eqi_t, so_t, si_t, no_t, ni_t, eq6o_t, eq6i_t, bd_t
+                )
             m_t = impute_can_donk(m_t, training=True)
             g_t, fo_t, fi_t, mip_t, moop_t, pm_t = compute_eqv2_features_v14_gpu(
                 m_t, bd_t, or_t, ir_t, eqo_t, eqi_t, eq6o_t, eq6i_t, so_t, si_t, no_t, ni_t, combo_cards
             )
+            fo_t_in, fi_t_in = fo_t, fi_t
+            if args.r_own_mask_prob > 0.0:
+                fo_t_in, fi_t_in = fo_t.clone(), fi_t.clone()
+                mo_t = (or_t > 0) & (torch.rand_like(or_t) < args.r_own_mask_prob)
+                mi_t = (ir_t > 0) & (torch.rand_like(ir_t) < args.r_own_mask_prob)
+                fo_t_in[..., 12] = torch.where(mo_t, torch.zeros_like(fo_t_in[..., 12]), fo_t_in[..., 12])
+                fi_t_in[..., 12] = torch.where(mi_t, torch.zeros_like(fi_t_in[..., 12]), fi_t_in[..., 12])
             wo_t = or_t * mip_t
             wi_t = ir_t * moop_t
             kwo_t, kwi_t = aux_t[:, 0], aux_t[:, 1]
@@ -411,28 +496,39 @@ def main() -> int:
 
             # 2. ChipEV replay forward (+ exact Sobolev on finite-sob samples)
             m_c, or_c, ir_c, oy_c, iy_c, eqo_c, eqi_c, so_c, si_c, no_c, ni_c, sw_c, sob_c, eq6o_c, eq6i_c, bd_c = unpack_split_batch(ce_tr, idx_ce)
+            if not args.no_suit_aug:
+                or_c, ir_c, oy_c, iy_c, eqo_c, eqi_c, so_c, si_c, no_c, ni_c, eq6o_c, eq6i_c, bd_c = apply_suit_aug_batch(
+                    card_fwd, combo_gather, or_c, ir_c, oy_c, iy_c, eqo_c, eqi_c, so_c, si_c, no_c, ni_c, eq6o_c, eq6i_c, bd_c
+                )
             m_c = impute_can_donk(m_c, training=True)
             g_c, fo_c, fi_c, mip_c, moop_c, pm_c = compute_eqv2_features_v14_gpu(
                 m_c, bd_c, or_c, ir_c, eqo_c, eqi_c, eq6o_c, eq6i_c, so_c, si_c, no_c, ni_c, combo_cards
             )
+            fo_c_in, fi_c_in = fo_c, fi_c
+            if args.r_own_mask_prob > 0.0:
+                fo_c_in, fi_c_in = fo_c.clone(), fi_c.clone()
+                mo_c = (or_c > 0) & (torch.rand_like(or_c) < args.r_own_mask_prob)
+                mi_c = (ir_c > 0) & (torch.rand_like(ir_c) < args.r_own_mask_prob)
+                fo_c_in[..., 12] = torch.where(mo_c, torch.zeros_like(fo_c_in[..., 12]), fo_c_in[..., 12])
+                fi_c_in[..., 12] = torch.where(mi_c, torch.zeros_like(fi_c_in[..., 12]), fi_c_in[..., 12])
             wo_c = or_c * mip_c
             wi_c = ir_c * moop_c
 
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
                 po_t, pi_t, tau_p, c_sd_t, _ = model.forward_tourney(
-                    g_t, fo_t, fi_t, eqo_t, eqi_t, or_t, ir_t, wo_t, wi_t, combo_cards,
+                    g_t, fo_t_in, fi_t_in, eqo_t, eqi_t, or_t, ir_t, wo_t, wi_t, combo_cards,
                     risk_global_23=r23_t, kkt_wo=kwo_t, kkt_wi=kwi_t, s_min=smin_t, s_max=smax_t,
                 )
                 po_c, pi_c, _, c_sd_c, spr_c = model.forward_tourney(
-                    g_c, fo_c, fi_c, eqo_c, eqi_c, or_c, ir_c, wo_c, wi_c, combo_cards
+                    g_c, fo_c_in, fi_c_in, eqo_c, eqi_c, or_c, ir_c, wo_c, wi_c, combo_cards
                 )
 
             po_tp, pi_tp = project_tourney_cons_torch(
                 po_t, pi_t, wo_t, wi_t, pm_t, kwo_t, kwi_t, lo_o, hi_o, lo_i, hi_i, c_sd_t - tau_p
             )
             loss_tn, _, _ = weighted_eqv2_loss(
-                po_tp, pi_tp, or_t, ir_t, oy_t, iy_t, mip_t, moop_t, pm_t, sw_t,
+                po_tp, pi_tp, or_t, ir_t, oy_t, iy_t, mip_t, moop_t, pm_t, torch.ones_like(sw_t),
                 zero_sum_weight=0.0, huber_delta=args.huber_delta, low_reach_mix=True,
             )
             loss_tau = F.huber_loss(tau_p.float(), tau_true.float(), delta=0.02)
@@ -444,7 +540,7 @@ def main() -> int:
                 po_c, pi_c, wo_c, wi_c, pm_c, half_c, half_c, zeros_c, umax_c, zeros_c, umax_c, half_c
             )
             loss_ce, _, _ = weighted_eqv2_loss(
-                po_cp, pi_cp, or_c, ir_c, oy_c, iy_c, mip_c, moop_c, pm_c, sw_c,
+                po_cp, pi_cp, or_c, ir_c, oy_c, iy_c, mip_c, moop_c, pm_c, torch.ones_like(sw_c),
                 zero_sum_weight=0.0, huber_delta=args.huber_delta, low_reach_mix=True,
             )
 

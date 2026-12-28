@@ -76,7 +76,7 @@ impl TourneyCurveRecord {
         put_f32(self.tau_true);
         put_f32(self.nash_conv_pot);
         buf[off..off + 4].copy_from_slice(&self.regime_tag.to_le_bytes());
-        debug_assert_eq!(off + 4, PDRTC_RECORD_BYTES);
+        debug_assert_eq!(off + 4, 136); // remaining 8 bytes are zero padding to 144-byte record
         w.write_all(&buf).map_err(|e| format!("write .pdrtc failed: {e}"))
     }
 }
