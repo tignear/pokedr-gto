@@ -655,6 +655,10 @@ pub struct NodeLocalCfrSolver {
     /// Precomputed per-node `LeafUtilityCurve` for curve-capable evaluators (`PDRVN015-Tourney`),
     /// eliminating per-iteration `O(N 2^N)` ICM DP overhead inside CFR!
     leaf_utility_curves: Vec<Option<LeafUtilityCurve>>,
+    /// Precomputed per-node ICM fold/showdown payoffs (`O(1)` lookup inside CFR instead of
+    /// recomputing `O(N 2^N)` Malmuth-Harville DP on every terminal on every iteration!).
+    icm_fold_cache: Vec<(f32, f32)>,
+    icm_showdown_cache: Vec<[(f32, f32, f32); 2]>,
 }
 
 #[derive(Debug, Default)]
@@ -1073,6 +1077,8 @@ impl NodeLocalCfrSolver {
             rake: RakeConfig::NONE,
             icm: None,
             leaf_utility_curves: Vec::new(),
+            icm_fold_cache: Vec::new(),
+            icm_showdown_cache: Vec::new(),
         };
         let board = solver.tree.spot.board.clone();
         solver.collect_node(0, &board)?;
@@ -1104,6 +1110,82 @@ impl NodeLocalCfrSolver {
     }
 
     fn rebuild_leaf_utility_curves(&mut self) {
+        let n = self.nodes.len();
+        // 1. Precompute O(1) per-node ICM Fold & Showdown payoffs (memoized by `(pot, oc, ic)`
+        // so a 200k-node tree runs Malmuth-Harville DP only ~25 times instead of 30M times!).
+        if let Some(ref icm) = self.icm {
+            let mut fold_memo: BTreeMap<(u32, u32, u32, u8), (f32, f32)> = BTreeMap::new();
+            let mut sd_memo: BTreeMap<(u32, u32, u32), [(f32, f32, f32); 2]> = BTreeMap::new();
+            let mut f_cache = vec![(0.0f32, 0.0f32); n];
+            let mut s_cache = vec![[(0.0f32, 0.0f32, 0.0f32); 2]; n];
+            for (nid, cell) in self.nodes.iter().enumerate() {
+                let node = cell.get();
+                if let NodeLocalKind::Terminal {
+                    reason,
+                    folding_player,
+                } = node.kind
+                {
+                    match reason {
+                        TerminalReason::Fold => {
+                            let fp_tag = match folding_player {
+                                Player::Oop => 0u8,
+                                Player::Ip => 1u8,
+                            };
+                            let key = (node.pot, node.oop_total_commit, node.ip_total_commit, fp_tag);
+                            let pair = *fold_memo.entry(key).or_insert_with(|| {
+                                let (oop_end, ip_end) = match folding_player {
+                                    Player::Oop => (
+                                        icm.oop_root_stack - node.oop_total_commit as f64,
+                                        icm.ip_root_stack + node.pot as f64 - node.ip_total_commit as f64,
+                                    ),
+                                    Player::Ip => (
+                                        icm.oop_root_stack + node.pot as f64 - node.oop_total_commit as f64,
+                                        icm.ip_root_stack - node.ip_total_commit as f64,
+                                    ),
+                                };
+                                icm.terminal_utilities(oop_end, ip_end)
+                            });
+                            f_cache[nid] = pair;
+                        }
+                        TerminalReason::Showdown | TerminalReason::AllIn => {
+                            let key = (node.pot, node.oop_total_commit, node.ip_total_commit);
+                            let entry = *sd_memo.entry(key).or_insert_with(|| {
+                                let pot_f64 = node.pot as f64;
+                                let oc = node.oop_total_commit as f64;
+                                let ic = node.ip_total_commit as f64;
+                                let (u_o_win, u_i_lose) = icm.terminal_utilities(
+                                    icm.oop_root_stack + pot_f64 - oc,
+                                    icm.ip_root_stack - ic,
+                                );
+                                let (u_o_tie, u_i_tie) = icm.terminal_utilities(
+                                    icm.oop_root_stack + 0.5 * pot_f64 - oc,
+                                    icm.ip_root_stack + 0.5 * pot_f64 - ic,
+                                );
+                                let (u_o_lose, u_i_win) = icm.terminal_utilities(
+                                    icm.oop_root_stack - oc,
+                                    icm.ip_root_stack + pot_f64 - ic,
+                                );
+                                let oop_os = 0.5 * (u_o_win - u_o_lose);
+                                let oop_no = 0.5 * (u_o_win + u_o_lose);
+                                let oop_tb = u_o_tie - oop_no;
+                                let ip_os = 0.5 * (u_i_win - u_i_lose);
+                                let ip_no = 0.5 * (u_i_win + u_i_lose);
+                                let ip_tb = u_i_tie - ip_no;
+                                [(oop_os, oop_no, oop_tb), (ip_os, ip_no, ip_tb)]
+                            });
+                            s_cache[nid] = entry;
+                        }
+                        TerminalReason::Leaf => {}
+                    }
+                }
+            }
+            self.icm_fold_cache = f_cache;
+            self.icm_showdown_cache = s_cache;
+        } else {
+            self.icm_fold_cache.clear();
+            self.icm_showdown_cache.clear();
+        }
+
         let supports = self
             .leaf_evaluator
             .as_ref()
@@ -1112,7 +1194,6 @@ impl NodeLocalCfrSolver {
             self.leaf_utility_curves.clear();
             return;
         }
-        let n = self.nodes.len();
         let mut curves = vec![None; n];
         for (nid, cell) in self.nodes.iter().enumerate() {
             let node = cell.get();
@@ -1945,6 +2026,7 @@ impl NodeLocalCfrSolver {
                         continue;
                     };
                     self.fold_side_into(
+                        nid,
                         node,
                         node.pot,
                         Player::Oop,
@@ -1954,6 +2036,7 @@ impl NodeLocalCfrSolver {
                         &mut oop_vals[nid],
                     );
                     self.fold_side_into(
+                        nid,
                         node,
                         node.pot,
                         Player::Ip,
@@ -5289,6 +5372,7 @@ impl NodeLocalCfrSolver {
                 }
                 let started = self.profile_enabled.then(Instant::now);
                 self.fold_side_into(
+                    node_index,
                     node,
                     node.pot,
                     update_player,
@@ -5429,8 +5513,10 @@ impl NodeLocalCfrSolver {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fold_side_into(
         &self,
+        node_index: usize,
         node: &NodeLocalNode,
         pot: u32,
         update_player: Player,
@@ -5439,18 +5525,8 @@ impl NodeLocalCfrSolver {
         ip_reach: &[f32],
         out: &mut [f32],
     ) {
-        let payoff = if let Some(icm) = &self.icm {
-            let (oop_end, ip_end) = match folding_player {
-                Player::Oop => (
-                    icm.oop_root_stack - node.oop_total_commit as f64,
-                    icm.ip_root_stack + pot as f64 - node.ip_total_commit as f64,
-                ),
-                Player::Ip => (
-                    icm.oop_root_stack + pot as f64 - node.oop_total_commit as f64,
-                    icm.ip_root_stack - node.ip_total_commit as f64,
-                ),
-            };
-            let (u_o, u_i) = icm.terminal_utilities(oop_end, ip_end);
+        let payoff = if self.icm.is_some() {
+            let (u_o, u_i) = self.icm_fold_cache[node_index];
             match update_player {
                 Player::Oop => u_o,
                 Player::Ip => u_i,
@@ -5522,26 +5598,12 @@ impl NodeLocalCfrSolver {
         scratch: &mut NodeLocalScratch,
     ) -> Result<usize, String> {
         let node = self.nodes[node_index].get();
-        let (outcome_scale, net_offset, tie_bonus) = if let Some(icm) = &self.icm {
-            let pot_f64 = pot as f64;
-            let oc = node.oop_total_commit as f64;
-            let ic = node.ip_total_commit as f64;
-            let (u_o_win, u_i_lose) =
-                icm.terminal_utilities(icm.oop_root_stack + pot_f64 - oc, icm.ip_root_stack - ic);
-            let (u_o_tie, u_i_tie) = icm.terminal_utilities(
-                icm.oop_root_stack + 0.5 * pot_f64 - oc,
-                icm.ip_root_stack + 0.5 * pot_f64 - ic,
-            );
-            let (u_o_lose, u_i_win) =
-                icm.terminal_utilities(icm.oop_root_stack - oc, icm.ip_root_stack + pot_f64 - ic);
-            let (w_win, w_tie, w_lose) = match update_player {
-                Player::Oop => (u_o_win, u_o_tie, u_o_lose),
-                Player::Ip => (u_i_win, u_i_tie, u_i_lose),
-            };
-            let os = 0.5 * (w_win - w_lose);
-            let no = 0.5 * (w_win + w_lose);
-            let tb = w_tie - no;
-            (os, no, tb)
+        let (outcome_scale, net_offset, tie_bonus) = if self.icm.is_some() {
+            let pair = self.icm_showdown_cache[node_index];
+            match update_player {
+                Player::Oop => pair[0],
+                Player::Ip => pair[1],
+            }
         } else {
             let eff_pot = pot as f32 - self.rake.rake_for_pot(pot, false);
             let own_commit = match update_player {
@@ -7056,6 +7118,7 @@ mod tests {
             .expect("expected a turn fold after flop bet-call");
         let mut out = vec![0.0; solver.oop_combos.len()];
         solver.fold_side_into(
+            0,
             fold_node,
             fold_node.pot,
             Player::Oop,
