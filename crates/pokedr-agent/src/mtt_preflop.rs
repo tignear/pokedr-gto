@@ -493,7 +493,7 @@ fn build_mtt_tree(
         s_iwe[oop] = (s_iwe[oop] - risk_extra).max(0.0);
 
         let risk_frac = if risk_extra > 1e-6 {
-            (spr / (spr + 3.5)).clamp(0.0, 0.70)
+            (0.28 * spr / (spr + 2.5)).clamp(0.0, 0.25)
         } else {
             0.0
         };
@@ -1167,6 +1167,22 @@ fn eval_mtt_terminals(
                     lin - 4.0 * meta.risk_frac * e_var * concavity_drop
                 };
 
+                // Exact asymmetric Bubble-Factor coercion transfer at Flop leaves:
+                // - In ChipEV or symmetric stacks (`bf_oop == bf_ip`): `coercion_to_oop == 0.0` identically!
+                // - On asymmetric Bubble / Satellite spots (`bf_ip > bf_oop`): the covering (lower-BF)
+                //   stack extracts extra pot share by coercing folds postflop from the covered stack.
+                let spr_f = meta.eff_stack as f64 / meta.pot.max(1) as f64;
+                let u_mid_o = 0.5 * (meta.u_ip_win[oop] + meta.u_oop_win[oop]);
+                let u_mid_i = 0.5 * (meta.u_oop_win[ip] + meta.u_ip_win[ip]);
+                let bf_oop = ((u_mid_o - meta.u_ip_win_extra[oop]).max(1e-9)
+                    / (meta.u_oop_win_extra[oop] - u_mid_o).max(1e-9))
+                .clamp(0.5, 25.0);
+                let bf_ip = ((u_mid_i - meta.u_oop_win_extra[ip]).max(1e-9)
+                    / (meta.u_ip_win_extra[ip] - u_mid_i).max(1e-9))
+                .clamp(0.5, 25.0);
+                let coercion_to_oop =
+                    0.14 * (spr_f / (spr_f + 2.0)) * (bf_ip / bf_oop).ln().clamp(-1.6, 1.6);
+
                 // Active player OOP (exact blocker-consistent `m_excl` across ALL N-1 other seats!)
                 let mut oop_ev_sum = 0.0f64;
                 let mut oop_w_sum = 0.0f64;
@@ -1177,7 +1193,7 @@ fn eval_mtt_terminals(
                             reach_opp *= m_excl[j][a];
                         }
                     }
-                    let e = cond_oop[a] as f64;
+                    let e = (cond_oop[a] as f64 + coercion_to_oop).clamp(0.0, 1.0 + spr_f);
                     let u_a = map_utility(
                         e,
                         meta.u_ip_win[oop],
@@ -1198,7 +1214,7 @@ fn eval_mtt_terminals(
                             reach_opp *= m_excl[j][b];
                         }
                     }
-                    let e = cond_ip[b] as f64;
+                    let e = (cond_ip[b] as f64 - coercion_to_oop).clamp(0.0, 1.0 + spr_f);
                     let u_b = map_utility(
                         e,
                         meta.u_oop_win[ip],
