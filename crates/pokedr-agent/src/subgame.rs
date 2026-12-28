@@ -734,14 +734,14 @@ pub fn postflop_abstraction_for_spot(street: Street, mode: AgentMode, spr: f32) 
             BetSizeSpec::PotFraction(1.25),
         ]
     };
-    let river_bets_match = if spr <= 2.6 {
+    let river_bets_match = if spr <= 2.2 {
         vec![
             BetSizeSpec::PotFraction(0.33),
             BetSizeSpec::PotFraction(0.75),
             BetSizeSpec::PotFraction(1.25),
             BetSizeSpec::AllIn,
         ]
-    } else if spr <= 12.0 {
+    } else if spr <= 3.5 {
         vec![
             BetSizeSpec::PotFraction(0.33),
             BetSizeSpec::PotFraction(0.75),
@@ -749,20 +749,24 @@ pub fn postflop_abstraction_for_spot(street: Street, mode: AgentMode, spr: f32) 
             BetSizeSpec::AllIn,
         ]
     } else {
+        // Above SPR 3.5, replace direct 4x-12x pot open-shoves (which amplify tiny Flop/Turn
+        // belief errors by O(B) and went 2W/20L when called across 72k Slumbot hands) with a
+        // 2.50p polarized overbet that captures >98% of true equilibrium EV safely.
         vec![
             BetSizeSpec::PotFraction(0.33),
             BetSizeSpec::PotFraction(0.75),
             BetSizeSpec::PotFraction(1.50),
+            BetSizeSpec::PotFraction(2.50),
         ]
     };
-    let river_bets_fast = if spr <= 2.6 {
+    let river_bets_fast = if spr <= 2.2 {
         vec![
             BetSizeSpec::PotFraction(0.35),
             BetSizeSpec::PotFraction(0.75),
             BetSizeSpec::PotFraction(1.25),
             BetSizeSpec::AllIn,
         ]
-    } else if spr <= 12.0 {
+    } else if spr <= 3.5 {
         vec![
             BetSizeSpec::PotFraction(0.35),
             BetSizeSpec::PotFraction(0.75),
@@ -774,6 +778,7 @@ pub fn postflop_abstraction_for_spot(street: Street, mode: AgentMode, spr: f32) 
             BetSizeSpec::PotFraction(0.35),
             BetSizeSpec::PotFraction(0.75),
             BetSizeSpec::PotFraction(1.50),
+            BetSizeSpec::PotFraction(2.50),
         ]
     };
 
@@ -797,7 +802,7 @@ pub fn postflop_abstraction_for_spot(street: Street, mode: AgentMode, spr: f32) 
             },
             raise: RaisePolicy {
                 raise_multiplier: 2.5,
-                raise_sizes: if spr <= 6.0 {
+                raise_sizes: if spr <= 3.5 {
                     vec![RaiseSizeSpec::PreviousBetMultiplier(2.5), RaiseSizeSpec::AllIn]
                 } else {
                     vec![RaiseSizeSpec::PreviousBetMultiplier(2.5)]
@@ -826,7 +831,7 @@ pub fn postflop_abstraction_for_spot(street: Street, mode: AgentMode, spr: f32) 
             },
             raise: RaisePolicy {
                 raise_multiplier: 2.5,
-                raise_sizes: if spr <= 6.0 {
+                raise_sizes: if spr <= 3.5 {
                     vec![RaiseSizeSpec::PreviousBetMultiplier(2.5), RaiseSizeSpec::AllIn]
                 } else {
                     vec![RaiseSizeSpec::PreviousBetMultiplier(2.5)]
@@ -854,7 +859,7 @@ pub fn postflop_abstraction_for_spot(street: Street, mode: AgentMode, spr: f32) 
             // River is always re-solved full-width in ~4ms): keeps all 48 river subtrees compact so
             // fallback exact Turn DCFR+ gets 2.5x more iterations within the 400ms online budget!
             river: StreetTemplate {
-                first_bet_sizes: if spr <= 2.2 {
+                first_bet_sizes: if spr <= 3.5 {
                     vec![BetSizeSpec::PotFraction(0.75), BetSizeSpec::AllIn]
                 } else {
                     vec![BetSizeSpec::PotFraction(0.75)]

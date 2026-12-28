@@ -860,7 +860,7 @@ impl HunlAgent {
                         let lam = match act {
                             HunlAction::BetTo(_) => 0.015,
                             HunlAction::Call => 0.03,
-                            HunlAction::Check => 0.06,
+                            HunlAction::Check => 0.10,
                             HunlAction::Fold => 0.03,
                         };
                         end_belief.update_with_combo_probs_on_board(

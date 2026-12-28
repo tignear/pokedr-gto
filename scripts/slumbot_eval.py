@@ -198,6 +198,7 @@ def main() -> int:
     parser.add_argument("--flop-vnet", type=Path, default=None, help="Optional Flop ValueNet (.pdrvn)")
     parser.add_argument("--safe-turn-vnet", type=Path, default=None, help="Optional Turn-Root Safe Re-Solving ValueNet (.pdrvn, tag=4)")
     parser.add_argument("--safe-river-vnet", type=Path, default=None, help="Optional River-Root Safe Re-Solving ValueNet (.pdrvn, tag=5)")
+    parser.add_argument("--flop-game-plan", action="store_true", help="Enable strictly frequency-free Asymmetric Minimax Flop Game-Plan optimization")
     args = parser.parse_args()
 
     if not args.binary.exists():
@@ -220,6 +221,8 @@ def main() -> int:
         extra_args.extend(["--safe-turn-vnet", str(args.safe_turn_vnet)])
     if args.safe_river_vnet is not None:
         extra_args.extend(["--safe-river-vnet", str(args.safe_river_vnet)])
+    if args.flop_game_plan:
+        extra_args.append("--flop-game-plan")
 
     log_file = None
     if args.hand_log is not None:
