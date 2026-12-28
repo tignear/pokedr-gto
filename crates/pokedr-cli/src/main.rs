@@ -480,6 +480,15 @@ enum Command {
         #[arg(long, default_value_t = 20261599)]
         seed: u64,
     },
+    #[command(about = "Strictly Unbiased Burch et al. (AAAI 2018) Full-Street Martingale + Preflop-Deal AIVAT Audit on Slumbot JSONL Logs")]
+    AivatAudit {
+        #[arg(long, required = true, num_args = 1.., help = "Slumbot JSONL log file(s)")]
+        jsonl: Vec<PathBuf>,
+        #[arg(long, help = "Optional PreflopBlueprint (.pdrpf, PDRPF002/003) for exact zero-mean root CFV deal CVs")]
+        preflop_bp: Option<PathBuf>,
+        #[arg(long, default_value_t = 10, help = "Out-of-fold CV folds")]
+        folds: usize,
+    },
     #[command(about = "Solve true 1,755-isomorphic-flop 200BB HUNL Preflop GTO blueprint (.pdrpf) using Flop-Root or PreflopFlopAvgNet")]
     SolvePreflopGto {
         #[arg(long, help = "Flop-Root ValueNet (.pdrvn, tag=30) for direct 1,755-flop integration")]
@@ -1232,6 +1241,13 @@ fn main() -> Result<(), String> {
                 lbr_hands,
                 seed,
             )?;
+        }
+        Command::AivatAudit {
+            jsonl,
+            preflop_bp,
+            folds,
+        } => {
+            agent_cli::run_aivat_audit(jsonl, preflop_bp, folds)?;
         }
         Command::SolvePreflopGto {
             flop_root_vnet,

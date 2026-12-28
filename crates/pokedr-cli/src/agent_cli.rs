@@ -1,10 +1,12 @@
 use pokedr_agent::{
     AgentMode, BeliefState, DatasetGenConfig, HandClass169, HandOutcome, HandStreet, HunlAction,
-    HunlAgent, HunlState, LbrEstimator, LbrMode, LbrOptions, PreflopBlueprint, Seat,
-    SelfPlayConfig, SubgameConfig, all_1326_combos, collect_selfplay_pbs,
+    HunlAgent, HunlState, LbrEstimator, LbrMode, LbrOptions, NUM_CLASSES_169, PreflopBlueprint,
+    Seat, SelfPlayConfig, SubgameConfig, all_1326_combos, class169_combo_count,
+    class169_from_cards, collect_selfplay_pbs, compute_preflop_equity_table,
     default_preflop_blueprint, enrich_pdrds_with_equity, evaluate_lbr_with_options,
     generate_cfv_dataset, load_leaf_evaluator_with_tag, load_pdrpbs_records,
-    postflop_abstraction_for_spot, preflop_strategy_with_blueprint, solve_preflop_blueprint,
+    parse_slumbot_action_string, postflop_abstraction_for_spot, preflop_strategy_with_blueprint,
+    solve_preflop_blueprint,
 };
 use pokedr_core::terminal_cfv::evaluate_7_cards;
 use pokedr_core::{
@@ -3654,6 +3656,894 @@ pub fn run_solve_mtt_preflop(
             dec.seat_name,
             dec.reach_prob * 100.0,
             parts.join("  ")
+        );
+    }
+    Ok(())
+}
+
+const NUM_AUDIT_CVS: usize = 14;
+const AUDIT_CV_NAMES: [&str; NUM_AUDIT_CVS] = [
+    "bp_hero",
+    "bp_opp",
+    "pre_eq",
+    "pre_cool_min",
+    "pre_cool_q1",
+    "pre_cool_q2",
+    "flop_pot",
+    "flop_stack",
+    "turn_pot",
+    "turn_stack",
+    "riv_pot",
+    "riv_stack",
+    "act_pre",
+    "act_post",
+];
+
+#[derive(Debug, Deserialize)]
+struct SlumbotAuditDecision {
+    #[serde(default)]
+    action_before: String,
+    #[serde(default)]
+    incr: String,
+    #[serde(default)]
+    dist: Vec<(String, f64)>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SlumbotAuditRecord {
+    client_pos: u8,
+    hole_cards: [String; 2],
+    #[serde(default)]
+    bot_hole_cards: Vec<String>,
+    #[serde(default)]
+    board: Vec<String>,
+    #[serde(default)]
+    action: String,
+    winnings: f64,
+    #[serde(default)]
+    decisions: Vec<SlumbotAuditDecision>,
+}
+
+#[derive(Debug, Clone)]
+struct ProcessedAuditHand {
+    hero_is_sb: bool,
+    raw_chips: f64,
+    ev_chips: f64,
+    cvs: [f64; NUM_AUDIT_CVS],
+    allin_street: Option<u8>,
+    decisions_checked: usize,
+    mixed_decisions: usize,
+    outside_purified: usize,
+    winnings_mismatch: bool,
+}
+
+fn parse_single_slumbot_incr(tok: &str) -> Result<HunlAction, String> {
+    let streets = parse_slumbot_action_string(tok)?;
+    if streets.len() == 1 && streets[0].len() == 1 {
+        Ok(streets[0][0])
+    } else {
+        Err(format!("expected single Slumbot action token, got {tok:?}"))
+    }
+}
+
+/// Fast exact/MC equity for `(sb_hand, bb_hand)` given `visible_board`.
+/// For `visible_board.is_empty()` (`preflop`), uses `samples` Fisher-Yates draws on the
+/// canonical remaining 48-card deck so `eq(opp, hero) == 1.0 - eq(hero, opp)` IDENTICALLY.
+fn exact_sb_equity_with_samples(
+    sb_hand: (Card, Card),
+    bb_hand: (Card, Card),
+    visible_board: &[Card],
+    seed: u64,
+    preflop_samples: usize,
+) -> Result<f64, String> {
+    if visible_board.len() != 0 {
+        return exact_allin_sb_equity(sb_hand, bb_hand, visible_board, seed);
+    }
+    let mut rem: Vec<Card> = Vec::with_capacity(48);
+    for c in Card::deck() {
+        if c == sb_hand.0 || c == sb_hand.1 || c == bb_hand.0 || c == bb_hand.1 {
+            continue;
+        }
+        rem.push(c);
+    }
+    let mut rng = SimpleRng::new(seed);
+    let mut sum = 0.0f64;
+    for _ in 0..preflop_samples {
+        let mut d = rem.clone();
+        for k in 0..5 {
+            let j = k + (rng.next_u64() as usize % (d.len() - k));
+            d.swap(k, j);
+        }
+        let s_sb = evaluate_7_cards([sb_hand.0, sb_hand.1, d[0], d[1], d[2], d[3], d[4]]);
+        let s_bb = evaluate_7_cards([bb_hand.0, bb_hand.1, d[0], d[1], d[2], d[3], d[4]]);
+        if s_sb > s_bb {
+            sum += 1.0;
+        } else if s_sb == s_bb {
+            sum += 0.5;
+        }
+    }
+    Ok(sum / preflop_samples.max(1) as f64)
+}
+
+/// Exact reconstruction of `HunlAgent::sample_action_purified(..., 0.05)` from logged `dist`.
+fn purify_slumbot_dist(
+    dist: &[(String, f64)],
+    state: &HunlState,
+    min_prob: f64,
+) -> Vec<(HunlAction, f64)> {
+    let mut parsed: Vec<(HunlAction, f64)> = Vec::with_capacity(dist.len());
+    for (s, p) in dist {
+        if let Ok(a) = parse_single_slumbot_incr(s) {
+            parsed.push((a, (*p).max(0.0)));
+        }
+    }
+    if parsed.is_empty() {
+        return Vec::new();
+    }
+    let max_p = parsed.iter().map(|(_, p)| *p).fold(0.0f64, f64::max);
+    let thresh = if max_p >= min_prob { min_prob } else { 0.0 };
+    let total: f64 = parsed
+        .iter()
+        .map(|(_, p)| if *p >= thresh { *p } else { 0.0 })
+        .sum();
+    if total <= 0.0 {
+        return vec![(state.clamp_action(parsed[0].0), 1.0)];
+    }
+    let inv = 1.0 / total;
+    let mut merged: Vec<(HunlAction, f64)> = Vec::with_capacity(parsed.len());
+    for (act, p) in parsed {
+        if p >= thresh {
+            let clamped = state.clamp_action(act);
+            let w = p * inv;
+            if let Some(slot) = merged.iter_mut().find(|(a, _)| *a == clamped) {
+                slot.1 += w;
+            } else {
+                merged.push((clamped, w));
+            }
+        }
+    }
+    merged
+}
+
+struct PreflopDealStats {
+    v_sb_zero: [f64; NUM_CLASSES_169],
+    v_bb_zero: [f64; NUM_CLASSES_169],
+    s_norm: [f64; NUM_CLASSES_169],
+    source_label: String,
+}
+
+impl PreflopDealStats {
+    fn from_blueprint_or_eq(bp_path: Option<&PathBuf>) -> Result<Self, String> {
+        let mut raw_sb = [0.0f64; NUM_CLASSES_169];
+        let mut raw_bb = [0.0f64; NUM_CLASSES_169];
+        let mut source_label = String::new();
+        let mut loaded_bp = false;
+        if let Some(p) = bp_path {
+            let bp = PreflopBlueprint::load_file(p)?;
+            if let Some((vs, vb)) = bp.node_cfvs.get("") {
+                for c in 0..NUM_CLASSES_169 {
+                    raw_sb[c] = vs[c] as f64;
+                    raw_bb[c] = vb[c] as f64;
+                }
+                source_label = format!("PreflopBlueprint root CFV ({})", p.display());
+                loaded_bp = true;
+            }
+        }
+        if !loaded_bp {
+            let eq = compute_preflop_equity_table(2000, 20261228);
+            for c in 0..NUM_CLASSES_169 {
+                let mut num = 0.0f64;
+                let mut den = 0.0f64;
+                for o in 0..NUM_CLASSES_169 {
+                    let w = class169_combo_count(o) as f64;
+                    num += w * (eq.equity[c * NUM_CLASSES_169 + o] as f64);
+                    den += w;
+                }
+                let e = num / den.max(1.0);
+                raw_sb[c] = (e - 0.5) * 100.0;
+                raw_bb[c] = (e - 0.5) * 100.0;
+            }
+            source_label = "PreflopEquityTable marginal equity".to_string();
+        }
+        // Exact 1326-combo weighted centering: E[v_zero[c]] == 0.0 IDENTICALLY under uniform 2-card deal!
+        let mut sum_w = 0.0f64;
+        let mut sum_sb = 0.0f64;
+        let mut sum_bb = 0.0f64;
+        for c in 0..NUM_CLASSES_169 {
+            let w = class169_combo_count(c) as f64;
+            sum_w += w;
+            sum_sb += w * raw_sb[c];
+            sum_bb += w * raw_bb[c];
+        }
+        let mu_sb = sum_sb / sum_w;
+        let mu_bb = sum_bb / sum_w;
+        let mut v_sb_zero = [0.0f64; NUM_CLASSES_169];
+        let mut v_bb_zero = [0.0f64; NUM_CLASSES_169];
+        let mut s_plus = [0.0f64; NUM_CLASSES_169];
+        let mut s_max = 0.0f64;
+        for c in 0..NUM_CLASSES_169 {
+            v_sb_zero[c] = raw_sb[c] - mu_sb;
+            v_bb_zero[c] = raw_bb[c] - mu_bb;
+            let sp = (0.5 * (v_sb_zero[c] + v_bb_zero[c])).max(0.0);
+            s_plus[c] = sp;
+            if sp > s_max {
+                s_max = sp;
+            }
+        }
+        let mut s_norm = [0.0f64; NUM_CLASSES_169];
+        if s_max > 1e-12 {
+            for c in 0..NUM_CLASSES_169 {
+                s_norm[c] = s_plus[c] / s_max;
+            }
+        }
+        Ok(Self {
+            v_sb_zero,
+            v_bb_zero,
+            s_norm,
+            source_label,
+        })
+    }
+}
+
+fn process_slumbot_audit_hand(
+    hand_idx: usize,
+    rec: &SlumbotAuditRecord,
+    deal_stats: &PreflopDealStats,
+) -> Result<Option<ProcessedAuditHand>, String> {
+    if rec.bot_hole_cards.len() != 2 {
+        return Ok(None);
+    }
+    let hero_is_sb = rec.client_pos == 1;
+    let hero_seat = if hero_is_sb { Seat::Sb } else { Seat::Bb };
+    let hero_hand = (
+        Card::from_str(&rec.hole_cards[0])?,
+        Card::from_str(&rec.hole_cards[1])?,
+    );
+    let opp_hand = (
+        Card::from_str(&rec.bot_hole_cards[0])?,
+        Card::from_str(&rec.bot_hole_cards[1])?,
+    );
+    let (sb_hand, bb_hand) = if hero_is_sb {
+        (hero_hand, opp_hand)
+    } else {
+        (opp_hand, hero_hand)
+    };
+    let board: Vec<Card> = rec
+        .board
+        .iter()
+        .map(|s| Card::from_str(s))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let street_actions = parse_slumbot_action_string(&rec.action)?;
+    let mut state = HunlState::new_slumbot_hand();
+    let mut pot_entering = [0.0f64; 4];
+    let mut stack_entering = [0.0f64; 4];
+    pot_entering[0] = state.pot as f64;
+    stack_entering[0] = state.sb_stack.min(state.bb_stack) as f64;
+    let mut allin_board_len: Option<usize> = None;
+
+    for (s_idx, acts) in street_actions.iter().enumerate() {
+        let board_len = match s_idx {
+            0 => 0usize,
+            1 => 3,
+            2 => 4,
+            3 => 5,
+            _ => 5,
+        };
+        if state.outcome == HandOutcome::Ongoing && s_idx < 4 {
+            pot_entering[s_idx] = state.pot as f64;
+            stack_entering[s_idx] = state.sb_stack.min(state.bb_stack) as f64;
+        }
+        if board_len > 0 && board.len() >= board_len && state.board.cards().len() != board_len {
+            state.set_board(board[..board_len].to_vec())?;
+        }
+        for &act in acts {
+            if state.outcome != HandOutcome::Ongoing {
+                break;
+            }
+            let clamped = state.clamp_action(act);
+            let _ = state.apply_action(clamped)?;
+            if state.outcome == HandOutcome::Showdown && board_len < 5 && allin_board_len.is_none()
+            {
+                allin_board_len = Some(board_len);
+            }
+        }
+    }
+    // If action string closed preflop/flop/turn into next street with empty trailing segment
+    if state.outcome == HandOutcome::Ongoing {
+        let s_idx = match state.street {
+            HandStreet::Preflop => 0usize,
+            HandStreet::Flop => 1,
+            HandStreet::Turn => 2,
+            HandStreet::River => 3,
+        };
+        if pot_entering[s_idx] == 0.0 {
+            pot_entering[s_idx] = state.pot as f64;
+            stack_entering[s_idx] = state.sb_stack.min(state.bb_stack) as f64;
+        }
+    }
+
+    let seed_pre = (hand_idx as u64).wrapping_mul(0xD1B5_4A32_D192_ED03) ^ 0xA076_1D64_78BD_642F;
+    let seed_allin = seed_pre ^ 0x9E37_79B9_7F4A_7C15;
+
+    let eq_pre_sb = exact_sb_equity_with_samples(sb_hand, bb_hand, &[], seed_pre, 2000)?;
+    let reached_flop = pot_entering[1] > 0.0;
+    let reached_turn = pot_entering[2] > 0.0;
+    let reached_river = pot_entering[3] > 0.0;
+
+    let mut eq_flop_sb: Option<f64> = None;
+    let mut eq_turn_sb: Option<f64> = None;
+    let mut eq_river_sb: Option<f64> = None;
+
+    if (reached_flop || allin_board_len == Some(3)) && board.len() >= 3 {
+        eq_flop_sb = Some(exact_allin_sb_equity(sb_hand, bb_hand, &board[..3], seed_pre)?);
+    }
+    if (reached_turn || reached_river || allin_board_len == Some(4)) && board.len() >= 4 {
+        eq_turn_sb = Some(exact_allin_sb_equity(sb_hand, bb_hand, &board[..4], seed_pre)?);
+    }
+    if (reached_river || state.outcome == HandOutcome::Showdown) && board.len() >= 5 {
+        eq_river_sb = Some(exact_allin_sb_equity(sb_hand, bb_hand, &board[..5], seed_pre)?);
+    }
+
+    // Cross-check replayed winnings vs Slumbot server `rec.winnings`
+    let replayed_sb = match state.outcome {
+        HandOutcome::Folded { winner } => match winner {
+            Seat::Sb => state.bb_total_commit as f64,
+            Seat::Bb => -(state.sb_total_commit as f64),
+        },
+        HandOutcome::Showdown => {
+            let eqr = eq_river_sb.unwrap_or(0.5);
+            if eqr > 0.75 {
+                state.bb_total_commit as f64
+            } else if eqr < 0.25 {
+                -(state.sb_total_commit as f64)
+            } else {
+                0.0
+            }
+        }
+        HandOutcome::Ongoing => {
+            if hero_is_sb {
+                rec.winnings
+            } else {
+                -rec.winnings
+            }
+        }
+    };
+    let replayed_hero = if hero_is_sb { replayed_sb } else { -replayed_sb };
+    let winnings_mismatch = (replayed_hero - rec.winnings).abs() > 0.5;
+
+    let ev_chips = if let Some(blen) = allin_board_len {
+        let eq_sb = match blen {
+            0 => exact_sb_equity_with_samples(sb_hand, bb_hand, &[], seed_allin, 40_000)?,
+            3 => eq_flop_sb.unwrap_or(eq_pre_sb),
+            4 => eq_turn_sb.unwrap_or(eq_pre_sb),
+            _ => eq_river_sb.unwrap_or(0.5),
+        };
+        let total_pot = (state.sb_total_commit + state.bb_total_commit) as f64;
+        let sb_ev = eq_sb * total_pot - state.sb_total_commit as f64;
+        if hero_is_sb { sb_ev } else { -sb_ev }
+    } else {
+        rec.winnings
+    };
+
+    let to_hero_eq = |eq_sb: f64| if hero_is_sb { eq_sb } else { 1.0 - eq_sb };
+    let eq_pre_h = to_hero_eq(eq_pre_sb);
+
+    // 1. Exact Zero-Mean Preflop Deal CVs (marginal blueprint CFVs + exact antisymmetric pairwise)
+    let c_hero = class169_from_cards(hero_hand.0, hero_hand.1);
+    let c_opp = class169_from_cards(opp_hand.0, opp_hand.1);
+    let bp_hero = if hero_is_sb {
+        deal_stats.v_sb_zero[c_hero]
+    } else {
+        deal_stats.v_bb_zero[c_hero]
+    };
+    let bp_opp = if hero_is_sb {
+        -deal_stats.v_bb_zero[c_opp]
+    } else {
+        -deal_stats.v_sb_zero[c_opp]
+    };
+    let sh = deal_stats.s_norm[c_hero];
+    let so = deal_stats.s_norm[c_opp];
+    let deq_pre = eq_pre_h - 0.5;
+
+    let mut cvs = [0.0f64; NUM_AUDIT_CVS];
+    cvs[0] = bp_hero;
+    cvs[1] = bp_opp;
+    cvs[2] = 100.0 * deq_pre;
+    cvs[3] = 100.0 * sh.min(so) * deq_pre;
+    cvs[4] = 100.0 * (sh * so) * deq_pre;
+    cvs[5] = 100.0 * (sh * so).powi(2) * deq_pre;
+
+    // 2. Strictly F_{s-1}-measurable Postflop Chance-Node Martingales
+    if reached_flop {
+        if let Some(eqf_sb) = eq_flop_sb {
+            let d = to_hero_eq(eqf_sb) - eq_pre_h;
+            cvs[6] = pot_entering[1] * d;
+            cvs[7] = stack_entering[1].min(6.0 * pot_entering[1]) * d;
+        }
+    }
+    if reached_turn {
+        if let (Some(eqt_sb), Some(eqf_sb)) = (eq_turn_sb, eq_flop_sb) {
+            let d = to_hero_eq(eqt_sb) - to_hero_eq(eqf_sb);
+            cvs[8] = pot_entering[2] * d;
+            cvs[9] = stack_entering[2].min(6.0 * pot_entering[2]) * d;
+        }
+    }
+    if reached_river {
+        if let (Some(eqr_sb), Some(eqt_sb)) = (eq_river_sb, eq_turn_sb) {
+            let d = to_hero_eq(eqr_sb) - to_hero_eq(eqt_sb);
+            cvs[10] = pot_entering[3] * d;
+            cvs[11] = stack_entering[3].min(6.0 * pot_entering[3]) * d;
+        }
+    }
+
+    // 3. Strictly Unbiased Omniscient Hero Mixed-Strategy Action-Node Martingales
+    //    Reconstruct exact post-purification (`min_prob = 0.05`) sampling distribution!
+    let mut decisions_checked = 0usize;
+    let mut mixed_decisions = 0usize;
+    let mut outside_purified = 0usize;
+    let mut act_pre_cv = 0.0f64;
+    let mut act_post_cv = 0.0f64;
+
+    for dec in &rec.decisions {
+        if dec.dist.is_empty() || dec.incr.is_empty() {
+            continue;
+        }
+        let Ok(d_streets) = parse_slumbot_action_string(&dec.action_before) else {
+            continue;
+        };
+        let mut d_state = HunlState::new_slumbot_hand();
+        let mut ok_replay = true;
+        for (si, acts) in d_streets.iter().enumerate() {
+            let bl = match si {
+                0 => 0usize,
+                1 => 3,
+                2 => 4,
+                _ => 5,
+            };
+            if bl > 0 && board.len() >= bl && d_state.board.cards().len() != bl {
+                if d_state.set_board(board[..bl].to_vec()).is_err() {
+                    ok_replay = false;
+                    break;
+                }
+            }
+            for &a in acts {
+                if d_state.outcome != HandOutcome::Ongoing {
+                    break;
+                }
+                let cl = d_state.clamp_action(a);
+                if d_state.apply_action(cl).is_err() {
+                    ok_replay = false;
+                    break;
+                }
+            }
+            if !ok_replay {
+                break;
+            }
+        }
+        if !ok_replay || d_state.outcome != HandOutcome::Ongoing || d_state.to_act != hero_seat {
+            continue;
+        }
+        let Ok(chosen_raw) = parse_single_slumbot_incr(&dec.incr) else {
+            continue;
+        };
+        let chosen = d_state.clamp_action(chosen_raw);
+        let samp = purify_slumbot_dist(&dec.dist, &d_state, 0.05);
+        decisions_checked += 1;
+        if !samp.iter().any(|(a, _)| *a == chosen) {
+            outside_purified += 1;
+        }
+        if samp.len() <= 1 {
+            continue;
+        }
+        mixed_decisions += 1;
+        let actor_eq = match d_state.street {
+            HandStreet::Preflop => eq_pre_h,
+            HandStreet::Flop => match eq_flop_sb {
+                Some(v) => to_hero_eq(v),
+                None => continue,
+            },
+            HandStreet::Turn => match eq_turn_sb {
+                Some(v) => to_hero_eq(v),
+                None => continue,
+            },
+            HandStreet::River => match eq_river_sb {
+                Some(v) => to_hero_eq(v),
+                None => continue,
+            },
+        };
+        let v_chosen = omniscient_action_value_for_actor(&d_state, hero_seat, chosen, actor_eq);
+        let mut v_exp = 0.0f64;
+        let mut p_sum = 0.0f64;
+        for &(a_opt, p) in &samp {
+            v_exp += p * omniscient_action_value_for_actor(&d_state, hero_seat, a_opt, actor_eq);
+            p_sum += p;
+        }
+        if p_sum > 1e-9 {
+            let delta = v_chosen - v_exp / p_sum;
+            if d_state.street == HandStreet::Preflop {
+                act_pre_cv += delta;
+            } else {
+                act_post_cv += delta;
+            }
+        }
+    }
+    cvs[12] = act_pre_cv;
+    cvs[13] = act_post_cv;
+
+    Ok(Some(ProcessedAuditHand {
+        hero_is_sb,
+        raw_chips: rec.winnings,
+        ev_chips,
+        cvs,
+        allin_street: allin_board_len.map(|b| b as u8),
+        decisions_checked,
+        mixed_decisions,
+        outside_purified,
+        winnings_mismatch,
+    }))
+}
+
+/// Strictly unbiased K-fold out-of-fold Ridge AIVAT estimator (masked by active feature slice).
+/// Input `y` and `c` are in chips/hand (where 100 chips = 1 BB, so `mean(chips/hand) == BB/100`).
+fn kfold_ridge_aivat_subset(
+    y: &[f64],
+    c: &[[f64; NUM_AUDIT_CVS]],
+    mask: [bool; NUM_AUDIT_CVS],
+    folds: usize,
+    ridge_lam: f64,
+) -> (Vec<f64>, [f64; NUM_AUDIT_CVS]) {
+    let n = y.len();
+    let k_folds = folds.max(2).min(n.max(2));
+    let mut adj = vec![0.0f64; n];
+    let mut avg_beta = [0.0f64; NUM_AUDIT_CVS];
+    if n < 20 {
+        return (y.to_vec(), avg_beta);
+    }
+    for f in 0..k_folds {
+        let mut m = 0.0f64;
+        let mut sum_y = 0.0f64;
+        for i in 0..n {
+            if i % k_folds != f {
+                m += 1.0;
+                sum_y += y[i];
+            }
+        }
+        if m < 10.0 {
+            continue;
+        }
+        let y_mean = sum_y / m;
+        let mut ss = [0.0f64; NUM_AUDIT_CVS];
+        for i in 0..n {
+            if i % k_folds != f {
+                for a in 0..NUM_AUDIT_CVS {
+                    if mask[a] {
+                        ss[a] += c[i][a] * c[i][a];
+                    }
+                }
+            }
+        }
+        let mut scale = [0.0f64; NUM_AUDIT_CVS];
+        for a in 0..NUM_AUDIT_CVS {
+            if mask[a] {
+                scale[a] = (ss[a] / m).sqrt();
+            }
+        }
+        let mut xtx = [[0.0f64; NUM_AUDIT_CVS]; NUM_AUDIT_CVS];
+        let mut xty = [0.0f64; NUM_AUDIT_CVS];
+        for i in 0..n {
+            if i % k_folds != f {
+                let yc = y[i] - y_mean;
+                let ci = &c[i];
+                for a in 0..NUM_AUDIT_CVS {
+                    if !mask[a] || scale[a] < 1e-9 {
+                        continue;
+                    }
+                    let xa = ci[a] / scale[a];
+                    xty[a] += xa * yc;
+                    for b in a..NUM_AUDIT_CVS {
+                        if !mask[b] || scale[b] < 1e-9 {
+                            continue;
+                        }
+                        let xb = ci[b] / scale[b];
+                        xtx[a][b] += xa * xb;
+                    }
+                }
+            }
+        }
+        for a in 0..NUM_AUDIT_CVS {
+            for b in 0..a {
+                xtx[a][b] = xtx[b][a];
+            }
+        }
+        let beta_std = solve_small_ridge(&xtx, &xty, ridge_lam);
+        let mut beta = [0.0f64; NUM_AUDIT_CVS];
+        for a in 0..NUM_AUDIT_CVS {
+            if mask[a] && scale[a] >= 1e-9 {
+                beta[a] = beta_std[a] / scale[a];
+                avg_beta[a] += beta[a] / (k_folds as f64);
+            }
+        }
+        for i in 0..n {
+            if i % k_folds == f {
+                let mut cv_tot = 0.0f64;
+                for a in 0..NUM_AUDIT_CVS {
+                    if mask[a] {
+                        cv_tot += beta[a] * c[i][a];
+                    }
+                }
+                adj[i] = y[i] - cv_tot;
+            }
+        }
+    }
+    (adj, avg_beta)
+}
+
+fn chips_summary(vals: &[f64]) -> (f64, f64, f64, f64) {
+    // 100 chips = 1 BB, so mean(chips/hand) == BB/100 identically!
+    let n = vals.len();
+    if n == 0 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let mean = vals.iter().sum::<f64>() / n as f64;
+    if n == 1 {
+        return (mean, 0.0, 0.0, 0.0);
+    }
+    let var = vals
+        .iter()
+        .map(|&x| (x - mean) * (x - mean))
+        .sum::<f64>()
+        / (n - 1) as f64;
+    let se = (var / n as f64).sqrt();
+    let ci95 = 1.96 * se;
+    let z = if se > 1e-12 { mean / se } else { 0.0 };
+    (mean, ci95, se, z)
+}
+
+pub fn run_aivat_audit(
+    jsonl_paths: Vec<PathBuf>,
+    preflop_bp: Option<PathBuf>,
+    folds: usize,
+) -> Result<(), String> {
+    let t0 = Instant::now();
+    let deal_stats = PreflopDealStats::from_blueprint_or_eq(preflop_bp.as_ref())?;
+    let mut records: Vec<SlumbotAuditRecord> = Vec::new();
+    let mut total_lines = 0usize;
+    for path in &jsonl_paths {
+        let file = std::fs::File::open(path)
+            .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+        let reader = io::BufReader::new(file);
+        for (line_no, line_res) in reader.lines().enumerate() {
+            let line = line_res
+                .map_err(|e| format!("read error {}:{}: {e}", path.display(), line_no + 1))?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            total_lines += 1;
+            let rec: SlumbotAuditRecord = serde_json::from_str(trimmed).map_err(|e| {
+                format!("JSON parse error {}:{}: {e}", path.display(), line_no + 1)
+            })?;
+            records.push(rec);
+        }
+    }
+    let n_total = records.len();
+    if n_total == 0 {
+        return Err("no hand records found in supplied JSONL files".to_string());
+    }
+
+    let n_threads = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(4)
+        .min(32)
+        .max(1);
+    let chunk_size = (n_total + n_threads - 1) / n_threads;
+    let processed: Vec<ProcessedAuditHand> = std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for (tid, chunk) in records.chunks(chunk_size).enumerate() {
+            let base_idx = tid * chunk_size;
+            let ds = &deal_stats;
+            handles.push(s.spawn(move || -> Result<Vec<ProcessedAuditHand>, String> {
+                let mut out = Vec::with_capacity(chunk.len());
+                for (offset, rec) in chunk.iter().enumerate() {
+                    if let Some(p) = process_slumbot_audit_hand(base_idx + offset, rec, ds)? {
+                        out.push(p);
+                    }
+                }
+                Ok(out)
+            }));
+        }
+        let mut all = Vec::with_capacity(n_total);
+        for h in handles {
+            let part = h
+                .join()
+                .map_err(|_| "worker thread panicked in aivat-audit".to_string())??;
+            all.extend(part);
+        }
+        Ok::<Vec<ProcessedAuditHand>, String>(all)
+    })?;
+
+    let n = processed.len();
+    let mut allin_pre = 0usize;
+    let mut allin_flop = 0usize;
+    let mut allin_turn = 0usize;
+    let mut total_dec = 0usize;
+    let mut total_mixed = 0usize;
+    let mut total_outside = 0usize;
+    let mut total_mismatch = 0usize;
+
+    let mut sb_raw = Vec::new();
+    let mut sb_ev = Vec::new();
+    let mut sb_cvs = Vec::new();
+    let mut bb_raw = Vec::new();
+    let mut bb_ev = Vec::new();
+    let mut bb_cvs = Vec::new();
+
+    for h in &processed {
+        match h.allin_street {
+            Some(0) => allin_pre += 1,
+            Some(3) => allin_flop += 1,
+            Some(4) => allin_turn += 1,
+            _ => {}
+        }
+        total_dec += h.decisions_checked;
+        total_mixed += h.mixed_decisions;
+        total_outside += h.outside_purified;
+        if h.winnings_mismatch {
+            total_mismatch += 1;
+        }
+        if h.hero_is_sb {
+            sb_raw.push(h.raw_chips);
+            sb_ev.push(h.ev_chips);
+            sb_cvs.push(h.cvs);
+        } else {
+            bb_raw.push(h.raw_chips);
+            bb_ev.push(h.ev_chips);
+            bb_cvs.push(h.cvs);
+        }
+    }
+
+    let mask_all = [true; NUM_AUDIT_CVS];
+    let mut mask_deal = [false; NUM_AUDIT_CVS];
+    for k in 0..6 {
+        mask_deal[k] = true;
+    }
+    let mut mask_chance = [false; NUM_AUDIT_CVS];
+    for k in 6..12 {
+        mask_chance[k] = true;
+    }
+    let mut mask_no_act = [true; NUM_AUDIT_CVS];
+    mask_no_act[12] = false;
+    mask_no_act[13] = false;
+
+    let ridge_lam = 16.0;
+    let (sb_deal, _) = kfold_ridge_aivat_subset(&sb_raw, &sb_cvs, mask_deal, folds, ridge_lam);
+    let (bb_deal, _) = kfold_ridge_aivat_subset(&bb_raw, &bb_cvs, mask_deal, folds, ridge_lam);
+    let (sb_ch, _) = kfold_ridge_aivat_subset(&sb_ev, &sb_cvs, mask_chance, folds, ridge_lam);
+    let (bb_ch, _) = kfold_ridge_aivat_subset(&bb_ev, &bb_cvs, mask_chance, folds, ridge_lam);
+    let (sb_noact, _) = kfold_ridge_aivat_subset(&sb_ev, &sb_cvs, mask_no_act, folds, ridge_lam);
+    let (bb_noact, _) = kfold_ridge_aivat_subset(&bb_ev, &bb_cvs, mask_no_act, folds, ridge_lam);
+    let (sb_full, beta_sb) = kfold_ridge_aivat_subset(&sb_ev, &sb_cvs, mask_all, folds, ridge_lam);
+    let (bb_full, beta_bb) = kfold_ridge_aivat_subset(&bb_ev, &bb_cvs, mask_all, folds, ridge_lam);
+
+    let combine = |a: &[f64], b: &[f64]| -> Vec<f64> {
+        let mut out = Vec::with_capacity(a.len() + b.len());
+        out.extend_from_slice(a);
+        out.extend_from_slice(b);
+        out
+    };
+    let all_raw = combine(&sb_raw, &bb_raw);
+    let all_ev = combine(&sb_ev, &bb_ev);
+    let all_deal = combine(&sb_deal, &bb_deal);
+    let all_ch = combine(&sb_ch, &bb_ch);
+    let all_noact = combine(&sb_noact, &bb_noact);
+    let all_full = combine(&sb_full, &bb_full);
+
+    let (_, raw_ci, _, _) = chips_summary(&all_raw);
+    let (_, sb_raw_ci, _, _) = chips_summary(&sb_raw);
+    let (_, bb_raw_ci, _, _) = chips_summary(&bb_raw);
+
+    println!(
+        "=== True Burch-AIVAT Audit ({n}/{total_lines} hands, SB={}, BB={}, folds={folds}, threads={n_threads}, {:.2}s) ===",
+        sb_raw.len(),
+        bb_raw.len(),
+        t0.elapsed().as_secs_f64()
+    );
+    println!("  Deal-CV source : {}", deal_stats.source_label);
+    println!(
+        "  Integrity      : winnings_mismatch={total_mismatch}/{n} | decisions={total_dec} (mixed={total_mixed}, outside_purified_0.05={total_outside}) | allin_pre={allin_pre} flop={allin_flop} turn={allin_turn}"
+    );
+    println!();
+    println!(
+        "  {:<28} | {:>18} | {:>7} | {:>6} | {:>7} | {:>10}",
+        "Estimator (ALL)", "BB/100 ± 95% CI", "SE", "z", "VR", "Eff.Hands"
+    );
+    println!("  {}", "-".repeat(88));
+    for (name, vals) in [
+        ("Raw Winnings", &all_raw),
+        ("All-In EV Only", &all_ev),
+        ("Preflop-Deal AIVAT Only", &all_deal),
+        ("All-In EV + Street Chance", &all_ch),
+        ("All-In EV + Deal + Chance", &all_noact),
+        ("FULL Burch-AIVAT (14 CVs)", &all_full),
+    ] {
+        let (m, ci, se, z) = chips_summary(vals);
+        let vr = if ci > 1e-9 { (raw_ci / ci).powi(2) } else { 1.0 };
+        println!(
+            "  {:<28} | {:>+8.2} ± {:<7.2} | {:>7.2} | {:>+6.2} | {:>6.2}x | {:>10.0}",
+            name,
+            m,
+            ci,
+            se,
+            z,
+            vr,
+            (n as f64) * vr
+        );
+    }
+
+    let (sb_m_r, sb_ci_r, _, sb_z_r) = chips_summary(&sb_raw);
+    let (sb_m_f, sb_ci_f, sb_se_f, sb_z_f) = chips_summary(&sb_full);
+    let sb_vr = if sb_ci_f > 1e-9 { (sb_raw_ci / sb_ci_f).powi(2) } else { 1.0 };
+    let (bb_m_r, bb_ci_r, _, bb_z_r) = chips_summary(&bb_raw);
+    let (bb_m_f, bb_ci_f, bb_se_f, bb_z_f) = chips_summary(&bb_full);
+    let bb_vr = if bb_ci_f > 1e-9 { (bb_raw_ci / bb_ci_f).powi(2) } else { 1.0 };
+    let bal_m = 0.5 * (sb_m_f + bb_m_f);
+    let bal_se = 0.5 * (sb_se_f * sb_se_f + bb_se_f * bb_se_f).sqrt();
+    let bal_ci = 1.96 * bal_se;
+    let bal_z = if bal_se > 1e-12 { bal_m / bal_se } else { 0.0 };
+    let bal_vr = if bal_ci > 1e-9 { (raw_ci / bal_ci).powi(2) } else { 1.0 };
+
+    println!(
+        "  {:<28} | {:>+8.2} ± {:<7.2} | {:>7.2} | {:>+6.2} | {:>6.2}x | {:>10.0}",
+        "Seat-Balanced FULL AIVAT",
+        bal_m,
+        bal_ci,
+        bal_se,
+        bal_z,
+        bal_vr,
+        (n as f64) * bal_vr
+    );
+
+    println!();
+    println!("  Seat Breakdown (200BB zero-rake GTO baseline: SB = +15.81, BB = -15.81 BB/100):");
+    println!(
+        "    SB (IP, n={}): Raw = {:+.2} ± {:.2} (z={:+.2}) | FULL AIVAT = {:+.2} ± {:.2} (z={:+.2}, VR={:.2}x) | NashEdge = {:+.2} BB/100",
+        sb_raw.len(),
+        sb_m_r,
+        sb_ci_r,
+        sb_z_r,
+        sb_m_f,
+        sb_ci_f,
+        sb_z_f,
+        sb_vr,
+        sb_m_f - 15.81
+    );
+    println!(
+        "    BB (OOP, n={}): Raw = {:+.2} ± {:.2} (z={:+.2}) | FULL AIVAT = {:+.2} ± {:.2} (z={:+.2}, VR={:.2}x) | NashEdge = {:+.2} BB/100",
+        bb_raw.len(),
+        bb_m_r,
+        bb_ci_r,
+        bb_z_r,
+        bb_m_f,
+        bb_ci_f,
+        bb_z_f,
+        bb_vr,
+        bb_m_f + 15.81
+    );
+
+    println!();
+    println!("  Zero-Bias Control Variate Audit (exact theoretical E[cv_k] == 0.0):");
+    println!(
+        "    {:<14} | {:>10} | {:>8} | {:>6} | {:>9} | {:>9}",
+        "CV Feature", "Mean", "SE", "z", "beta_SB", "beta_BB"
+    );
+    println!("    {}", "-".repeat(68));
+    for k in 0..NUM_AUDIT_CVS {
+        let col: Vec<f64> = processed.iter().map(|h| h.cvs[k]).collect();
+        let (m, _, se, z) = chips_summary(&col);
+        println!(
+            "    {:<14} | {:>+10.3} | {:>8.3} | {:>+6.2} | {:>+9.4} | {:>+9.4}",
+            AUDIT_CV_NAMES[k], m, se, z, beta_sb[k], beta_bb[k]
         );
     }
     Ok(())
