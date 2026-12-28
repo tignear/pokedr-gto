@@ -683,9 +683,9 @@ fn make_tourney_agent_config(
     cfg.flop_iterations = 48;
     cfg.turn_iterations = 40;
     cfg.river_iterations = 128;
-    cfg.max_range_combos_flop = Some(80);
-    cfg.max_range_combos_turn = Some(64);
-    cfg.max_range_combos_river = Some(96);
+    cfg.max_range_combos_flop = Some(220);
+    cfg.max_range_combos_turn = Some(140);
+    cfg.max_range_combos_river = Some(160);
     cfg.icm = Some(TournamentIcmSpec::new(other_stacks, payouts).with_fgs_depth(1));
     cfg.enable_tournament_sizing = true;
     cfg.enable_online_size_pruning = false;
@@ -711,9 +711,9 @@ fn make_chipev_agent_config(
     cfg.flop_iterations = 48;
     cfg.turn_iterations = 40;
     cfg.river_iterations = 128;
-    cfg.max_range_combos_flop = Some(80);
-    cfg.max_range_combos_turn = Some(64);
-    cfg.max_range_combos_river = Some(96);
+    cfg.max_range_combos_flop = Some(220);
+    cfg.max_range_combos_turn = Some(140);
+    cfg.max_range_combos_river = Some(160);
     cfg.icm = None;
     cfg.enable_tournament_sizing = false;
     cfg.enable_online_size_pruning = false;
@@ -977,7 +977,8 @@ pub fn run_layer4b_3max_hyper_sng_arena(
     let pvn = Arc::new(PreflopFlopAvgNet::load_file(pfvn_path)?);
     let payouts = [0.65f64, 0.35];
 
-    // Shared cache of 3-max & 2-max preflop solutions quantized by 1BB bucket (~5ms miss, 0.001ms hit!)
+    // Shared cache of 3-max & 2-max preflop solutions with 0.5BB resolution below 8BB
+    // (preserving dying 0.5-1.5BB stacks!) and 1BB buckets above 8BB.
     let pf_cache: Arc<Mutex<HashMap<(Vec<u32>, u32, bool), Arc<crate::mtt_preflop::MttPreflopSolution>>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
@@ -987,15 +988,22 @@ pub fn run_layer4b_3max_hyper_sng_arena(
                   pvn_ref: &PreflopFlopAvgNet,
                   cache: &Mutex<HashMap<(Vec<u32>, u32, bool), Arc<crate::mtt_preflop::MttPreflopSolution>>>|
      -> Result<Arc<crate::mtt_preflop::MttPreflopSolution>, String> {
-        let q: Vec<u32> = stacks
+        let q_half: Vec<u32> = stacks
             .iter()
-            .map(|&s| ((s as f64 / bb as f64).round() as u32).clamp(2, 45))
+            .map(|&s| {
+                let half_bbs = ((2.0 * s as f64) / bb as f64).round() as u32;
+                if half_bbs <= 16 {
+                    half_bbs.clamp(1, 16)
+                } else {
+                    ((half_bbs + 1) / 2 * 2).clamp(16, 90)
+                }
+            })
             .collect();
-        let key = (q.clone(), bb, use_icm);
+        let key = (q_half.clone(), bb, use_icm);
         if let Some(hit) = cache.lock().unwrap().get(&key) {
             return Ok(Arc::clone(hit));
         }
-        let q_stacks: Vec<u32> = q.iter().map(|&b| b * bb).collect();
+        let q_stacks: Vec<u32> = q_half.iter().map(|&hb| (hb * bb / 2).max(bb / 2)).collect();
         let pays = if use_icm && q_stacks.len() == 3 {
             vec![0.65, 0.35]
         } else {
@@ -1014,459 +1022,499 @@ pub fn run_layer4b_3max_hyper_sng_arena(
         Ok(sol)
     };
 
-    // Play `num_triplets` x 3 seat permutations in parallel (1 TourneyAgent vs 2 ChipEV Agents!)
-    let triplet_results: Vec<(f64, f64, f64, f64)> = (0..num_triplets)
-        .into_par_iter()
-        .map(|tid| {
-            let mut t_pay_sum = 0.0f64;
-            let mut c_pay_sum = 0.0f64;
-            let mut t_itm = 0.0f64;
-            let mut t_win = 0.0f64;
+    // Run BOTH population matchups for exact 3-player non-zero-sum equilibrium auditing:
+    // - Matchup A (`two_tourney = false`): 1 TourneyAgent vs 2 ChipEV Agents (invader stability)
+    // - Matchup B (`two_tourney = true`):  2 TourneyAgents vs 1 ChipEV Agent (unilateral deviation)
+    for (matchup_label, two_tourney) in [
+        ("1 Tourney vs 2 ChipEV", false),
+        ("2 Tourney vs 1 ChipEV (Unilateral Deviation)", true),
+    ] {
+        let mt0 = Instant::now();
+        let triplet_results: Vec<(f64, f64, f64, f64)> = (0..num_triplets)
+            .into_par_iter()
+            .map(|tid| {
+                let mut t_pay_sum = 0.0f64;
+                let mut c_pay_sum = 0.0f64;
+                let mut t_itm = 0.0f64;
+                let mut t_win = 0.0f64;
 
-            for tourney_seat in 0..3usize {
-                let mut rng = SplitMix64::new(seed.wrapping_add((tid as u64 + 1) * 1_000_003));
-                let mut stacks = [1500u32; 3];
-                let mut btn = 0usize;
-                let mut hand_no = 0usize;
-                let mut bust_order: Vec<usize> = Vec::new();
-
-                // Reuse fast postflop agents across hands in this SNG
-                let mut t_ag = HunlAgent::with_config(
-                    make_tourney_agent_config(
-                        Arc::clone(&v15_eval),
-                        Arc::clone(&pvn),
-                        1500,
-                        1500,
-                        50,
-                        vec![1500.0],
-                        vec![0.65, 0.35],
-                    ),
-                    seed + tid as u64 * 31 + tourney_seat as u64,
-                );
-                let mut c_ag = HunlAgent::with_config(
-                    make_chipev_agent_config(
-                        Arc::clone(&v14_eval),
-                        Arc::clone(&pvn),
-                        1500,
-                        1500,
-                        50,
-                    ),
-                    seed + tid as u64 * 31 + tourney_seat as u64 + 100,
-                );
-
-                while stacks.iter().filter(|&&s| s > 0).count() > 1 && hand_no < 120 {
-                    hand_no += 1;
-                    let bb = match hand_no {
-                        1..=6 => 100u32,
-                        7..=12 => 150,
-                        13..=18 => 200,
-                        19..=24 => 300,
-                        _ => 400,
+                for focal_seat in 0..3usize {
+                    let is_tourney_seat = |seat_id: usize| -> bool {
+                        if two_tourney {
+                            seat_id != focal_seat
+                        } else {
+                            seat_id == focal_seat
+                        }
                     };
-                    let sb = bb / 2;
-                    let bb_ante = bb / 2;
-                    let deck = rng.deal_shuffled_deck();
+                    let mut rng = SplitMix64::new(
+                        seed.wrapping_add((tid as u64 + 1) * 1_000_003)
+                            .wrapping_add(if two_tourney { 777_777 } else { 0 }),
+                    );
+                    let mut stacks = [1500u32; 3];
+                    let mut btn = 0usize;
+                    let mut hand_no = 0usize;
+                    let mut bust_order: Vec<usize> = Vec::new();
 
-                    // Build active seat list in preflop action order:
-                    // - 3-way: [BTN, SB, BB]
-                    // - 2-way: [SB(=BTN), BB]
-                    let mut live: Vec<usize> = Vec::new();
-                    for k in 0..3 {
-                        let s = (btn + k) % 3;
-                        if stacks[s] > 0 {
-                            live.push(s);
+                    let mut t_ag = HunlAgent::with_config(
+                        make_tourney_agent_config(
+                            Arc::clone(&v15_eval),
+                            Arc::clone(&pvn),
+                            1500,
+                            1500,
+                            50,
+                            vec![1500.0],
+                            vec![0.65, 0.35],
+                        ),
+                        seed + tid as u64 * 31 + focal_seat as u64,
+                    );
+                    let mut c_ag = HunlAgent::with_config(
+                        make_chipev_agent_config(
+                            Arc::clone(&v14_eval),
+                            Arc::clone(&pvn),
+                            1500,
+                            1500,
+                            50,
+                        ),
+                        seed + tid as u64 * 31 + focal_seat as u64 + 100,
+                    );
+
+                    while stacks.iter().filter(|&&s| s > 0).count() > 1 && hand_no < 120 {
+                        hand_no += 1;
+                        let bb = match hand_no {
+                            1..=6 => 100u32,
+                            7..=12 => 150,
+                            13..=18 => 200,
+                            19..=24 => 300,
+                            _ => 400,
+                        };
+                        let sb = bb / 2;
+                        let bb_ante = bb / 2;
+                        let deck = rng.deal_shuffled_deck();
+
+                        let mut live: Vec<usize> = Vec::new();
+                        for k in 0..3 {
+                            let s = (btn + k) % 3;
+                            if stacks[s] > 0 {
+                                live.push(s);
+                            }
                         }
-                    }
-                    let n_live = live.len();
-                    let act_order: Vec<usize> = if n_live == 3 {
-                        vec![live[0], live[1], live[2]] // BTN, SB, BB
-                    } else {
-                        vec![live[0], live[1]] // SB/BTN, BB
-                    };
-                    let hole: Vec<(Card, Card)> = (0..n_live)
-                        .map(|i| (deck[i * 2], deck[i * 2 + 1]))
-                        .collect();
-                    let board5 = [deck[6], deck[7], deck[8], deck[9], deck[10]];
-                    let ord_stacks: Vec<u32> = act_order.iter().map(|&p| stacks[p]).collect();
+                        let n_live = live.len();
+                        let act_order: Vec<usize> = if n_live == 3 {
+                            vec![live[0], live[1], live[2]]
+                        } else {
+                            vec![live[0], live[1]]
+                        };
+                        let hole: Vec<(Card, Card)> = (0..n_live)
+                            .map(|i| (deck[i * 2], deck[i * 2 + 1]))
+                            .collect();
+                        let board5 = [deck[6], deck[7], deck[8], deck[9], deck[10]];
+                        let ord_stacks: Vec<u32> = act_order.iter().map(|&p| stacks[p]).collect();
 
-                    let sol_t = get_pf(&ord_stacks, bb, true, pvn.as_ref(), &pf_cache)?;
-                    let sol_c = get_pf(&ord_stacks, bb, false, pvn.as_ref(), &pf_cache)?;
+                        let sol_t = get_pf(&ord_stacks, bb, true, pvn.as_ref(), &pf_cache)?;
+                        let sol_c = get_pf(&ord_stacks, bb, false, pvn.as_ref(), &pf_cache)?;
 
-                    // Simulate preflop action using each seat's own policy (`sol_t` vs `sol_c`)
-                    let mut commits = vec![0u32; n_live];
-                    let mut live_bet = vec![0u32; n_live];
-                    let sb_i = n_live - 2;
-                    let bb_i = n_live - 1;
-                    let sbp = sb.min(ord_stacks[sb_i]);
-                    let bbp = bb.min(ord_stacks[bb_i]);
-                    commits[sb_i] = sbp;
-                    live_bet[sb_i] = sbp;
-                    commits[bb_i] = bbp;
-                    live_bet[bb_i] = bbp;
-                    let bba = bb_ante.min(ord_stacks[bb_i].saturating_sub(commits[bb_i]));
-                    commits[bb_i] += bba;
+                        let mut commits = vec![0u32; n_live];
+                        let mut live_bet = vec![0u32; n_live];
+                        let sb_i = n_live - 2;
+                        let bb_i = n_live - 1;
+                        let sbp = sb.min(ord_stacks[sb_i]);
+                        let bbp = bb.min(ord_stacks[bb_i]);
+                        commits[sb_i] = sbp;
+                        live_bet[sb_i] = sbp;
+                        commits[bb_i] = bbp;
+                        live_bet[bb_i] = bbp;
+                        let bba = bb_ante.min(ord_stacks[bb_i].saturating_sub(commits[bb_i]));
+                        commits[bb_i] += bba;
 
-                    let mut folded = vec![false; n_live];
-                    let mut allin: Vec<bool> = (0..n_live).map(|i| commits[i] >= ord_stacks[i]).collect();
-                    let mut key = String::new();
-                    let mut cur = 0usize;
-                    let mut highest = bbp;
-                    let mut acted = vec![false; n_live];
+                        let mut folded = vec![false; n_live];
+                        let mut allin: Vec<bool> = (0..n_live).map(|i| commits[i] >= ord_stacks[i]).collect();
+                        let mut key = String::new();
+                        let mut cur = 0usize;
+                        let mut highest = bbp;
+                        let mut acted = vec![false; n_live];
+                        let mut last_raiser: Option<usize> = None;
+                        // Track exact 169-class preflop reach per seat under each seat's real policy!
+                        let mut seat_reach_169: Vec<[f32; NUM_CLASSES_169]> =
+                            vec![[1.0f32; NUM_CLASSES_169]; n_live];
 
-                    for _pf_step in 0..16 {
-                        let alive_cnt = (0..n_live).filter(|&i| !folded[i]).count();
-                        if alive_cnt <= 1 {
-                            break;
-                        }
-                        let can_act = (0..n_live)
-                            .filter(|&i| !folded[i] && !allin[i] && (!acted[i] || live_bet[i] < highest))
-                            .count();
-                        if can_act == 0 {
-                            break;
-                        }
-                        // Advance `cur` to next eligible seat
-                        let mut found = false;
-                        for _ in 0..n_live {
-                            if !folded[cur] && !allin[cur] && (!acted[cur] || live_bet[cur] < highest) {
-                                found = true;
+                        for _pf_step in 0..16 {
+                            let alive_cnt = (0..n_live).filter(|&i| !folded[i]).count();
+                            if alive_cnt <= 1 {
                                 break;
+                            }
+                            let can_act = (0..n_live)
+                                .filter(|&i| !folded[i] && !allin[i] && (!acted[i] || live_bet[i] < highest))
+                                .count();
+                            if can_act == 0 {
+                                break;
+                            }
+                            let mut found = false;
+                            for _ in 0..n_live {
+                                if !folded[cur] && !allin[cur] && (!acted[cur] || live_bet[cur] < highest) {
+                                    found = true;
+                                    break;
+                                }
+                                cur = (cur + 1) % n_live;
+                            }
+                            if !found {
+                                break;
+                            }
+                            let seat_id = act_order[cur];
+                            let sol = if is_tourney_seat(seat_id) { &sol_t } else { &sol_c };
+                            let chosen = if let Some(dec) = sol.decision(&key) {
+                                let c169 = class169_from_cards(hole[cur].0, hole[cur].1);
+                                let mut r = rng.next_f32();
+                                let mut picked_idx = 0usize;
+                                for (ai, _act) in dec.actions.iter().enumerate() {
+                                    let p = dec.action_probs[ai * NUM_CLASSES_169 + c169];
+                                    if r <= p || ai + 1 == dec.actions.len() {
+                                        picked_idx = ai;
+                                        break;
+                                    }
+                                    r -= p;
+                                }
+                                for c in 0..NUM_CLASSES_169 {
+                                    seat_reach_169[cur][c] *=
+                                        dec.action_probs[picked_idx * NUM_CLASSES_169 + c].max(0.0);
+                                }
+                                dec.actions[picked_idx]
+                            } else if live_bet[cur] < highest {
+                                MttPreflopAction::Fold
+                            } else {
+                                MttPreflopAction::Check
+                            };
+                            let tag = chosen.short_tag();
+                            if key.is_empty() {
+                                key = tag;
+                            } else {
+                                key.push('-');
+                                key.push_str(&tag);
+                            }
+                            match chosen {
+                                MttPreflopAction::Fold => {
+                                    folded[cur] = true;
+                                }
+                                MttPreflopAction::Check => {
+                                    acted[cur] = true;
+                                }
+                                MttPreflopAction::Call => {
+                                    let add = highest.saturating_sub(live_bet[cur]).min(ord_stacks[cur] - commits[cur]);
+                                    commits[cur] += add;
+                                    live_bet[cur] += add;
+                                    if commits[cur] >= ord_stacks[cur] {
+                                        allin[cur] = true;
+                                    }
+                                    acted[cur] = true;
+                                }
+                                MttPreflopAction::Open(to)
+                                | MttPreflopAction::ThreeBet(to)
+                                | MttPreflopAction::FourBet(to)
+                                | MttPreflopAction::AllIn(to) => {
+                                    let target = to.min(ord_stacks[cur] - (commits[cur] - live_bet[cur]));
+                                    let add = target.saturating_sub(live_bet[cur]).min(ord_stacks[cur] - commits[cur]);
+                                    commits[cur] += add;
+                                    live_bet[cur] += add;
+                                    if live_bet[cur] > highest {
+                                        highest = live_bet[cur];
+                                        last_raiser = Some(cur);
+                                        for a in &mut acted {
+                                            *a = false;
+                                        }
+                                    }
+                                    if commits[cur] >= ord_stacks[cur] {
+                                        allin[cur] = true;
+                                    }
+                                    acted[cur] = true;
+                                }
                             }
                             cur = (cur + 1) % n_live;
                         }
-                        if !found {
-                            break;
-                        }
-                        let seat_id = act_order[cur];
-                        let sol = if seat_id == tourney_seat { &sol_t } else { &sol_c };
-                        let chosen = if let Some(dec) = sol.decision(&key) {
-                            let c169 = class169_from_cards(hole[cur].0, hole[cur].1);
-                            let mut r = rng.next_f32();
-                            let mut picked = dec.actions[0];
-                            for (ai, &act) in dec.actions.iter().enumerate() {
-                                let p = dec.action_probs[ai * NUM_CLASSES_169 + c169];
-                                if r <= p || ai + 1 == dec.actions.len() {
-                                    picked = act;
-                                    break;
-                                }
-                                r -= p;
+
+                        // Settle hand: fold win, all-in showdown, or live HU postflop!
+                        let alive: Vec<usize> = (0..n_live).filter(|&i| !folded[i]).collect();
+                        if alive.len() == 1 {
+                            let w = alive[0];
+                            let tot_pot: u32 = commits.iter().sum();
+                            for i in 0..n_live {
+                                stacks[act_order[i]] -= commits[i];
                             }
-                            picked
-                        } else if live_bet[cur] < highest {
-                            MttPreflopAction::Fold
-                        } else {
-                            MttPreflopAction::Check
-                        };
-                        let tag = chosen.short_tag();
-                        if key.is_empty() {
-                            key = tag;
-                        } else {
-                            key.push('-');
-                            key.push_str(&tag);
-                        }
-                        match chosen {
-                            MttPreflopAction::Fold => {
-                                folded[cur] = true;
-                            }
-                            MttPreflopAction::Check => {
-                                acted[cur] = true;
-                            }
-                            MttPreflopAction::Call => {
-                                let add = highest.saturating_sub(live_bet[cur]).min(ord_stacks[cur] - commits[cur]);
-                                commits[cur] += add;
-                                live_bet[cur] += add;
-                                if commits[cur] >= ord_stacks[cur] {
-                                    allin[cur] = true;
-                                }
-                                acted[cur] = true;
-                            }
-                            MttPreflopAction::Open(to)
-                            | MttPreflopAction::ThreeBet(to)
-                            | MttPreflopAction::FourBet(to)
-                            | MttPreflopAction::AllIn(to) => {
-                                let target = to.min(ord_stacks[cur] - (commits[cur] - live_bet[cur]));
-                                let add = target.saturating_sub(live_bet[cur]).min(ord_stacks[cur] - commits[cur]);
-                                commits[cur] += add;
-                                live_bet[cur] += add;
-                                if live_bet[cur] > highest {
-                                    highest = live_bet[cur];
-                                    for a in &mut acted {
-                                        *a = false;
+                            stacks[act_order[w]] += tot_pot;
+                        } else if alive.len() == 2
+                            && !allin[alive[0]]
+                            && !allin[alive[1]]
+                            && ord_stacks[alive[0]] > commits[alive[0]]
+                            && ord_stacks[alive[1]] > commits[alive[1]]
+                        {
+                            let (i0, i1) = (alive[0], alive[1]);
+                            let (oop_i, ip_i) = if crate::mtt_preflop::postflop_order_index(i0, n_live)
+                                < crate::mtt_preflop::postflop_order_index(i1, n_live)
+                            {
+                                (i0, i1)
+                            } else {
+                                (i1, i0)
+                            };
+                            let tot_pot: u32 = commits.iter().sum();
+                            let oop_rem = ord_stacks[oop_i] - commits[oop_i];
+                            let ip_rem = ord_stacks[ip_i] - commits[ip_i];
+                            let oop_seat_id = act_order[oop_i];
+                            let ip_seat_id = act_order[ip_i];
+                            let mut idle_stacks = Vec::new();
+                            for i in 0..n_live {
+                                if i != oop_i && i != ip_i {
+                                    let rem = ord_stacks[i] - commits[i];
+                                    if rem > 0 {
+                                        idle_stacks.push(rem as f64);
                                     }
                                 }
-                                if commits[cur] >= ord_stacks[cur] {
-                                    allin[cur] = true;
-                                }
-                                acted[cur] = true;
                             }
-                        }
-                        cur = (cur + 1) % n_live;
-                    }
+                            let sc = 100.0 / bb as f64;
+                            let pot_s = ((tot_pot as f64 * sc).round() as u32).max(200);
+                            let oop_s = ((oop_rem as f64 * sc).round() as u32).max(100);
+                            let ip_s = ((ip_rem as f64 * sc).round() as u32).max(100);
+                            let idle_s: Vec<f64> = idle_stacks.iter().map(|&x| x * sc).collect();
 
-                    // Settle hand: fold win, all-in showdown, or live HU postflop!
-                    let alive: Vec<usize> = (0..n_live).filter(|&i| !folded[i]).collect();
-                    if alive.len() == 1 {
-                        let w = alive[0];
-                        let tot_pot: u32 = commits.iter().sum();
-                        for i in 0..n_live {
-                            stacks[act_order[i]] -= commits[i];
-                        }
-                        stacks[act_order[w]] += tot_pot;
-                    } else if alive.len() == 2
-                        && !allin[alive[0]]
-                        && !allin[alive[1]]
-                        && ord_stacks[alive[0]] > commits[alive[0]]
-                        && ord_stacks[alive[1]] > commits[alive[1]]
-                    {
-                        // Live HU Flop! Determine exact OOP vs IP postflop order, run real postflop agents!
-                        let (i0, i1) = (alive[0], alive[1]);
-                        let (oop_i, ip_i) = if crate::mtt_preflop::postflop_order_index(i0, n_live)
-                            < crate::mtt_preflop::postflop_order_index(i1, n_live)
-                        {
-                            (i0, i1)
-                        } else {
-                            (i1, i0)
-                        };
-                        let tot_pot: u32 = commits.iter().sum();
-                        let oop_rem = ord_stacks[oop_i] - commits[oop_i];
-                        let ip_rem = ord_stacks[ip_i] - commits[ip_i];
-                        let oop_seat_id = act_order[oop_i];
-                        let ip_seat_id = act_order[ip_i];
-                        let mut idle_stacks = Vec::new();
-                        for i in 0..n_live {
-                            if i != oop_i && i != ip_i {
-                                let rem = ord_stacks[i] - commits[i];
-                                if rem > 0 {
-                                    idle_stacks.push(rem as f64);
-                                }
+                            // Exact preflop ranges & exact `can_donk` injected directly into HunlAgent
+                            // (eliminates fake HU `"b{pot/2}c"` aggressor/range reversal bug!).
+                            let mut oop_r_169 = seat_reach_169[oop_i];
+                            let mut ip_r_169 = seat_reach_169[ip_i];
+                            if oop_r_169.iter().copied().sum::<f32>() <= 1e-6 {
+                                oop_r_169 = [1.0; NUM_CLASSES_169];
                             }
-                        }
-                        // Play Flop/Turn/River starting from exact post-preflop pot & stacks
-                        // (using normalized 100-chip BB scale inside HunlState)
-                        let sc = 100.0 / bb as f64;
-                        let pot_s = ((tot_pot as f64 * sc).round() as u32).max(200);
-                        let oop_s = ((oop_rem as f64 * sc).round() as u32).max(100);
-                        let ip_s = ((ip_rem as f64 * sc).round() as u32).max(100);
-                        let idle_s: Vec<f64> = idle_stacks.iter().map(|&x| x * sc).collect();
+                            if ip_r_169.iter().copied().sum::<f32>() <= 1e-6 {
+                                ip_r_169 = [1.0; NUM_CLASSES_169];
+                            }
+                            let exact_can_donk = last_raiser != Some(oop_i);
 
-                        // Configure agents for this exact Flop state (SB=IP, BB=OOP postflop!)
-                        let mut pf_state = HunlState::new_hand_with_antes(
-                            50,
-                            100,
-                            ip_s + pot_s / 2,
-                            oop_s + (pot_s - pot_s / 2),
-                            0,
-                            0,
-                            0,
-                        );
-                        let call_to = pot_s / 2;
-                        let pf_prefix = if call_to > 100 {
-                            let _ = pf_state.apply_action(HunlAction::BetTo(call_to));
-                            let _ = pf_state.apply_action(HunlAction::Call);
-                            format!("b{call_to}c")
-                        } else {
-                            let _ = pf_state.apply_action(HunlAction::Call);
-                            let _ = pf_state.apply_action(HunlAction::Check);
-                            "ck".to_string()
-                        };
-                        let configure_post = |ag: &mut HunlAgent, is_tourney: bool| {
-                            ag.clear_hand_cache();
-                            ag.config.starting_stack = ip_s + pot_s / 2;
-                            ag.config.bb_starting_stack = Some(oop_s + (pot_s - pot_s / 2));
-                            ag.config.bb_ante = 0;
-                            if is_tourney && !idle_s.is_empty() {
-                                ag.config.icm = Some(TournamentIcmSpec::new(
-                                    idle_s.clone(),
-                                    vec![0.65, 0.35],
-                                ));
-                                ag.config.enable_tournament_sizing = true;
+                            let mut pf_state = HunlState::new_hand_with_antes(
+                                50,
+                                100,
+                                ip_s + pot_s / 2,
+                                oop_s + (pot_s - pot_s / 2),
+                                0,
+                                0,
+                                0,
+                            );
+                            let call_to = pot_s / 2;
+                            let pf_prefix = if call_to > 100 {
+                                let _ = pf_state.apply_action(HunlAction::BetTo(call_to));
+                                let _ = pf_state.apply_action(HunlAction::Call);
+                                format!("b{call_to}c")
                             } else {
-                                ag.config.icm = None;
-                                ag.config.enable_tournament_sizing = is_tourney;
-                            }
-                        };
-                        configure_post(&mut t_ag, true);
-                        configure_post(&mut c_ag, false);
+                                let _ = pf_state.apply_action(HunlAction::Call);
+                                let _ = pf_state.apply_action(HunlAction::Check);
+                                "ck".to_string()
+                            };
+                            pf_state.can_donk = exact_can_donk;
+                            let configure_post = |ag: &mut HunlAgent, is_tourney: bool| {
+                                ag.clear_hand_cache();
+                                ag.config.starting_stack = ip_s + pot_s / 2;
+                                ag.config.bb_starting_stack = Some(oop_s + (pot_s - pot_s / 2));
+                                ag.config.bb_ante = 0;
+                                if is_tourney && !idle_s.is_empty() {
+                                    ag.config.icm = Some(
+                                        TournamentIcmSpec::new(idle_s.clone(), vec![0.65, 0.35])
+                                            .with_fgs_depth(1),
+                                    );
+                                    ag.config.enable_tournament_sizing = true;
+                                } else {
+                                    ag.config.icm = None;
+                                    ag.config.enable_tournament_sizing = is_tourney;
+                                }
+                                ag.set_custom_preflop_ranges(oop_r_169, ip_r_169, exact_can_donk);
+                            };
+                            configure_post(&mut t_ag, true);
+                            configure_post(&mut c_ag, false);
 
-                        let mut action_str = pf_prefix;
-                        let mut last_st = HandStreet::Preflop;
-                        for _step in 0..40 {
-                            if pf_state.outcome != HandOutcome::Ongoing {
-                                break;
-                            }
-                            if pf_state.street != last_st {
+                            let mut action_str = pf_prefix;
+                            let mut last_st = HandStreet::Preflop;
+                            for _step in 0..40 {
+                                if pf_state.outcome != HandOutcome::Ongoing {
+                                    break;
+                                }
+                                if pf_state.street != last_st {
+                                    let bl = match pf_state.street {
+                                        HandStreet::Flop => 3,
+                                        HandStreet::Turn => 4,
+                                        HandStreet::River => 5,
+                                        HandStreet::Preflop => 0,
+                                    };
+                                    if bl > 0 {
+                                        pf_state.set_board(board5[..bl].to_vec())?;
+                                        action_str.push('/');
+                                    }
+                                    last_st = pf_state.street;
+                                }
                                 let bl = match pf_state.street {
+                                    HandStreet::Preflop => 0,
                                     HandStreet::Flop => 3,
                                     HandStreet::Turn => 4,
                                     HandStreet::River => 5,
-                                    HandStreet::Preflop => 0,
                                 };
-                                if bl > 0 {
-                                    pf_state.set_board(board5[..bl].to_vec())?;
-                                    action_str.push('/');
-                                }
-                                last_st = pf_state.street;
-                            }
-                            let bl = match pf_state.street {
-                                HandStreet::Preflop => 0,
-                                HandStreet::Flop => 3,
-                                HandStreet::Turn => 4,
-                                HandStreet::River => 5,
-                            };
-                            let (cpos, cards, actor_id) = match pf_state.to_act {
-                                Seat::Bb => (0u8, hole[oop_i], oop_seat_id),
-                                Seat::Sb => (1u8, hole[ip_i], ip_seat_id),
-                            };
-                            let hid = format!("t{tid}s{tourney_seat}h{hand_no}");
-                            let ag = if actor_id == tourney_seat { &mut t_ag } else { &mut c_ag };
-                            let dec = ag.act_slumbot(cpos, cards, &board5[..bl], &action_str, Some(&hid))?;
-                            let act = pf_state.clamp_action(dec.action);
-                            action_str.push_str(&act.to_slumbot_incr());
-                            pf_state.apply_action(act)?;
-                        }
-                        // Map net postflop chip delta back to real tournament chips
-                        let sb_delta_s = pf_state.stack(Seat::Sb) as f64 - ip_s as f64;
-                        let bb_delta_s = pf_state.stack(Seat::Bb) as f64 - oop_s as f64;
-                        let extra_pot_chips = (((pf_state.pot as f64 - pot_s as f64).max(0.0)) / sc)
-                            .round() as u32;
-                        let ip_extra = ((-sb_delta_s).max(0.0) / sc).round().min(ip_rem as f64) as u32;
-                        let oop_extra = ((-bb_delta_s).max(0.0) / sc).round().min(oop_rem as f64) as u32;
-                        commits[ip_i] += ip_extra;
-                        commits[oop_i] += oop_extra;
-                        let final_pot: u32 = commits.iter().sum();
-                        let _ = extra_pot_chips;
-                        for i in 0..n_live {
-                            stacks[act_order[i]] -= commits[i];
-                        }
-                        match pf_state.outcome {
-                            HandOutcome::Folded { winner: Seat::Sb } => {
-                                stacks[ip_seat_id] += final_pot;
-                            }
-                            HandOutcome::Folded { winner: Seat::Bb } => {
-                                stacks[oop_seat_id] += final_pot;
-                            }
-                            HandOutcome::Showdown | HandOutcome::Ongoing => {
-                                let r_o = evaluate_7_cards([
-                                    hole[oop_i].0, hole[oop_i].1, board5[0], board5[1], board5[2], board5[3], board5[4],
-                                ]);
-                                let r_i = evaluate_7_cards([
-                                    hole[ip_i].0, hole[ip_i].1, board5[0], board5[1], board5[2], board5[3], board5[4],
-                                ]);
-                                if r_o > r_i {
-                                    stacks[oop_seat_id] += final_pot;
-                                } else if r_i > r_o {
-                                    stacks[ip_seat_id] += final_pot;
+                                let (cpos, cards, actor_id) = match pf_state.to_act {
+                                    Seat::Bb => (0u8, hole[oop_i], oop_seat_id),
+                                    Seat::Sb => (1u8, hole[ip_i], ip_seat_id),
+                                };
+                                let hid = format!("t{tid}s{focal_seat}h{hand_no}");
+                                let ag = if is_tourney_seat(actor_id) {
+                                    &mut t_ag
                                 } else {
-                                    stacks[oop_seat_id] += final_pot / 2;
-                                    stacks[ip_seat_id] += final_pot - final_pot / 2;
-                                }
+                                    &mut c_ag
+                                };
+                                let dec = ag.act_slumbot(cpos, cards, &board5[..bl], &action_str, Some(&hid))?;
+                                let act = pf_state.clamp_action(dec.action);
+                                action_str.push_str(&act.to_slumbot_incr());
+                                pf_state.apply_action(act)?;
                             }
-                        }
-                    } else {
-                        // Multiway or All-In showdown with exact side-pot settlement!
-                        let mut ranks = vec![0u64; n_live];
-                        for &i in &alive {
-                            ranks[i] = evaluate_7_cards([
-                                hole[i].0, hole[i].1, board5[0], board5[1], board5[2], board5[3], board5[4],
-                            ]);
-                        }
-                        for i in 0..n_live {
-                            stacks[act_order[i]] -= commits[i];
-                        }
-                        let mut rem_c = commits.clone();
-                        while rem_c.iter().any(|&c| c > 0) {
-                            let min_pos = rem_c.iter().copied().filter(|&c| c > 0).min().unwrap_or(0);
-                            if min_pos == 0 {
-                                break;
-                            }
-                            let mut slice_pot = 0u32;
-                            let mut eligible = Vec::new();
+                            let sb_delta_s = pf_state.stack(Seat::Sb) as f64 - ip_s as f64;
+                            let bb_delta_s = pf_state.stack(Seat::Bb) as f64 - oop_s as f64;
+                            let ip_extra = ((-sb_delta_s).max(0.0) / sc).round().min(ip_rem as f64) as u32;
+                            let oop_extra = ((-bb_delta_s).max(0.0) / sc).round().min(oop_rem as f64) as u32;
+                            commits[ip_i] += ip_extra;
+                            commits[oop_i] += oop_extra;
+                            let final_pot: u32 = commits.iter().sum();
                             for i in 0..n_live {
-                                if rem_c[i] > 0 {
-                                    slice_pot += min_pos;
-                                    rem_c[i] -= min_pos;
-                                    if !folded[i] {
-                                        eligible.push(i);
+                                stacks[act_order[i]] -= commits[i];
+                            }
+                            match pf_state.outcome {
+                                HandOutcome::Folded { winner: Seat::Sb } => {
+                                    stacks[ip_seat_id] += final_pot;
+                                }
+                                HandOutcome::Folded { winner: Seat::Bb } => {
+                                    stacks[oop_seat_id] += final_pot;
+                                }
+                                HandOutcome::Showdown | HandOutcome::Ongoing => {
+                                    let r_o = evaluate_7_cards([
+                                        hole[oop_i].0, hole[oop_i].1, board5[0], board5[1], board5[2], board5[3], board5[4],
+                                    ]);
+                                    let r_i = evaluate_7_cards([
+                                        hole[ip_i].0, hole[ip_i].1, board5[0], board5[1], board5[2], board5[3], board5[4],
+                                    ]);
+                                    if r_o > r_i {
+                                        stacks[oop_seat_id] += final_pot;
+                                    } else if r_i > r_o {
+                                        stacks[ip_seat_id] += final_pot;
+                                    } else {
+                                        stacks[oop_seat_id] += final_pot / 2;
+                                        stacks[ip_seat_id] += final_pot - final_pot / 2;
                                     }
                                 }
                             }
-                            if eligible.is_empty() {
-                                continue;
+                        } else {
+                            let mut ranks = vec![0u64; n_live];
+                            for &i in &alive {
+                                ranks[i] = evaluate_7_cards([
+                                    hole[i].0, hole[i].1, board5[0], board5[1], board5[2], board5[3], board5[4],
+                                ]);
                             }
-                            let best_r = eligible.iter().map(|&i| ranks[i]).max().unwrap_or(0);
-                            let winners: Vec<usize> =
-                                eligible.into_iter().filter(|&i| ranks[i] == best_r).collect();
-                            let share = slice_pot / winners.len() as u32;
-                            let mut rem_odd = slice_pot % winners.len() as u32;
-                            for w in winners {
-                                stacks[act_order[w]] += share + if rem_odd > 0 { rem_odd -= 1; 1 } else { 0 };
+                            for i in 0..n_live {
+                                stacks[act_order[i]] -= commits[i];
+                            }
+                            let mut rem_c = commits.clone();
+                            while rem_c.iter().any(|&c| c > 0) {
+                                let min_pos = rem_c.iter().copied().filter(|&c| c > 0).min().unwrap_or(0);
+                                if min_pos == 0 {
+                                    break;
+                                }
+                                let mut slice_pot = 0u32;
+                                let mut eligible = Vec::new();
+                                for i in 0..n_live {
+                                    if rem_c[i] > 0 {
+                                        slice_pot += min_pos;
+                                        rem_c[i] -= min_pos;
+                                        if !folded[i] {
+                                            eligible.push(i);
+                                        }
+                                    }
+                                }
+                                if eligible.is_empty() {
+                                    continue;
+                                }
+                                let best_r = eligible.iter().map(|&i| ranks[i]).max().unwrap_or(0);
+                                let winners: Vec<usize> =
+                                    eligible.into_iter().filter(|&i| ranks[i] == best_r).collect();
+                                let share = slice_pot / winners.len() as u32;
+                                let mut rem_odd = slice_pot % winners.len() as u32;
+                                for w in winners {
+                                    stacks[act_order[w]] += share + if rem_odd > 0 { rem_odd -= 1; 1 } else { 0 };
+                                }
                             }
                         }
-                    }
 
-                    // Record newly busted seats (breaking simultaneous busts by smaller starting stack)
-                    let mut newly_busted: Vec<(u32, usize)> = Vec::new();
-                    for i in 0..n_live {
-                        let sid = act_order[i];
-                        if stacks[sid] == 0 && !bust_order.contains(&sid) {
-                            newly_busted.push((ord_stacks[i], sid));
+                        let mut newly_busted: Vec<(u32, usize)> = Vec::new();
+                        for i in 0..n_live {
+                            let sid = act_order[i];
+                            if stacks[sid] == 0 && !bust_order.contains(&sid) {
+                                newly_busted.push((ord_stacks[i], sid));
+                            }
                         }
+                        newly_busted.sort_by_key(|&(st0, _)| st0);
+                        for (_, sid) in newly_busted {
+                            bust_order.push(sid);
+                        }
+                        btn = (btn + 1) % 3;
                     }
-                    newly_busted.sort_by_key(|&(st0, _)| st0);
-                    for (_, sid) in newly_busted {
-                        bust_order.push(sid);
+
+                    let prizes = if stacks.iter().filter(|&&s| s > 0).count() == 1 {
+                        let winner = (0..3).find(|&s| stacks[s] > 0).unwrap();
+                        let second = bust_order.last().copied().unwrap_or((winner + 1) % 3);
+                        let mut p = [0.0f64; 3];
+                        p[winner] = payouts[0];
+                        p[second] = payouts[1];
+                        p
+                    } else {
+                        let st_f: Vec<f64> = stacks.iter().map(|&s| s as f64).collect();
+                        let eq = malmuth_harville_equities(&st_f, &payouts)?;
+                        [eq[0], eq[1], eq[2]]
+                    };
+                    if two_tourney {
+                        // Focal seat is the lone ChipEV deviant; the other 2 seats are TourneyAgents!
+                        let t_avg = 0.5 * (prizes[(focal_seat + 1) % 3] + prizes[(focal_seat + 2) % 3]);
+                        t_pay_sum += t_avg;
+                        c_pay_sum += prizes[focal_seat];
+                        for s in 0..3 {
+                            if s != focal_seat {
+                                if prizes[s] >= 0.34 { t_itm += 0.5; }
+                                if prizes[s] >= 0.64 { t_win += 0.5; }
+                            }
+                        }
+                    } else {
+                        t_pay_sum += prizes[focal_seat];
+                        c_pay_sum += 0.5 * (prizes[(focal_seat + 1) % 3] + prizes[(focal_seat + 2) % 3]);
+                        if prizes[focal_seat] >= 0.34 { t_itm += 1.0; }
+                        if prizes[focal_seat] >= 0.64 { t_win += 1.0; }
                     }
-                    btn = (btn + 1) % 3;
                 }
+                let t_roi = 100.0 * ((t_pay_sum / 3.0) - (1.0 / 3.0)) / (1.0 / 3.0);
+                let c_roi = 100.0 * ((c_pay_sum / 3.0) - (1.0 / 3.0)) / (1.0 / 3.0);
+                Ok::<_, String>((t_roi, c_roi, 100.0 * t_itm / 3.0, 100.0 * t_win / 3.0))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
-                // Award prizes [0.65, 0.35] (or MH-ICM if capped at 120 hands)
-                let prizes = if stacks.iter().filter(|&&s| s > 0).count() == 1 {
-                    let winner = (0..3).find(|&s| stacks[s] > 0).unwrap();
-                    let second = bust_order.last().copied().unwrap_or((winner + 1) % 3);
-                    let mut p = [0.0f64; 3];
-                    p[winner] = payouts[0];
-                    p[second] = payouts[1];
-                    p
-                } else {
-                    let st_f: Vec<f64> = stacks.iter().map(|&s| s as f64).collect();
-                    let eq = malmuth_harville_equities(&st_f, &payouts)?;
-                    [eq[0], eq[1], eq[2]]
-                };
-                t_pay_sum += prizes[tourney_seat];
-                c_pay_sum += 0.5 * (prizes[(tourney_seat + 1) % 3] + prizes[(tourney_seat + 2) % 3]);
-                if prizes[tourney_seat] >= 0.34 {
-                    t_itm += 1.0;
-                }
-                if prizes[tourney_seat] >= 0.64 {
-                    t_win += 1.0;
-                }
-            }
-            // Average over the 3 seat permutations for this triplet (zero seat-luck variance!)
-            let t_roi = 100.0 * ((t_pay_sum / 3.0) - (1.0 / 3.0)) / (1.0 / 3.0);
-            let c_roi = 100.0 * ((c_pay_sum / 3.0) - (1.0 / 3.0)) / (1.0 / 3.0);
-            Ok::<_, String>((t_roi, c_roi, 100.0 * t_itm / 3.0, 100.0 * t_win / 3.0))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let t_rois: Vec<f64> = triplet_results.iter().map(|r| r.0).collect();
-    let d_rois: Vec<f64> = triplet_results.iter().map(|r| r.0 - r.1).collect();
-    let (mean_t_roi, ci_t, z_t, p_t) = summarize_paired_deltas(&t_rois);
-    let (mean_d_roi, ci_d, z_d, p_d) = summarize_paired_deltas(&d_rois);
-    let mean_itm = triplet_results.iter().map(|r| r.2).sum::<f64>() / triplet_results.len().max(1) as f64;
-    let mean_win = triplet_results.iter().map(|r| r.3).sum::<f64>() / triplet_results.len().max(1) as f64;
-    println!(
-        "  3-Max Hyper SNG ({} triplets = {} SNGs, 1 Tourney vs 2 ChipEV) in {:.1}s:",
-        num_triplets,
-        num_triplets * 3,
-        t0.elapsed().as_secs_f64()
-    );
-    println!(
-        "    TourneyAgent ROI = {:+.2}% +/- {:.2}% (z={:+.2}, p={:.4}) | ITM={:.1}% | 1st={:.1}%",
-        mean_t_roi, ci_t, z_t, p_t, mean_itm, mean_win
-    );
-    println!(
-        "    Delta ROI (Tourney - ChipEV) = {:+.2}% +/- {:.2}% (z={:+.2}, p={:.4})",
-        mean_d_roi, ci_d, z_d, p_d
-    );
+        let t_rois: Vec<f64> = triplet_results.iter().map(|r| r.0).collect();
+        let c_rois: Vec<f64> = triplet_results.iter().map(|r| r.1).collect();
+        let d_rois: Vec<f64> = triplet_results.iter().map(|r| r.0 - r.1).collect();
+        let (mean_t_roi, ci_t, z_t, p_t) = summarize_paired_deltas(&t_rois);
+        let (mean_c_roi, ci_c, _, _) = summarize_paired_deltas(&c_rois);
+        let (mean_d_roi, ci_d, z_d, p_d) = summarize_paired_deltas(&d_rois);
+        let mean_itm = triplet_results.iter().map(|r| r.2).sum::<f64>() / triplet_results.len().max(1) as f64;
+        let mean_win = triplet_results.iter().map(|r| r.3).sum::<f64>() / triplet_results.len().max(1) as f64;
+        println!(
+            "  3-Max Hyper SNG [{}] ({} triplets = {} SNGs) in {:.1}s:",
+            matchup_label,
+            num_triplets,
+            num_triplets * 3,
+            mt0.elapsed().as_secs_f64()
+        );
+        println!(
+            "    TourneyAgent ROI = {:+.2}% +/- {:.2}% (z={:+.2}, p={:.4}) | ChipEV ROI = {:+.2}% +/- {:.2}% | T_ITM={:.1}% | T_1st={:.1}%",
+            mean_t_roi, ci_t, z_t, p_t, mean_c_roi, ci_c, mean_itm, mean_win
+        );
+        println!(
+            "    Delta ROI (Tourney - ChipEV) = {:+.2}% +/- {:.2}% (z={:+.2}, p={:.4})",
+            mean_d_roi, ci_d, z_d, p_d
+        );
+    }
+    let _ = t0;
     Ok(())
 }
 
@@ -1684,6 +1732,24 @@ pub fn run_layer5_icm_lbr_audit(
 
     let eval_defender_lbr = |label: &str, cfg: SubgameConfig| -> Result<(f64, f64, f64), String> {
         let init_state = HunlState::new_hand_with_antes(50, 100, sb_stack, bb_stack, 0, bb_ante, 0);
+        // Precompute exact public preflop ranges after "b220c" under the defender's own public
+        // preflop policy (zero leak, eliminates the uniform 100%-ATC LBR belief distortion!).
+        let pf_init_belief = {
+            let (other_s, pays, fgs_d) = if let Some(ref icm) = cfg.icm {
+                (icm.other_stacks.clone(), icm.payouts.clone(), icm.fgs_depth)
+            } else {
+                (Vec::new(), vec![1.0], 0)
+            };
+            let sp_pf = MttPreflopSpot::new_hu_with_bystanders(
+                sb_stack, bb_stack, 50, 100, 0, bb_ante, 0, &other_s, pays, fgs_d,
+            );
+            let sol_pf = solve_mtt_preflop(sp_pf, pvn.as_ref(), None, 160)?;
+            let (sb_r, bb_r, _) = sol_pf.replay_hu_preflop(
+                &init_state,
+                &[HunlAction::BetTo(220), HunlAction::Call],
+            );
+            BeliefState::from_preflop_reaches_169(&sb_r, &bb_r)
+        };
         let chunk_size = (hands_per_seat / rayon::current_num_threads().max(1)).max(4);
         let gains: Vec<f64> = deals
             .par_chunks(chunk_size)
@@ -1705,7 +1771,7 @@ pub fn run_layer5_icm_lbr_audit(
                         let _ = st.apply_action(HunlAction::Call);
                         let mut action_str = "b220c".to_string();
                         let mut last_street = HandStreet::Preflop;
-                        let mut belief = BeliefState::uniform();
+                        let mut belief = pf_init_belief.clone();
                         let mut b_rng = SplitMix64::new(seed + (cid * 1000 + k) as u64 * 13 + lbr_seat as u64);
 
                         for _step in 0..40 {

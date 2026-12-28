@@ -96,6 +96,10 @@ pub struct HunlAgent {
     /// Persistent cross-hand cache of ICM/FGS HU-with-bystanders preflop equilibrium solutions
     /// (~3ms cold solve via `solve_mtt_preflop`, 0.001ms cached!).
     icm_preflop_cache: HashMap<String, std::sync::Arc<crate::mtt_preflop::MttPreflopSolution>>,
+    /// Optional externally injected postflop starting ranges `(oop_169, ip_169, can_donk)` for
+    /// exact multiway-to-HU handoffs (e.g., 3-max/6-max MTT preflop reaching a HU Flop) so
+    /// postflop subgame solving preserves the exact preflop aggressor, `can_donk`, and ranges!
+    custom_preflop_ranges: Option<([f32; 169], [f32; 169], bool)>,
     /// Cached belief state at the latest seen prefix within a hand.
     last_hand_key: Option<String>,
 }
@@ -114,8 +118,24 @@ impl HunlAgent {
             executed_hero_policy: HashMap::new(),
             preflop_offtree_cache: HashMap::new(),
             icm_preflop_cache: HashMap::new(),
+            custom_preflop_ranges: None,
             last_hand_key: None,
         }
+    }
+
+    /// Inject exact preflop ending ranges `(oop_169, ip_169, can_donk)` for a multiway-to-HU
+    /// postflop handoff (used by 3..=9-max tournament arenas and multiway MTT integrations).
+    pub fn set_custom_preflop_ranges(
+        &mut self,
+        oop_169: [f32; 169],
+        ip_169: [f32; 169],
+        can_donk: bool,
+    ) {
+        self.custom_preflop_ranges = Some((oop_169, ip_169, can_donk));
+    }
+
+    pub fn clear_custom_preflop_ranges(&mut self) {
+        self.custom_preflop_ranges = None;
     }
 
     /// Lazily solve & cache the exact ICM/FGS HU-with-bystanders preflop equilibrium for the
@@ -435,7 +455,14 @@ impl HunlAgent {
             }
 
             if street_idx == 0 {
-                if let Some(icm_sol) = self.get_or_solve_icm_preflop()? {
+                if let Some((oop_169, ip_169, can_donk_ov)) = self.custom_preflop_ranges {
+                    belief = BeliefState::from_preflop_reaches_169(&ip_169, &oop_169);
+                    for &act in street_actions {
+                        prefix.push_str(&act.to_slumbot_incr());
+                        state.apply_action(act)?;
+                    }
+                    state.can_donk = can_donk_ov;
+                } else if let Some(icm_sol) = self.get_or_solve_icm_preflop()? {
                     let (sb_r, bb_r, _) =
                         icm_sol.replay_hu_preflop(&self.config.initial_hand_state(), street_actions);
                     belief = BeliefState::from_preflop_reaches_169(&sb_r, &bb_r);

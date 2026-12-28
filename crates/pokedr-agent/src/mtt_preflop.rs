@@ -279,6 +279,10 @@ struct HuFlopLeafMeta {
     u_ip_win: Vec<f64>,
     u_oop_win_extra: Vec<f64>,
     u_ip_win_extra: Vec<f64>,
+    /// True full-effective-stack bust-risk Bubble Factors `(BF_oop, BF_ip)` (not truncated at
+    /// `2.5 * pot`, so 30BB/20BB stacks facing a 50BB coverer see their exact elimination risk!).
+    bf_oop_allin: f64,
+    bf_ip_allin: f64,
     risk_r: f64,
     risk_frac: f64,
 }
@@ -483,8 +487,11 @@ fn build_mtt_tree(
         let mut s_iw = base_rem.clone();
         s_iw[ip] += pot as f64;
 
-        let risk_r = spr.clamp(0.0, 2.5);
-        let risk_extra = (risk_r * pot as f64).min(eff_stack as f64);
+        // Full effective-stack clash risk: use `eff_stack` directly (not truncated at `2.5 * pot`)
+        // so 20BB/30BB stacks facing a 50BB coverer experience their true `0BB` bust concavity,
+        // AND `risk_frac` decreases monotonically with SPR (low-SPR 3B pots stack off at ~50-70%,
+        // deep-SPR SRPs at ~15-30%; prevents low-SPR non-all-in 3-bets from becoming ICM-free havens!).
+        let risk_extra = eff_stack as f64;
         let mut s_owe = s_ow.clone();
         s_owe[oop] += risk_extra;
         s_owe[ip] = (s_owe[ip] - risk_extra).max(0.0);
@@ -492,8 +499,33 @@ fn build_mtt_tree(
         s_iwe[ip] += risk_extra;
         s_iwe[oop] = (s_iwe[oop] - risk_extra).max(0.0);
 
+        let u_oop_win = spot.eval_equities(&s_ow)?;
+        let u_ip_win = spot.eval_equities(&s_iw)?;
+        let u_oop_win_extra = spot.eval_equities(&s_owe)?;
+        let u_ip_win_extra = spot.eval_equities(&s_iwe)?;
+
+        // Full effective-stack elimination-risk Bubble Factors (matches `tourney_sizing.rs:64`).
+        let (bf_oop_allin, bf_ip_allin) = if eff_stack > 0 {
+            let u_mid_o = 0.5 * (u_ip_win[oop] + u_oop_win[oop]);
+            let u_mid_i = 0.5 * (u_oop_win[ip] + u_ip_win[ip]);
+            let bf_o = ((u_mid_o - u_ip_win_extra[oop]).max(1e-9)
+                / (u_oop_win_extra[oop] - u_mid_o).max(1e-9))
+                .clamp(0.5, 25.0);
+            let bf_i = ((u_mid_i - u_oop_win_extra[ip]).max(1e-9)
+                / (u_ip_win_extra[ip] - u_mid_i).max(1e-9))
+                .clamp(0.5, 25.0);
+            (bf_o, bf_i)
+        } else {
+            (1.0, 1.0)
+        };
+
+        // True postflop all-in clash likelihood decreases BOTH with SPR (deep SRPs rarely stack off
+        // 100% of stacks; low-SPR 3BPs stack off frequently) AND with `min(BF_oop, BF_ip)` (when
+        // BOTH contenders are bubble-locked — e.g. 30BB SB vs 20BB BB — they play small-pot poker
+        // instead of suicidally clashing and handing a fake bystander windfall to a folding BTN!).
+        let min_bf = bf_oop_allin.min(bf_ip_allin).max(1.0);
         let risk_frac = if risk_extra > 1e-6 {
-            (0.28 * spr / (spr + 2.5)).clamp(0.0, 0.25)
+            (0.55 / ((1.0 + 1.5 * spr) * min_bf)).clamp(0.015, 0.55)
         } else {
             0.0
         };
@@ -507,10 +539,12 @@ fn build_mtt_tree(
                 pot,
                 eff_stack,
                 can_donk,
-                u_oop_win: spot.eval_equities(&s_ow)?,
-                u_ip_win: spot.eval_equities(&s_iw)?,
-                u_oop_win_extra: spot.eval_equities(&s_owe)?,
-                u_ip_win_extra: spot.eval_equities(&s_iwe)?,
+                u_oop_win,
+                u_ip_win,
+                u_oop_win_extra,
+                u_ip_win_extra,
+                bf_oop_allin,
+                bf_ip_allin,
                 risk_r: if risk_extra > 1e-6 {
                     risk_extra / pot.max(1) as f64
                 } else {
@@ -571,8 +605,20 @@ fn build_mtt_tree(
         if open_to < max_live_to && open_to < (eff_live as f32 * 0.60) as u32 {
             actions.push(MttPreflopAction::Open(open_to));
         }
-        // Direct open-shove when short-stacked (<= 18 BB effective or open commits stack)
-        if eff_live <= 18 * bb || open_to >= (eff_live as f32 * 0.60) as u32 {
+        // Direct open-shove when short-stacked (<= 18 BB effective or open commits stack),
+        // OR when covering an opponent under ICM bubble pressure (<= 30 BB effective) so
+        // big-stack coverers have genuine HRC ICM open-jam leverage!
+        let min_opp_live = live_seats
+            .iter()
+            .filter(|&&p| p != seat)
+            .map(|&p| spot.stacks[p].saturating_sub(st.total_commits[p]) + st.live_bets[p])
+            .min()
+            .unwrap_or(u32::MAX);
+        let is_icm_bubble_cover = spot.payouts.len() >= 2
+            && live_seats.len() > spot.payouts.len()
+            && max_live_to > min_opp_live
+            && eff_live <= 30 * bb;
+        if eff_live <= 18 * bb || is_icm_bubble_cover || open_to >= (eff_live as f32 * 0.60) as u32 {
             if max_live_to > st.highest_live_bet {
                 actions.push(MttPreflopAction::AllIn(max_live_to));
             }
@@ -1167,21 +1213,14 @@ fn eval_mtt_terminals(
                     lin - 4.0 * meta.risk_frac * e_var * concavity_drop
                 };
 
-                // Exact asymmetric Bubble-Factor coercion transfer at Flop leaves:
-                // - In ChipEV or symmetric stacks (`bf_oop == bf_ip`): `coercion_to_oop == 0.0` identically!
-                // - On asymmetric Bubble / Satellite spots (`bf_ip > bf_oop`): the covering (lower-BF)
-                //   stack extracts extra pot share by coercing folds postflop from the covered stack.
+                // Exact asymmetric full-stack Bubble-Factor coercion transfer at Flop leaves:
+                // - In ChipEV or symmetric stacks (`bf_oop_allin == bf_ip_allin`): `0.0` identically!
+                // - On asymmetric Bubble / Satellite spots (`bf_ip_allin > bf_oop_allin`): uses
+                //   TRUE elimination-risk BF at full `eff_stack` (never truncated at 2.5x pot).
                 let spr_f = meta.eff_stack as f64 / meta.pot.max(1) as f64;
-                let u_mid_o = 0.5 * (meta.u_ip_win[oop] + meta.u_oop_win[oop]);
-                let u_mid_i = 0.5 * (meta.u_oop_win[ip] + meta.u_ip_win[ip]);
-                let bf_oop = ((u_mid_o - meta.u_ip_win_extra[oop]).max(1e-9)
-                    / (meta.u_oop_win_extra[oop] - u_mid_o).max(1e-9))
-                .clamp(0.5, 25.0);
-                let bf_ip = ((u_mid_i - meta.u_oop_win_extra[ip]).max(1e-9)
-                    / (meta.u_ip_win_extra[ip] - u_mid_i).max(1e-9))
-                .clamp(0.5, 25.0);
-                let coercion_to_oop =
-                    0.14 * (spr_f / (spr_f + 2.0)) * (bf_ip / bf_oop).ln().clamp(-1.6, 1.6);
+                let coercion_to_oop = 0.22
+                    * (spr_f / (spr_f + 0.5))
+                    * (meta.bf_ip_allin / meta.bf_oop_allin).ln().clamp(-2.0, 2.0);
 
                 // Active player OOP (exact blocker-consistent `m_excl` across ALL N-1 other seats!)
                 let mut oop_ev_sum = 0.0f64;
