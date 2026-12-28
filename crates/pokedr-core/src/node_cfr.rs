@@ -1473,6 +1473,91 @@ impl NodeLocalCfrSolver {
         self.strategy_at_node(0)
     }
 
+    /// Snapshot `(node_index, strategy_sum, regrets)` of all Flop-street decision nodes
+    /// (used for zero-re-solve exact `NLockBR` evaluation against a solved 49x48 exact oracle).
+    pub fn snapshot_flop_decision_nodes(&self) -> Vec<(usize, Vec<f32>, Vec<f32>)> {
+        let mut out = Vec::new();
+        for (nid, cell) in self.nodes.iter().enumerate() {
+            let nd = cell.get();
+            if nd.board.cards().len() == 3 && matches!(nd.kind, NodeLocalKind::Decision { .. }) {
+                out.push((nid, nd.strategy_sum.clone(), nd.regrets.clone()));
+            }
+        }
+        out
+    }
+
+    /// Restore Flop-street decision node buffers previously saved by [`Self::snapshot_flop_decision_nodes`].
+    pub fn restore_flop_decision_nodes(&mut self, saved: &[(usize, Vec<f32>, Vec<f32>)]) {
+        for (nid, ss, reg) in saved {
+            if let Some(cell) = self.nodes.get_mut(*nid) {
+                let nd = cell.get_mut();
+                nd.strategy_sum.clone_from(ss);
+                nd.regrets.clone_from(reg);
+            }
+        }
+    }
+
+    /// Overwrite all Flop-street decision nodes (for `target_player`, or both players if `None`)
+    /// with the exact normalized average strategy from `other` (e.g., a depth-limited `BeforeChance(Flop)`
+    /// ValueNet solver built from the same root `PublicState` and `ActionAbstraction`), enabling
+    /// exact non-circular multi-node `NLockBR` inside the full 49x48 exact tree!
+    pub fn overwrite_flop_strategy_from(
+        &mut self,
+        other: &Self,
+        target_player: Option<Player>,
+    ) -> Result<usize, String> {
+        let mut stack = vec![(0usize, 0usize)];
+        let mut copied = 0usize;
+        while let Some((o_nid, a_nid)) = stack.pop() {
+            let (o_kind, o_board_len, o_children) = {
+                let nd = self.nodes[o_nid].get();
+                (nd.kind, nd.board.cards().len(), nd.children.clone())
+            };
+            let (a_kind, a_board_len, a_children) = {
+                let nd = other.nodes[a_nid].get();
+                (nd.kind, nd.board.cards().len(), nd.children.clone())
+            };
+            if o_board_len != 3 || a_board_len != 3 {
+                continue;
+            }
+            if let (
+                NodeLocalKind::Decision {
+                    player: o_pl,
+                    actions: o_acts,
+                },
+                NodeLocalKind::Decision {
+                    player: a_pl,
+                    actions: a_acts,
+                },
+            ) = (o_kind, a_kind)
+            {
+                if o_pl != a_pl || o_acts != a_acts {
+                    return Err(format!(
+                        "Flop tree mismatch at ({o_nid}, {a_nid}): ({o_pl:?},{o_acts}) vs ({a_pl:?},{a_acts})"
+                    ));
+                }
+                if target_player.is_none() || target_player == Some(o_pl) {
+                    let snap = other.strategy_at_node(a_nid)?;
+                    let nd = self.nodes[o_nid].get_mut();
+                    if nd.strategy_sum.len() != snap.action_major.len() {
+                        return Err(format!(
+                            "strategy_sum len mismatch at node {o_nid}: {} vs {}",
+                            nd.strategy_sum.len(),
+                            snap.action_major.len()
+                        ));
+                    }
+                    nd.strategy_sum.copy_from_slice(&snap.action_major);
+                    nd.regrets.fill(0.0);
+                    copied += 1;
+                }
+                for (&oc, &ac) in o_children.iter().zip(a_children.iter()) {
+                    stack.push((oc, ac));
+                }
+            }
+        }
+        Ok(copied)
+    }
+
     pub fn strategy_at_node(&self, node_index: usize) -> Result<NodeLocalStrategySnapshot, String> {
         let node = self
             .nodes

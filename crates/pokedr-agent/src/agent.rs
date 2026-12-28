@@ -93,6 +93,9 @@ pub struct HunlAgent {
     /// exact off-tree preflop action prefix (e.g. `"b225b788"`, `"b225b1125"`).
     /// Cold off-tree solve takes ~6 ms; all subsequent hands hit in 0.001 ms!
     preflop_offtree_cache: HashMap<String, SolvedPreflopOfftreeNode>,
+    /// Persistent cross-hand cache of ICM/FGS HU-with-bystanders preflop equilibrium solutions
+    /// (~3ms cold solve via `solve_mtt_preflop`, 0.001ms cached!).
+    icm_preflop_cache: HashMap<String, std::sync::Arc<crate::mtt_preflop::MttPreflopSolution>>,
     /// Cached belief state at the latest seen prefix within a hand.
     last_hand_key: Option<String>,
 }
@@ -110,8 +113,66 @@ impl HunlAgent {
             solved_cache: HashMap::new(),
             executed_hero_policy: HashMap::new(),
             preflop_offtree_cache: HashMap::new(),
+            icm_preflop_cache: HashMap::new(),
             last_hand_key: None,
         }
+    }
+
+    /// Lazily solve & cache the exact ICM/FGS HU-with-bystanders preflop equilibrium for the
+    /// active tournament config (`~3ms` cold, `0.001ms` cached).
+    fn get_or_solve_icm_preflop(
+        &mut self,
+    ) -> Result<Option<std::sync::Arc<crate::mtt_preflop::MttPreflopSolution>>, String> {
+        let (Some(icm_spec), Some(pvn)) = (&self.config.icm, &self.config.preflop_vnet) else {
+            return Ok(None);
+        };
+        let sb_stack = self.config.starting_stack;
+        let bb_stack = self.config.bb_starting_stack.unwrap_or(sb_stack);
+        let key = format!(
+            "{}:{}:{}:{}:{}:{}:{:?}:{:?}",
+            sb_stack,
+            bb_stack,
+            self.config.sb_ante,
+            self.config.bb_ante,
+            self.config.dead_pot,
+            icm_spec.fgs_depth,
+            icm_spec
+                .other_stacks
+                .iter()
+                .map(|x| x.round() as i64)
+                .collect::<Vec<_>>(),
+            icm_spec
+                .payouts
+                .iter()
+                .map(|x| (x * 10_000.0).round() as i64)
+                .collect::<Vec<_>>(),
+        );
+        if let Some(hit) = self.icm_preflop_cache.get(&key) {
+            return Ok(Some(std::sync::Arc::clone(hit)));
+        }
+        if self.icm_preflop_cache.len() > 256 {
+            self.icm_preflop_cache.clear();
+        }
+        let spot = crate::mtt_preflop::MttPreflopSpot::new_hu_with_bystanders(
+            sb_stack,
+            bb_stack,
+            crate::state::HUNL_SMALL_BLIND,
+            crate::state::HUNL_BIG_BLIND,
+            self.config.sb_ante,
+            self.config.bb_ante,
+            self.config.dead_pot,
+            &icm_spec.other_stacks,
+            icm_spec.payouts.clone(),
+            icm_spec.fgs_depth,
+        );
+        let sol = std::sync::Arc::new(crate::mtt_preflop::solve_mtt_preflop(
+            spot,
+            pvn.as_ref(),
+            None,
+            160,
+        )?);
+        self.icm_preflop_cache.insert(key, std::sync::Arc::clone(&sol));
+        Ok(Some(sol))
     }
 
     pub fn clear_hand_cache(&mut self) {
@@ -204,7 +265,40 @@ impl HunlAgent {
         }
         if state.street == HandStreet::Preflop {
             let preflop_prefix = action_str.split('/').next().unwrap_or("");
-            let decision = if let Some(ref pvn) = self.config.preflop_vnet {
+            let decision = if let Some(icm_sol) = self.get_or_solve_icm_preflop()? {
+                let parsed_pf = parse_slumbot_action_string(preflop_prefix)?
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                let (_, _, live) =
+                    icm_sol.replay_hu_preflop(&self.config.initial_hand_state(), &parsed_pf);
+                if let Some((actor, act_probs)) = live {
+                    if actor == hero_seat && !act_probs.is_empty() {
+                        let c_idx = class169_from_cards(hole_cards.0, hole_cards.1);
+                        let dist: Vec<(HunlAction, f32)> = act_probs
+                            .iter()
+                            .map(|(a, p)| (state.clamp_action(*a), p[c_idx]))
+                            .collect();
+                        PreflopDecision::normalize(dist)
+                    } else {
+                        preflop_strategy_with_blueprint(
+                            &state,
+                            preflop_prefix,
+                            hole_cards.0,
+                            hole_cards.1,
+                            self.config.preflop_blueprint.as_deref(),
+                        )
+                    }
+                } else {
+                    preflop_strategy_with_blueprint(
+                        &state,
+                        preflop_prefix,
+                        hole_cards.0,
+                        hole_cards.1,
+                        self.config.preflop_blueprint.as_deref(),
+                    )
+                }
+            } else if let Some(ref pvn) = self.config.preflop_vnet {
                 if self.preflop_offtree_cache.len() > 512 {
                     self.preflop_offtree_cache.clear();
                 }
@@ -341,7 +435,15 @@ impl HunlAgent {
             }
 
             if street_idx == 0 {
-                if let Some(ref pvn) = self.config.preflop_vnet {
+                if let Some(icm_sol) = self.get_or_solve_icm_preflop()? {
+                    let (sb_r, bb_r, _) =
+                        icm_sol.replay_hu_preflop(&self.config.initial_hand_state(), street_actions);
+                    belief = BeliefState::from_preflop_reaches_169(&sb_r, &bb_r);
+                    for &act in street_actions {
+                        prefix.push_str(&act.to_slumbot_incr());
+                        state.apply_action(act)?;
+                    }
+                } else if let Some(ref pvn) = self.config.preflop_vnet {
                     let pf_str: String = street_actions
                         .iter()
                         .map(|a| a.to_slumbot_incr())
@@ -1983,10 +2085,10 @@ mod tests {
         icm_cfg.bb_starting_stack = Some(2_000);
         icm_cfg.bb_ante = 100;
         icm_cfg.river_iterations = 64;
-        icm_cfg.icm = Some(crate::subgame::TournamentIcmSpec {
-            other_stacks: vec![5_000.0],
-            payouts: vec![0.65, 0.35],
-        });
+        icm_cfg.icm = Some(crate::subgame::TournamentIcmSpec::new(
+            vec![5_000.0],
+            vec![0.65, 0.35],
+        ));
         let mut icm_agent = HunlAgent::with_config(icm_cfg, 13);
         let riv_dec = icm_agent
             .act_slumbot(
@@ -2018,10 +2120,10 @@ mod tests {
         guard_cfg.starting_stack = 3_000;
         guard_cfg.flop_depth_limit = pokedr_core::DepthLimit::BeforeChance(pokedr_core::Street::Flop);
         guard_cfg.flop_leaf_evaluator = Some(std::sync::Arc::new(DummyLeafEval));
-        guard_cfg.icm = Some(crate::subgame::TournamentIcmSpec {
-            other_stacks: vec![5_000.0],
-            payouts: vec![0.65, 0.35],
-        });
+        guard_cfg.icm = Some(crate::subgame::TournamentIcmSpec::new(
+            vec![5_000.0],
+            vec![0.65, 0.35],
+        ));
         let mut guard_agent = HunlAgent::with_config(guard_cfg, 17);
         let err = guard_agent
             .act_slumbot(

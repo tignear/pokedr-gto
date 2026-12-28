@@ -47,6 +47,8 @@ struct StdioRequest {
     icm_other_stacks: Option<Vec<f64>>,
     #[serde(default)]
     icm_payouts: Option<Vec<f64>>,
+    #[serde(default)]
+    fgs_depth: Option<u8>,
 }
 
 #[derive(Debug, Serialize)]
@@ -371,6 +373,11 @@ pub fn run_agent_stdio(
     dead_pot: u32,
     rake_rate: f32,
     rake_cap: f32,
+    icm_other_stacks: Option<String>,
+    icm_payouts: Option<String>,
+    fgs_depth: u8,
+    tourney_sizing: bool,
+    online_size_pruning: bool,
 ) -> Result<(), String> {
     let mut cfg = build_agent_config(
         mode,
@@ -389,12 +396,44 @@ pub fn run_agent_stdio(
             return Err(format!("invalid --bb-stack {bs} (must be >= 200 chips)"));
         }
     }
+    let parse_f64_csv = |s: &str, flag: &str| -> Result<Vec<f64>, String> {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        trimmed
+            .split(',')
+            .map(|tok| {
+                tok.trim()
+                    .parse::<f64>()
+                    .map_err(|e| format!("invalid {flag} entry {tok:?}: {e}"))
+            })
+            .collect()
+    };
+    let default_icm = match (icm_other_stacks.as_deref(), icm_payouts.as_deref()) {
+        (Some(os), Some(ps)) => Some(
+            pokedr_agent::TournamentIcmSpec::new(
+                parse_f64_csv(os, "--icm-other-stacks")?,
+                parse_f64_csv(ps, "--icm-payouts")?,
+            )
+            .with_fgs_depth(fgs_depth),
+        ),
+        (None, None) => None,
+        _ => {
+            return Err(
+                "--icm-other-stacks and --icm-payouts must both be provided or both omitted".into(),
+            );
+        }
+    };
     cfg.starting_stack = stack;
     cfg.bb_starting_stack = bb_stack;
     cfg.sb_ante = sb_ante;
     cfg.bb_ante = bb_ante;
     cfg.dead_pot = dead_pot;
     cfg.rake = pokedr_core::RakeConfig::new(rake_rate, rake_cap)?;
+    cfg.icm = default_icm.clone();
+    cfg.enable_tournament_sizing = tourney_sizing || default_icm.is_some();
+    cfg.enable_online_size_pruning = online_size_pruning;
     let default_cfg = (
         cfg.starting_stack,
         cfg.bb_starting_stack,
@@ -402,6 +441,8 @@ pub fn run_agent_stdio(
         cfg.bb_ante,
         cfg.dead_pot,
         cfg.rake,
+        default_icm,
+        fgs_depth,
     );
     let mut agent = HunlAgent::with_config(cfg, seed);
     let stdin = io::stdin();
@@ -414,7 +455,7 @@ pub fn run_agent_stdio(
         if trimmed.is_empty() {
             continue;
         }
-        let response_json = match handle_stdio_line(&mut agent, trimmed, default_cfg) {
+        let response_json = match handle_stdio_line(&mut agent, trimmed, &default_cfg) {
             Ok(resp) => serde_json::to_string(&resp)
                 .map_err(|e| format!("failed to serialize response: {e}"))?,
             Err(err) => serde_json::to_string(&StdioError { error: err })
@@ -429,17 +470,34 @@ pub fn run_agent_stdio(
 fn handle_stdio_line(
     agent: &mut HunlAgent,
     line: &str,
-    default_cfg: (u32, Option<u32>, u32, u32, u32, pokedr_core::RakeConfig),
+    default_cfg: &(
+        u32,
+        Option<u32>,
+        u32,
+        u32,
+        u32,
+        pokedr_core::RakeConfig,
+        Option<pokedr_agent::TournamentIcmSpec>,
+        u8,
+    ),
 ) -> Result<StdioResponse, String> {
-    let (default_stack, default_bb_stack, default_sb_ante, default_bb_ante, default_dead_pot, default_rake) =
-        default_cfg;
+    let (
+        default_stack,
+        default_bb_stack,
+        default_sb_ante,
+        default_bb_ante,
+        default_dead_pot,
+        default_rake,
+        default_icm,
+        default_fgs_depth,
+    ) = default_cfg;
     let req: StdioRequest =
         serde_json::from_str(line).map_err(|e| format!("invalid JSON request: {e}"))?;
-    let target_stack = req.starting_stack.unwrap_or(default_stack);
+    let target_stack = req.starting_stack.unwrap_or(*default_stack);
     if target_stack < 200 {
         return Err(format!("invalid starting_stack {target_stack} (must be >= 200)"));
     }
-    let target_bb_stack = req.bb_starting_stack.or(default_bb_stack);
+    let target_bb_stack = req.bb_starting_stack.or(*default_bb_stack);
     if let Some(bs) = target_bb_stack {
         if bs < 200 {
             return Err(format!("invalid bb_starting_stack {bs} (must be >= 200)"));
@@ -449,13 +507,14 @@ fn handle_stdio_line(
         (Some(r), Some(c)) => pokedr_core::RakeConfig::new(r, c)?,
         (Some(r), None) => pokedr_core::RakeConfig::new(r, default_rake.cap)?,
         (None, Some(c)) => pokedr_core::RakeConfig::new(default_rake.rate, c)?,
-        (None, None) => default_rake,
+        (None, None) => *default_rake,
     };
+    let target_fgs = req.fgs_depth.unwrap_or(*default_fgs_depth);
     let target_icm = match (req.icm_other_stacks, req.icm_payouts) {
-        (Some(other_stacks), Some(payouts)) => {
-            Some(pokedr_agent::TournamentIcmSpec { other_stacks, payouts })
-        }
-        (None, None) => None,
+        (Some(other_stacks), Some(payouts)) => Some(
+            pokedr_agent::TournamentIcmSpec::new(other_stacks, payouts).with_fgs_depth(target_fgs),
+        ),
+        (None, None) => default_icm.clone().map(|s| s.with_fgs_depth(target_fgs)),
         _ => {
             return Err(
                 "icm_other_stacks and icm_payouts must either both be provided or both be omitted"
@@ -465,9 +524,9 @@ fn handle_stdio_line(
     };
     agent.config.starting_stack = target_stack;
     agent.config.bb_starting_stack = target_bb_stack;
-    agent.config.sb_ante = req.sb_ante.unwrap_or(default_sb_ante);
-    agent.config.bb_ante = req.bb_ante.unwrap_or(default_bb_ante);
-    agent.config.dead_pot = req.dead_pot.unwrap_or(default_dead_pot);
+    agent.config.sb_ante = req.sb_ante.unwrap_or(*default_sb_ante);
+    agent.config.bb_ante = req.bb_ante.unwrap_or(*default_bb_ante);
+    agent.config.dead_pot = req.dead_pot.unwrap_or(*default_dead_pot);
     agent.config.rake = target_rake;
     agent.config.icm = target_icm;
     let c1 = Card::from_str(&req.hole_cards[0])?;
@@ -3337,6 +3396,71 @@ pub fn run_generate_tourney_dataset(
         out.display(),
         curve_path.display(),
     );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_eval_tourney(
+    v15_vnet: PathBuf,
+    v14_vnet: PathBuf,
+    preflop_vnet: PathBuf,
+    layers: String,
+    oracle_iters: u32,
+    agent_iters: u32,
+    pairs: usize,
+    sng_triplets: usize,
+    lbr_hands: usize,
+    seed: u64,
+) -> Result<(), String> {
+    let toks: Vec<String> = layers
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let run_all = toks.is_empty() || toks.iter().any(|t| t == "all");
+    let has = |k: &str| run_all || toks.iter().any(|t| t == k);
+
+    if has("2a") || has("3") {
+        let pvn = pokedr_agent::PreflopFlopAvgNet::load_file(&preflop_vnet)?;
+        pokedr_agent::run_layer2a_and_layer3_preflop_audit(&pvn)?;
+    }
+    if has("2b") || has("4c") {
+        let (v15_ev, _) = load_leaf_evaluator_with_tag(&v15_vnet)?;
+        let (v14_ev, _) = load_leaf_evaluator_with_tag(&v14_vnet)?;
+        let _ = pokedr_agent::run_layer2b_exact_icm_nlockbr(
+            v15_ev,
+            v14_ev,
+            oracle_iters,
+            agent_iters,
+        )?;
+    }
+    if has("4a") {
+        pokedr_agent::run_layer4a_duplicate_ev_arena(
+            &v15_vnet,
+            &v14_vnet,
+            &preflop_vnet,
+            pairs,
+            seed,
+        )?;
+    }
+    if has("4b") {
+        pokedr_agent::run_layer4b_3max_hyper_sng_arena(
+            &v15_vnet,
+            &v14_vnet,
+            &preflop_vnet,
+            sng_triplets,
+            seed + 1000,
+        )?;
+    }
+    if has("5") {
+        pokedr_agent::run_layer5_icm_lbr_audit(
+            &v15_vnet,
+            &v14_vnet,
+            &preflop_vnet,
+            lbr_hands,
+            seed + 2000,
+        )?;
+    }
     Ok(())
 }
 

@@ -634,10 +634,7 @@ mod tests {
     fn bubble_coercion_asymmetry_and_online_pruning_gates() {
         // Gate 2A: Exact 3-max Bubble asymmetric role detection + CL Coercer vs Med Hostage sizing
         // CL (IP, 50BB=5000) vs Med (OOP, 25BB=2500) with Short (10BB=1000), payouts [0.65, 0.35].
-        let icm_spec = TournamentIcmSpec {
-            other_stacks: vec![1_000.0],
-            payouts: vec![0.65, 0.35],
-        };
+        let icm_spec = TournamentIcmSpec::new(vec![1_000.0], vec![0.65, 0.35]);
         let pot = 600u32;
         let oop_stack = 2_200u32; // Med started 2500, committed 300
         let ip_stack = 4_700u32; // CL started 5000, committed 300

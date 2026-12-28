@@ -62,7 +62,13 @@ pub struct MttPreflopSpot {
     pub small_blind: u32,
     pub big_blind: u32,
     pub ante: u32,
+    pub sb_ante: u32,
     pub bb_ante: u32,
+    /// Number of leading seats (`0..initial_folded_seats`) already folded before action begins
+    /// (enables O(3ms) HU-with-bystanders tournament preflop equilibrium solving inside `HunlAgent`).
+    pub initial_folded_seats: usize,
+    /// Extra dead chips already in the pot from folded seats (preserved in chip conservation).
+    pub dead_pot: u32,
     /// Descending prize payouts (use `[1.0]` for pure ChipEV / Winner-Take-All).
     pub payouts: Vec<f64>,
     /// Lookahead horizon (`0` = static Malmuth-Harville ICM, `1` = FGS-1, `2` = FGS-2).
@@ -98,7 +104,10 @@ impl MttPreflopSpot {
             small_blind,
             big_blind,
             ante,
+            sb_ante: 0,
             bb_ante,
+            initial_folded_seats: 0,
+            dead_pot: 0,
             payouts,
             fgs_depth: 0,
             open_size_bb: if avg_bb >= 28.0 { 2.2 } else { 2.0 },
@@ -107,6 +116,52 @@ impl MttPreflopSpot {
             four_bet_mult: 2.35,
             allow_sb_limp: true,
             max_allin_players: 3,
+        }
+    }
+
+    /// Construct a 2-active-player HU-in-a-Tournament preflop spot (`SB vs BB` with idle folded
+    /// bystanders `other_stacks`), solving to `< 0.005%` NashConv in ~3ms with full ICM/FGS-1!
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_hu_with_bystanders(
+        sb_stack: u32,
+        bb_stack: u32,
+        small_blind: u32,
+        big_blind: u32,
+        sb_ante: u32,
+        bb_ante: u32,
+        dead_pot: u32,
+        other_stacks: &[f64],
+        payouts: Vec<f64>,
+        fgs_depth: u8,
+    ) -> Self {
+        let mut stacks: Vec<u32> = other_stacks
+            .iter()
+            .map(|&s| (s.round().max(1.0)) as u32)
+            .collect();
+        let initial_folded_seats = stacks.len();
+        if initial_folded_seats > 0 && dead_pot > 0 {
+            stacks[0] = stacks[0].saturating_add(dead_pot);
+        }
+        stacks.push(sb_stack.max(1));
+        stacks.push(bb_stack.max(1));
+        let eff_bb = sb_stack.min(bb_stack) as f64 / big_blind.max(1) as f64;
+        Self {
+            stacks,
+            small_blind,
+            big_blind,
+            ante: 0,
+            sb_ante,
+            bb_ante,
+            initial_folded_seats,
+            dead_pot,
+            payouts,
+            fgs_depth,
+            open_size_bb: if eff_bb >= 28.0 { 2.2 } else { 2.0 },
+            three_bet_mult_ip: 3.0,
+            three_bet_mult_oop: 3.6,
+            four_bet_mult: 2.35,
+            allow_sb_limp: true,
+            max_allin_players: 2,
         }
     }
 
@@ -183,12 +238,17 @@ impl MttPreflopSpot {
         live[sb] = sb_post;
         total[bb] = bb_post;
         live[bb] = bb_post;
-        for i in 0..n {
+        let sb_rem = self.stacks[sb].saturating_sub(total[sb]);
+        total[sb] += self.sb_ante.min(sb_rem);
+        for i in self.initial_folded_seats..n {
             let rem = self.stacks[i].saturating_sub(total[i]);
             total[i] += self.ante.min(rem);
         }
         let bb_rem = self.stacks[bb].saturating_sub(total[bb]);
         total[bb] += self.bb_ante.min(bb_rem);
+        if self.initial_folded_seats > 0 && self.dead_pot > 0 {
+            total[0] = total[0].saturating_add(self.dead_pot.min(self.stacks[0]));
+        }
         (total, live)
     }
 }
@@ -1319,6 +1379,114 @@ impl MttPreflopSolution {
             .collect::<Vec<_>>()
             .join(", ")
     }
+
+    /// Map an `MttPreflopAction` to a concrete `HunlAction` at the given `HunlState`.
+    fn mtt_action_to_hunl(act: MttPreflopAction, st: &crate::state::HunlState) -> crate::state::HunlAction {
+        use crate::state::HunlAction;
+        match act {
+            MttPreflopAction::Fold => HunlAction::Fold,
+            MttPreflopAction::Check => HunlAction::Check,
+            MttPreflopAction::Call => HunlAction::Call,
+            MttPreflopAction::Open(to)
+            | MttPreflopAction::ThreeBet(to)
+            | MttPreflopAction::FourBet(to)
+            | MttPreflopAction::AllIn(to) => st.clamp_action(HunlAction::BetTo(to)),
+        }
+    }
+
+    /// Replay a HU preflop action sequence (`HunlAction`s) through a HU-with-bystanders
+    /// `MttPreflopSolution`, returning `(sb_reach_169, bb_reach_169, Option<live_decision_at_end>)`.
+    /// Snaps off-tree bet sizes smoothly to the nearest legal raise/open/all-in branch in the tree.
+    pub fn replay_hu_preflop(
+        &self,
+        init_state: &crate::state::HunlState,
+        actions: &[crate::state::HunlAction],
+    ) -> (
+        [f32; NUM_CLASSES_169],
+        [f32; NUM_CLASSES_169],
+        Option<(crate::state::Seat, Vec<(crate::state::HunlAction, [f32; NUM_CLASSES_169])>)>,
+    ) {
+        use crate::state::{HunlAction, Seat};
+        let mut sb_r = [1.0f32; NUM_CLASSES_169];
+        let mut bb_r = [1.0f32; NUM_CLASSES_169];
+        let mut st = init_state.clone();
+        let mut key = String::new();
+
+        let pick_matching_idx = |dec: &MttDecisionSummary, act: HunlAction| -> Option<usize> {
+            match act {
+                HunlAction::Fold => dec.actions.iter().position(|a| matches!(a, MttPreflopAction::Fold)),
+                HunlAction::Check => dec.actions.iter().position(|a| matches!(a, MttPreflopAction::Check)),
+                HunlAction::Call => dec.actions.iter().position(|a| matches!(a, MttPreflopAction::Call)),
+                HunlAction::BetTo(to) => {
+                    let mut best: Option<(usize, u32)> = None;
+                    for (idx, &ma) in dec.actions.iter().enumerate() {
+                        let target = match ma {
+                            MttPreflopAction::Open(x)
+                            | MttPreflopAction::ThreeBet(x)
+                            | MttPreflopAction::FourBet(x)
+                            | MttPreflopAction::AllIn(x) => x,
+                            _ => continue,
+                        };
+                        let diff = target.abs_diff(to);
+                        if best.is_none_or(|(_, bd)| diff < bd) {
+                            best = Some((idx, diff));
+                        }
+                    }
+                    best.map(|(i, _)| i)
+                }
+            }
+        };
+
+        for &act in actions {
+            if let Some(dec) = self.decision(&key) {
+                if let Some(a_idx) = pick_matching_idx(dec, act) {
+                    let off = a_idx * NUM_CLASSES_169;
+                    let target_r = match st.to_act {
+                        Seat::Sb => &mut sb_r,
+                        Seat::Bb => &mut bb_r,
+                    };
+                    let mut any_pos = false;
+                    for c in 0..NUM_CLASSES_169 {
+                        target_r[c] *= dec.action_probs[off + c];
+                        if target_r[c] > 1e-9 {
+                            any_pos = true;
+                        }
+                    }
+                    if !any_pos {
+                        target_r.fill(1.0);
+                    }
+                    let tag = dec.actions[a_idx].short_tag();
+                    if key.is_empty() {
+                        key = tag;
+                    } else {
+                        key.push('-');
+                        key.push_str(&tag);
+                    }
+                }
+            }
+            if st.apply_action(act).is_err() {
+                break;
+            }
+        }
+
+        let live = self.decision(&key).map(|dec| {
+            let actor = if dec.seat == self.spot.sb_seat() {
+                Seat::Sb
+            } else {
+                Seat::Bb
+            };
+            let mut out_acts = Vec::with_capacity(dec.actions.len());
+            for (a_idx, &ma) in dec.actions.iter().enumerate() {
+                let ha = Self::mtt_action_to_hunl(ma, &st);
+                let mut probs = [0.0f32; NUM_CLASSES_169];
+                let off = a_idx * NUM_CLASSES_169;
+                probs.copy_from_slice(&dec.action_probs[off..off + NUM_CLASSES_169]);
+                out_acts.push((ha, probs));
+            }
+            (actor, out_acts)
+        });
+        (sb_r, bb_r, live)
+    }
 }
 
 /// Solve an `N`-player (`2..=9`) multi-position MTT preflop equilibrium using DCFR+ and `PDRPFVN2`.
@@ -1341,17 +1509,22 @@ pub fn solve_mtt_preflop(
     };
 
     let (total_commits, live_bets) = spot.posted_commits_and_live();
+    let folded_init: u16 = if spot.initial_folded_seats > 0 {
+        ((1u32 << spot.initial_folded_seats) - 1) as u16
+    } else {
+        0u16
+    };
     let mut allin_init = 0u16;
-    for p in 0..n {
+    for p in spot.initial_folded_seats..n {
         if total_commits[p] >= spot.stacks[p] {
             allin_init |= 1u16 << p;
         }
     }
     let root_st = BuildState {
-        next_seat: 0,
+        next_seat: spot.initial_folded_seats.min(n.saturating_sub(1)),
         total_commits,
         live_bets,
-        folded: 0,
+        folded: folded_init,
         allin: allin_init,
         acted_since_raise: 0,
         highest_live_bet: spot.big_blind,

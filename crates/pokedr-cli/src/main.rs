@@ -262,6 +262,16 @@ enum Command {
         rake_rate: f32,
         #[arg(long, default_value_t = 0.0, help = "Cash-game rake cap in chips (e.g., 300 = 3 BB; 0 disables rake)")]
         rake_cap: f32,
+        #[arg(long, help = "Default ICM other live player stacks in chips, comma-separated (e.g., 2000,1500)")]
+        icm_other_stacks: Option<String>,
+        #[arg(long, help = "Default ICM descending prize payouts, comma-separated (e.g., 0.65,0.35)")]
+        icm_payouts: Option<String>,
+        #[arg(long, default_value_t = 0, help = "FGS blind-rotation lookahead depth (0=MH-ICM, 1=FGS-1, 2=FGS-2)")]
+        fgs_depth: u8,
+        #[arg(long, default_value_t = false, help = "Enable tournament stack/ICM-adaptive bet & raise sizing")]
+        tourney_sizing: bool,
+        #[arg(long, default_value_t = false, help = "Enable online compact-range bet-size screening & pruning")]
+        online_size_pruning: bool,
     },
     #[command(about = "Run a local duplicate HUNL 200BB match arena with BB/100, All-In EV, and 95% CI")]
     Arena {
@@ -446,6 +456,29 @@ enum Command {
         out_curve: Option<PathBuf>,
         #[arg(long, default_value_t = 10)]
         log_interval: usize,
+    },
+    #[command(about = "Run Full 5-Layer Non-Circular Tournament Evaluation Suite (NashConv/HRC, 49x48 ICM NLockBR, Duplicate $EV Arena, 3-Max SNG, Zero-Leak ICM-LBR)")]
+    EvalTourney {
+        #[arg(long, help = "PDRVN015-Tourney Flop-End ValueNet (.pdrvn)")]
+        v15_vnet: PathBuf,
+        #[arg(long, help = "ChipEV V14u Flop-End ValueNet (.pdrvn) baseline")]
+        v14_vnet: PathBuf,
+        #[arg(long, help = "PDRPFVN2 (.pdrpfvn) preflop value net")]
+        preflop_vnet: PathBuf,
+        #[arg(long, default_value = "all", help = "Comma-separated layers: 2a,2b,4a,4b,5 or 'all'")]
+        layers: String,
+        #[arg(long, default_value_t = 96)]
+        oracle_iters: u32,
+        #[arg(long, default_value_t = 96)]
+        agent_iters: u32,
+        #[arg(long, default_value_t = 500, help = "Duplicate pairs per spot for Layer 4A (2x hands)")]
+        pairs: usize,
+        #[arg(long, default_value_t = 60, help = "Seat-permuted 3-max SNG triplets for Layer 4B (3x SNGs)")]
+        sng_triplets: usize,
+        #[arg(long, default_value_t = 100, help = "Hands per seat for Layer 5 ICM-LBR (2x hands)")]
+        lbr_hands: usize,
+        #[arg(long, default_value_t = 20261599)]
+        seed: u64,
     },
     #[command(about = "Solve true 1,755-isomorphic-flop 200BB HUNL Preflop GTO blueprint (.pdrpf) using Flop-Root or PreflopFlopAvgNet")]
     SolvePreflopGto {
@@ -968,6 +1001,11 @@ fn main() -> Result<(), String> {
             dead_pot,
             rake_rate,
             rake_cap,
+            icm_other_stacks,
+            icm_payouts,
+            fgs_depth,
+            tourney_sizing,
+            online_size_pruning,
         } => {
             agent_cli::run_agent_stdio(
                 &mode,
@@ -985,6 +1023,11 @@ fn main() -> Result<(), String> {
                 dead_pot,
                 rake_rate,
                 rake_cap,
+                icm_other_stacks,
+                icm_payouts,
+                fgs_depth,
+                tourney_sizing,
+                online_size_pruning,
             )?;
         }
         Command::Arena {
@@ -1163,6 +1206,31 @@ fn main() -> Result<(), String> {
                 out,
                 out_curve,
                 log_interval,
+            )?;
+        }
+        Command::EvalTourney {
+            v15_vnet,
+            v14_vnet,
+            preflop_vnet,
+            layers,
+            oracle_iters,
+            agent_iters,
+            pairs,
+            sng_triplets,
+            lbr_hands,
+            seed,
+        } => {
+            agent_cli::run_eval_tourney(
+                v15_vnet,
+                v14_vnet,
+                preflop_vnet,
+                layers,
+                oracle_iters,
+                agent_iters,
+                pairs,
+                sng_triplets,
+                lbr_hands,
+                seed,
             )?;
         }
         Command::SolvePreflopGto {

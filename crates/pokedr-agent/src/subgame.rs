@@ -45,13 +45,30 @@ pub enum AgentMode {
     Match,
 }
 
-/// Tournament Malmuth-Harville ICM table context attached to a 2-player subgame.
+/// Tournament Malmuth-Harville ICM / FGS table context attached to a 2-player subgame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TournamentIcmSpec {
     /// Stacks of all other live (folded/idle) players at the table (in chips).
     pub other_stacks: Vec<f64>,
     /// Descending prize payouts (e.g. `[0.65, 0.35]` or `[500.0, 300.0, 200.0]`).
     pub payouts: Vec<f64>,
+    /// Future Game Simulation lookahead horizon (`0` = static MH-ICM, `1` = FGS-1, `2` = FGS-2).
+    pub fgs_depth: u8,
+}
+
+impl TournamentIcmSpec {
+    pub fn new(other_stacks: Vec<f64>, payouts: Vec<f64>) -> Self {
+        Self {
+            other_stacks,
+            payouts,
+            fgs_depth: 0,
+        }
+    }
+
+    pub fn with_fgs_depth(mut self, depth: u8) -> Self {
+        self.fgs_depth = depth;
+        self
+    }
 }
 
 #[derive(Debug, Clone)]
