@@ -1,23 +1,25 @@
+use std::collections::HashMap;
+
 use crate::cards::{Board, Card};
 use crate::isomorphism::{
     SuitPermutation, next_card_isomorphism_with_permutations, suit_permutations_preserving_ranges,
 };
 use crate::range::RangeSpec;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Player {
     Oop,
     Ip,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Street {
     Flop,
     Turn,
     River,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ActionKind {
     Check,
     Bet { amount: u32 },
@@ -202,6 +204,10 @@ pub struct TreeBuilder {
     player_street_raises: Vec<(Street, Player, Vec<RaiseSizeSpec>)>,
     /// Optional player-specific max-raises-per-street cap `(street, player, max_raises)`.
     player_street_max_raises: Vec<(Street, Player, u8)>,
+    /// Optional per-public-path exact action overrides (for node-conditional continuous sizing / ACM-DO).
+    node_action_overrides: HashMap<Vec<ActionKind>, Vec<ActionKind>>,
+    /// Optional per-public-path union extra actions (for zero-rounding Continuum Reference Union trees).
+    node_union_extra_actions: HashMap<Vec<ActionKind>, Vec<ActionKind>>,
 }
 
 impl Player {
@@ -343,7 +349,39 @@ impl TreeBuilder {
             player_street_bets: Vec::new(),
             player_street_raises: Vec::new(),
             player_street_max_raises: Vec::new(),
+            node_action_overrides: HashMap::new(),
+            node_union_extra_actions: HashMap::new(),
         })
+    }
+
+    /// Override the exact legal action set at a specific public action path (bypassing
+    /// `merging_threshold` so adaptive continuous bet/raise sizes are preserved verbatim).
+    pub fn with_node_action_override(
+        mut self,
+        path: Vec<ActionKind>,
+        actions: Vec<ActionKind>,
+    ) -> Self {
+        self.node_action_overrides.insert(path, actions);
+        self
+    }
+
+    /// Set a map of per-public-path exact action overrides.
+    pub fn with_node_action_overrides(
+        mut self,
+        overrides: HashMap<Vec<ActionKind>, Vec<ActionKind>>,
+    ) -> Self {
+        self.node_action_overrides = overrides;
+        self
+    }
+
+    /// Inject extra union actions at specific public action paths (used to construct zero-rounding
+    /// Continuum Reference Union trees `Gamma_ref U A(sigma)`).
+    pub fn with_node_union_extra_actions(
+        mut self,
+        extras: HashMap<Vec<ActionKind>, Vec<ActionKind>>,
+    ) -> Self {
+        self.node_union_extra_actions = extras;
+        self
     }
 
     /// Override first-bet sizes on `street` specifically for `player` (e.g., asymmetric thick
@@ -488,6 +526,7 @@ impl TreeBuilder {
         let chance_permutations =
             suit_permutations_preserving_ranges(&oop_live_range, &ip_live_range);
         let mut path_nodes = Vec::with_capacity(forced_path.len() + 1);
+        let mut cur_path = Vec::new();
         self.build_state_inner(
             &mut tree,
             root,
@@ -501,6 +540,7 @@ impl TreeBuilder {
             true,
             future_street_max_raises,
             &mut path_nodes,
+            &mut cur_path,
         );
         Ok((tree, path_nodes))
     }
@@ -520,6 +560,7 @@ impl TreeBuilder {
         on_forced_prefix: bool,
         future_street_max_raises: Option<u8>,
         path_nodes: &mut Vec<usize>,
+        cur_path: &mut Vec<ActionKind>,
     ) -> usize {
         let id = tree.nodes.len();
         tree.nodes.push(PublicNode {
@@ -531,7 +572,37 @@ impl TreeBuilder {
             children: Vec::new(),
         });
 
-        let mut actions = self.legal_actions_with_cap(&state, root_street, future_street_max_raises);
+        let track_paths =
+            !self.node_action_overrides.is_empty() || !self.node_union_extra_actions.is_empty();
+        let mut actions = if track_paths {
+            if let Some(custom) = self.node_action_overrides.get(cur_path) {
+                let tc = to_call(&state);
+                let mut norm = Vec::with_capacity(custom.len());
+                for &a in custom {
+                    if let Some(na) = normalize_forced_action(&state, a) {
+                        push_unique_action(&mut norm, na);
+                    }
+                }
+                if tc > 0 {
+                    sort_and_dedup_response_actions(norm)
+                } else {
+                    sort_and_dedup_no_call_actions(norm)
+                }
+            } else {
+                self.legal_actions_with_cap(&state, root_street, future_street_max_raises)
+            }
+        } else {
+            self.legal_actions_with_cap(&state, root_street, future_street_max_raises)
+        };
+        if track_paths {
+            if let Some(extras) = self.node_union_extra_actions.get(cur_path) {
+                for &ea in extras {
+                    if let Some(na) = normalize_forced_action(&state, ea) {
+                        inject_forced_action(&state, &mut actions, na);
+                    }
+                }
+            }
+        }
         let matched_forced = if on_forced_prefix && state.street == root_street {
             path_nodes.push(id);
             forced_path
@@ -561,6 +632,9 @@ impl TreeBuilder {
             } else {
                 &[]
             };
+            if track_paths {
+                cur_path.push(action);
+            }
             match self.apply_action(&state, action, depth_limit) {
                 Transition::State(next) => {
                     let child = self.build_state_inner(
@@ -576,6 +650,7 @@ impl TreeBuilder {
                         follow_forced,
                         future_street_max_raises,
                         path_nodes,
+                        cur_path,
                     );
                     tree.nodes[id].children.push(child);
                 }
@@ -597,6 +672,9 @@ impl TreeBuilder {
                     );
                     tree.nodes[id].children.push(child);
                 }
+            }
+            if track_paths {
+                cur_path.pop();
             }
         }
         id
@@ -695,6 +773,7 @@ impl TreeBuilder {
                 self.push_terminal(tree, child_state, TerminalReason::Leaf)
             } else {
                 let mut unused = Vec::new();
+                let mut empty_path = Vec::new();
                 self.build_state_inner(
                     tree,
                     child_state,
@@ -708,6 +787,7 @@ impl TreeBuilder {
                     false,
                     future_street_max_raises,
                     &mut unused,
+                    &mut empty_path,
                 )
             };
             tree.nodes[id].children.push(child);
@@ -1100,6 +1180,29 @@ impl TreeBuilder {
 }
 
 impl PublicTree {
+    /// Return the public action history path from root `0` to every node index in `self.nodes`.
+    pub fn public_action_paths(&self) -> Vec<Vec<ActionKind>> {
+        let mut paths = vec![Vec::new(); self.nodes.len()];
+        let mut stack = vec![0usize];
+        while let Some(nid) = stack.pop() {
+            let cur = paths[nid].clone();
+            if let PublicNodeKind::Decision { actions, .. } = &self.nodes[nid].kind {
+                for (&child, &act) in self.nodes[nid].children.iter().zip(actions.iter()) {
+                    let mut p = cur.clone();
+                    p.push(act);
+                    paths[child] = p;
+                    stack.push(child);
+                }
+            } else {
+                for &child in &self.nodes[nid].children {
+                    paths[child] = cur.clone();
+                    stack.push(child);
+                }
+            }
+        }
+        paths
+    }
+
     pub fn stats(&self) -> TreeStats {
         let mut stats = TreeStats {
             nodes: self.nodes.len(),

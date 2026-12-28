@@ -1432,6 +1432,10 @@ impl NodeLocalCfrSolver {
         &self.oop_combos
     }
 
+    pub fn tree(&self) -> &PublicTree {
+        &self.tree
+    }
+
     pub fn has_leaf_nodes(&self) -> bool {
         self.has_leaf_nodes
     }
@@ -1714,6 +1718,421 @@ impl NodeLocalCfrSolver {
                             stack.push((o_children[oi], a_children[ai]));
                         }
                     }
+                }
+            }
+        }
+        Ok(copied)
+    }
+
+    /// Extract every decision node's `(public_action_path -> actions)` mapping for building
+    /// exact zero-rounding Union Continuum Reference Trees `Gamma_ref U A(sigma)`.
+    pub fn extract_all_decision_paths_and_actions(
+        &self,
+    ) -> std::collections::HashMap<Vec<ActionKind>, Vec<ActionKind>> {
+        let paths = self.tree.public_action_paths();
+        let mut out = std::collections::HashMap::new();
+        for (nid, pnode) in self.tree.nodes.iter().enumerate() {
+            if let PublicNodeKind::Decision { actions, .. } = &pnode.kind {
+                out.insert(paths[nid].clone(), actions.clone());
+            }
+        }
+        out
+    }
+
+    /// Compute exact un-centered profile counterfactual values `(oop_reach, ip_reach, oop_cfv, ip_cfv)`
+    /// at `node_index` (valid for ChipEV, ICM, and Capped Rake without zero-sum distortion).
+    pub fn raw_profile_cfv_at_node(
+        &self,
+        node_index: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>), String> {
+        let (oop_reach, ip_reach) = self.profile_reach_at_node(node_index)?;
+        let mut scratch = NodeLocalScratch::new(self);
+        let mut oop_cfv = vec![0.0f32; self.oop_combos.len()];
+        let mut ip_cfv = vec![0.0f32; self.ip_combos.len()];
+        self.evaluate_side_into(
+            node_index,
+            Player::Oop,
+            &oop_reach,
+            &ip_reach,
+            NodeLocalEvaluationMode::Profile,
+            &mut oop_cfv,
+            &mut scratch,
+        )?;
+        scratch.side_cache.entries.clear();
+        self.evaluate_side_into(
+            node_index,
+            Player::Ip,
+            &ip_reach,
+            &oop_reach,
+            NodeLocalEvaluationMode::Profile,
+            &mut ip_cfv,
+            &mut scratch,
+        )?;
+        Ok((oop_reach, ip_reach, oop_cfv, ip_cfv))
+    }
+
+    /// Compute reach-weighted average action frequencies at `node_index` (sums to 1.0).
+    pub fn action_frequencies_at_node(&self, node_index: usize) -> Result<Vec<f32>, String> {
+        let snap = self.strategy_at_node(node_index)?;
+        let (oop_r, ip_r) = self.profile_reach_at_node(node_index)?;
+        let reach = match snap.player {
+            Player::Oop => &oop_r,
+            Player::Ip => &ip_r,
+        };
+        let n_acts = snap.actions;
+        let n_c = reach.len();
+        let mut freqs = vec![0.0f32; n_acts];
+        let mut tot = 0.0f32;
+        for c in 0..n_c {
+            let r = reach[c];
+            if r <= 0.0 {
+                continue;
+            }
+            tot += r;
+            for a in 0..n_acts {
+                freqs[a] += r * snap.action_major[a * n_c + c];
+            }
+        }
+        if tot > 1e-12 {
+            for f in &mut freqs {
+                *f /= tot;
+            }
+        }
+        Ok(freqs)
+    }
+
+    /// Embed BOTH players' average strategies from `other` into `self` (a Union Continuum
+    /// Reference Tree `Gamma_ref U A(other)` on the same root street) with:
+    /// - Exact zero-rounding mapping for all on-tree actions present in `other`;
+    /// - Exact `0.0` mass on unused reference actions;
+    /// - Fair log-space (`xi = ln(1 + b/P)`) linear defense interpolation for unseen off-tree
+    ///   opponent bet/raise sizes in `Gamma_ref \ A(other)`.
+    /// After calling this, `self.exploitability(1)` yields exact non-circular `E_ref` (zero-sum)
+    /// and `NashConv_ref` (ICM / Capped Rake).
+    pub fn embed_joint_profile_into_continuum_ref(&mut self, other: &Self) -> Result<usize, String> {
+        fn action_amt(a: ActionKind) -> Option<(u8, f32)> {
+            match a {
+                ActionKind::Fold => Some((0, 0.0)),
+                ActionKind::Check => Some((1, 0.0)),
+                ActionKind::Call { amount } => Some((2, amount as f32)),
+                ActionKind::Bet { amount } => Some((3, amount as f32)),
+                ActionKind::Raise { to } => Some((4, to as f32)),
+                ActionKind::AllIn { to } => Some((4, to as f32)),
+            }
+        }
+        fn map_act(needle: ActionKind, haystack: &[ActionKind]) -> Option<usize> {
+            if let Some(i) = haystack.iter().position(|&a| a == needle) {
+                return Some(i);
+            }
+            let (nk, na) = action_amt(needle)?;
+            let mut best: Option<(usize, f32)> = None;
+            for (i, &cand) in haystack.iter().enumerate() {
+                let Some((ck, ca)) = action_amt(cand) else {
+                    continue;
+                };
+                let compat = ck == nk
+                    || (nk == 3 && matches!(cand, ActionKind::AllIn { .. }))
+                    || (matches!(needle, ActionKind::AllIn { .. }) && (ck == 3 || ck == 4));
+                if !compat {
+                    continue;
+                }
+                let diff = if na > 0.0 && ca > 0.0 {
+                    (ca / na).ln().abs()
+                } else {
+                    (ca - na).abs()
+                };
+                if best.map_or(true, |(_, bd)| diff < bd) {
+                    best = Some((i, diff));
+                }
+            }
+            if let Some((i, _)) = best {
+                return Some(i);
+            }
+            if nk == 4 {
+                if let Some(ci) = haystack
+                    .iter()
+                    .position(|a| matches!(a, ActionKind::Call { .. }))
+                {
+                    return Some(ci);
+                }
+            }
+            if nk == 3 {
+                if let Some(ki) = haystack.iter().position(|a| matches!(a, ActionKind::Check)) {
+                    return Some(ki);
+                }
+            }
+            None
+        }
+        fn bracket_aggressive(
+            target: ActionKind,
+            other_acts: &[ActionKind],
+            pot: f32,
+        ) -> Option<(usize, usize, f32)> {
+            let (tk, ta) = action_amt(target)?;
+            if tk < 3 {
+                return None;
+            }
+            let xi_t = (1.0 + ta / pot.max(1.0)).ln();
+            let mut aggs: Vec<(usize, f32)> = Vec::new();
+            for (i, &a) in other_acts.iter().enumerate() {
+                if let Some((ck, ca)) = action_amt(a) {
+                    let compat = ck == tk
+                        || (tk == 3 && matches!(a, ActionKind::AllIn { .. }))
+                        || (matches!(target, ActionKind::AllIn { .. }) && (ck == 3 || ck == 4));
+                    if compat {
+                        aggs.push((i, (1.0 + ca / pot.max(1.0)).ln()));
+                    }
+                }
+            }
+            if aggs.is_empty() {
+                return None;
+            }
+            aggs.sort_by(|a, b| a.1.total_cmp(&b.1));
+            if xi_t <= aggs[0].1 {
+                return Some((aggs[0].0, aggs[0].0, 0.0));
+            }
+            let last = aggs.len() - 1;
+            if xi_t >= aggs[last].1 {
+                return Some((aggs[last].0, aggs[last].0, 0.0));
+            }
+            for w in aggs.windows(2) {
+                if xi_t >= w[0].1 && xi_t <= w[1].1 {
+                    let span = (w[1].1 - w[0].1).max(1e-6);
+                    let alpha = ((xi_t - w[0].1) / span).clamp(0.0, 1.0);
+                    return Some((w[0].0, w[1].0, alpha));
+                }
+            }
+            Some((aggs[last].0, aggs[last].0, 0.0))
+        }
+        fn write_embedded_node(
+            dst_solver: &mut NodeLocalCfrSolver,
+            o_nid: usize,
+            other: &NodeLocalCfrSolver,
+            a_lo: usize,
+            a_hi: usize,
+            w_hi: f32,
+        ) -> Result<bool, String> {
+            let (o_kind, o_actions) = {
+                let nd = dst_solver.nodes[o_nid].get();
+                (nd.kind, dst_solver.actions_at_node(o_nid).to_vec())
+            };
+            let NodeLocalKind::Decision {
+                player: o_pl,
+                actions: o_n_acts,
+            } = o_kind
+            else {
+                return Ok(false);
+            };
+            let lo_kind = other.nodes[a_lo].get().kind;
+            let NodeLocalKind::Decision {
+                player: lo_pl,
+                actions: lo_n_acts,
+            } = lo_kind
+            else {
+                return Ok(false);
+            };
+            if o_pl != lo_pl {
+                return Ok(false);
+            }
+            let snap_lo = other.strategy_at_node(a_lo)?;
+            let lo_acts = other.actions_at_node(a_lo);
+            let n_combos = snap_lo.action_major.len() / lo_n_acts.max(1);
+            let mut embedded = vec![0.0f32; o_n_acts * n_combos];
+
+            let use_interp = a_lo != a_hi
+                && w_hi > 1e-6
+                && matches!(
+                    other.nodes[a_hi].get().kind,
+                    NodeLocalKind::Decision { player: hp, .. } if hp == o_pl
+                );
+            let w_lo = if use_interp { 1.0 - w_hi } else { 1.0 };
+            for (ai, &a_act) in lo_acts.iter().enumerate() {
+                if let Some(oi) = map_act(a_act, &o_actions) {
+                    let src = &snap_lo.action_major[ai * n_combos..(ai + 1) * n_combos];
+                    let dst = &mut embedded[oi * n_combos..(oi + 1) * n_combos];
+                    for c in 0..n_combos {
+                        dst[c] += w_lo * src[c];
+                    }
+                }
+            }
+            if use_interp {
+                let snap_hi = other.strategy_at_node(a_hi)?;
+                let hi_acts = other.actions_at_node(a_hi);
+                for (ai, &a_act) in hi_acts.iter().enumerate() {
+                    if let Some(oi) = map_act(a_act, &o_actions) {
+                        let src = &snap_hi.action_major[ai * n_combos..(ai + 1) * n_combos];
+                        let dst = &mut embedded[oi * n_combos..(oi + 1) * n_combos];
+                        for c in 0..n_combos {
+                            dst[c] += w_hi * src[c];
+                        }
+                    }
+                }
+            }
+            let safe_fb = o_actions
+                .iter()
+                .position(|a| matches!(a, ActionKind::Check | ActionKind::Call { .. }))
+                .unwrap_or(0);
+            for c in 0..n_combos {
+                let mut s = 0.0f32;
+                for oi in 0..o_n_acts {
+                    s += embedded[oi * n_combos + c];
+                }
+                if s > 1e-12 {
+                    let inv = 1.0 / s;
+                    for oi in 0..o_n_acts {
+                        embedded[oi * n_combos + c] *= inv;
+                    }
+                } else if o_n_acts > 0 {
+                    embedded[safe_fb * n_combos + c] = 1.0;
+                }
+            }
+            let nd = dst_solver.nodes[o_nid].get_mut();
+            if nd.strategy_sum.len() != embedded.len() {
+                return Err(format!(
+                    "continuum embed len mismatch at node {o_nid}: {} vs {}",
+                    nd.strategy_sum.len(),
+                    embedded.len()
+                ));
+            }
+            nd.strategy_sum.copy_from_slice(&embedded);
+            nd.regrets.fill(0.0);
+            Ok(true)
+        }
+
+        // Pre-index all Decision nodes in `other` by (player, is_facing_bet) with their log-bet-to-pot
+        // so that if a deep off-tree raise branch in `Gamma_ref` has no direct child in `a_lo`/`a_hi`
+        // (e.g. `a_hi` was facing AllIn with only `[Fold, Call]`), we ALWAYS map to the closest
+        // same-player, same-kind Decision node in `other` — NEVER leaving an unvisited uniform node!
+        let mut fallback_nodes: [[Vec<(usize, f32)>; 2]; 2] = Default::default();
+        for nid in 0..other.nodes.len() {
+            let nd = other.nodes[nid].get();
+            if let NodeLocalKind::Decision { player, .. } = nd.kind {
+                let acts = other.actions_at_node(nid);
+                let is_facing = acts.iter().any(|a| matches!(a, ActionKind::Fold));
+                let p_idx = match player {
+                    Player::Oop => 0,
+                    Player::Ip => 1,
+                };
+                let to_call = match player {
+                    Player::Oop => nd.ip_total_commit.saturating_sub(nd.oop_total_commit),
+                    Player::Ip => nd.oop_total_commit.saturating_sub(nd.ip_total_commit),
+                };
+                let base_pot = nd.pot.saturating_sub(to_call).max(1) as f32;
+                let xi = (1.0 + to_call as f32 / base_pot).ln();
+                fallback_nodes[p_idx][is_facing as usize].push((nid, xi));
+            }
+        }
+        let closest_fallback = |dst: &NodeLocalCfrSolver, o_child: usize| -> Option<(usize, usize, f32)> {
+            let nd = dst.nodes[o_child].get();
+            let NodeLocalKind::Decision { player, .. } = nd.kind else {
+                return None;
+            };
+            let acts = dst.actions_at_node(o_child);
+            let is_facing = acts.iter().any(|a| matches!(a, ActionKind::Fold));
+            let p_idx = match player {
+                Player::Oop => 0,
+                Player::Ip => 1,
+            };
+            let pool = &fallback_nodes[p_idx][is_facing as usize];
+            if pool.is_empty() {
+                return None;
+            }
+            let to_call = match player {
+                Player::Oop => nd.ip_total_commit.saturating_sub(nd.oop_total_commit),
+                Player::Ip => nd.oop_total_commit.saturating_sub(nd.ip_total_commit),
+            };
+            let base_pot = nd.pot.saturating_sub(to_call).max(1) as f32;
+            let xi = (1.0 + to_call as f32 / base_pot).ln();
+            let mut best_lo: Option<(usize, f32)> = None;
+            let mut best_hi: Option<(usize, f32)> = None;
+            for &(nid, nxi) in pool {
+                if nxi <= xi && best_lo.map_or(true, |(_, bx)| nxi > bx) {
+                    best_lo = Some((nid, nxi));
+                }
+                if nxi >= xi && best_hi.map_or(true, |(_, bx)| nxi < bx) {
+                    best_hi = Some((nid, nxi));
+                }
+            }
+            match (best_lo, best_hi) {
+                (Some((lo, xlo)), Some((hi, xhi))) if lo != hi && (xhi - xlo) > 1e-6 => {
+                    Some((lo, hi, ((xi - xlo) / (xhi - xlo)).clamp(0.0, 1.0)))
+                }
+                (Some((lo, _)), _) => Some((lo, lo, 0.0)),
+                (None, Some((hi, _))) => Some((hi, hi, 0.0)),
+                (None, None) => None,
+            }
+        };
+
+        // Stack items: (o_nid, a_lo, a_hi, w_hi)
+        let mut stack = vec![(0usize, 0usize, 0usize, 0.0f32)];
+        let mut copied = 0usize;
+        while let Some((o_nid, a_lo, a_hi, w_hi)) = stack.pop() {
+            let (o_pot, o_children) = {
+                let nd = self.nodes[o_nid].get();
+                (nd.pot as f32, nd.children.clone())
+            };
+            let o_actions = self.actions_at_node(o_nid).to_vec();
+            if !write_embedded_node(self, o_nid, other, a_lo, a_hi, w_hi)? {
+                continue;
+            }
+            copied += 1;
+            // Choose primary template node in `other` for descending children; try both `a_ref`
+            // and its partner before falling back to `closest_fallback` so 100% of Decision nodes
+            // in `self` are cleanly populated!
+            let (a_pri, a_sec) = if w_hi >= 0.5 && a_hi != a_lo {
+                (a_hi, a_lo)
+            } else {
+                (a_lo, a_hi)
+            };
+            let find_child_in = |parent_a: usize, o_act: ActionKind, want_pl: Player| -> Option<(usize, usize, f32)> {
+                let a_children = &other.nodes[parent_a].get().children;
+                let a_actions = other.actions_at_node(parent_a);
+                let is_dec = |nid: usize| {
+                    matches!(
+                        other.nodes[nid].get().kind,
+                        NodeLocalKind::Decision { player, .. } if player == want_pl
+                    )
+                };
+                if let Some(exact_ai) = a_actions.iter().position(|&a| a == o_act) {
+                    let c = a_children[exact_ai];
+                    if is_dec(c) {
+                        return Some((c, c, 0.0));
+                    }
+                }
+                if let Some((lo_i, hi_i, alpha)) = bracket_aggressive(o_act, a_actions, o_pot) {
+                    let clo = a_children[lo_i];
+                    let chi = a_children[hi_i];
+                    match (is_dec(clo), is_dec(chi)) {
+                        (true, true) => return Some((clo, chi, alpha)),
+                        (true, false) => return Some((clo, clo, 0.0)),
+                        (false, true) => return Some((chi, chi, 0.0)),
+                        (false, false) => {}
+                    }
+                }
+                if let Some(near_i) = map_act(o_act, a_actions) {
+                    let c = a_children[near_i];
+                    if is_dec(c) {
+                        return Some((c, c, 0.0));
+                    }
+                }
+                None
+            };
+            for (oi, &o_act) in o_actions.iter().enumerate() {
+                let o_child = o_children[oi];
+                let NodeLocalKind::Decision { player: want_pl, .. } = self.nodes[o_child].get().kind else {
+                    continue;
+                };
+                if let Some((clo, chi, alpha)) = find_child_in(a_pri, o_act, want_pl)
+                    .or_else(|| {
+                        if a_sec != a_pri {
+                            find_child_in(a_sec, o_act, want_pl)
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| closest_fallback(self, o_child))
+                {
+                    stack.push((o_child, clo, chi, alpha));
                 }
             }
         }
@@ -6701,10 +7120,10 @@ fn opponent_weights_for_fast_into(
     scale: f32,
     out: &mut [f32],
 ) {
-    let mut total = 0.0f32;
-    let mut card_totals = [0.0f32; 52];
+    let mut total = 0.0f64;
+    let mut card_totals = [0.0f64; 52];
     for opponent in opponent_live_targets {
-        let reach = opponent_reach[opponent.range_index as usize];
+        let reach = opponent_reach[opponent.range_index as usize] as f64;
         if reach == 0.0 {
             continue;
         }
@@ -6713,15 +7132,16 @@ fn opponent_weights_for_fast_into(
         card_totals[opponent.second_card as usize] += reach;
     }
     out.fill(0.0);
+    let scale64 = scale as f64;
     for own in own_live_targets {
         let own_index = own.range_index as usize;
         let same_reach = same_combo_indices[own_index]
-            .map(|index| opponent_reach[index])
+            .map(|index| opponent_reach[index] as f64)
             .unwrap_or(0.0);
-        out[own_index] =
-            (total - card_totals[own.first_card as usize] - card_totals[own.second_card as usize]
-                + same_reach)
-                * scale;
+        out[own_index] = ((total
+            - (card_totals[own.first_card as usize] + card_totals[own.second_card as usize])
+            + same_reach)
+            * scale64) as f32;
     }
 }
 
@@ -6817,7 +7237,7 @@ fn sort_combo_targets_by_strength(
     _prepared: &PreparedTerminalBoard,
     targets: &mut [PreparedComboTarget],
 ) {
-    targets.sort_unstable_by_key(|target| target.strength);
+    targets.sort_by_key(|target| target.strength);
 }
 
 fn prepared_river_targets(
@@ -6936,8 +7356,8 @@ fn terminal_side_river_targets_sorted_accumulate(
     tie_bonus: f32,
     out: &mut [f32],
 ) {
-    let mut total_sum = 0.0f32;
-    let mut total_card_sums = [0.0f32; 52];
+    let mut total_sum = 0.0f64;
+    let mut total_card_sums = [0.0f64; 52];
     for target in opponent_targets_sorted {
         add_river_target_reach_to_card_sums(
             *target,
@@ -6947,10 +7367,13 @@ fn terminal_side_river_targets_sorted_accumulate(
         );
     }
 
-    let mut less_sum = 0.0f32;
-    let mut less_card_sums = [0.0f32; 52];
+    let mut less_sum = 0.0f64;
+    let mut less_card_sums = [0.0f64; 52];
     let mut opponent_cursor = 0usize;
     let mut own_cursor = 0usize;
+    let os = outcome_scale as f64;
+    let no = net_offset as f64;
+    let tb = tie_bonus as f64;
     while own_cursor < own_targets_sorted.len() {
         let strength = own_targets_sorted[own_cursor].strength;
         while opponent_cursor < opponent_targets_sorted.len() {
@@ -6967,8 +7390,8 @@ fn terminal_side_river_targets_sorted_accumulate(
             opponent_cursor += 1;
         }
 
-        let mut equal_sum = 0.0f32;
-        let mut equal_card_sums = [0.0f32; 52];
+        let mut equal_sum = 0.0f64;
+        let mut equal_card_sums = [0.0f64; 52];
         let mut equal_cursor = opponent_cursor;
         while equal_cursor < opponent_targets_sorted.len() {
             let opponent_target = opponent_targets_sorted[equal_cursor];
@@ -6990,16 +7413,15 @@ fn terminal_side_river_targets_sorted_accumulate(
             let own_target = own_targets_sorted[own_cursor];
             let own_index = own_target.range_index as usize;
             let same_reach = same_combo_indices[own_index]
-                .map(|index| opponent_reach[index])
+                .map(|index| opponent_reach[index] as f64)
                 .unwrap_or(0.0);
             let less = non_blocked_river_target_reach(own_target, less_sum, &less_card_sums);
             let equal = non_blocked_river_target_reach(own_target, equal_sum, &equal_card_sums)
                 + same_reach;
             let total = non_blocked_river_target_reach(own_target, total_sum, &total_card_sums)
                 + same_reach;
-            out[own_index] += outcome_scale * (2.0 * less + equal - total)
-                + net_offset * total
-                + tie_bonus * equal;
+            out[own_index] +=
+                (os * (2.0 * less + equal - total) + no * total + tb * equal) as f32;
             own_cursor += 1;
         }
     }
@@ -7025,10 +7447,10 @@ fn add_target_reach_to_card_sums(
 fn add_river_target_reach_to_card_sums(
     target: PreparedRiverTarget,
     reach: &[f32],
-    reach_sum: &mut f32,
-    card_sums: &mut [f32; 52],
+    reach_sum: &mut f64,
+    card_sums: &mut [f64; 52],
 ) {
-    let value = reach[target.range_index as usize];
+    let value = reach[target.range_index as usize] as f64;
     if value == 0.0 {
         return;
     }
@@ -7073,18 +7495,18 @@ fn non_blocked_target_reach(
 ) -> f32 {
     let first = target.first_card as usize;
     let second = target.second_card as usize;
-    reach_sum - card_sums[first] - card_sums[second]
+    reach_sum - (card_sums[first] + card_sums[second])
 }
 
 #[inline(always)]
 fn non_blocked_river_target_reach(
     target: PreparedRiverTarget,
-    reach_sum: f32,
-    card_sums: &[f32; 52],
-) -> f32 {
+    reach_sum: f64,
+    card_sums: &[f64; 52],
+) -> f64 {
     let first = target.first_card as usize;
     let second = target.second_card as usize;
-    reach_sum - card_sums[first] - card_sums[second]
+    reach_sum - (card_sums[first] + card_sums[second])
 }
 
 fn chance_divisor_for_live_pair(chance_concrete_events: usize) -> f32 {

@@ -685,6 +685,13 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
+    #[command(about = "Run the non-circular 18-log-point Continuum Reference Benchmark for Exact River ACM-DO")]
+    BenchAcmDo {
+        #[arg(long, default_value = "20,60,180", help = "Comma-separated equal wall-clock budgets in ms")]
+        budgets_ms: String,
+        #[arg(long, default_value_t = 3, help = "Maximum raises per street (tough regime = 3)")]
+        max_raises: u8,
+    },
 }
 
 fn main() -> Result<(), String> {
@@ -1482,6 +1489,21 @@ fn main() -> Result<(), String> {
                 seed,
                 out,
             )?;
+        }
+        Command::BenchAcmDo {
+            budgets_ms,
+            max_raises,
+        } => {
+            let budgets: Vec<u64> = budgets_ms
+                .split(',')
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| {
+                    s.trim()
+                        .parse::<u64>()
+                        .map_err(|e| format!("invalid budget_ms '{s}': {e}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            pokedr_core::acm_do::run_acm_do_continuum_benchmark(&budgets, max_raises)?;
         }
     }
     Ok(())
