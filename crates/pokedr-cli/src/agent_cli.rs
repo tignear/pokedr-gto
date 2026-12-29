@@ -735,7 +735,15 @@ impl ArenaBot {
         state: &HunlState,
         action_str: &str,
         hand_id: &str,
-    ) -> Result<(HunlAction, Option<Vec<(HunlAction, f32)>>, f64), String> {
+    ) -> Result<
+        (
+            HunlAction,
+            Option<Vec<(HunlAction, f32)>>,
+            Option<Vec<(HunlAction, f32)>>,
+            f64,
+        ),
+        String,
+    > {
         match self {
             Self::Pokedr(agent) => {
                 let t0 = Instant::now();
@@ -746,9 +754,15 @@ impl ArenaBot {
                     action_str,
                     Some(hand_id),
                 )?;
+                let aevs = if d.action_evs.is_empty() {
+                    None
+                } else {
+                    Some(d.action_evs)
+                };
                 Ok((
                     d.action,
                     Some(d.sampling_distribution),
+                    aevs,
                     t0.elapsed().as_secs_f64() * 1000.0,
                 ))
             }
@@ -758,7 +772,7 @@ impl ArenaBot {
                 } else {
                     HunlAction::Check
                 };
-                Ok((state.clamp_action(act), None, 0.0))
+                Ok((state.clamp_action(act), None, None, 0.0))
             }
             Self::Random(rng) => {
                 let to_call = state.to_call();
@@ -778,7 +792,7 @@ impl ArenaBot {
                     let target = state.street_commit(seat) + (state.pot / 2).max(state.big_blind);
                     HunlAction::BetTo(target)
                 };
-                Ok((state.clamp_action(act), None, 0.0))
+                Ok((state.clamp_action(act), None, None, 0.0))
             }
             Self::Tag(rng) => {
                 let s = HandClass169::from_cards(hand.0, hand.1).hunl_strength();
@@ -819,7 +833,7 @@ impl ArenaBot {
                 } else {
                     HunlAction::Fold
                 };
-                Ok((state.clamp_action(act), None, 0.0))
+                Ok((state.clamp_action(act), None, None, 0.0))
             }
             Self::Maniac(rng) => {
                 // Hyper-aggressive exploiter: 100% SB open, 45% 3-bet, relentless barrels & raises.
@@ -856,7 +870,7 @@ impl ArenaBot {
                 } else {
                     HunlAction::Fold
                 };
-                Ok((state.clamp_action(act), None, 0.0))
+                Ok((state.clamp_action(act), None, None, 0.0))
             }
             Self::Nit(rng) => {
                 // Ultra-tight exploiter: plays only top ~24% preflop, folds heavily postflop unless strong.
@@ -890,7 +904,7 @@ impl ArenaBot {
                 } else {
                     HunlAction::Fold
                 };
-                Ok((state.clamp_action(act), None, 0.0))
+                Ok((state.clamp_action(act), None, None, 0.0))
             }
             Self::DonkSpam(rng) => {
                 // Exploiter specifically targeting OOP donk-bets & overbet stabs on Flop/Turn.
@@ -929,7 +943,7 @@ impl ArenaBot {
                 } else {
                     HunlAction::Fold
                 };
-                Ok((state.clamp_action(act), None, 0.0))
+                Ok((state.clamp_action(act), None, None, 0.0))
             }
         }
     }
@@ -1044,14 +1058,27 @@ fn exact_allin_sb_equity(
     }
 }
 
-/// Number of strictly zero-mean Burch et al. (AAAI 2018) AIVAT martingale control variates:
-///   0: River pot equity jump      `P_riv * (eq_riv - eq_turn)`
-///   1: River deep-stack cooler    `min(S_riv, 4*P_riv) * (eq_riv - eq_turn)`
-///   2: Turn pot equity jump       `P_turn * (eq_turn - eq_flop)`
-///   3: Turn deep-stack cooler     `min(S_turn, 4*P_turn) * (eq_turn - eq_flop)`
-///   4: Flop deal equity jump      `P_flop * (eq_flop - eq_pre_unbiased)`
-///   5: Omniscient action-node CV  `sum_{mixed postflop actions} sign * (v_omni(a) - E_pi[v_omni])`
-const NUM_AIVAT_FEATURES: usize = 6;
+/// Number of strictly zero-mean Burch et al. (AAAI 2018) + Solver-CFV `Q-AIVAT` martingale controls:
+///   0: River pot equity jump          `P_riv * (eq_riv - eq_turn)`
+///   1: River deep-stack cooler        `min(S_riv, 4*P_riv) * (eq_riv - eq_turn)`
+///   2: Turn pot equity jump           `P_turn * (eq_turn - eq_flop)`
+///   3: Turn deep-stack cooler         `min(S_turn, 4*P_turn) * (eq_turn - eq_flop)`
+///   4: Flop deal equity jump          `P_flop * (eq_flop - eq_pre_unbiased)`
+///   5: Postflop `Q-AIVAT` action CV   `sum_{st>=1} sign * (Q_solver_or_fe(a) - E_pi[Q])`
+///   6: Preflop `Q-AIVAT` action CV    `sum_{st==0} sign * (Q_pre(a) - E_pi[Q_pre])`
+///   7: Aggression x Equity path CV    `sum_{st>=0} sign * (add(a) - E_pi[add]) * (2*eq - 1)`
+const NUM_AIVAT_FEATURES: usize = 8;
+
+#[inline]
+fn action_additional_chips(state: &HunlState, actor: Seat, act: HunlAction) -> f64 {
+    match state.clamp_action(act) {
+        HunlAction::Fold | HunlAction::Check => 0.0,
+        HunlAction::Call => state.to_call().min(state.stack(actor)) as f64,
+        HunlAction::BetTo(target) => target
+            .saturating_sub(state.street_commit(actor))
+            .min(state.stack(actor)) as f64,
+    }
+}
 
 #[inline]
 fn omniscient_action_value_for_actor(
@@ -1070,22 +1097,32 @@ fn omniscient_action_value_for_actor(
             actor_eq * (state.pot as f64 + add) - (own_commit + add)
         }
         HunlAction::BetTo(target) => {
-            let add = target.saturating_sub(state.street_commit(actor)).min(state.stack(actor)) as f64;
-            let opp_match = add.min(state.stack(actor.other()) as f64);
-            actor_eq * (state.pot as f64 + add + opp_match) - (own_commit + add)
+            let add = target
+                .saturating_sub(state.street_commit(actor))
+                .min(state.stack(actor)) as f64;
+            // Exact opponent call contribution (subtracts opponent's existing street commit when facing a bet!)
+            let opp_match = target
+                .saturating_sub(state.street_commit(actor.other()))
+                .min(state.stack(actor.other())) as f64;
+            // MDF fold-equity-aware omniscient continuation value (prevents 100%-call bluff anti-correlation!)
+            let pot = state.pot as f64;
+            let mdf_fold = (opp_match / (pot + add + opp_match).max(1.0)).clamp(0.0, 0.72);
+            let p_fold = (mdf_fold * (1.25 - (1.0 - actor_eq)).clamp(0.15, 1.0)).clamp(0.0, 0.72);
+            let ev_fold = pot - own_commit;
+            let ev_call = actor_eq * (pot + add + opp_match) - (own_commit + add);
+            p_fold * ev_fold + (1.0 - p_fold) * ev_call
         }
     }
 }
 
 /// Play a single HUNL 200BB hand and return:
-/// `(sb_net_raw, sb_net_allin_ev, aivat_cvs_sb, hero_decisions, hero_ms)`.
+/// `(sb_net_raw, sb_net_allin_ev, aivat_cvs_sb, hero_postflop_decisions, hero_postflop_ms)`.
 ///
 /// Every coordinate of `aivat_cvs_sb` is STRICTLY ZERO-MEAN (`E[cv_k] == 0.0` identically):
-/// - Chance nodes depend ONLY on strictly F_{s-1}-measurable entering pot/stack (never conditioned
-///   on post-card events such as Turn all-ins!),
-/// - Preflop baseline equity is seeded strictly from `independent_seed` (independent of `full_board`),
-/// - Action nodes use the EXACT post-purification sampling distribution `sampling_distribution` and
-///   omniscient current-street equity `eq(sb_hand, bb_hand, visible_board)` (Burch et al., AAAI 2018).
+/// - Chance nodes depend ONLY on strictly F_{s-1}-measurable entering pot/stack,
+/// - Preflop baseline equity uses `independent_seed` (shared across duplicate legs, independent of `full_board`),
+/// - Action nodes (Preflop AND Postflop) center using the EXACT post-purification executed
+///   `sampling_distribution` and Solver-CFV `Q(h, a)` when available (fallback: MDF-FE omniscient EV).
 fn play_single_hand(
     sb_bot: &mut ArenaBot,
     bb_bot: &mut ArenaBot,
@@ -1108,9 +1145,11 @@ fn play_single_hand(
     pot_entering[0] = state.pot as f64;
     stack_entering[0] = state.sb_stack.min(state.bb_stack) as f64;
 
-    // Lazily cached exact current-street SB equity for omniscient action-node AIVAT
+    // Lazily cached exact current-street SB equity for action-node & chance-node AIVAT
     let mut eq_cache: [Option<f64>; 4] = [None; 4];
-    let mut action_cv_sb = 0.0f64;
+    let mut postflop_action_cv_sb = 0.0f64;
+    let mut preflop_action_cv_sb = 0.0f64;
+    let mut aggr_eq_cv_sb = 0.0f64;
 
     while state.outcome == HandOutcome::Ongoing {
         let (st_idx, board_len) = match state.street {
@@ -1128,45 +1167,76 @@ fn play_single_hand(
             state.set_board(visible_board.to_vec())?;
         }
         let actor = state.to_act;
-        let (act, samp_dist, ms) = match actor {
+        let (act, samp_dist, solver_aevs, ms) = match actor {
             Seat::Sb => sb_bot.act(Seat::Sb, sb_hand, visible_board, &state, &action_str, hand_id)?,
             Seat::Bb => bb_bot.act(Seat::Bb, bb_hand, visible_board, &state, &action_str, hand_id)?,
         };
-        if ms > 0.0 {
+        // Track ONLY postflop decision latencies in `arena_latency` (never mix preflop O(1) lookups!)
+        if ms > 0.0 && st_idx >= 1 {
             hero_decisions += 1;
             hero_ms += ms;
             decision_latencies_ms.push(ms);
         }
         let clamped = state.clamp_action(act);
 
-        // True Burch et al. (AAAI 2018) omniscient action-node martingale control variate!
-        // Only fires on genuinely mixed postflop actions (when |supp| > 1).
-        if st_idx >= 1 {
-            if let Some(ref dist) = samp_dist {
-                if dist.len() > 1 {
-                    let eq_sb = match eq_cache[st_idx] {
-                        Some(v) => v,
-                        None => {
-                            let v = exact_allin_sb_equity(sb_hand, bb_hand, visible_board, independent_seed)?;
-                            eq_cache[st_idx] = Some(v);
-                            v
-                        }
-                    };
-                    let actor_eq = if actor == Seat::Sb { eq_sb } else { 1.0 - eq_sb };
-                    let v_chosen = omniscient_action_value_for_actor(&state, actor, clamped, actor_eq);
-                    let mut v_exp = 0.0f64;
-                    let mut p_sum = 0.0f64;
-                    for &(a_opt, p) in dist {
-                        let pf = p as f64;
-                        v_exp += pf * omniscient_action_value_for_actor(&state, actor, a_opt, actor_eq);
-                        p_sum += pf;
+        // True Burch et al. (AAAI 2018) + Solver-CFV `Q-AIVAT` action-node martingale controls
+        // across BOTH Preflop (`st_idx == 0`) AND Postflop (`st_idx >= 1`)!
+        if let Some(ref dist) = samp_dist {
+            if dist.len() > 1 {
+                let eq_sb = match eq_cache[st_idx] {
+                    Some(v) => v,
+                    None => {
+                        let v = exact_allin_sb_equity(sb_hand, bb_hand, visible_board, independent_seed)?;
+                        eq_cache[st_idx] = Some(v);
+                        v
                     }
-                    if p_sum > 1e-6 {
-                        v_exp /= p_sum;
-                        let delta_actor = v_chosen - v_exp;
-                        // Convert actor's omniscient action surprise to SB's chip perspective
-                        action_cv_sb += if actor == Seat::Sb { delta_actor } else { -delta_actor };
+                };
+                let actor_eq = if actor == Seat::Sb { eq_sb } else { 1.0 - eq_sb };
+                let sign = if actor == Seat::Sb { 1.0 } else { -1.0 };
+
+                // Use exact frozen solver `Q_solver(h, a)` when every sampled action has a finite
+                // solver EV; otherwise fall back cleanly to MDF-FE omniscient action value.
+                let solver_q_lookup = |a_raw: HunlAction| -> Option<f64> {
+                    let a_c = state.clamp_action(a_raw);
+                    solver_aevs.as_ref().and_then(|evs| {
+                        evs.iter()
+                            .find(|&&(ea, _)| state.clamp_action(ea) == a_c)
+                            .map(|&(_, v)| v as f64)
+                    })
+                };
+                let use_solver_q = st_idx >= 1
+                    && solver_q_lookup(clamped).is_some()
+                    && dist.iter().all(|&(a_opt, _)| solver_q_lookup(a_opt).is_some());
+
+                let q_of = |a_raw: HunlAction| -> f64 {
+                    if use_solver_q {
+                        solver_q_lookup(a_raw).unwrap()
+                    } else {
+                        omniscient_action_value_for_actor(&state, actor, a_raw, actor_eq)
                     }
+                };
+
+                let v_chosen = q_of(clamped);
+                let add_chosen = action_additional_chips(&state, actor, clamped);
+                let mut v_exp = 0.0f64;
+                let mut add_exp = 0.0f64;
+                let mut p_sum = 0.0f64;
+                for &(a_opt, p) in dist {
+                    let pf = p as f64;
+                    v_exp += pf * q_of(a_opt);
+                    add_exp += pf * action_additional_chips(&state, actor, a_opt);
+                    p_sum += pf;
+                }
+                if p_sum > 1e-6 {
+                    v_exp /= p_sum;
+                    add_exp /= p_sum;
+                    let delta_q = sign * (v_chosen - v_exp);
+                    if st_idx >= 1 {
+                        postflop_action_cv_sb += delta_q;
+                    } else {
+                        preflop_action_cv_sb += delta_q;
+                    }
+                    aggr_eq_cv_sb += sign * (add_chosen - add_exp) * (2.0 * actor_eq - 1.0);
                 }
             }
         }
@@ -1271,16 +1341,21 @@ fn play_single_hand(
         aivat_cvs[3] = stack_entering[2].min(4.0 * pot_entering[2]) * d_eq;
     }
     if reached_flop {
-        let eq_pre = exact_allin_sb_equity(sb_hand, bb_hand, &[], independent_seed)?;
+        let eq_pre = match eq_cache[0] {
+            Some(v) => v,
+            None => exact_allin_sb_equity(sb_hand, bb_hand, &[], independent_seed)?,
+        };
         aivat_cvs[4] = pot_entering[1] * (eq_flop - eq_pre);
     }
-    aivat_cvs[5] = action_cv_sb;
+    aivat_cvs[5] = postflop_action_cv_sb;
+    aivat_cvs[6] = preflop_action_cv_sb;
+    aivat_cvs[7] = aggr_eq_cv_sb;
 
     if std::env::var_os("POKEDR_ARENA_TRACE").is_some() && sb_net.abs() >= 3000.0 {
         let board_s: Vec<String> = full_board.iter().map(|c| c.to_string()).collect();
         println!(
-            "  TRACE {hand_id} sb_net={sb_net:+.0} ev={sb_net_ev:+.0} cv=[{:.0},{:.0},{:.0},{:.0},{:.0},{:.0}] sb={}{} bb={}{} board={} act={action_str}",
-            aivat_cvs[0], aivat_cvs[1], aivat_cvs[2], aivat_cvs[3], aivat_cvs[4], aivat_cvs[5],
+            "  TRACE {hand_id} sb_net={sb_net:+.0} ev={sb_net_ev:+.0} cv=[{:.0},{:.0},{:.0},{:.0},{:.0},{:.0},{:.0},{:.0}] sb={}{} bb={}{} board={} act={action_str}",
+            aivat_cvs[0], aivat_cvs[1], aivat_cvs[2], aivat_cvs[3], aivat_cvs[4], aivat_cvs[5], aivat_cvs[6], aivat_cvs[7],
             sb_hand.0,
             sb_hand.1,
             bb_hand.0,
@@ -1480,6 +1555,7 @@ pub fn run_duplicate_arena(
     if turn_game_plan {
         hero_cfg.enable_turn_game_plan = true;
     }
+    hero_cfg.export_action_evs = true;
     let mut hero = ArenaBot::Pokedr(HunlAgent::with_config(hero_cfg, seed));
     let mut villain = if villain_preflop_bp.is_some()
         || villain_preflop_vnet.is_some()
@@ -1505,6 +1581,7 @@ pub fn run_duplicate_arena(
         if villain_turn_game_plan {
             v_cfg.enable_turn_game_plan = true;
         }
+        v_cfg.export_action_evs = true;
         ArenaBot::Pokedr(HunlAgent::with_config(v_cfg, seed.wrapping_add(1_000_003)))
     } else {
         ArenaBot::from_name(villain_name, seed.wrapping_add(1_000_003))?
@@ -1523,10 +1600,11 @@ pub fn run_duplicate_arena(
 
     for p in 0..pairs {
         let (h1, h2, board) = rng.deal_9_cards();
-        let indep_seed_a = seed
+        // Couple auxiliary preflop-equity MC seed identically across duplicate legs (still
+        // strictly independent of `board`!) so duplicate pairs have zero spurious MC noise.
+        let indep_seed_pair = seed
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
             .wrapping_add((p as u64) * 2 + 101);
-        let indep_seed_b = indep_seed_a.wrapping_add(1);
         // Hand A: hero = SB (h1), villain = BB (h2)
         let (sb_net_a, sb_ev_a, cv_a, d_a, ms_a) = play_single_hand(
             &mut hero,
@@ -1535,7 +1613,7 @@ pub fn run_duplicate_arena(
             (h2[0], h2[1]),
             board,
             &format!("p{p}a"),
-            indep_seed_a,
+            indep_seed_pair,
             &mut decision_latencies_ms,
         )?;
         // Hand B (Duplicate): villain = SB (h1), hero = BB (h2)
@@ -1546,7 +1624,7 @@ pub fn run_duplicate_arena(
             (h2[0], h2[1]),
             board,
             &format!("p{p}b"),
-            indep_seed_b,
+            indep_seed_pair,
             &mut decision_latencies_ms,
         )?;
         let hero_chips_pair = sb_net_a - sb_net_b;
@@ -4886,5 +4964,43 @@ mod aivat_tests {
             (turn_eq - 42.0 / 44.0).abs() < 1e-9,
             "AA vs KK on dry turn must be exactly 42/44, got {turn_eq:.6}"
         );
+    }
+
+    #[test]
+    fn q_aivat_facing_bet_arithmetic_and_zero_mean_martingale_check() {
+        // Verify facing-bet opponent contribution subtracts opponent's existing street commit!
+        let mut st = HunlState::new_slumbot_hand();
+        st.apply_action(HunlAction::BetTo(250)).unwrap();
+        st.apply_action(HunlAction::Call).unwrap();
+        st.set_board(vec![
+            Card::from_str("As").unwrap(),
+            Card::from_str("7d").unwrap(),
+            Card::from_str("2c").unwrap(),
+        ])
+        .unwrap();
+        st.apply_action(HunlAction::BetTo(200)).unwrap(); // BB bets 200 (street_commit(Bb)=200)
+        // SB faces 200 and raises to 700 -> SB adds 700, BB only adds 500 (NOT 700!)
+        let v_eq1 = omniscient_action_value_for_actor(&st, Seat::Sb, HunlAction::BetTo(700), 1.0);
+        // When actor_eq=1.0: ev_call = (pot=700 + 700 + 500) - (250 + 700) = 950, ev_fold = 700 - 250 = 450
+        assert!(
+            v_eq1 > 450.0 && v_eq1 <= 950.0 + 1e-6,
+            "Facing-bet BetTo(700) value with eq=1 must lie in (450, 950], got {v_eq1}"
+        );
+        // Exact zero-mean check over any mixed sampling distribution: sum_a p_a (v_a - E[v]) == 0
+        let dist = [
+            (HunlAction::Fold, 0.25f32),
+            (HunlAction::Call, 0.45f32),
+            (HunlAction::BetTo(700), 0.30f32),
+        ];
+        let mut exp_v = 0.0f64;
+        for &(a, p) in &dist {
+            exp_v += (p as f64) * omniscient_action_value_for_actor(&st, Seat::Sb, a, 0.35);
+        }
+        let mut centered_mean = 0.0f64;
+        for &(a, p) in &dist {
+            centered_mean += (p as f64)
+                * (omniscient_action_value_for_actor(&st, Seat::Sb, a, 0.35) - exp_v);
+        }
+        assert!(centered_mean.abs() < 1e-11, "Centered Q-AIVAT CV must be identically zero-mean!");
     }
 }

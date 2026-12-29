@@ -1940,7 +1940,7 @@ impl AcmSizingPriorNet {
 
         let has_small = hero_bets
             .iter()
-            .any(|b| matches!(*b, BetSizeSpec::PotFraction(f) if f <= 0.35));
+            .any(|b| matches!(*b, BetSizeSpec::PotFraction(f) if f <= 0.50));
         if has_small && p_vc > 0.35 {
             if !vil_raises
                 .iter()
@@ -2206,7 +2206,7 @@ impl AcmSizingPriorNet {
 
         let has_small = hero_bets
             .iter()
-            .any(|b| matches!(*b, BetSizeSpec::PotFraction(f) if f <= 0.35));
+            .any(|b| matches!(*b, BetSizeSpec::PotFraction(f) if f <= 0.50));
         if has_small && p_vc > 0.35 {
             if !vil_raises
                 .iter()
@@ -2668,7 +2668,7 @@ pub fn generate_plan_critic_dataset(
         scout_target_combos: 28,
         scout_iterations: 20,
         kappa_leaf: 0.00025,
-        max_raises: 1,
+        max_raises: TurnGamePlanConfig::default().max_raises,
     };
     let done_flop = AtomicUsize::new(0);
     let done_turn = AtomicUsize::new(0);

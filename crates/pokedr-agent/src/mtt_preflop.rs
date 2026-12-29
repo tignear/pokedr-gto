@@ -183,6 +183,20 @@ impl MttPreflopSpot {
         self.stacks.len() - 1
     }
 
+    /// Postflop action-order index for this spot (`0 = OOP / first to act`, larger = IP).
+    /// Crucially distinguishes true 2-active-player HU-with-bystanders (`BB = OOP, SB/BTN = IP`,
+    /// matching `HunlState` and `HunlAgent`) from `3..=9-max` tables (`SB = OOP, BB = 1, ..., BTN = IP`).
+    #[inline]
+    pub fn postflop_order_index_for_spot(&self, seat: usize) -> usize {
+        let n = self.stacks.len();
+        let n_active = n.saturating_sub(self.initial_folded_seats);
+        if n_active == 2 {
+            if seat == self.bb_seat() { 0 } else { 1 }
+        } else {
+            postflop_order_index(seat, n)
+        }
+    }
+
     pub fn seat_names(&self) -> Vec<String> {
         IcmPreflopSpot::new(
             self.stacks.clone(),
@@ -292,6 +306,8 @@ struct HuFlopLeafMeta {
     hu_curve: HuUtilityCurve,
     /// Exact conserved table prize pool `sum_s u_s` at this HU flop leaf!
     total_pool: f64,
+    /// Exact remaining stacks `[0..N]` of all seats (including folded bystanders after blinds/antes/folds).
+    base_rem: Vec<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -472,7 +488,9 @@ fn build_mtt_tree(
 
         // Exact 2-player non-all-in HU Flop Leaf!
         let (a, b) = (live_seats[0], live_seats[1]);
-        let (oop, ip) = if postflop_order_index(a, n) < postflop_order_index(b, n) {
+        let (oop, ip) = if spot.postflop_order_index_for_spot(a)
+            < spot.postflop_order_index_for_spot(b)
+        {
             (a, b)
         } else {
             (b, a)
@@ -604,6 +622,7 @@ fn build_mtt_tree(
                 risk_frac,
                 hu_curve,
                 total_pool,
+                base_rem,
             }),
             regrets: Vec::new(),
             strat_sum: Vec::new(),
@@ -708,7 +727,10 @@ fn build_mtt_tree(
             // 3-Bet / Squeeze
             let is_ip = st
                 .last_raiser
-                .map(|r| postflop_order_index(seat, n) > postflop_order_index(r, n))
+                .map(|r| {
+                    spot.postflop_order_index_for_spot(seat)
+                        > spot.postflop_order_index_for_spot(r)
+                })
                 .unwrap_or(false);
             let mult = if is_ip {
                 spot.three_bet_mult_ip
@@ -1484,6 +1506,8 @@ pub struct MttReachedFlopLeaf {
     pub reach_prob: f64,
     pub oop_range_169: [f32; NUM_CLASSES_169],
     pub ip_range_169: [f32; NUM_CLASSES_169],
+    /// Exact remaining stacks `[0..N]` of all seats after all preflop commits/blinds/antes/folds.
+    pub base_rem_stacks: Vec<f64>,
 }
 
 /// Complete output of `solve_mtt_preflop`.
@@ -2041,6 +2065,7 @@ pub fn solve_mtt_preflop(
                     reach_prob,
                     oop_range_169: oop_r,
                     ip_range_169: ip_r,
+                    base_rem_stacks: meta.base_rem.clone(),
                 });
             }
             _ => {}
@@ -2319,5 +2344,52 @@ mod tests {
                 "Expected true unclamped asymmetric `(oop_stack, ip_stack)` on {name} HU flop leaves!"
             );
         }
+    }
+
+    #[test]
+    fn hu_with_bystanders_uses_true_hu_postflop_order_and_exact_leaf_bystanders() {
+        let eq_tbl = compute_preflop_equity_table(400, 2026_1231);
+        let base_v2 = PreflopFlopAvgNet::neutral_test_model(&eq_tbl);
+
+        // 1. HU-with-bystanders MUST match HunlState/HunlAgent: BB = OOP, SB/BTN = IP!
+        let hu_spot = MttPreflopSpot::new_hu_with_bystanders(
+            5_000,
+            3_000,
+            50,
+            100,
+            0,
+            100,
+            0,
+            &[2_000.0],
+            vec![0.65, 0.35],
+            0,
+        );
+        assert_eq!(hu_spot.postflop_order_index_for_spot(hu_spot.bb_seat()), 0);
+        assert_eq!(hu_spot.postflop_order_index_for_spot(hu_spot.sb_seat()), 1);
+        let hu_sol = solve_mtt_preflop(hu_spot.clone(), &base_v2, Some(&eq_tbl), 8).unwrap();
+        assert!(!hu_sol.flop_leaves.is_empty());
+        for lf in &hu_sol.flop_leaves {
+            assert_eq!(lf.oop_seat, hu_spot.bb_seat(), "HU leaf {} must have BB as OOP", lf.key);
+            assert_eq!(lf.ip_seat, hu_spot.sb_seat(), "HU leaf {} must have SB as IP", lf.key);
+            assert!((lf.base_rem_stacks[0] - 2_000.0).abs() < 1e-6);
+        }
+
+        // 2. 3-max Bubble [5000, 3000, 2000]: exact remaining bystander stacks after blinds/antes!
+        let sp3 = MttPreflopSpot::new(vec![5_000, 3_000, 2_000], 50, 100, 0, 100, vec![0.65, 0.35]);
+        let sol3 = solve_mtt_preflop(sp3.clone(), &base_v2, Some(&eq_tbl), 8).unwrap();
+        let lf_o220_fc = sol3
+            .flop_leaves
+            .iter()
+            .find(|lf| lf.key == "O220-F-C")
+            .expect("expected O220-F-C leaf");
+        // BTN committed 220 (rem 4780), SB folded blind 50 (rem 2950!), BB called 220 + 100 ante (rem 1680)
+        assert_eq!(lf_o220_fc.base_rem_stacks, vec![4780.0, 2950.0, 1680.0]);
+        let lf_f_sb_bb = sol3
+            .flop_leaves
+            .iter()
+            .find(|lf| lf.key.starts_with("F-") && lf.oop_seat == 1 && lf.ip_seat == 2)
+            .expect("expected F- SB vs BB leaf");
+        // Folded BTN MUST retain full 5000 bystander stack (never 0 / never ChipEV!)
+        assert!((lf_f_sb_bb.base_rem_stacks[0] - 5000.0).abs() < 1e-6);
     }
 }

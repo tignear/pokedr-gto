@@ -47,6 +47,8 @@ pub struct AgentDecision {
     /// Exact post-purification clamped probability distribution from which `action` was sampled
     /// (needed for strictly unbiased Burch et al. AAAI 2018 AIVAT action control variates).
     pub sampling_distribution: Vec<(HunlAction, f32)>,
+    /// Optional per-action solver conditional EVs in chips (`Q(h, a)`) for Solver-CFV `Q-AIVAT`.
+    pub action_evs: Vec<(HunlAction, f32)>,
     pub street: HandStreet,
     pub solver_iterations: u32,
     pub elapsed_ms: f64,
@@ -285,13 +287,7 @@ impl HunlAgent {
             None,
         );
         let icm_cfg_opt = if let Some(ref icm_spec) = self.config.icm {
-            Some(pokedr_core::IcmConfig::new(
-                pub_st.pot,
-                pub_st.oop_stack,
-                pub_st.ip_stack,
-                icm_spec.other_stacks.clone(),
-                icm_spec.payouts.clone(),
-            )?)
+            Some(icm_spec.build_icm_config(pub_st.pot, pub_st.oop_stack, pub_st.ip_stack)?)
         } else {
             None
         };
@@ -382,13 +378,7 @@ impl HunlAgent {
             None,
         );
         let icm_cfg_opt = if let Some(ref icm_spec) = self.config.icm {
-            Some(pokedr_core::IcmConfig::new(
-                pub_st.pot,
-                pub_st.oop_stack,
-                pub_st.ip_stack,
-                icm_spec.other_stacks.clone(),
-                icm_spec.payouts.clone(),
-            )?)
+            Some(icm_spec.build_icm_config(pub_st.pot, pub_st.oop_stack, pub_st.ip_stack)?)
         } else {
             None
         };
@@ -623,6 +613,7 @@ impl HunlAgent {
                 action: chosen,
                 distribution: decision.actions,
                 sampling_distribution,
+                action_evs: Vec::new(),
                 street: HandStreet::Preflop,
                 solver_iterations: 0,
                 elapsed_ms: wall_started.elapsed().as_secs_f64() * 1000.0,
@@ -631,6 +622,11 @@ impl HunlAgent {
         let solved = solved_opt
             .ok_or_else(|| "postflop street-anchored solve produced no root".to_string())?;
         let dist = solved.action_probs_for_hand_on_board(Some(&state.board), hole_cards.0, hole_cards.1);
+        let action_evs = if self.config.export_action_evs {
+            solved.action_evs_for_hand(hole_cards.0, hole_cards.1)
+        } else {
+            Vec::new()
+        };
         let (chosen, sampling_distribution) = self.sample_action_purified(&dist, &state, 0.05);
         // Record Hero's EXACT executed purified policy in the per-hand ledger so later streets
         // condition Hero's belief on this exact distribution (zero replay drift!).
@@ -644,6 +640,7 @@ impl HunlAgent {
             action: chosen,
             distribution: dist,
             sampling_distribution,
+            action_evs,
             street: state.street,
             solver_iterations: solved.iterations,
             elapsed_ms: wall_started.elapsed().as_secs_f64() * 1000.0,
@@ -1286,6 +1283,7 @@ impl HunlAgent {
                 action: chosen,
                 distribution: decision.actions,
                 sampling_distribution,
+                action_evs: Vec::new(),
                 street: HandStreet::Preflop,
                 solver_iterations: 0,
                 elapsed_ms: 0.0,
@@ -1313,11 +1311,17 @@ impl HunlAgent {
         };
 
         let dist = solved.action_probs_for_hand_on_board(Some(&state.board), hole_cards.0, hole_cards.1);
+        let action_evs = if self.config.export_action_evs {
+            solved.action_evs_for_hand(hole_cards.0, hole_cards.1)
+        } else {
+            Vec::new()
+        };
         let (chosen, sampling_distribution) = self.sample_action_purified(&dist, state, 0.05);
         Ok(AgentDecision {
             action: chosen,
             distribution: dist,
             sampling_distribution,
+            action_evs,
             street: state.street,
             solver_iterations: solved.iterations,
             elapsed_ms: solved.elapsed_ms,

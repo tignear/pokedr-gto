@@ -157,8 +157,9 @@ def main() -> int:
     tc_all = load_pdrtc2_flat(args.icm_curve2, device)
     assert icm_all[0].shape[0] == tc_all[0].shape[0], "ICM pfds vs pdrtc2 count mismatch"
 
-    # Filter degenerate d_eff ~ 1e-6 big-vs-big satellite-lock leaves (u_max ~ 1e5..1e6)
-    # and shuffle deterministically so train/val evenly spans all shards & regimes!
+    # Filter degenerate d_eff ~ 1e-6 outlier leaves (u_max > max_umax) with per-regime logging,
+    # and perform GROUPED scenario-family train/val split so augmented siblings of the same
+    # utility curve / harvested leaf NEVER leak across train and validation!
     um_max = torch.maximum(tc_all[2][:, 4], tc_all[2][:, 5])
     dko_max = torch.maximum(tc_all[2][:, 2], tc_all[2][:, 3])
     y_ok = (
@@ -170,14 +171,60 @@ def main() -> int:
     keep = (um_max <= args.max_umax) & (dko_max <= args.max_umax) & y_ok
     n_drop = int((~keep).sum().item())
     if n_drop > 0:
-        print(f"Filtered {n_drop}/{icm_all[0].shape[0]} extreme d_eff~0 outlier samples (u_max > {args.max_umax})", flush=True)
+        reg_names = ["ce", "icm", "fgs", "sat", "rake", "pko"]
+        dropped_reg = tc_all[4][~keep].cpu().numpy()
+        breakdown = ", ".join(
+            f"{reg_names[r] if r < len(reg_names) else r}={int((dropped_reg == r).sum())}"
+            for r in sorted(set(int(x) for x in dropped_reg))
+        )
+        print(
+            f"Filtered {n_drop}/{icm_all[0].shape[0]} extreme d_eff~0 outlier samples "
+            f"(u_max > {args.max_umax}; breakdown: {breakdown})",
+            flush=True,
+        )
         icm_all = tuple(t[keep] for t in icm_all)
         tc_all = tuple(t[keep] for t in tc_all)
 
-    g_perm = torch.Generator(device=device).manual_seed(args.seed + 77)
-    p_icm = torch.randperm(icm_all[0].shape[0], generator=g_perm, device=device)
-    icm_all = tuple(t.index_select(0, p_icm) for t in icm_all)
-    tc_all = tuple(t.index_select(0, p_icm) for t in tc_all)
+    # Group by quantized utility-curve signature (regime, donk, eff, u_max, kappa_o/i[0..4])
+    # so augmented siblings from the same source leaf stay strictly in either train or val!
+    n_icm = icm_all[0].shape[0]
+    eff_np = icm_all[1].cpu().numpy()
+    donk_np = icm_all[2].cpu().numpy()
+    reg_np = tc_all[4].cpu().numpy()
+    sc_np = tc_all[2].cpu().numpy()
+    ko_np = tc_all[0].cpu().numpy()
+    ki_np = tc_all[1].cpu().numpy()
+    groups: dict[tuple, list[int]] = {}
+    for idx in range(n_icm):
+        key = (
+            int(reg_np[idx]),
+            int(donk_np[idx] > 0.5),
+            int(round(float(eff_np[idx]))),
+            round(float(sc_np[idx, 4]), 3),
+            round(float(sc_np[idx, 5]), 3),
+            round(float(ko_np[idx, 0]), 3),
+            round(float(ki_np[idx, 0]), 3),
+        )
+        groups.setdefault(key, []).append(idx)
+    rng_split = np.random.default_rng(args.seed + 77)
+    group_keys = list(groups.keys())
+    rng_split.shuffle(group_keys)
+    target_val = max(1, int(n_icm * args.val_frac))
+    val_idx, tr_idx = [], []
+    for gk in group_keys:
+        if len(val_idx) < target_val:
+            val_idx.extend(groups[gk])
+        else:
+            tr_idx.extend(groups[gk])
+    rng_split.shuffle(tr_idx)
+    rng_split.shuffle(val_idx)
+    tr_idx_t = torch.tensor(tr_idx, dtype=torch.long, device=device)
+    val_idx_t = torch.tensor(val_idx, dtype=torch.long, device=device)
+    print(
+        f"Grouped curve-family split: {len(groups)} unique curves -> "
+        f"icm_tr={len(tr_idx)} icm_va={len(val_idx)} (zero sibling leakage)",
+        flush=True,
+    )
 
     def split_tuple(tup, vf):
         n = tup[0].shape[0]
@@ -186,8 +233,10 @@ def main() -> int:
         return tuple(t[:tn] for t in tup), tuple(t[tn:] for t in tup)
 
     ce_tr, ce_va = split_tuple(ce_all, args.val_frac)
-    icm_tr, icm_va = split_tuple(icm_all, args.val_frac)
-    tc_tr, tc_va = split_tuple(tc_all, args.val_frac)
+    icm_tr = tuple(t.index_select(0, tr_idx_t) for t in icm_all)
+    icm_va = tuple(t.index_select(0, val_idx_t) for t in icm_all)
+    tc_tr = tuple(t.index_select(0, tr_idx_t) for t in tc_all)
+    tc_va = tuple(t.index_select(0, val_idx_t) for t in tc_all)
 
     model = PreflopIcmV3Net.load_pdrpfvn2_or_3(args.init_pdrpfvn).to(device)
     ema_model = copy.deepcopy(model).eval()

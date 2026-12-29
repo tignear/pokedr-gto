@@ -60,8 +60,11 @@ impl SplitMix64 {
 }
 
 fn normal_one_sided_p(z: f64) -> f64 {
-    // Abramowitz & Stegun 7.1.26 erfc approximation
-    if z <= 0.0 {
+    // Abramowitz & Stegun 7.1.26 erfc approximation (guarded at z == 0.0 / non-finite!)
+    if !z.is_finite() || z == 0.0 {
+        return 0.5;
+    }
+    if z < 0.0 {
         return 1.0 - normal_one_sided_p(-z);
     }
     let x = z / std::f64::consts::SQRT_2;
@@ -1066,6 +1069,165 @@ pub fn run_layer4b_3max_hyper_sng_arena(
         Ok(sol)
     };
 
+    // Exact terminal / MH-ICM prize-equity vector helper for Telescoping ICM Martingale VR.
+    let sng_icm_vec = |st_after: [u32; 3],
+                       st_before: [u32; 3],
+                       bust_before: &[usize],
+                       pays: &[f64; 2]|
+     -> [f64; 3] {
+        let alive_n = st_after.iter().filter(|&&s| s > 0).count();
+        if alive_n == 1 {
+            let winner = (0..3).find(|&s| st_after[s] > 0).unwrap();
+            let mut newly: Vec<(u32, usize)> = (0..3)
+                .filter(|&s| st_after[s] == 0 && !bust_before.contains(&s))
+                .map(|s| (st_before[s], s))
+                .collect();
+            newly.sort_by_key(|&(st0, _)| st0);
+            let second = newly
+                .last()
+                .map(|&(_, s)| s)
+                .or_else(|| bust_before.last().copied())
+                .unwrap_or((winner + 1) % 3);
+            let mut p = [0.0f64; 3];
+            p[winner] = pays[0];
+            p[second] = pays[1];
+            p
+        } else {
+            let st_f: Vec<f64> = st_after.iter().map(|&s| s as f64).collect();
+            let eq = malmuth_harville_equities(&st_f, pays).unwrap_or_else(|_| vec![1.0 / 3.0; 3]);
+            [eq[0], eq[1], eq[2]]
+        }
+    };
+
+    // Exact multi-way main+side-pot settlement for any 5-card board (used for both realized
+    // showdown and Telescoping ICM Martingale conditional expectation!).
+    let settle_showdown_stacks = |st_before: [u32; 3],
+                                  act_order: &[usize],
+                                  commits: &[u32],
+                                  folded: &[bool],
+                                  hole: &[(Card, Card)],
+                                  b5: [Card; 5]|
+     -> [u32; 3] {
+        let n_l = act_order.len();
+        let mut st_out = st_before;
+        let mut ranks = vec![0u64; n_l];
+        for i in 0..n_l {
+            st_out[act_order[i]] = st_out[act_order[i]].saturating_sub(commits[i]);
+            if !folded[i] {
+                ranks[i] = evaluate_7_cards([
+                    hole[i].0, hole[i].1, b5[0], b5[1], b5[2], b5[3], b5[4],
+                ]);
+            }
+        }
+        let mut rem_c = commits.to_vec();
+        while rem_c.iter().any(|&c| c > 0) {
+            let min_pos = rem_c.iter().copied().filter(|&c| c > 0).min().unwrap_or(0);
+            if min_pos == 0 {
+                break;
+            }
+            let mut slice_pot = 0u32;
+            let mut eligible = Vec::new();
+            for i in 0..n_l {
+                if rem_c[i] > 0 {
+                    slice_pot += min_pos;
+                    rem_c[i] -= min_pos;
+                    if !folded[i] {
+                        eligible.push(i);
+                    }
+                }
+            }
+            if eligible.is_empty() {
+                continue;
+            }
+            let best_r = eligible.iter().map(|&i| ranks[i]).max().unwrap_or(0);
+            let winners: Vec<usize> =
+                eligible.into_iter().filter(|&i| ranks[i] == best_r).collect();
+            let share = slice_pot / winners.len() as u32;
+            let mut rem_odd = slice_pot % winners.len() as u32;
+            for w in winners {
+                st_out[act_order[w]] += share + if rem_odd > 0 { rem_odd -= 1; 1 } else { 0 };
+            }
+        }
+        st_out
+    };
+
+    // Unbiased Telescoping ICM Martingale all-in runout CV: `Phi_real - E[Phi | F_allin]`.
+    // Exact 44-card enumeration on Turn, exact 990-pair enumeration on Flop, and independent
+    // 256-board Monte Carlo on Preflop all-in (strictly zero-mean -> 100% unbiased terminal ROI!).
+    let allin_martingale_cv = |st_before: [u32; 3],
+                               st_real: [u32; 3],
+                               bust_before: &[usize],
+                               act_order: &[usize],
+                               commits: &[u32],
+                               folded: &[bool],
+                               hole: &[(Card, Card)],
+                               b5: [Card; 5],
+                               known_len: usize,
+                               aux_seed: u64|
+     -> [f64; 3] {
+        if known_len >= 5 {
+            return [0.0; 3];
+        }
+        let phi_real = sng_icm_vec(st_real, st_before, bust_before, &payouts);
+        let mut dead = [false; 52];
+        for &(c0, c1) in hole {
+            dead[c0.index()] = true;
+            dead[c1.index()] = true;
+        }
+        for &c in &b5[..known_len] {
+            dead[c.index()] = true;
+        }
+        let rem_cards: Vec<Card> = Card::deck()
+            .into_iter()
+            .filter(|c| !dead[c.index()])
+            .collect();
+        let mut acc = [0.0f64; 3];
+        let mut cnt = 0usize;
+        if known_len == 4 {
+            for &r in &rem_cards {
+                let b = [b5[0], b5[1], b5[2], b5[3], r];
+                let st_s = settle_showdown_stacks(st_before, act_order, commits, folded, hole, b);
+                let phi = sng_icm_vec(st_s, st_before, bust_before, &payouts);
+                for s in 0..3 { acc[s] += phi[s]; }
+                cnt += 1;
+            }
+        } else if known_len == 3 {
+            for i in 0..rem_cards.len() {
+                for j in (i + 1)..rem_cards.len() {
+                    let b = [b5[0], b5[1], b5[2], rem_cards[i], rem_cards[j]];
+                    let st_s = settle_showdown_stacks(st_before, act_order, commits, folded, hole, b);
+                    let phi = sng_icm_vec(st_s, st_before, bust_before, &payouts);
+                    for s in 0..3 { acc[s] += phi[s]; }
+                    cnt += 1;
+                }
+            }
+        } else {
+            let mut aux_rng = SplitMix64::new(aux_seed);
+            let m_samples = 256usize;
+            let mut pool = rem_cards;
+            for _ in 0..m_samples {
+                for k in 0..5 {
+                    let j = k + (aux_rng.next_u64() as usize) % (pool.len() - k);
+                    pool.swap(k, j);
+                }
+                let b = [pool[0], pool[1], pool[2], pool[3], pool[4]];
+                let st_s = settle_showdown_stacks(st_before, act_order, commits, folded, hole, b);
+                let phi = sng_icm_vec(st_s, st_before, bust_before, &payouts);
+                for s in 0..3 { acc[s] += phi[s]; }
+                cnt += 1;
+            }
+        }
+        if cnt == 0 {
+            return [0.0; 3];
+        }
+        let inv = 1.0 / cnt as f64;
+        [
+            phi_real[0] - acc[0] * inv,
+            phi_real[1] - acc[1] * inv,
+            phi_real[2] - acc[2] * inv,
+        ]
+    };
+
     // Run BOTH population matchups for exact 3-player non-zero-sum equilibrium auditing:
     // - Matchup A (`two_tourney = false`): 1 TourneyAgent vs 2 ChipEV Agents (invader stability)
     // - Matchup B (`two_tourney = true`):  2 TourneyAgents vs 1 ChipEV Agent (unilateral deviation)
@@ -1074,11 +1236,16 @@ pub fn run_layer4b_3max_hyper_sng_arena(
         ("2 Tourney vs 1 ChipEV (Unilateral Deviation)", true),
     ] {
         let mt0 = Instant::now();
-        let triplet_results: Vec<(f64, f64, f64, f64)> = (0..num_triplets)
+        // Returns `(t_roi_raw, c_roi_raw, focal_roi_raw, t_roi_vr, c_roi_vr, focal_roi_vr, itm, win)`
+        let triplet_results: Vec<(f64, f64, f64, f64, f64, f64, f64, f64)> = (0..num_triplets)
             .into_par_iter()
             .map(|tid| {
                 let mut t_pay_sum = 0.0f64;
                 let mut c_pay_sum = 0.0f64;
+                let mut focal_pay_sum = 0.0f64;
+                let mut t_pay_vr_sum = 0.0f64;
+                let mut c_pay_vr_sum = 0.0f64;
+                let mut focal_pay_vr_sum = 0.0f64;
                 let mut t_itm = 0.0f64;
                 let mut t_win = 0.0f64;
 
@@ -1090,14 +1257,18 @@ pub fn run_layer4b_3max_hyper_sng_arena(
                             seat_id == focal_seat
                         }
                     };
-                    let mut rng = SplitMix64::new(
+                    // Counter-based RNG separation: action sampling RNG is completely isolated from
+                    // per-hand deck dealing RNG so divergent action counts NEVER desync duplicate decks!
+                    let mut act_rng = SplitMix64::new(
                         seed.wrapping_add((tid as u64 + 1) * 1_000_003)
+                            .wrapping_add((focal_seat as u64 + 1) * 97_117)
                             .wrapping_add(if two_tourney { 777_777 } else { 0 }),
                     );
                     let mut stacks = [1500u32; 3];
                     let mut btn = 0usize;
                     let mut hand_no = 0usize;
                     let mut bust_order: Vec<usize> = Vec::new();
+                    let mut martingale_cv = [0.0f64; 3];
 
                     let mut t_ag = HunlAgent::with_config(
                         make_tourney_agent_config(
@@ -1126,6 +1297,8 @@ pub fn run_layer4b_3max_hyper_sng_arena(
 
                     while stacks.iter().filter(|&&s| s > 0).count() > 1 && hand_no < 120 {
                         hand_no += 1;
+                        let stacks_before = stacks;
+                        let bust_before = bust_order.clone();
                         let bb = match hand_no {
                             1..=6 => 100u32,
                             7..=12 => 150,
@@ -1135,7 +1308,14 @@ pub fn run_layer4b_3max_hyper_sng_arena(
                         };
                         let sb = bb / 2;
                         let bb_ante = bb / 2;
-                        let deck = rng.deal_shuffled_deck();
+                        // Independent per-(tid, hand_no) deck RNG shared identically across all 3 seat permutations!
+                        let mut deck_rng = SplitMix64::new(
+                            seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                                ^ (tid as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                                ^ (hand_no as u64).wrapping_mul(0x94D0_49BB_1331_11EB)
+                                ^ if two_tourney { 0x55AA_55AA_7777_7777 } else { 0 },
+                        );
+                        let deck = deck_rng.deal_shuffled_deck();
 
                         let mut live: Vec<usize> = Vec::new();
                         for k in 0..3 {
@@ -1209,7 +1389,7 @@ pub fn run_layer4b_3max_hyper_sng_arena(
                             let sol = if is_tourney_seat(seat_id) { &sol_t } else { &sol_c };
                             let chosen = if let Some(dec) = sol.decision(&key) {
                                 let c169 = class169_from_cards(hole[cur].0, hole[cur].1);
-                                let mut r = rng.next_f32();
+                                let mut r = act_rng.next_f32();
                                 let mut picked_idx = 0usize;
                                 for (ai, _act) in dec.actions.iter().enumerate() {
                                     let p = dec.action_probs[ai * NUM_CLASSES_169 + c169];
@@ -1357,9 +1537,11 @@ pub fn run_layer4b_3max_hyper_sng_arena(
                                 ag.config.bb_starting_stack = Some(oop_s + (pot_s - pot_s / 2));
                                 ag.config.bb_ante = 0;
                                 if is_tourney && !idle_s.is_empty() {
+                                    // Match SNG's exact 0.5BB ante in scaled 100-chip BB units!
                                     ag.config.icm = Some(
                                         TournamentIcmSpec::new(idle_s.clone(), vec![0.65, 0.35])
-                                            .with_fgs_depth(1),
+                                            .with_fgs_depth(1)
+                                            .with_blinds(50.0, 100.0, 0.0, (bb_ante as f64) * sc),
                                     );
                                     ag.config.enable_tournament_sizing = true;
                                 } else {
@@ -1373,6 +1555,7 @@ pub fn run_layer4b_3max_hyper_sng_arena(
 
                             let mut action_str = pf_prefix;
                             let mut last_st = HandStreet::Preflop;
+                            let mut allin_known_len: Option<usize> = None;
                             for _step in 0..40 {
                                 if pf_state.outcome != HandOutcome::Ongoing {
                                     break;
@@ -1410,6 +1593,13 @@ pub fn run_layer4b_3max_hyper_sng_arena(
                                 let act = pf_state.clamp_action(dec.action);
                                 action_str.push_str(&act.to_slumbot_incr());
                                 pf_state.apply_action(act)?;
+                                if allin_known_len.is_none()
+                                    && pf_state.outcome == HandOutcome::Showdown
+                                    && bl < 5
+                                    && (pf_state.stack(Seat::Sb) == 0 || pf_state.stack(Seat::Bb) == 0)
+                                {
+                                    allin_known_len = Some(bl);
+                                }
                             }
                             let sb_delta_s = pf_state.stack(Seat::Sb) as f64 - ip_s as f64;
                             let bb_delta_s = pf_state.stack(Seat::Bb) as f64 - oop_s as f64;
@@ -1443,46 +1633,59 @@ pub fn run_layer4b_3max_hyper_sng_arena(
                                         stacks[oop_seat_id] += final_pot / 2;
                                         stacks[ip_seat_id] += final_pot - final_pot / 2;
                                     }
-                                }
-                            }
-                        } else {
-                            let mut ranks = vec![0u64; n_live];
-                            for &i in &alive {
-                                ranks[i] = evaluate_7_cards([
-                                    hole[i].0, hole[i].1, board5[0], board5[1], board5[2], board5[3], board5[4],
-                                ]);
-                            }
-                            for i in 0..n_live {
-                                stacks[act_order[i]] -= commits[i];
-                            }
-                            let mut rem_c = commits.clone();
-                            while rem_c.iter().any(|&c| c > 0) {
-                                let min_pos = rem_c.iter().copied().filter(|&c| c > 0).min().unwrap_or(0);
-                                if min_pos == 0 {
-                                    break;
-                                }
-                                let mut slice_pot = 0u32;
-                                let mut eligible = Vec::new();
-                                for i in 0..n_live {
-                                    if rem_c[i] > 0 {
-                                        slice_pot += min_pos;
-                                        rem_c[i] -= min_pos;
-                                        if !folded[i] {
-                                            eligible.push(i);
+                                    if let Some(klen) = allin_known_len {
+                                        let aux_seed = seed
+                                            ^ ((tid as u64 + 1) << 24)
+                                            ^ ((focal_seat as u64 + 1) << 16)
+                                            ^ (hand_no as u64)
+                                            ^ 0xA11_14_55;
+                                        let cv = allin_martingale_cv(
+                                            stacks_before,
+                                            stacks,
+                                            &bust_before,
+                                            &act_order,
+                                            &commits,
+                                            &folded,
+                                            &hole,
+                                            board5,
+                                            klen,
+                                            aux_seed,
+                                        );
+                                        for s in 0..3 {
+                                            martingale_cv[s] += cv[s];
                                         }
                                     }
                                 }
-                                if eligible.is_empty() {
-                                    continue;
-                                }
-                                let best_r = eligible.iter().map(|&i| ranks[i]).max().unwrap_or(0);
-                                let winners: Vec<usize> =
-                                    eligible.into_iter().filter(|&i| ranks[i] == best_r).collect();
-                                let share = slice_pot / winners.len() as u32;
-                                let mut rem_odd = slice_pot % winners.len() as u32;
-                                for w in winners {
-                                    stacks[act_order[w]] += share + if rem_odd > 0 { rem_odd -= 1; 1 } else { 0 };
-                                }
+                            }
+                        } else {
+                            stacks = settle_showdown_stacks(
+                                stacks_before,
+                                &act_order,
+                                &commits,
+                                &folded,
+                                &hole,
+                                board5,
+                            );
+                            // Preflop all-in (0 board cards revealed before runout): exact zero-mean Martingale CV!
+                            let aux_seed = seed
+                                ^ ((tid as u64 + 1) << 24)
+                                ^ ((focal_seat as u64 + 1) << 16)
+                                ^ (hand_no as u64)
+                                ^ 0xA11_14_00;
+                            let cv = allin_martingale_cv(
+                                stacks_before,
+                                stacks,
+                                &bust_before,
+                                &act_order,
+                                &commits,
+                                &folded,
+                                &hole,
+                                board5,
+                                0,
+                                aux_seed,
+                            );
+                            for s in 0..3 {
+                                martingale_cv[s] += cv[s];
                             }
                         }
 
@@ -1497,26 +1700,32 @@ pub fn run_layer4b_3max_hyper_sng_arena(
                         for (_, sid) in newly_busted {
                             bust_order.push(sid);
                         }
-                        btn = (btn + 1) % 3;
+                        // True button rotation: advance to next ALIVE seat (strict 50/50 alternation in HU!)
+                        for step in 1..=3 {
+                            let cand = (btn + step) % 3;
+                            if stacks[cand] > 0 {
+                                btn = cand;
+                                break;
+                            }
+                        }
                     }
 
-                    let prizes = if stacks.iter().filter(|&&s| s > 0).count() == 1 {
-                        let winner = (0..3).find(|&s| stacks[s] > 0).unwrap();
-                        let second = bust_order.last().copied().unwrap_or((winner + 1) % 3);
-                        let mut p = [0.0f64; 3];
-                        p[winner] = payouts[0];
-                        p[second] = payouts[1];
-                        p
-                    } else {
-                        let st_f: Vec<f64> = stacks.iter().map(|&s| s as f64).collect();
-                        let eq = malmuth_harville_equities(&st_f, &payouts)?;
-                        [eq[0], eq[1], eq[2]]
-                    };
+                    let prizes = sng_icm_vec(stacks, stacks, &bust_order, &payouts);
+                    let prizes_vr = [
+                        prizes[0] - martingale_cv[0],
+                        prizes[1] - martingale_cv[1],
+                        prizes[2] - martingale_cv[2],
+                    ];
                     if two_tourney {
                         // Focal seat is the lone ChipEV deviant; the other 2 seats are TourneyAgents!
                         let t_avg = 0.5 * (prizes[(focal_seat + 1) % 3] + prizes[(focal_seat + 2) % 3]);
+                        let t_avg_vr = 0.5 * (prizes_vr[(focal_seat + 1) % 3] + prizes_vr[(focal_seat + 2) % 3]);
                         t_pay_sum += t_avg;
                         c_pay_sum += prizes[focal_seat];
+                        focal_pay_sum += prizes[focal_seat];
+                        t_pay_vr_sum += t_avg_vr;
+                        c_pay_vr_sum += prizes_vr[focal_seat];
+                        focal_pay_vr_sum += prizes_vr[focal_seat];
                         for s in 0..3 {
                             if s != focal_seat {
                                 if prizes[s] >= 0.34 { t_itm += 0.5; }
@@ -1526,24 +1735,50 @@ pub fn run_layer4b_3max_hyper_sng_arena(
                     } else {
                         t_pay_sum += prizes[focal_seat];
                         c_pay_sum += 0.5 * (prizes[(focal_seat + 1) % 3] + prizes[(focal_seat + 2) % 3]);
+                        focal_pay_sum += prizes[focal_seat];
+                        t_pay_vr_sum += prizes_vr[focal_seat];
+                        c_pay_vr_sum += 0.5 * (prizes_vr[(focal_seat + 1) % 3] + prizes_vr[(focal_seat + 2) % 3]);
+                        focal_pay_vr_sum += prizes_vr[focal_seat];
                         if prizes[focal_seat] >= 0.34 { t_itm += 1.0; }
                         if prizes[focal_seat] >= 0.64 { t_win += 1.0; }
                     }
                 }
-                let t_roi = 100.0 * ((t_pay_sum / 3.0) - (1.0 / 3.0)) / (1.0 / 3.0);
-                let c_roi = 100.0 * ((c_pay_sum / 3.0) - (1.0 / 3.0)) / (1.0 / 3.0);
-                Ok::<_, String>((t_roi, c_roi, 100.0 * t_itm / 3.0, 100.0 * t_win / 3.0))
+                let to_roi = |pay_sum: f64| 100.0 * ((pay_sum / 3.0) - (1.0 / 3.0)) / (1.0 / 3.0);
+                Ok::<_, String>((
+                    to_roi(t_pay_sum),
+                    to_roi(c_pay_sum),
+                    to_roi(focal_pay_sum),
+                    to_roi(t_pay_vr_sum),
+                    to_roi(c_pay_vr_sum),
+                    to_roi(focal_pay_vr_sum),
+                    100.0 * t_itm / 3.0,
+                    100.0 * t_win / 3.0,
+                ))
             })
             .collect::<Result<Vec<_>, _>>()?;
 
         let t_rois: Vec<f64> = triplet_results.iter().map(|r| r.0).collect();
         let c_rois: Vec<f64> = triplet_results.iter().map(|r| r.1).collect();
+        let f_rois: Vec<f64> = triplet_results.iter().map(|r| r.2).collect();
         let d_rois: Vec<f64> = triplet_results.iter().map(|r| r.0 - r.1).collect();
-        let (mean_t_roi, ci_t, z_t, p_t) = summarize_paired_deltas(&t_rois);
+        let t_vr_rois: Vec<f64> = triplet_results.iter().map(|r| r.3).collect();
+        let f_vr_rois: Vec<f64> = triplet_results.iter().map(|r| r.5).collect();
+        let d_vr_rois: Vec<f64> = triplet_results.iter().map(|r| r.3 - r.4).collect();
+        let (mean_t_roi, ci_t, _, _) = summarize_paired_deltas(&t_rois);
         let (mean_c_roi, ci_c, _, _) = summarize_paired_deltas(&c_rois);
+        let (mean_f_roi, ci_f, z_f, p_f) = summarize_paired_deltas(&f_rois);
         let (mean_d_roi, ci_d, z_d, p_d) = summarize_paired_deltas(&d_rois);
-        let mean_itm = triplet_results.iter().map(|r| r.2).sum::<f64>() / triplet_results.len().max(1) as f64;
-        let mean_win = triplet_results.iter().map(|r| r.3).sum::<f64>() / triplet_results.len().max(1) as f64;
+        let (mean_t_vr, ci_t_vr, z_t_vr, p_t_vr) = summarize_paired_deltas(&t_vr_rois);
+        let (mean_f_vr, ci_f_vr, z_f_vr, p_f_vr) = summarize_paired_deltas(&f_vr_rois);
+        let (mean_d_vr, ci_d_vr, z_d_vr, p_d_vr) = summarize_paired_deltas(&d_vr_rois);
+        let vr_ratio = if ci_f_vr > 1e-9 { (ci_f / ci_f_vr).powi(2) } else { 1.0 };
+        let mean_itm = triplet_results.iter().map(|r| r.6).sum::<f64>() / triplet_results.len().max(1) as f64;
+        let mean_win = triplet_results.iter().map(|r| r.7).sum::<f64>() / triplet_results.len().max(1) as f64;
+        let focal_label = if two_tourney {
+            "Focal Entrant (ChipEV invading 2 Tourneys)"
+        } else {
+            "Focal Entrant (Tourney invading 2 ChipEVs)"
+        };
         println!(
             "  3-Max Hyper SNG [{}] ({} triplets = {} SNGs) in {:.1}s:",
             matchup_label,
@@ -1552,12 +1787,16 @@ pub fn run_layer4b_3max_hyper_sng_arena(
             mt0.elapsed().as_secs_f64()
         );
         println!(
-            "    TourneyAgent ROI = {:+.2}% +/- {:.2}% (z={:+.2}, p={:.4}) | ChipEV ROI = {:+.2}% +/- {:.2}% | T_ITM={:.1}% | T_1st={:.1}%",
-            mean_t_roi, ci_t, z_t, p_t, mean_c_roi, ci_c, mean_itm, mean_win
+            "    [RAW] {} ROI = {:+.2}% +/- {:.2}% (z={:+.2}, p={:.4}) | Tourney={:+.2}% +/- {:.2}% | ChipEV={:+.2}% +/- {:.2}% | T_ITM={:.1}% T_1st={:.1}%",
+            focal_label, mean_f_roi, ci_f, z_f, p_f, mean_t_roi, ci_t, mean_c_roi, ci_c, mean_itm, mean_win
         );
         println!(
-            "    Delta ROI (Tourney - ChipEV) = {:+.2}% +/- {:.2}% (z={:+.2}, p={:.4})",
-            mean_d_roi, ci_d, z_d, p_d
+            "    [RAW] Delta ROI (Tourney - ChipEV) = {:+.2}% +/- {:.2}% (z={:+.2}, p={:.4}) [note: Tourney - ChipEV = {} * Focal]",
+            mean_d_roi, ci_d, z_d, p_d, if two_tourney { "-1.5" } else { "+1.5" }
+        );
+        println!(
+            "    [ICM-MARTINGALE VR ({:.2}x)] Focal ROI = {:+.2}% +/- {:.2}% (z={:+.2}, p={:.4}) | Tourney={:+.2}% +/- {:.2}% (z={:+.2}, p={:.4}) | Delta={:+.2}% +/- {:.2}% (z={:+.2}, p={:.4})",
+            vr_ratio, mean_f_vr, ci_f_vr, z_f_vr, p_f_vr, mean_t_vr, ci_t_vr, z_t_vr, p_t_vr, mean_d_vr, ci_d_vr, z_d_vr, p_d_vr
         );
     }
     let _ = t0;
@@ -1565,37 +1804,32 @@ pub fn run_layer4b_3max_hyper_sng_arena(
 }
 
 /// ============================================================================
-/// LAYER 5: ICM-LBR (ICM Local Best Response Audit)
+/// LAYER 5: Paired Conditional-Root Lookahead ICM-LBR (Zero-Leak Exploitability Lower Bound)
 /// ============================================================================
-/// Evaluates a strictly zero-leak greedy 1-step ICM Local Best Response exploiter against a
+/// Evaluates a strictly zero-leak 2-step Lookahead ICM Local Best Response exploiter against a
 /// defender on a 3-max Bubble spot (`[50BB, 30BB, 20BB]`, `[0.65, 0.35]`):
-/// - NEVER reads defender's private hole cards (`query_public_strategy_1326` only!).
-/// - NEVER peeks at undealt future board cards (samples independent future runouts from remaining deck!).
-#[allow(clippy::too_many_arguments)]
-fn icm_lbr_action(
-    state: &HunlState,
+/// - Deals `(sb_cards, bb_cards)` strictly from Defender's conditional `"b220c"` reach distribution.
+/// - Queries Defender's EXACT live seat-aware policy (`query_public_strategy_1326_for_seat`).
+/// - Explicitly separates Fold / Call / Raise continuations with conditional continuing ranges and
+///   2-step optimal response against raises (exact 44-river enumeration on Turn, exact on River).
+/// - Scores paired unilateral deviation `D_i = U_i(pi_atk, sigma_-i) - U_i(sigma_i, sigma_-i)`
+///   against Defender's own self-play baseline on identical deals (`0 = Nash, >0 = real leak`).
+fn eval_hand_equity_vs_range(
     lbr_cards: (Card, Card),
-    defender_belief: &[f32],
-    defender_call_prob_fn: &mut impl FnMut(HunlAction) -> Result<f32, String>,
-    icm_other: &[f64],
-    icm_payouts: &[f64],
-    lbr_seat: Seat,
+    b_cards: &[Card],
+    opp_weights: &[f32],
     rng: &mut SplitMix64,
-) -> Result<HunlAction, String> {
-    let b_cards = state.board.cards();
-    let b_len = b_cards.len();
+) -> (f64, f64, f64) {
     let all = all_1326_combos();
     let lbr_mask = (1u64 << lbr_cards.0.index()) | (1u64 << lbr_cards.1.index());
     let mut b_mask = 0u64;
     for &c in b_cards {
         b_mask |= 1u64 << c.index();
     }
-
-    // Collect top-weighted unblocked defender combos for fast unbiased public-board equity!
     let mut live_def: Vec<(Card, Card, f64)> = Vec::with_capacity(512);
     for (idx, &(c1, c2)) in all.iter().enumerate() {
-        let w = defender_belief[idx] as f64;
-        if w <= 1e-8 {
+        let w = opp_weights[idx] as f64;
+        if w <= 1e-9 {
             continue;
         }
         let cm = (1u64 << c1.index()) | (1u64 << c2.index());
@@ -1603,6 +1837,10 @@ fn icm_lbr_action(
             live_def.push((c1, c2, w));
         }
     }
+    if live_def.is_empty() {
+        return (0.5, 0.0, 0.5);
+    }
+    let b_len = b_cards.len();
     let mut win_m = 0.0f64;
     let mut tie_m = 0.0f64;
     let mut tot_m = 0.0f64;
@@ -1620,46 +1858,89 @@ fn icm_lbr_action(
             }
         }
     } else {
-        // Strictly zero-leak future runouts sampled ONLY from unseen cards (excluding lbr_cards & board)!
         let rem: Vec<Card> = Card::deck()
             .into_iter()
             .filter(|c| ((1u64 << c.index()) & (lbr_mask | b_mask)) == 0)
             .collect();
-        let n_runouts = if b_len == 4 { 20usize } else { 24usize };
-        for _ in 0..n_runouts {
-            let (c3, c4) = if b_len == 4 {
-                let i4 = (rng.next_u64() as usize) % rem.len();
-                (b_cards[3], rem[i4])
-            } else {
+        if b_len == 4 {
+            // Exact 44-river enumeration on Turn!
+            for &c4 in &rem {
+                let run_mask = 1u64 << c4.index();
+                let r_lbr = evaluate_7_cards([
+                    lbr_cards.0, lbr_cards.1, b_cards[0], b_cards[1], b_cards[2], b_cards[3], c4,
+                ]);
+                for &(c1, c2, w) in &live_def {
+                    let cm = (1u64 << c1.index()) | (1u64 << c2.index());
+                    if (cm & run_mask) != 0 {
+                        continue;
+                    }
+                    let r_def = evaluate_7_cards([c1, c2, b_cards[0], b_cards[1], b_cards[2], b_cards[3], c4]);
+                    tot_m += w;
+                    if r_lbr > r_def {
+                        win_m += w;
+                    } else if r_lbr == r_def {
+                        tie_m += w;
+                    }
+                }
+            }
+        } else {
+            let n_runouts = 48usize;
+            for _ in 0..n_runouts {
                 let i3 = (rng.next_u64() as usize) % rem.len();
                 let mut i4 = (rng.next_u64() as usize) % (rem.len() - 1);
                 if i4 >= i3 {
                     i4 += 1;
                 }
-                (rem[i3], rem[i4])
-            };
-            let run_mask = (1u64 << c3.index()) | (1u64 << c4.index());
-            let r_lbr = evaluate_7_cards([
-                lbr_cards.0, lbr_cards.1, b_cards[0], b_cards[1], b_cards[2], c3, c4,
-            ]);
-            for &(c1, c2, w) in &live_def {
-                let cm = (1u64 << c1.index()) | (1u64 << c2.index());
-                if (cm & run_mask) != 0 {
-                    continue;
-                }
-                let r_def = evaluate_7_cards([c1, c2, b_cards[0], b_cards[1], b_cards[2], c3, c4]);
-                tot_m += w;
-                if r_lbr > r_def {
-                    win_m += w;
-                } else if r_lbr == r_def {
-                    tie_m += w;
+                let (c3, c4) = (rem[i3], rem[i4]);
+                let run_mask = (1u64 << c3.index()) | (1u64 << c4.index());
+                let r_lbr = evaluate_7_cards([
+                    lbr_cards.0, lbr_cards.1, b_cards[0], b_cards[1], b_cards[2], c3, c4,
+                ]);
+                for &(c1, c2, w) in &live_def {
+                    let cm = (1u64 << c1.index()) | (1u64 << c2.index());
+                    if (cm & run_mask) != 0 {
+                        continue;
+                    }
+                    let r_def = evaluate_7_cards([c1, c2, b_cards[0], b_cards[1], b_cards[2], c3, c4]);
+                    tot_m += w;
+                    if r_lbr > r_def {
+                        win_m += w;
+                    } else if r_lbr == r_def {
+                        tie_m += w;
+                    }
                 }
             }
         }
     }
-    let eq_win = if tot_m > 1e-9 { win_m / tot_m } else { 0.5 };
-    let eq_tie = if tot_m > 1e-9 { tie_m / tot_m } else { 0.0 };
+    if tot_m <= 1e-12 {
+        return (0.5, 0.0, 0.5);
+    }
+    let eq_win = win_m / tot_m;
+    let eq_tie = tie_m / tot_m;
     let eq_lose = (1.0 - eq_win - eq_tie).max(0.0);
+    (eq_win, eq_tie, eq_lose)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn icm_lbr_action(
+    state: &HunlState,
+    lbr_cards: (Card, Card),
+    defender_belief: &[f32],
+    defender_response_fn: &mut impl FnMut(HunlAction) -> Result<(Vec<HunlAction>, Vec<f32>), String>,
+    icm_other: &[f64],
+    icm_payouts: &[f64],
+    lbr_seat: Seat,
+    rng: &mut SplitMix64,
+) -> Result<HunlAction, String> {
+    let b_cards = state.board.cards();
+    let all = all_1326_combos();
+    let lbr_mask = (1u64 << lbr_cards.0.index()) | (1u64 << lbr_cards.1.index());
+    let mut b_mask = 0u64;
+    for &c in b_cards {
+        b_mask |= 1u64 << c.index();
+    }
+    let dead_mask = lbr_mask | b_mask;
+    let (eq_win, eq_tie, eq_lose) = eval_hand_equity_vs_range(lbr_cards, b_cards, defender_belief, rng);
 
     let eval_lbr_ev = |lbr_end: f64, def_end: f64| -> f64 {
         let (sb_e, bb_e) = match lbr_seat {
@@ -1707,13 +1988,17 @@ fn icm_lbr_action(
         }
     }
 
-    let eff = lbr_rem.min(def_rem);
-    if eff > to_call + 1.0 {
-        let cur_comm = state.street_commit(lbr_seat) as f64;
+    // Legal max bet/raise target: cap by own stack and opponent's total matchable stack (fixes facing-bet raise cap!)
+    let cur_comm = state.street_commit(lbr_seat) as f64;
+    let opp_comm = state.street_commit(lbr_seat.other()) as f64;
+    let max_matchable_to = (cur_comm + lbr_rem).min(opp_comm + def_rem);
+    let min_raise_floor = opp_comm + 1.0;
+    if max_matchable_to > min_raise_floor && lbr_rem > to_call + 1.0 {
         let mut cands = Vec::new();
-        for frac in [0.50f64, 1.00, 100.0] {
-            let extra = (to_call + (pot + to_call) * frac).min(eff);
-            let target = (cur_comm + extra).round() as u32;
+        // Rich off-grid + standard candidate probes (tests micro, 50%, pot, overbet, and AllIn!)
+        for frac in [0.33f64, 0.50, 0.75, 1.00, 1.50, 100.0] {
+            let raw_to = cur_comm + to_call + (pot + to_call) * frac;
+            let target = raw_to.min(max_matchable_to).round() as u32;
             let act = state.clamp_action(HunlAction::BetTo(target));
             if matches!(act, HunlAction::BetTo(_)) && !cands.contains(&act) {
                 cands.push(act);
@@ -1721,18 +2006,85 @@ fn icm_lbr_action(
         }
         for act in cands {
             let HunlAction::BetTo(to) = act else { continue };
+            let mut child_st = state.clone();
+            if child_st.apply_action(act).is_err() || child_st.outcome != HandOutcome::Ongoing {
+                continue;
+            }
+            let Ok((def_acts, def_probs)) = defender_response_fn(act) else {
+                continue;
+            };
             let add_lbr = (to as f64 - cur_comm).clamp(0.0, lbr_rem);
-            let add_def = (to as f64 - state.street_commit(lbr_seat.other()) as f64).clamp(0.0, def_rem);
-            let p_call = defender_call_prob_fn(act)?.clamp(0.0, 1.0) as f64;
-            let p_fold = 1.0 - p_call;
-            let ev_if_fold = eval_lbr_ev(lbr_rem + pot, def_rem);
-            let lbr_after = lbr_rem - add_lbr;
-            let def_after = def_rem - add_def;
-            let pot_after = pot + add_lbr + add_def;
-            let ev_if_call = eq_win * eval_lbr_ev(lbr_after + pot_after, def_after)
-                + eq_tie * eval_lbr_ev(lbr_after + 0.5 * pot_after, def_after + 0.5 * pot_after)
-                + eq_lose * eval_lbr_ev(lbr_after, def_after + pot_after);
-            let ev_bet = p_fold * ev_if_fold + p_call * ev_if_call;
+            let lbr_after_bet = lbr_rem - add_lbr;
+            let pot_after_bet = pot + add_lbr;
+
+            // Compute total unblocked defender weight and per-action conditional continuing ranges!
+            let mut total_w = 0.0f64;
+            let mut act_weights = vec![0.0f64; def_acts.len()];
+            let mut act_ranges: Vec<Vec<f32>> = vec![vec![0.0f32; NUM_PRIVATE_COMBOS]; def_acts.len()];
+            for (idx, &(c1, c2)) in all.iter().enumerate() {
+                let w = defender_belief[idx] as f64;
+                if w <= 1e-9 {
+                    continue;
+                }
+                let cm = (1u64 << c1.index()) | (1u64 << c2.index());
+                if (cm & dead_mask) != 0 {
+                    continue;
+                }
+                total_w += w;
+                for ai in 0..def_acts.len() {
+                    let p = def_probs[ai * NUM_PRIVATE_COMBOS + idx].clamp(0.0, 1.0) as f64;
+                    let wp = w * p;
+                    act_weights[ai] += wp;
+                    act_ranges[ai][idx] = wp as f32;
+                }
+            }
+            if total_w <= 1e-12 {
+                continue;
+            }
+
+            let mut ev_bet = 0.0f64;
+            for (ai, &d_act) in def_acts.iter().enumerate() {
+                let p_branch = act_weights[ai] / total_w;
+                if p_branch <= 1e-6 {
+                    continue;
+                }
+                let branch_ev = match d_act {
+                    HunlAction::Fold => eval_lbr_ev(lbr_rem + pot, def_rem),
+                    HunlAction::Call | HunlAction::Check => {
+                        let add_def = (to as f64 - opp_comm).clamp(0.0, def_rem);
+                        let def_after = def_rem - add_def;
+                        let pot_after = pot_after_bet + add_def;
+                        let (ew, et, el) =
+                            eval_hand_equity_vs_range(lbr_cards, b_cards, &act_ranges[ai], rng);
+                        ew * eval_lbr_ev(lbr_after_bet + pot_after, def_after)
+                            + et * eval_lbr_ev(
+                                lbr_after_bet + 0.5 * pot_after,
+                                def_after + 0.5 * pot_after,
+                            )
+                            + el * eval_lbr_ev(lbr_after_bet, def_after + pot_after)
+                    }
+                    HunlAction::BetTo(r_to) => {
+                        // 2-step Lookahead vs Defender Raise: optimal max(Fold, Call) strictly against raising range!
+                        let add_def_r = (r_to as f64 - opp_comm).clamp(0.0, def_rem);
+                        let def_after_r = def_rem - add_def_r;
+                        let pot_after_r = pot_after_bet + add_def_r;
+                        let ev_fold_r = eval_lbr_ev(lbr_after_bet, def_after_r + pot_after_r);
+                        let call_r = (r_to as f64 - to as f64).clamp(0.0, lbr_after_bet);
+                        let lbr_after_rc = lbr_after_bet - call_r;
+                        let pot_after_rc = pot_after_r + call_r;
+                        let (ew, et, el) =
+                            eval_hand_equity_vs_range(lbr_cards, b_cards, &act_ranges[ai], rng);
+                        let ev_call_r = ew * eval_lbr_ev(lbr_after_rc + pot_after_rc, def_after_r)
+                            + et * eval_lbr_ev(
+                                lbr_after_rc + 0.5 * pot_after_rc,
+                                def_after_r + 0.5 * pot_after_rc,
+                            )
+                            + el * eval_lbr_ev(lbr_after_rc, def_after_r + pot_after_rc);
+                        ev_fold_r.max(ev_call_r)
+                    }
+                };
+                ev_bet += p_branch * branch_ev;
+            }
             if ev_bet > best_ev {
                 best_ev = ev_bet;
                 best_act = act;
@@ -1761,7 +2113,7 @@ pub fn run_layer5_icm_lbr_audit(
     };
     println!("\n================================================================================");
     println!(
-        "LAYER 5: Zero-Leak ICM Local Best Response (ICM-LBR) Audit (FlopCritic={} TurnCritic={})",
+        "LAYER 5: Paired Conditional-Root 2-Step Lookahead ICM-LBR Audit (FlopCritic={} TurnCritic={})",
         flop_prior.is_some(),
         turn_prior.is_some()
     );
@@ -1773,27 +2125,67 @@ pub fn run_layer5_icm_lbr_audit(
         Arc::new(ValueNetLeafEvaluator::load_file(v14_path)?);
     let pvn = Arc::new(PreflopFlopAvgNet::load_file(pfvn_path)?);
 
-    // 3-max Stone Bubble: SB=50BB (5000) vs BB=30BB (3000), idle 20BB (2000), payouts [0.65, 0.35]
+    // 3-max Bubble: SB=50BB (5000) vs BB=30BB (3000), idle 20BB (2000), payouts [0.65, 0.35]
     let sb_stack = 5000u32;
     let bb_stack = 3000u32;
     let bb_ante = 100u32;
     let other_stacks = [2000.0f64];
     let payouts = [0.65f64, 0.35];
-    let (sb_start_pct, bb_start_pct) = seat_icm_ev_pct(sb_stack as f64, bb_stack as f64, &other_stacks, &payouts)?;
-
-    let mut rng = SplitMix64::new(seed);
-    let deals: Vec<((Card, Card), (Card, Card), [Card; 5])> = (0..hands_per_seat)
-        .map(|_| {
-            let d = rng.deal_shuffled_deck();
-            ((d[0], d[1]), (d[2], d[3]), [d[4], d[5], d[6], d[7], d[8]])
-        })
-        .collect();
     let all = all_1326_combos();
 
-    let eval_defender_lbr = |label: &str, cfg: SubgameConfig| -> Result<(f64, f64, f64), String> {
+    let settle_hu_icm = |st: &HunlState, sb_c: (Card, Card), bb_c: (Card, Card), b5: [Card; 5]| -> Result<(f64, f64), String> {
+        let sb_rem = st.stack(Seat::Sb) as f64;
+        let bb_rem = st.stack(Seat::Bb) as f64;
+        let pot = st.pot as f64;
+        let (sb_e, bb_e) = match st.outcome {
+            HandOutcome::Folded { winner: Seat::Sb } => (sb_rem + pot, bb_rem),
+            HandOutcome::Folded { winner: Seat::Bb } => (sb_rem, bb_rem + pot),
+            _ => {
+                let r_sb = evaluate_7_cards([sb_c.0, sb_c.1, b5[0], b5[1], b5[2], b5[3], b5[4]]);
+                let r_bb = evaluate_7_cards([bb_c.0, bb_c.1, b5[0], b5[1], b5[2], b5[3], b5[4]]);
+                if r_sb > r_bb {
+                    (sb_rem + pot, bb_rem)
+                } else if r_bb > r_sb {
+                    (sb_rem, bb_rem + pot)
+                } else {
+                    (sb_rem + 0.5 * pot, bb_rem + 0.5 * pot)
+                }
+            }
+        };
+        seat_icm_ev_pct(sb_e, bb_e, &other_stacks, &payouts)
+    };
+
+    let sample_combo_from_weights = |weights: &[f32], dead_mask: u64, rng: &mut SplitMix64| -> (Card, Card) {
+        let mut tot = 0.0f64;
+        for (idx, &(c1, c2)) in all.iter().enumerate() {
+            let cm = (1u64 << c1.index()) | (1u64 << c2.index());
+            if (cm & dead_mask) == 0 {
+                tot += (weights[idx] as f64).max(0.0);
+            }
+        }
+        let mut r = (rng.next_f32() as f64) * tot;
+        let mut last_ok = (Card::deck()[0], Card::deck()[1]);
+        for (idx, &(c1, c2)) in all.iter().enumerate() {
+            let cm = (1u64 << c1.index()) | (1u64 << c2.index());
+            if (cm & dead_mask) != 0 {
+                continue;
+            }
+            let w = (weights[idx] as f64).max(0.0);
+            if w > 0.0 {
+                last_ok = (c1, c2);
+                if r <= w {
+                    return (c1, c2);
+                }
+                r -= w;
+            }
+        }
+        last_ok
+    };
+
+    // Returns per-hand paired unilateral deviation gains `%pool/100h` (`0 = exact Nash, >0 = leak`)
+    let eval_defender_lbr = |label: &str, cfg: SubgameConfig| -> Result<Vec<f64>, String> {
         let init_state = HunlState::new_hand_with_antes(50, 100, sb_stack, bb_stack, 0, bb_ante, 0);
-        // Precompute exact public preflop ranges after "b220c" under the defender's own public
-        // preflop policy (zero leak, eliminates the uniform 100%-ATC LBR belief distortion!).
+        // Compute exact public preflop ranges after "b220c" under Defender's own public preflop policy!
         let pf_init_belief = {
             let (other_s, pays, fgs_d) = if let Some(ref icm) = cfg.icm {
                 (icm.other_stacks.clone(), icm.payouts.clone(), icm.fgs_depth)
@@ -1810,15 +2202,79 @@ pub fn run_layer5_icm_lbr_audit(
             );
             BeliefState::from_preflop_reaches_169(&sb_r, &bb_r)
         };
+        // Sample deals strictly conditioned on Defender's legal `"b220c"` reaching ranges
+        // `p(h_S, h_B | b220c) proportional to 1_disjoint * w_S(h_S) * w_B(h_B)`!
+        let mut deal_rng = SplitMix64::new(seed ^ 0x5EED_C0DE);
+        let deals: Vec<((Card, Card), (Card, Card), [Card; 5])> = (0..hands_per_seat)
+            .map(|_| {
+                let d = deal_rng.deal_shuffled_deck();
+                let b5 = [d[0], d[1], d[2], d[3], d[4]];
+                let mut mask = 0u64;
+                for &c in &b5 {
+                    mask |= 1u64 << c.index();
+                }
+                let sb_c = sample_combo_from_weights(pf_init_belief.weights(Seat::Sb), mask, &mut deal_rng);
+                mask |= (1u64 << sb_c.0.index()) | (1u64 << sb_c.1.index());
+                let bb_c = sample_combo_from_weights(pf_init_belief.weights(Seat::Bb), mask, &mut deal_rng);
+                (sb_c, bb_c, b5)
+            })
+            .collect();
+
         let chunk_size = (hands_per_seat / rayon::current_num_threads().max(1)).max(4);
         let gains: Vec<f64> = deals
             .par_chunks(chunk_size)
             .enumerate()
             .map(|(cid, chunk)| {
                 let mut def_ag = HunlAgent::with_config(cfg.clone(), seed + cid as u64 * 29 + 7);
+                let mut base_sb_ag = HunlAgent::with_config(cfg.clone(), seed + cid as u64 * 29 + 101);
+                let mut base_bb_ag = HunlAgent::with_config(cfg.clone(), seed + cid as u64 * 29 + 211);
                 let mut out = Vec::with_capacity(chunk.len());
                 for (k, &(sb_c, bb_c, b5)) in chunk.iter().enumerate() {
-                    let mut pair_gain = 0.0f64;
+                    // 1. Self-play baseline: Defender vs Defender on identical conditional deal!
+                    base_sb_ag.clear_hand_cache();
+                    base_bb_ag.clear_hand_cache();
+                    let mut st_base = init_state.clone();
+                    let _ = st_base.apply_action(HunlAction::BetTo(220));
+                    let _ = st_base.apply_action(HunlAction::Call);
+                    let mut astr_b = "b220c".to_string();
+                    let mut lst_b = HandStreet::Preflop;
+                    for _step in 0..40 {
+                        if st_base.outcome != HandOutcome::Ongoing {
+                            break;
+                        }
+                        if st_base.street != lst_b {
+                            let bl = match st_base.street {
+                                HandStreet::Flop => 3,
+                                HandStreet::Turn => 4,
+                                HandStreet::River => 5,
+                                HandStreet::Preflop => 0,
+                            };
+                            if bl > 0 {
+                                st_base.set_board(b5[..bl].to_vec())?;
+                                astr_b.push('/');
+                            }
+                            lst_b = st_base.street;
+                        }
+                        let bl = match st_base.street {
+                            HandStreet::Preflop => 0,
+                            HandStreet::Flop => 3,
+                            HandStreet::Turn => 4,
+                            HandStreet::River => 5,
+                        };
+                        let (cpos, cards, ag) = match st_base.to_act {
+                            Seat::Bb => (0u8, bb_c, &mut base_bb_ag),
+                            Seat::Sb => (1u8, sb_c, &mut base_sb_ag),
+                        };
+                        let hid = format!("lbr_base_{cid}_{k}_{cpos}");
+                        let dec = ag.act_slumbot(cpos, cards, &b5[..bl], &astr_b, Some(&hid))?;
+                        let chosen = st_base.clamp_action(dec.action);
+                        astr_b.push_str(&chosen.to_slumbot_incr());
+                        st_base.apply_action(chosen)?;
+                    }
+                    let (es_base, eb_base) = settle_hu_icm(&st_base, sb_c, bb_c, b5)?;
+
+                    // 2. Attack legs (both seats): 2-step Lookahead ICM-LBR vs Defender!
+                    let mut pair_dev = 0.0f64;
                     for &lbr_seat in &[Seat::Sb, Seat::Bb] {
                         let def_seat = lbr_seat.other();
                         let (lbr_cards, def_cards) = match lbr_seat {
@@ -1863,9 +2319,9 @@ pub fn run_layer5_icm_lbr_audit(
                                 let hid = format!("lbr_{cid}_{k}_{cpos}");
                                 let dec = def_ag.act_slumbot(cpos, def_cards, &b5[..bl], &action_str, Some(&hid))?;
                                 let chosen = st.clamp_action(dec.action);
-                                // Zero-leak Bayesian belief update on defender's public action!
+                                // Exact seat-aware zero-leak Bayesian update matching live Defender policy!
                                 if let Ok((p_acts, p_mat)) =
-                                    def_ag.query_public_strategy_1326(&action_str, &b5[..bl])
+                                    def_ag.query_public_strategy_1326_for_seat(&action_str, &b5[..bl], def_seat)
                                 {
                                     if let Some(ai) = p_acts.iter().position(|&a| st.clamp_action(a) == chosen) {
                                         let row = &p_mat[ai * NUM_PRIVATE_COMBOS..(ai + 1) * NUM_PRIVATE_COMBOS];
@@ -1885,44 +2341,17 @@ pub fn run_layer5_icm_lbr_audit(
                                 chosen
                             } else {
                                 let def_w = belief.weights(def_seat);
-                                let lbr_mask = (1u64 << lbr_cards.0.index()) | (1u64 << lbr_cards.1.index());
-                                let mut b_mask = 0u64;
-                                for &c in st.board.cards() {
-                                    b_mask |= 1u64 << c.index();
-                                }
-                                // Strictly private-hand-blind range-averaged defender call probability!
-                                let mut probe_call = |probe_act: HunlAction| -> Result<f32, String> {
+                                // Exact seat-aware public strategy probe of Defender's live tree & Critic!
+                                let mut probe_resp = |probe_act: HunlAction| -> Result<(Vec<HunlAction>, Vec<f32>), String> {
                                     let mut test_str = action_str.clone();
                                     test_str.push_str(&probe_act.to_slumbot_incr());
-                                    let (p_acts, p_mat) =
-                                        def_ag.query_public_strategy_1326(&test_str, &b5[..bl])?;
-                                    let fold_idx = p_acts.iter().position(|a| matches!(a, HunlAction::Fold));
-                                    let Some(fi) = fold_idx else {
-                                        return Ok(1.0);
-                                    };
-                                    let fold_row = &p_mat[fi * NUM_PRIVATE_COMBOS..(fi + 1) * NUM_PRIVATE_COMBOS];
-                                    let mut num_fold = 0.0f64;
-                                    let mut den = 0.0f64;
-                                    for (idx, &(c1, c2)) in all.iter().enumerate() {
-                                        let w = def_w[idx] as f64;
-                                        if w <= 1e-9 {
-                                            continue;
-                                        }
-                                        let cm = (1u64 << c1.index()) | (1u64 << c2.index());
-                                        if (cm & (lbr_mask | b_mask)) != 0 {
-                                            continue;
-                                        }
-                                        den += w;
-                                        num_fold += w * (fold_row[idx] as f64);
-                                    }
-                                    let p_fold = if den > 1e-9 { num_fold / den } else { 0.5 };
-                                    Ok((1.0 - p_fold).clamp(0.0, 1.0) as f32)
+                                    def_ag.query_public_strategy_1326_for_seat(&test_str, &b5[..bl], def_seat)
                                 };
                                 icm_lbr_action(
                                     &st,
                                     lbr_cards,
                                     def_w,
-                                    &mut probe_call,
+                                    &mut probe_resp,
                                     &other_stacks,
                                     &payouts,
                                     lbr_seat,
@@ -1932,32 +2361,14 @@ pub fn run_layer5_icm_lbr_audit(
                             action_str.push_str(&act.to_slumbot_incr());
                             st.apply_action(act)?;
                         }
-                        let sb_rem = st.stack(Seat::Sb) as f64;
-                        let bb_rem = st.stack(Seat::Bb) as f64;
-                        let pot = st.pot as f64;
-                        let (sb_e, bb_e) = match st.outcome {
-                            HandOutcome::Folded { winner: Seat::Sb } => (sb_rem + pot, bb_rem),
-                            HandOutcome::Folded { winner: Seat::Bb } => (sb_rem, bb_rem + pot),
-                            _ => {
-                                let r_sb = evaluate_7_cards([sb_c.0, sb_c.1, b5[0], b5[1], b5[2], b5[3], b5[4]]);
-                                let r_bb = evaluate_7_cards([bb_c.0, bb_c.1, b5[0], b5[1], b5[2], b5[3], b5[4]]);
-                                if r_sb > r_bb {
-                                    (sb_rem + pot, bb_rem)
-                                } else if r_bb > r_sb {
-                                    (sb_rem, bb_rem + pot)
-                                } else {
-                                    (sb_rem + 0.5 * pot, bb_rem + 0.5 * pot)
-                                }
-                            }
+                        let (es_atk, eb_atk) = settle_hu_icm(&st, sb_c, bb_c, b5)?;
+                        let dev = match lbr_seat {
+                            Seat::Sb => es_atk - es_base,
+                            Seat::Bb => eb_atk - eb_base,
                         };
-                        let (es, eb) = seat_icm_ev_pct(sb_e, bb_e, &other_stacks, &payouts)?;
-                        let lbr_gain = match lbr_seat {
-                            Seat::Sb => es - sb_start_pct,
-                            Seat::Bb => eb - bb_start_pct,
-                        };
-                        pair_gain += 50.0 * lbr_gain;
+                        pair_dev += 50.0 * dev;
                     }
-                    out.push(pair_gain);
+                    out.push(pair_dev);
                 }
                 Ok::<_, String>(out)
             })
@@ -1966,16 +2377,17 @@ pub fn run_layer5_icm_lbr_audit(
             .flatten()
             .collect();
 
-        let (mean_g, ci95, z, _) = summarize_paired_deltas(&gains);
+        let (mean_g, ci95, z, p) = summarize_paired_deltas(&gains);
         println!(
-            "  {:<18} | {} hands | ICM-LBR Gain = {:+.2} +/- {:.2} %pool/100h (z={:+.2})",
+            "  {:<18} | {} hands | Unilateral Deviation Gain = {:+.2} +/- {:.2} %pool/100h (z={:+.2}, p={:.4})",
             label,
             hands_per_seat * 2,
             mean_g,
             ci95,
-            z
+            z,
+            p
         );
-        Ok((mean_g, ci95, z))
+        Ok(gains)
     };
 
     let t_cfg = make_tourney_agent_config(
@@ -1996,11 +2408,16 @@ pub fn run_layer5_icm_lbr_audit(
         bb_stack,
         bb_ante,
     );
-    let (lbr_t, _, _) = eval_defender_lbr("TourneyAgent(V15)", t_cfg)?;
-    let (lbr_c, _, _) = eval_defender_lbr("ChipEVAgent(V14u)", c_cfg)?;
+    let gains_t = eval_defender_lbr("TourneyAgent(V16)", t_cfg)?;
+    let gains_c = eval_defender_lbr("ChipEVAgent(V14u)", c_cfg)?;
+    let diff_red: Vec<f64> = gains_c.iter().zip(&gains_t).map(|(c, t)| c - t).collect();
+    let (mean_red, ci_red, z_red, p_red) = summarize_paired_deltas(&diff_red);
     println!(
-        "  ICM-LBR Reduction (Tourney vs ChipEV): {:+.2} %pool/100h (elapsed {:.1}s)",
-        lbr_t - lbr_c,
+        "  Exploitability Reduction (ChipEV_Dev - Tourney_Dev): {:+.2} +/- {:.2} %pool/100h (z={:+.2}, p={:.4}, elapsed {:.1}s)",
+        mean_red,
+        ci_red,
+        z_red,
+        p_red,
         t0.elapsed().as_secs_f64()
     );
     Ok(())
@@ -2460,9 +2877,7 @@ pub fn run_layer6_ood_icm_falsification_gates(
         let mut max_leaf_err = 0.0f64;
         let mut max_hull_err = 0.0f64;
         for lf in &sol.flop_leaves {
-            let mut base_rem: Vec<f64> = spot.stacks.iter().map(|&s| s as f64).collect();
-            base_rem[lf.oop_seat] = lf.oop_stack as f64;
-            base_rem[lf.ip_seat] = lf.ip_stack as f64;
+            let base_rem = lf.base_rem_stacks.clone();
             let hc = HuUtilityCurve::from_utility_fn(lf.pot, lf.oop_stack, lf.ip_stack, |so, si| {
                 let mut st_s = base_rem.clone();
                 st_s[lf.oop_seat] = so.max(0.0);
@@ -2762,4 +3177,93 @@ pub fn run_layer6_ood_icm_falsification_gates(
         t0.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pokedr_core::Card;
+
+    #[test]
+    fn normal_one_sided_p_and_summarize_deltas_safe_at_zero() {
+        assert!((normal_one_sided_p(0.0) - 0.5).abs() < 1e-12);
+        assert!((normal_one_sided_p(-0.0) - 0.5).abs() < 1e-12);
+        assert!((normal_one_sided_p(f64::NAN) - 0.5).abs() < 1e-12);
+        let (mean, ci, z, p) = summarize_paired_deltas(&[0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(mean, 0.0);
+        assert_eq!(ci, 0.0);
+        assert_eq!(z, 0.0);
+        assert!((p - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn layer5_lookahead_lbr_catches_always_fold_and_respects_raise_range() {
+        // Evaluator self-validation (Astra rule):
+        // 1. Against an always-fold defender, 2-step Lookahead ICM-LBR MUST bet even with pure air (`7c2d`)!
+        let mut st = HunlState::new_hand_with_antes(50, 100, 5000, 3000, 0, 100, 0);
+        st.apply_action(HunlAction::BetTo(220)).unwrap();
+        st.apply_action(HunlAction::Call).unwrap();
+        let board = vec![
+            Card::from_str("As").unwrap(),
+            Card::from_str("Kd").unwrap(),
+            Card::from_str("Qh").unwrap(),
+            Card::from_str("Js").unwrap(),
+        ];
+        st.set_board(board).unwrap();
+        let air = (Card::from_str("7c").unwrap(), Card::from_str("2d").unwrap());
+        let def_belief = vec![1.0f32; NUM_PRIVATE_COMBOS];
+        let mut rng = SplitMix64::new(20261231);
+        let mut always_fold = |_act: HunlAction| -> Result<(Vec<HunlAction>, Vec<f32>), String> {
+            let mut probs = vec![0.0f32; 2 * NUM_PRIVATE_COMBOS];
+            for i in 0..NUM_PRIVATE_COMBOS {
+                probs[i] = 1.0; // Fold = 100%
+            }
+            Ok((vec![HunlAction::Fold, HunlAction::Call], probs))
+        };
+        let act_vs_fold = icm_lbr_action(
+            &st,
+            air,
+            &def_belief,
+            &mut always_fold,
+            &[2000.0],
+            &[0.65, 0.35],
+            Seat::Bb,
+            &mut rng,
+        )
+        .unwrap();
+        assert!(
+            matches!(act_vs_fold, HunlAction::BetTo(_)),
+            "Lookahead LBR must exploit an always-fold defender by betting air, got {act_vs_fold:?}"
+        );
+
+        // 2. Against a defender who NEVER folds and ALWAYS raises back with 100% of range,
+        //    pure air (`7c2d`) on `AsKdQhJs` MUST check instead of burning chips bluffing!
+        let mut always_raise = |act: HunlAction| -> Result<(Vec<HunlAction>, Vec<f32>), String> {
+            let HunlAction::BetTo(to) = act else {
+                return Ok((vec![HunlAction::Check], vec![1.0; NUM_PRIVATE_COMBOS]));
+            };
+            let raise_to = (to * 3).min(3000);
+            let mut probs = vec![0.0f32; 2 * NUM_PRIVATE_COMBOS];
+            for i in 0..NUM_PRIVATE_COMBOS {
+                probs[NUM_PRIVATE_COMBOS + i] = 1.0; // Raise = 100%
+            }
+            Ok((vec![HunlAction::Fold, HunlAction::BetTo(raise_to)], probs))
+        };
+        let act_vs_raise = icm_lbr_action(
+            &st,
+            air,
+            &def_belief,
+            &mut always_raise,
+            &[2000.0],
+            &[0.65, 0.35],
+            Seat::Bb,
+            &mut rng,
+        )
+        .unwrap();
+        assert_eq!(
+            act_vs_raise,
+            HunlAction::Check,
+            "Lookahead LBR must NOT bluff pure air into a 100%-raising defender!"
+        );
+    }
 }

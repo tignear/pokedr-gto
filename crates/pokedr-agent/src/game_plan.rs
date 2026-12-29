@@ -1368,7 +1368,7 @@ fn villain_small_bet_counter_check(
         }
         let prev_pot = node.state.pot.saturating_sub(to_call).max(1) as f32;
         let bet_frac = to_call as f32 / prev_pot;
-        if bet_frac <= 0.36 {
+        if bet_frac <= 0.51 {
             target_nid = Some(nid);
             break;
         }
@@ -2781,6 +2781,7 @@ pub fn run_bench_flop_gameplan_with_prior(
         budget_ms,
         kappa_leaf
     );
+    println!("  Manifest: Base0=Static(33%/75%, 2.5x raise, max_r=1) | Base1=Static(33%/75%, 0.85P raise, max_r=1) | Freq/GPv1/GPv2/ModeC");
     println!("==================================================================================================================================");
     println!(
         "{:<14} {:<6} | {:>5} | {:>7} {:>7} {:>7} {:>7} {:>7} | {:>9} | {:<25} | {:<24}",

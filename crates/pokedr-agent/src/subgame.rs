@@ -232,6 +232,9 @@ pub struct SubgameConfig {
     /// When true (default), automatically falls back from Mode C Sizing-Prior to full online
     /// Mode B `ACM-DO` on non-ChipEV (ICM / Capped Rake) utility kinks!
     pub sizing_prior_fallback_non_chipev: bool,
+    /// When true, export exact per-action solver CFVs (`action_ev_at_node`) in `AgentDecision::action_evs`
+    /// for high-precision Solver-CFV `Q-AIVAT` variance reduction in evaluation arenas (`false` by default).
+    pub export_action_evs: bool,
 }
 
 impl SubgameConfig {
@@ -293,6 +296,7 @@ impl SubgameConfig {
                 flop_sizing_prior_net: None,
                 turn_sizing_prior_net: None,
                 sizing_prior_fallback_non_chipev: true,
+                export_action_evs: false,
             },
             AgentMode::Match => Self {
                 mode,
@@ -339,6 +343,7 @@ impl SubgameConfig {
                 flop_sizing_prior_net: None,
                 turn_sizing_prior_net: None,
                 sizing_prior_fallback_non_chipev: true,
+                export_action_evs: false,
             },
         }
     }
@@ -507,6 +512,31 @@ impl SolvedSubgameRoot {
     /// Extract action probability distribution for a specific private hand.
     pub fn action_probs_for_hand(&self, c1: Card, c2: Card) -> Vec<(HunlAction, f32)> {
         self.action_probs_for_hand_on_board(None, c1, c2)
+    }
+
+    /// Extract exact per-action solver conditional EVs (in chips) for a specific private hand
+    /// when `node_action_evs` was computed (used by Solver-CFV `Q-AIVAT`).
+    pub fn action_evs_for_hand(&self, c1: Card, c2: Card) -> Vec<(HunlAction, f32)> {
+        let Some(ref aevs) = self.node_action_evs else {
+            return Vec::new();
+        };
+        let target_idx = combo_index_1326(c1, c2);
+        let n_combos = self.combos.len();
+        let Some(combo_pos) = self
+            .combos
+            .iter()
+            .position(|cw| combo_index_1326(cw.first, cw.second) == target_idx)
+        else {
+            return Vec::new();
+        };
+        self.actions
+            .iter()
+            .enumerate()
+            .filter_map(|(a_idx, &act)| {
+                let idx = a_idx * n_combos + combo_pos;
+                aevs.get(idx).copied().filter(|v| v.is_finite()).map(|v| (act, v))
+            })
+            .collect()
     }
 
     /// Suit-signature-aware extraction: when `board` is provided and exact combo isn't in a
@@ -2552,6 +2582,9 @@ pub fn solve_street_anchored_subgame_with_plan_and_deadline(
                     solver.oop_combos().to_vec(),
                     solver.ip_combos().to_vec(),
                 )
+            } else if config.export_action_evs {
+                let aev = solver.action_ev_at_node(node_id).ok().map(|a| a.action_major);
+                (None, aev, Vec::new(), Vec::new())
             } else {
                 (None, None, Vec::new(), Vec::new())
             };

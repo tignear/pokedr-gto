@@ -1098,7 +1098,7 @@ fn turn_villain_small_bet_counter_check(
         }
         let prev_pot = node.state.pot.saturating_sub(to_call).max(1) as f32;
         let bet_frac = to_call as f32 / prev_pot;
-        if bet_frac <= 0.36 {
+        if bet_frac <= 0.51 {
             target_nid = Some(nid);
             break;
         }
@@ -2409,12 +2409,13 @@ pub fn run_bench_turn_gameplan_with_prior(
         scout_target_combos: scout_k,
         scout_iterations: scout_iters,
         kappa_leaf: 0.00025,
-        max_raises: 1,
+        max_raises: TurnGamePlanConfig::default().max_raises,
     };
 
     println!(
-        "\n=== Phase 3A TurnGamePlan Exact 44-River Continuum Benchmark (suite={suite}, n={}, pass2_iters={pass2_iters}, budget_ms={budget_ms}, scout_K={scout_k}, scout_it={scout_iters}) ===",
-        spots.len()
+        "\n=== Phase 3A TurnGamePlan Exact 44-River Continuum Benchmark (suite={suite}, n={}, pass2_iters={pass2_iters}, budget_ms={budget_ms}, scout_K={scout_k}, scout_it={scout_iters}, max_raises={}) ===",
+        spots.len(),
+        gp_cfg.max_raises,
     );
     println!(
         "{:<21} {:<9} | {:>8} {:>9} {:>9} | {:>7} | {:<26} | {:<24}",
@@ -2479,7 +2480,7 @@ pub fn run_bench_turn_gameplan_with_prior(
             raise: RaisePolicy {
                 raise_multiplier: 2.5,
                 raise_sizes: vec![RaiseSizeSpec::PreviousBetMultiplier(2.5)],
-                max_raises_per_street: 1,
+                max_raises_per_street: gp_cfg.max_raises,
                 shove_spr_threshold: 0.0,
                 shove_commit_fraction: 1.0,
                 add_all_in_threshold: 2.0,
@@ -2495,7 +2496,7 @@ pub fn run_bench_turn_gameplan_with_prior(
         if let Some(plan) = plan_opt {
             // Faithfully mirror live `HunlAgent`: Hero plays `T_H*` against Villain's FULL
             // fixed high-deterrence grid `T_V^det+` (NEVER dropping Villain's deterrence!).
-            tb = plan.apply_to_tree_builder_with_min_raises(tb, spr, None, 1);
+            tb = plan.apply_to_tree_builder_with_min_raises(tb, spr, None, gp_cfg.max_raises);
         }
         let (tree, _) = tb
             .build_from_state_with_forced_path(
@@ -2553,7 +2554,14 @@ pub fn run_bench_turn_gameplan_with_prior(
                 let (s, it) =
                     solve_single_turn_tree(pub_st, oop_r, ip_r, icm, rake, None, 0.0)?;
                 let (eval, _) = eval_turn_public_state_in_continuum_ref(
-                    pub_st, oop_r, ip_r, icm, rake, min_bet, &s, 1,
+                    pub_st,
+                    oop_r,
+                    ip_r,
+                    icm,
+                    rake,
+                    min_bet,
+                    &s,
+                    gp_cfg.max_raises,
                 )?;
                 Ok((eval.metric_mpot, it))
             }
@@ -2579,7 +2587,15 @@ pub fn run_bench_turn_gameplan_with_prior(
                     pi.scout_ms,
                 )?;
                 let (eval, _) = eval_turn_asymmetric_pair_in_continuum_ref(
-                    pub_st, oop_r, ip_r, icm, rake, min_bet, &s_o, &s_i, 1,
+                    pub_st,
+                    oop_r,
+                    ip_r,
+                    icm,
+                    rake,
+                    min_bet,
+                    &s_o,
+                    &s_i,
+                    gp_cfg.max_raises,
                 )?;
                 Ok((eval.metric_mpot, (it_o + it_i) / 2))
             }

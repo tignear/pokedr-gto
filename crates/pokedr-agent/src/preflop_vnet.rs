@@ -2432,12 +2432,13 @@ pub fn generate_preflop_icm_dataset(
         let mut out_leaves = Vec::new();
         for (rtag, sp) in &specs {
             if let Ok(sol) = solve_mtt_preflop(sp.clone(), seed_pvn, None, 110) {
-                let (_, live) = sp.posted_commits_and_live();
                 for lf in sol.flop_leaves {
                     if lf.reach_prob >= 0.001 && lf.pot > 0 && lf.oop_stack.min(lf.ip_stack) >= 150 {
-                        let others: Vec<f64> = (0..sp.num_players())
+                        // Use exact remaining stacks of folded bystanders after all blinds/antes/commits
+                        // (NEVER `live` street bets!).
+                        let others: Vec<f64> = (0..lf.base_rem_stacks.len())
                             .filter(|&s| s != lf.oop_seat && s != lf.ip_seat)
-                            .map(|s| live[s] as f64)
+                            .map(|s| lf.base_rem_stacks[s])
                             .filter(|&x| x > 0.0)
                             .collect();
                         out_leaves.push(HarvestedMttLeaf {
