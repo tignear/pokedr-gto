@@ -256,7 +256,7 @@ fn snap_replace_raise(raises: &mut [RaiseSizeSpec], r_obs: f32) {
         }
     }
     if let Some(idx) = best_idx {
-        if best_log_diff > 0.02 && best_log_diff < 0.60 {
+        if best_log_diff > 0.02 && best_log_diff < 0.25 {
             raises[idx] = RaiseSizeSpec::PotFraction(r_obs);
         }
     }

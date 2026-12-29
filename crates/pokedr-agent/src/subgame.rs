@@ -2548,22 +2548,12 @@ pub fn solve_street_anchored_subgame_with_plan_and_deadline(
         }
     }
 
-    // Extract exact parent-solve Villain conditional BR-CFV (`u_parent_br[1326]`) whenever an
-    // observed action arrives at a low-reach branch (`< 0.5%` River, `< 25%` Flop facing raise,
-    // `< 1.5%` other Flop/Turn — strictly synchronized with `agent.rs` A1 fix!), so the fallback
-    // solver ALWAYS enforces exact Moravcik (2016) Maxmargin Safe Nested Re-Solving!
+    // Extract exact parent-solve Villain conditional BR-CFV (`u_parent_br[1326]`) strictly synchronized
+    // with `agent.rs` fallback thresholds (`< 0.5%` River, `< 1.5%` Flop/Turn), so EVERY fallback
+    // solve enforces Safe Nested Re-Solving while in-tree raises (`>= 1.5%` reach) stay inside the
+    // street-anchored equilibrium tree!
     let parent_safe_br_u1326 = if !street_actions.is_empty() {
-        let min_reach = if street == Street::River {
-            0.005
-        } else if street == Street::Flop
-            && step_states
-                .get(street_actions.len())
-                .is_some_and(|st| st.raises_this_street >= 1 && st.to_call() > 0)
-        {
-            0.25
-        } else {
-            0.015
-        };
+        let min_reach = if street == Street::River { 0.005 } else { 0.015 };
         let low_target = path_steps
             .get(street_actions.len())
             .is_none_or(|st| st.opp_reach_mass < min_reach);

@@ -269,7 +269,9 @@ fn snap_replace_raise(raises: &mut [RaiseSizeSpec], r_obs: f32) {
         }
     }
     if let Some(idx) = best_idx {
-        if best_log_diff > 0.02 && best_log_diff < 0.60 {
+        // Only snap-replace genuine nearby twins (`±28%`, e.g. `0.85P` vs `1.00P`); NEVER overwrite
+        // Villain's standard `0.85P` raise with a huge `1.43P–2.0P` overbet check-raise!
+        if best_log_diff > 0.02 && best_log_diff < 0.25 {
             raises[idx] = RaiseSizeSpec::PotFraction(r_obs);
         }
     }

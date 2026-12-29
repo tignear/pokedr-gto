@@ -1033,15 +1033,12 @@ impl HunlAgent {
                 if end_state.street == state.street {
                     let min_reach = if end_state.street == HandStreet::River {
                         MIN_ANCHORED_OPP_REACH_MASS
-                    } else if end_state.street == HandStreet::Flop
-                        && end_state.raises_this_street >= 1
-                        && end_state.to_call() > 0
-                    {
-                        // Depth-3+ Flop raise nodes (facing a check-raise / 3-bet / 4-bet) rarely
-                        // converge in 32-64 street-anchored iters; refine via Prior-Weighted Bounded
-                        // CFR-D Safe Nested Re-Solving (~6 states, 150-300 converged iters in ~220ms)!
-                        0.25
                     } else {
+                        // Synchronized with `subgame.rs` (`parent_safe_br_u1326`):
+                        // In-tree Flop/Turn branches with `>= 1.5%` Villain reach stay inside the
+                        // street-anchored equilibrium tree (zero belief-floor contamination);
+                        // genuine low-reach / off-tree raises (`< 1.5%`) refine via Safe Nested
+                        // Re-Solving with exact `parent_safe_br_u1326`!
                         0.015
                     };
                     if let Some(target_step) = solved_tree.path_steps.get(street_actions.len()) {

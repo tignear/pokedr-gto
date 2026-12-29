@@ -348,6 +348,8 @@ def main() -> int:
         default=Path(os.environ.get("POKEDR_FLOP_VNET", "work/models/flop_end_v14_champ_c48_r2.pdrvn")),
     )
     parser.add_argument("--safe-river-vnet", type=Path, default=Path("work/models/river_v6_r2_100k_c48.pdrvn"))
+    parser.add_argument("--flop-game-plan", action="store_true", help="Enable Flop Game-Plan optimization")
+    parser.add_argument("--turn-game-plan", action="store_true", help="Enable Turn Game-Plan optimization")
     parser.add_argument(
         "--fixed-iters",
         type=str,
@@ -362,6 +364,10 @@ def main() -> int:
         "--flop-vnet", str(args.flop_vnet),
         "--safe-river-vnet", str(args.safe_river_vnet),
     ]
+    if args.flop_game_plan:
+        extra_args.append("--flop-game-plan")
+    if args.turn_game_plan:
+        extra_args.append("--turn-game-plan")
     fixed = args.fixed_iters.strip() or None
     t0 = time.monotonic()
     agent = StdioAgent(args.binary, extra_args, fixed_iters=fixed)
