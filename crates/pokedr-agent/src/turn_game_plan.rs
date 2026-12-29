@@ -68,6 +68,10 @@ pub struct TurnGamePlanConfig {
     pub kappa_leaf: f32,
     /// Maximum raises per Turn street (`2` live; `1` when matching a 1-raise Oracle).
     pub max_raises: u8,
+    /// Optional explicit raise cap for candidate evaluation (`None` = fast online scouting
+    /// capped at `max_raises.min(1)`; `Some(r)` = offline Critic training label evaluation at
+    /// `r.min(max_raises)`, e.g. `Some(2)` for true 2-raise Turn Critic supervision!).
+    pub eval_max_raises: Option<u8>,
 }
 
 impl Default for TurnGamePlanConfig {
@@ -77,9 +81,10 @@ impl Default for TurnGamePlanConfig {
             scout_iterations: 20,
             kappa_leaf: 0.00025,
             // Hardening H1: unlock Turn 3-betting (`max_raises = 2`) in Pass-2 live trees while
-            // keeping scouting fast (`scout_max_raises = cfg.max_raises.min(1)`), eliminating the
-            // Turn small-raise -> no-3bet structural exploit!
+            // keeping online scouting fast (`eval_max_raises = None` -> `1`), and allowing offline
+            // Critic label generation (`sizing_prior.rs`) to set `eval_max_raises = Some(2)`.
             max_raises: 2,
+            eval_max_raises: None,
         }
     }
 }
@@ -1292,7 +1297,9 @@ pub fn plan_turn_game_tree_with_menu(
 
     let (vil_bets, vil_donks, base_vil_raises, _) =
         turn_villain_deterrence_grid(spr, hero, canon_pub_state.can_donk);
-    let scout_max_raises = cfg.max_raises.min(1);
+    // Online fast scout defaults to `min(1, max_raises)`; offline Turn Critic label generation
+    // sets `eval_max_raises = Some(2)` so candidate supervision solves TRUE 2-raise Turn trees!
+    let scout_max_raises = cfg.eval_max_raises.unwrap_or(1).min(cfg.max_raises);
     let vil_max_raises = cfg.max_raises;
     let mut tmpl = base_turn_scout_template(spr, min_bet);
     tmpl.action_abstraction.raise.max_raises_per_street = scout_max_raises;
@@ -2410,6 +2417,7 @@ pub fn run_bench_turn_gameplan_with_prior(
         scout_iterations: scout_iters,
         kappa_leaf: 0.00025,
         max_raises: TurnGamePlanConfig::default().max_raises,
+        eval_max_raises: None,
     };
 
     println!(
@@ -2902,6 +2910,7 @@ mod tests {
             scout_iterations: 8,
             kappa_leaf: 0.0010,
             max_raises: 1,
+            eval_max_raises: None,
         };
         let oop_str = "88,77,66,T8s,97s,87s,76s,65s,A9s,K9s,Q9s,J9s,T9s,98s";
         let ip_str = "AA,KK,QQ,JJ,TT,AKs,AQs,AJs,KQs,KJs,QJs,JTs,T9s";
@@ -2953,6 +2962,7 @@ mod tests {
             scout_iterations: 8,
             kappa_leaf: 0.0010,
             max_raises: 1,
+            eval_max_raises: None,
         };
         let eval: Arc<dyn LeafValueEvaluator> = Arc::new(SuitNoisyMockTurnVNet);
         let b1 = Board::from_str("Kh8d5d5s").unwrap();
@@ -3016,6 +3026,7 @@ mod tests {
             scout_iterations: 10,
             kappa_leaf: 0.0010,
             max_raises: 2,
+            eval_max_raises: None,
         };
         let (_, _, ref st, ref oop, ref ip, ref icm, rake) = spots[0];
         let spr = st.oop_stack.min(st.ip_stack) as f32 / st.pot.max(1) as f32;
@@ -3037,5 +3048,80 @@ mod tests {
                 .expect("exact 48-river tree");
             assert!(tree.stats().decisions > 10);
         }
+    }
+
+    #[test]
+    fn offline_turn_critic_eval_max_raises_2_builds_reachable_bet_raise_reraise_tree() {
+        // Gate R2-G5 (Astra P1-1): verify that offline Turn Critic scoring (`eval_max_raises = Some(2)`)
+        // ACTUALLY builds and solves candidate trees containing a reachable `Bet -> Raise -> Re-raise`
+        // sequence (`raises_this_street >= 2`), whereas fast online scouting (`eval_max_raises = None`)
+        // stays capped at `raises_this_street <= 1`!
+        let spots = build_4_micro_turn_lead_spots().expect("spots");
+        let (_, _, ref st, ref oop, ref ip, _, rake) = spots[0];
+        let spr = st.oop_stack.min(st.ip_stack) as f32 / st.pot.max(1) as f32;
+        assert!(spr >= 3.0, "test spot must be deep enough for Bet->Raise->Re-raise");
+
+        let max_turn_raises_in_tree = |eval_cap: u8| -> u8 {
+            let mut tmpl = base_turn_scout_template(spr, 50);
+            tmpl.action_abstraction.raise.max_raises_per_street = eval_cap;
+            let stub = TurnGamePlan {
+                name: "GateR2G5".into(),
+                hero: Player::Oop,
+                hero_turn_bets: vec![BetSizeSpec::PotFraction(0.33)],
+                hero_apply_on_donk: true,
+                hero_turn_raises: vec![RaiseSizeSpec::PotFraction(0.75), RaiseSizeSpec::AllIn],
+                hero_max_raises: eval_cap,
+                villain_turn_bets: vec![BetSizeSpec::PotFraction(0.66)],
+                villain_donk_bets: vec![BetSizeSpec::PotFraction(0.33)],
+                villain_turn_raises: vec![RaiseSizeSpec::PotFraction(0.75), RaiseSizeSpec::AllIn],
+                villain_max_raises: eval_cap,
+                scout_hero_ev_pot: 0.0,
+                scout_leaves: 0,
+                scout_score: 0.0,
+                scout_ms: 0.0,
+                candidate_scores: Vec::new(),
+            };
+            let tb = TreeBuilder::new(tmpl).unwrap();
+            let tb = stub.apply_to_tree_builder(tb, spr, None);
+            let tree = tb
+                .build_from_state(st.clone(), oop.clone(), ip.clone(), DepthLimit::BeforeChance(Street::Turn))
+                .unwrap();
+            tree.nodes
+                .iter()
+                .map(|n| n.state.raises_this_street)
+                .max()
+                .unwrap_or(0)
+        };
+        assert_eq!(max_turn_raises_in_tree(1), 1, "1-raise scout cap must stop at 1 raise");
+        assert!(
+            max_turn_raises_in_tree(2) >= 2,
+            "2-raise offline scoring tree MUST contain a reachable Bet->Raise->Re-raise node!"
+        );
+
+        // Also verify `plan_turn_game_tree_with_evals` with `eval_max_raises = Some(2)` genuinely
+        // evaluates deeper 2-raise trees (including non-all-in Turn 3-bet -> Call leaves on SPR=8.0)
+        // and changes candidate EV labels relative to 1-raise scoring (`eval_max_raises = None`)!
+        let mut deep_st = st.clone();
+        deep_st.oop_stack = 8_000;
+        deep_st.ip_stack = 8_000;
+        let cfg_1 = TurnGamePlanConfig {
+            scout_target_combos: 16,
+            scout_iterations: 6,
+            kappa_leaf: 0.00025,
+            max_raises: 2,
+            eval_max_raises: None,
+        };
+        let cfg_2 = TurnGamePlanConfig {
+            eval_max_raises: Some(2),
+            ..cfg_1
+        };
+        let (_, evals_1) = plan_turn_game_tree_with_evals(&deep_st, oop, ip, Player::Oop, None, None, rake, cfg_1, false).unwrap();
+        let (_, evals_2) = plan_turn_game_tree_with_evals(&deep_st, oop, ip, Player::Oop, None, None, rake, cfg_2, false).unwrap();
+        let max_lf_1 = evals_1.iter().map(|e| e.n_leaves).max().unwrap_or(0);
+        let max_lf_2 = evals_2.iter().map(|e| e.n_leaves).max().unwrap_or(0);
+        assert!(
+            max_lf_2 > max_lf_1,
+            "eval_max_raises=Some(2) on SPR=8 must evaluate strictly deeper 2-raise trees: lf2={max_lf_2} vs lf1={max_lf_1}"
+        );
     }
 }

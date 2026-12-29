@@ -43,7 +43,9 @@ from train_v15_tourney import (
 from train_v4 import load_weighted_shards_to_gpu, weighted_eqv2_loss
 
 PDRTC2_MAGIC = b"PDRTC002"
+PDRTIE_MAGIC = b"PDRTIE01"
 HU_HULL_MAX = 68
+NUM_COMBOS = 1326
 
 # Exact 1,240 bytes/sample matching Rust `HuTourneyCurveRecord` in `crates/pokedr-agent/src/tourney_dataset.rs`
 PDRTC2_DTYPE = np.dtype(
@@ -160,6 +162,103 @@ def load_pdrtc2_shards(
     return pack(fields_tr), pack(fields_va)
 
 
+def load_pdrtie_shards(
+    pdrtie_paths: list[Path],
+    pdrds_paths: list[Path],
+    val_frac: float,
+    exact_val_frac: float,
+    device: torch.device,
+    allow_legacy_no_tie: bool = False,
+):
+    """Load companion `.pdrtie` (`PDRTIE01`) exact `p_tie_oop / p_tie_ip` sidecars aligned with `.pdrds`."""
+    pt_o_tr, pt_i_tr, pt_o_va, pt_i_va = [], [], [], []
+    any_missing = False
+    for shard_idx, (tie_path, ds_path) in enumerate(zip(pdrtie_paths, pdrds_paths)):
+        with ds_path.open("rb") as f:
+            f.seek(12)
+            ds_total = struct.unpack("<Q", f.read(8))[0]
+        if not tie_path.exists():
+            if not allow_legacy_no_tie:
+                raise FileNotFoundError(
+                    f"missing .pdrtie sidecar {tie_path} (re-run `pokedr-cli enrich-dataset` or pass --allow-legacy-no-tie)"
+                )
+            any_missing = True
+            pto = np.zeros((ds_total, NUM_COMBOS), dtype=np.float32)
+            pti = np.zeros((ds_total, NUM_COMBOS), dtype=np.float32)
+        else:
+            with tie_path.open("rb") as f:
+                magic = f.read(8)
+                if magic != PDRTIE_MAGIC:
+                    raise ValueError(f"bad .pdrtie magic in {tie_path}: {magic!r}")
+                _, total = struct.unpack("<IQ", f.read(12))
+                if total != ds_total:
+                    raise ValueError(f"count mismatch {tie_path} ({total}) vs {ds_path} ({ds_total})")
+            mm = np.memmap(tie_path, dtype="<f4", mode="r", offset=20, shape=(total, 2, NUM_COMBOS))
+            pto = np.asarray(mm[:, 0, :], dtype=np.float32)
+            pti = np.asarray(mm[:, 1, :], dtype=np.float32)
+        vf = exact_val_frac if (shard_idx > 0 and exact_val_frac > 0.0) else val_frac
+        vn = max(1, int(ds_total * vf))
+        tn = ds_total - vn
+        pt_o_tr.append(pto[:tn])
+        pt_i_tr.append(pti[:tn])
+        pt_o_va.append(pto[tn:])
+        pt_i_va.append(pti[tn:])
+
+    def cat_t(parts):
+        arr = np.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
+        return torch.from_numpy(np.ascontiguousarray(arr)).to(device=device, dtype=torch.float32)
+
+    return (cat_t(pt_o_tr), cat_t(pt_i_tr)), (cat_t(pt_o_va), cat_t(pt_i_va)), (not any_missing)
+
+
+def apply_suit_aug_batch_with_tie(
+    card_fwd: torch.Tensor,
+    combo_gather: torch.Tensor,
+    oop_r: torch.Tensor,
+    ip_r: torch.Tensor,
+    oop_y: torch.Tensor,
+    ip_y: torch.Tensor,
+    eq_oop: torch.Tensor,
+    eq_ip: torch.Tensor,
+    std_oop: torch.Tensor,
+    std_ip: torch.Tensor,
+    nut_oop: torch.Tensor,
+    nut_ip: torch.Tensor,
+    eq6_oop: torch.Tensor,
+    eq6_ip: torch.Tensor,
+    p_tie_oop: torch.Tensor,
+    p_tie_ip: torch.Tensor,
+    boards_b: torch.Tensor,
+):
+    """Exact synchronized 24-way GPU suit permutation including `p_tie_oop / p_tie_ip`."""
+    bsz = oop_r.shape[0]
+    p_idx = torch.randint(0, 24, (bsz,), device=oop_r.device)
+    kg = combo_gather.index_select(0, p_idx)
+    cf = card_fwd.index_select(0, p_idx)
+    cards = boards_b[:, 1:6].long()
+    valid = cards < 52
+    mapped = cf.gather(1, cards.clamp(0, 51))
+    new_cards = torch.where(valid, mapped, cards).to(boards_b.dtype)
+    boards_aug = torch.cat([boards_b[:, :1], new_cards], dim=1)
+    return (
+        oop_r.gather(1, kg),
+        ip_r.gather(1, kg),
+        oop_y.gather(1, kg),
+        ip_y.gather(1, kg),
+        eq_oop.gather(1, kg),
+        eq_ip.gather(1, kg),
+        std_oop.gather(1, kg),
+        std_ip.gather(1, kg),
+        nut_oop.gather(1, kg),
+        nut_ip.gather(1, kg),
+        eq6_oop.gather(1, kg),
+        eq6_ip.gather(1, kg),
+        p_tie_oop.gather(1, kg),
+        p_tie_ip.gather(1, kg),
+        boards_aug,
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Train PDRVN016-ICM unified general-utility ValueNet")
     parser.add_argument("--init-pdrvn", type=Path, required=True, help="Warm-start V14u or V16 .pdrvn")
@@ -168,6 +267,8 @@ def main() -> int:
     parser.add_argument("--chipev-weights", type=float, nargs="*", default=[])
     parser.add_argument("--tourney-dataset", type=Path, nargs="+", required=True)
     parser.add_argument("--tourney-equity", type=Path, nargs="+", required=True)
+    parser.add_argument("--tourney-tie", type=Path, nargs="*", default=[])
+    parser.add_argument("--allow-legacy-no-tie", action="store_true")
     parser.add_argument("--tourney-curve2", type=Path, nargs="+", required=True)
     parser.add_argument("--tourney-weights", type=float, nargs="*", default=[])
     parser.add_argument("--out", type=Path, required=True)
@@ -231,6 +332,24 @@ def main() -> int:
     tc_tr, tc_va = load_pdrtc2_shards(
         args.tourney_curve2, args.tourney_dataset, args.val_frac, args.val_frac, device
     )
+    tie_paths = (
+        list(args.tourney_tie)
+        if args.tourney_tie
+        else [p.with_suffix(".pdrtie") for p in args.tourney_equity]
+    )
+    if len(tie_paths) != len(args.tourney_dataset):
+        raise ValueError(
+            f"--tourney-tie len ({len(tie_paths)}) != --tourney-dataset len ({len(args.tourney_dataset)})"
+        )
+    tie_tr, tie_va, tie_active = load_pdrtie_shards(
+        tie_paths,
+        args.tourney_dataset,
+        args.val_frac,
+        args.val_frac,
+        device,
+        allow_legacy_no_tie=args.allow_legacy_no_tie,
+    )
+    print(f"p_tie + u_tie supervision: {'ACTIVE (.pdrtie)' if tie_active else 'DISABLED (legacy zero fallback)'}", flush=True)
 
     ce_tr_n = ce_tr[0].shape[0]
     ce_va_n = ce_va[0].shape[0]
@@ -297,7 +416,9 @@ def main() -> int:
         cos = 0.05 + 0.95 * 0.5 * (1.0 + np.cos(np.pi * prog))
         return float(cos), float(cos)
 
-    def forward_tourney_batch(net: TourneyIcmV16Net, g_in, f_o, f_i, eq_o, eq_i, oop_r, ip_r, wo, wi, pm, tc_slice):
+    def forward_tourney_batch(
+        net: TourneyIcmV16Net, g_in, f_o, f_i, eq_o, eq_i, oop_r, ip_r, wo, wi, pm, tc_slice, pt_o, pt_i
+    ):
         ko, ki, uo_k, ui_k, sc, hull = tc_slice
         po_raw, pi_raw, _ = net.forward_v16(
             g_in,
@@ -322,6 +443,10 @@ def main() -> int:
             alpha_ceil_i=sc[:, 5],
             delta_ko_raw_o=sc[:, 6],
             delta_ko_raw_i=sc[:, 7],
+            u_tie_o=sc[:, 8],
+            u_tie_i=sc[:, 9],
+            p_tie_o=pt_o,
+            p_tie_i=pt_i,
         )
         po_p, pi_p = project_conv_gamma_torch(
             po_raw, pi_raw, wo, wi, pm, sc[:, 10], sc[:, 11], hull_pts=hull
@@ -368,6 +493,8 @@ def main() -> int:
                 idx = torch.arange(s, min(s + 256, tn_va_n), device=device)
                 meta_b, oop_r, ip_r, oop_y, ip_y, eq_o, eq_i, std_o, std_i, nut_o, nut_i, sw, _, eq6_o, eq6_i, boards_b = unpack_split_batch(tn_va, idx)
                 tc_b = tuple(t.index_select(0, idx) for t in tc_va[:6])
+                pto_b = tie_va[0].index_select(0, idx)
+                pti_b = tie_va[1].index_select(0, idx)
                 reg = tc_va[6].index_select(0, idx)
                 meta_b = impute_can_donk(meta_b, training=False)
                 g_in, f_o, f_i, m_ip, m_oop, pm = compute_eqv2_features_v14_gpu(
@@ -376,7 +503,9 @@ def main() -> int:
                 wo = oop_r * m_ip
                 wi = ip_r * m_oop
                 with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                    po_p, pi_p = forward_tourney_batch(net, g_in, f_o, f_i, eq_o, eq_i, oop_r, ip_r, wo, wi, pm, tc_b)
+                    po_p, pi_p = forward_tourney_batch(
+                        net, g_in, f_o, f_i, eq_o, eq_i, oop_r, ip_r, wo, wi, pm, tc_b, pto_b, pti_b
+                    )
                 _, metrics, per_mae = weighted_eqv2_loss(
                     po_p, pi_p, oop_r, ip_r, oop_y, ip_y, m_ip, m_oop, pm, torch.ones_like(sw),
                     zero_sum_weight=0.0, huber_delta=args.huber_delta,
@@ -425,9 +554,11 @@ def main() -> int:
             # 1. 6-Regime Tournament forward + conv(Gamma) projection (Sobolev strictly OFF!)
             m_t, or_t, ir_t, oy_t, iy_t, eqo_t, eqi_t, so_t, si_t, no_t, ni_t, sw_t, _, eq6o_t, eq6i_t, bd_t = unpack_split_batch(tn_tr, idx_tn)
             tc_t = tuple(t.index_select(0, idx_tn) for t in tc_tr[:6])
+            pto_t = tie_tr[0].index_select(0, idx_tn)
+            pti_t = tie_tr[1].index_select(0, idx_tn)
             if not args.no_suit_aug:
-                or_t, ir_t, oy_t, iy_t, eqo_t, eqi_t, so_t, si_t, no_t, ni_t, eq6o_t, eq6i_t, bd_t = apply_suit_aug_batch(
-                    card_fwd, combo_gather, or_t, ir_t, oy_t, iy_t, eqo_t, eqi_t, so_t, si_t, no_t, ni_t, eq6o_t, eq6i_t, bd_t
+                or_t, ir_t, oy_t, iy_t, eqo_t, eqi_t, so_t, si_t, no_t, ni_t, eq6o_t, eq6i_t, pto_t, pti_t, bd_t = apply_suit_aug_batch_with_tie(
+                    card_fwd, combo_gather, or_t, ir_t, oy_t, iy_t, eqo_t, eqi_t, so_t, si_t, no_t, ni_t, eq6o_t, eq6i_t, pto_t, pti_t, bd_t
                 )
             m_t = impute_can_donk(m_t, training=True)
             g_t, fo_t, fi_t, mip_t, moop_t, pm_t = compute_eqv2_features_v14_gpu(
@@ -459,7 +590,7 @@ def main() -> int:
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
                 po_t, pi_t = forward_tourney_batch(
-                    model, g_t, fo_t_in, fi_t_in, eqo_t, eqi_t, or_t, ir_t, wo_t, wi_t, pm_t, tc_t
+                    model, g_t, fo_t_in, fi_t_in, eqo_t, eqi_t, or_t, ir_t, wo_t, wi_t, pm_t, tc_t, pto_t, pti_t
                 )
                 loss_t, _, _ = weighted_eqv2_loss(
                     po_t, pi_t, or_t, ir_t, oy_t, iy_t, mip_t, moop_t, pm_t, torch.ones_like(sw_t),

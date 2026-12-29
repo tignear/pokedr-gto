@@ -66,6 +66,10 @@ pub struct TournamentIcmSpec {
     /// Optional PKO / Mystery Bounty raw equity bonus awarded when knocking out IP / OOP.
     pub pko_bounty_oop: f64,
     pub pko_bounty_ip: f64,
+    /// Optional exact physical table seat order `(full_rem_stacks_in_action_order, oop_seat, ip_seat)`
+    /// in `[UTG, ..., BTN, SB, BB]` order for FGS lookahead. When `None` (true HU-with-bystanders),
+    /// defaults to `[other_stacks..., ip_stack (SB), oop_stack (BB)]` matching `MttPreflopSpot::new_hu_with_bystanders`.
+    pub table_seat_order: Option<(Vec<f64>, usize, usize)>,
 }
 
 impl TournamentIcmSpec {
@@ -80,6 +84,7 @@ impl TournamentIcmSpec {
             bb_ante: 100.0,
             pko_bounty_oop: 0.0,
             pko_bounty_ip: 0.0,
+            table_seat_order: None,
         }
     }
 
@@ -102,7 +107,20 @@ impl TournamentIcmSpec {
         self
     }
 
-    /// Build a fully configured `IcmConfig` (including FGS-1/2 65-knot curve and PKO bounties!).
+    /// Attach exact physical action-order stack vector `[UTG, ..., BTN, SB, BB]` and `(oop_seat, ip_seat)`
+    /// so FGS blind rotation matches the real table order bit-for-bit across preflop, harvesting,
+    /// Critic inference, and postflop solving.
+    pub fn with_table_seat_order(
+        mut self,
+        full_rem_stacks: Vec<f64>,
+        oop_seat: usize,
+        ip_seat: usize,
+    ) -> Self {
+        self.table_seat_order = Some((full_rem_stacks, oop_seat, ip_seat));
+        self
+    }
+
+    /// Build a fully configured `IcmConfig` (including exact seat-ordered FGS-1/2 65-knot curve and PKO bounties!).
     pub fn build_icm_config(
         &self,
         root_pot: u32,
@@ -120,14 +138,30 @@ impl TournamentIcmSpec {
             let s_pair = root_oop_stack as f64 + root_ip_stack as f64 + root_pot as f64;
             let n_knots = 65usize;
             let mut knots = Vec::with_capacity(n_knots);
-            let mut stacks = Vec::with_capacity(2 + self.other_stacks.len());
+            let (base_order, oop_idx, ip_idx) = match &self.table_seat_order {
+                Some((full, o_i, i_i))
+                    if *o_i < full.len() && *i_i < full.len() && *o_i != *i_i =>
+                {
+                    (full.clone(), *o_i, *i_i)
+                }
+                _ => {
+                    // Default HU-with-bystanders action order `[other_stacks..., SB (IP), BB (OOP)]`
+                    // matching `MttPreflopSpot::new_hu_with_bystanders`!
+                    let mut v = self.other_stacks.clone();
+                    let i_i = v.len();
+                    v.push(root_ip_stack as f64);
+                    let o_i = v.len();
+                    v.push(root_oop_stack as f64);
+                    (v, o_i, i_i)
+                }
+            };
+            let mut stacks = base_order.clone();
             for k in 0..n_knots {
                 let so = s_pair * (k as f64) / ((n_knots - 1) as f64);
                 let si = (s_pair - so).max(0.0);
-                stacks.clear();
-                stacks.push(so);
-                stacks.push(si);
-                stacks.extend_from_slice(&self.other_stacks);
+                stacks.copy_from_slice(&base_order);
+                stacks[oop_idx] = so;
+                stacks[ip_idx] = si;
                 let eq = crate::fgs::tournament_equities(
                     &stacks,
                     &self.payouts,
@@ -137,7 +171,7 @@ impl TournamentIcmSpec {
                     self.bb_ante,
                     self.fgs_depth,
                 )?;
-                knots.push((so, eq[0], eq[1]));
+                knots.push((so, eq[oop_idx], eq[ip_idx]));
             }
             icm_cfg = icm_cfg.with_custom_curve(root_pot, knots)?;
         }
@@ -1546,6 +1580,9 @@ fn solve_postflop_subgame_inner(
             let aev = solver.action_ev_at_node(0).ok().map(|a| a.action_major);
             let (oop_r, ip_r) = solver.effective_root_reaches();
             (Some(exp), Some(exp), aev, oop_r, ip_r)
+        } else if config.export_action_evs {
+            let aev = solver.action_ev_at_node(0).ok().map(|a| a.action_major);
+            (None, None, aev, Vec::new(), Vec::new())
         } else {
             (None, None, None, Vec::new(), Vec::new())
         };
@@ -2527,7 +2564,8 @@ pub fn solve_street_anchored_subgame_with_plan_and_deadline(
     let extract_step = |solver: &NodeLocalCfrSolver,
                         node_id: usize,
                         st_snap: &HunlState,
-                        with_diag: bool|
+                        with_diag: bool,
+                        want_action_evs: bool|
      -> Result<Option<SolvedPathStep>, String> {
         let Some(player) = solver.player_at_node(node_id) else {
             return Ok(None);
@@ -2582,7 +2620,7 @@ pub fn solve_street_anchored_subgame_with_plan_and_deadline(
                     solver.oop_combos().to_vec(),
                     solver.ip_combos().to_vec(),
                 )
-            } else if config.export_action_evs {
+            } else if want_action_evs {
                 let aev = solver.action_ev_at_node(node_id).ok().map(|a| a.action_major);
                 (None, aev, Vec::new(), Vec::new())
             } else {
@@ -2610,7 +2648,8 @@ pub fn solve_street_anchored_subgame_with_plan_and_deadline(
             break;
         };
         let with_diag = compute_exploitability && step_idx == target_step_idx;
-        let Some(step) = extract_step(&solver, node_id, st_snap, with_diag)? else {
+        let want_aev = config.export_action_evs && step_idx == target_step_idx;
+        let Some(step) = extract_step(&solver, node_id, st_snap, with_diag, want_aev)? else {
             break;
         };
         path_steps.push(step);
@@ -2636,7 +2675,7 @@ pub fn solve_street_anchored_subgame_with_plan_and_deadline(
                 && child_state.outcome == crate::state::HandOutcome::Ongoing
                 && child_state.street == street_start_state.street
             {
-                if let Ok(Some(child_step)) = extract_step(&solver, child_id, &child_state, false) {
+                if let Ok(Some(child_step)) = extract_step(&solver, child_id, &child_state, false, false) {
                     closing_child_steps.push((act, child_step));
                 }
             }

@@ -25,8 +25,12 @@ from train_preflop_vnet import NUM_CLASSES, PDRPFDS2_MAGIC
 from train_v16_tourney import PDRTC2_DTYPE, PDRTC2_MAGIC
 
 
-def load_pdrpfds2(paths: list[Path], device: torch.device):
+PDRGRP01_MAGIC = b"PDRGRP01"
+
+
+def load_pdrpfds2_with_counts(paths: list[Path], device: torch.device):
     pots, effs, donks, sbs, bbs, y_sbs, y_bbs = [], [], [], [], [], [], []
+    counts: list[int] = []
     eq_table = None
     rec_floats = 6 * NUM_CLASSES
     rec_bytes = 12 + rec_floats * 4
@@ -36,6 +40,7 @@ def load_pdrpfds2(paths: list[Path], device: torch.device):
         if magic != PDRPFDS2_MAGIC:
             raise ValueError(f"Expected PDRPFDS2 in {p}, got {magic!r}")
         _, count = struct.unpack_from("<IQ", raw, 8)
+        counts.append(int(count))
         off = 20
         eq_n = NUM_CLASSES * NUM_CLASSES
         eq_arr = np.frombuffer(raw, dtype="<f4", count=eq_n, offset=off).copy()
@@ -68,17 +73,19 @@ def load_pdrpfds2(paths: list[Path], device: torch.device):
     def cat(xs):
         return torch.from_numpy(np.ascontiguousarray(np.concatenate(xs, axis=0))).to(device)
 
-    return eq_table, (cat(pots), cat(effs), cat(donks), cat(sbs), cat(bbs), cat(y_sbs), cat(y_bbs))
+    return eq_table, (cat(pots), cat(effs), cat(donks), cat(sbs), cat(bbs), cat(y_sbs), cat(y_bbs)), counts
 
 
-def load_pdrtc2_flat(paths: list[Path], device: torch.device):
+def load_pdrtc2_flat_with_counts(paths: list[Path], device: torch.device):
     ko, ki, sc, hull, reg = [], [], [], [], []
+    counts: list[int] = []
     for p in paths:
         with p.open("rb") as f:
             magic = f.read(8)
             if magic != PDRTC2_MAGIC:
                 raise ValueError(f"Bad .pdrtc2 magic in {p}: {magic!r}")
             _, total = struct.unpack("<IQ", f.read(12))
+        counts.append(int(total))
         mm = np.memmap(p, dtype=PDRTC2_DTYPE, mode="r", offset=20, shape=(total,))
         ko.append(np.asarray(mm["kappa_oop"], dtype=np.float32))
         ki.append(np.asarray(mm["kappa_ip"], dtype=np.float32))
@@ -107,7 +114,16 @@ def load_pdrtc2_flat(paths: list[Path], device: torch.device):
         cat(sc, torch.float32),
         cat(hull, torch.float32),
         cat(reg, torch.long),
-    )
+    ), counts
+
+
+def load_pdrgrp_shard(path: Path) -> np.ndarray:
+    raw = path.read_bytes()
+    if raw[:8] != PDRGRP01_MAGIC:
+        raise ValueError(f"Bad .pdrgrp magic in {path}: {raw[:8]!r}")
+    _, count = struct.unpack_from("<IQ", raw, 8)
+    arr = np.frombuffer(raw, dtype="<u8", count=count, offset=20).copy()
+    return arr
 
 
 def weighted_pf_loss(pred_sb, pred_bb, y_sb, y_bb, sb_norm, bb_norm, m_bb, m_sb, total_mass, huber_delta=0.025):
@@ -152,14 +168,32 @@ def main() -> int:
     np.random.seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    _, ce_all = load_pdrpfds2(args.chipev_pfds, device)
-    _, icm_all = load_pdrpfds2(args.icm_pfds, device)
-    tc_all = load_pdrtc2_flat(args.icm_curve2, device)
-    assert icm_all[0].shape[0] == tc_all[0].shape[0], "ICM pfds vs pdrtc2 count mismatch"
+    _, ce_all, _ = load_pdrpfds2_with_counts(args.chipev_pfds, device)
+    _, icm_all, pf_counts = load_pdrpfds2_with_counts(args.icm_pfds, device)
+    tc_all, tc_counts = load_pdrtc2_flat_with_counts(args.icm_curve2, device)
+    assert len(args.icm_pfds) == len(args.icm_curve2), (
+        f"Shard list length mismatch: {len(args.icm_pfds)} .pdrpfds vs {len(args.icm_curve2)} .pdrtc2"
+    )
+    for si, (pp, tp, pc, tc) in enumerate(zip(args.icm_pfds, args.icm_curve2, pf_counts, tc_counts)):
+        assert pc == tc, f"Shard #{si} count mismatch: {pp} ({pc}) vs {tp} ({tc})"
 
-    # Filter degenerate d_eff ~ 1e-6 outlier leaves (u_max > max_umax) with per-regime logging,
-    # and perform GROUPED scenario-family train/val split so augmented siblings of the same
-    # utility curve / harvested leaf NEVER leak across train and validation!
+    # Load per-shard `.pdrgrp` source-provenance IDs when present (guaranteeing zero source-leaf
+    # leakage even across PKO bounty mutations of the same harvested leaf!).
+    grp_parts: list[np.ndarray] = []
+    used_pdrgrp = True
+    for si, (pp, pc) in enumerate(zip(args.icm_pfds, pf_counts)):
+        gp = pp.with_suffix(".pdrgrp")
+        if gp.exists():
+            arr = load_pdrgrp_shard(gp)
+            assert arr.shape[0] == pc, f"Shard #{si} .pdrgrp count mismatch: {gp} ({arr.shape[0]}) vs {pc}"
+            # Namespace by shard index for synthetic IDs while keeping harvested leaf IDs global!
+            grp_parts.append(arr)
+        else:
+            used_pdrgrp = False
+            grp_parts.append(np.empty(0, dtype=np.uint64))
+    source_gids_all = np.concatenate(grp_parts, axis=0) if used_pdrgrp else None
+
+    # Filter degenerate d_eff ~ 1e-6 outlier leaves (u_max > max_umax) with per-regime logging.
     um_max = torch.maximum(tc_all[2][:, 4], tc_all[2][:, 5])
     dko_max = torch.maximum(tc_all[2][:, 2], tc_all[2][:, 3])
     y_ok = (
@@ -169,6 +203,7 @@ def main() -> int:
         & (icm_all[6].abs().amax(dim=1) <= args.max_umax)
     )
     keep = (um_max <= args.max_umax) & (dko_max <= args.max_umax) & y_ok
+    keep_np = keep.cpu().numpy()
     n_drop = int((~keep).sum().item())
     if n_drop > 0:
         reg_names = ["ce", "icm", "fgs", "sat", "rake", "pko"]
@@ -184,45 +219,55 @@ def main() -> int:
         )
         icm_all = tuple(t[keep] for t in icm_all)
         tc_all = tuple(t[keep] for t in tc_all)
+        if source_gids_all is not None:
+            source_gids_all = source_gids_all[keep_np]
 
-    # Group by quantized utility-curve signature (regime, donk, eff, u_max, kappa_o/i[0..4])
-    # so augmented siblings from the same source leaf stay strictly in either train or val!
     n_icm = icm_all[0].shape[0]
-    eff_np = icm_all[1].cpu().numpy()
-    donk_np = icm_all[2].cpu().numpy()
-    reg_np = tc_all[4].cpu().numpy()
-    sc_np = tc_all[2].cpu().numpy()
-    ko_np = tc_all[0].cpu().numpy()
-    ki_np = tc_all[1].cpu().numpy()
-    groups: dict[tuple, list[int]] = {}
-    for idx in range(n_icm):
-        key = (
-            int(reg_np[idx]),
-            int(donk_np[idx] > 0.5),
-            int(round(float(eff_np[idx]))),
-            round(float(sc_np[idx, 4]), 3),
-            round(float(sc_np[idx, 5]), 3),
-            round(float(ko_np[idx, 0]), 3),
-            round(float(ki_np[idx, 0]), 3),
-        )
-        groups.setdefault(key, []).append(idx)
+    groups: dict[object, list[int]] = {}
+    if source_gids_all is not None:
+        for idx in range(n_icm):
+            groups.setdefault(int(source_gids_all[idx]), []).append(idx)
+        split_mode = "exact .pdrgrp source-provenance IDs (zero harvested-leaf/PKO-sibling leakage)"
+    else:
+        eff_np = icm_all[1].cpu().numpy()
+        donk_np = icm_all[2].cpu().numpy()
+        reg_np = tc_all[4].cpu().numpy()
+        sc_np = tc_all[2].cpu().numpy()
+        ko_np = tc_all[0].cpu().numpy()
+        ki_np = tc_all[1].cpu().numpy()
+        for idx in range(n_icm):
+            key = (
+                int(reg_np[idx]),
+                int(donk_np[idx] > 0.5),
+                int(round(float(eff_np[idx]))),
+                round(float(sc_np[idx, 4]), 3),
+                round(float(sc_np[idx, 5]), 3),
+                round(float(ko_np[idx, 0]), 3),
+                round(float(ki_np[idx, 0]), 3),
+            )
+            groups.setdefault(key, []).append(idx)
+        split_mode = "fallback curve-signature keys (legacy shards without .pdrgrp)"
     rng_split = np.random.default_rng(args.seed + 77)
     group_keys = list(groups.keys())
     rng_split.shuffle(group_keys)
     target_val = max(1, int(n_icm * args.val_frac))
     val_idx, tr_idx = [], []
+    val_gkeys, tr_gkeys = set(), set()
     for gk in group_keys:
         if len(val_idx) < target_val:
             val_idx.extend(groups[gk])
+            val_gkeys.add(gk)
         else:
             tr_idx.extend(groups[gk])
+            tr_gkeys.add(gk)
+    assert tr_gkeys.isdisjoint(val_gkeys), "Grouped split violation: shared group key!"
     rng_split.shuffle(tr_idx)
     rng_split.shuffle(val_idx)
     tr_idx_t = torch.tensor(tr_idx, dtype=torch.long, device=device)
     val_idx_t = torch.tensor(val_idx, dtype=torch.long, device=device)
     print(
-        f"Grouped curve-family split: {len(groups)} unique curves -> "
-        f"icm_tr={len(tr_idx)} icm_va={len(val_idx)} (zero sibling leakage)",
+        f"Grouped split [{split_mode}]: {len(groups)} groups -> "
+        f"icm_tr={len(tr_idx)} icm_va={len(val_idx)} (disjoint verified)",
         flush=True,
     )
 

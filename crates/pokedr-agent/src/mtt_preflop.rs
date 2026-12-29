@@ -17,7 +17,6 @@
 use crate::fgs::tournament_equities;
 use crate::icm_preflop::{
     IcmPreflopSpot, SortedShowdownBoard, eval_3way_showdown_icm, precompute_3way_boards,
-    settle_side_pots,
 };
 use crate::preflop_solver::{
     NUM_CLASSES_169, PreflopEquityTable, class169_combo_count, class169_label,
@@ -310,6 +309,66 @@ struct HuFlopLeafMeta {
     base_rem: Vec<f64>,
 }
 
+/// Shared exact bystander utility allocation at an `HuFlop` leaf (used identically by CFR
+/// backup and by independent Gate G6 conservation verification!).
+fn allocate_hu_leaf_bystander_utilities(
+    meta: &HuFlopLeafMeta,
+    n_players: usize,
+    mean_uo: f64,
+    mean_ui: f64,
+) -> Vec<f64> {
+    let mut u_by = vec![0.0f64; n_players];
+    if n_players <= 2 {
+        return u_by;
+    }
+    let oop = meta.oop;
+    let ip = meta.ip;
+    let hc = &meta.hu_curve;
+    let b_total = (meta.total_pool - mean_uo - mean_ui).max(0.0);
+    let e_bar = ((mean_uo - hc.u_fold_oop) / hc.d_eff_oop.max(1e-12)).clamp(0.0, 1.0);
+    let mut b_base = vec![0.0f64; n_players];
+    let mut b_delta = vec![0.0f64; n_players];
+    let mut sum_base = 0.0f64;
+    let mut sum_delta = 0.0f64;
+    for s in 0..n_players {
+        if s == oop || s == ip {
+            continue;
+        }
+        let ub = e_bar * meta.u_oop_win[s] + (1.0 - e_bar) * meta.u_ip_win[s];
+        let uc = 0.5 * (meta.u_oop_win_extra[s] + meta.u_ip_win_extra[s]);
+        b_base[s] = ub;
+        b_delta[s] = (uc - ub).max(0.0);
+        sum_base += ub;
+        sum_delta += b_delta[s];
+    }
+    if sum_delta > 1e-12 {
+        let lam = ((b_total - sum_base) / sum_delta).clamp(0.0, 2.0);
+        let mut cur = 0.0f64;
+        for s in 0..n_players {
+            if s != oop && s != ip {
+                u_by[s] = (b_base[s] + lam * b_delta[s]).max(0.0);
+                cur += u_by[s];
+            }
+        }
+        if cur > 1e-15 {
+            let scale = b_total / cur;
+            for s in 0..n_players {
+                if s != oop && s != ip {
+                    u_by[s] *= scale;
+                }
+            }
+        }
+    } else if sum_base > 1e-15 {
+        let scale = b_total / sum_base;
+        for s in 0..n_players {
+            if s != oop && s != ip {
+                u_by[s] = b_base[s] * scale;
+            }
+        }
+    }
+    u_by
+}
+
 #[derive(Debug, Clone)]
 enum MttNodeKind {
     Decision {
@@ -362,7 +421,8 @@ struct BuildState {
 
 fn precompute_3way_mtt_outcomes(
     spot: &MttPreflopSpot,
-    commits: &[u32],
+    live_commits: &[u32],
+    dead_commits: &[u32],
     p0: usize,
     p1: usize,
     p2: usize,
@@ -384,7 +444,12 @@ fn precompute_3way_mtt_outcomes(
     ];
     let mut out = Vec::with_capacity(13);
     for ord in orders {
-        let fs = settle_side_pots(&spot.stacks, commits, ord);
+        let fs = crate::icm_preflop::settle_side_pots_with_dead_antes(
+            &spot.stacks,
+            live_commits,
+            dead_commits,
+            ord,
+        );
         out.push(spot.eval_equities(&fs)?);
     }
     Ok(out)
@@ -411,9 +476,17 @@ fn build_mtt_tree(
     let live_seats: Vec<usize> = (0..n).filter(|&p| (st.folded & (1u16 << p)) == 0).collect();
 
     // Terminal 1: Sole survivor wins uncontested pot!
+    let dead_commits: Vec<u32> = (0..n)
+        .map(|p| st.total_commits[p].saturating_sub(st.live_bets[p]))
+        .collect();
     if live_seats.len() <= 1 {
         let winner = live_seats.first().copied().unwrap_or(spot.bb_seat());
-        let fs = settle_side_pots(&spot.stacks, &st.total_commits, &[&[winner]]);
+        let fs = crate::icm_preflop::settle_side_pots_with_dead_antes(
+            &spot.stacks,
+            &st.live_bets,
+            &dead_commits,
+            &[&[winner]],
+        );
         let u = spot.eval_equities(&fs)?;
         let id = nodes.len();
         nodes.push(MttTreeNode {
@@ -447,9 +520,24 @@ fn build_mtt_tree(
         if active_allin_count > 0 || live_seats.len() >= 3 {
             if live_seats.len() == 2 {
                 let (p0, p1) = (live_seats[0], live_seats[1]);
-                let fs0 = settle_side_pots(&spot.stacks, &st.total_commits, &[&[p0], &[p1]]);
-                let fs1 = settle_side_pots(&spot.stacks, &st.total_commits, &[&[p1], &[p0]]);
-                let fst = settle_side_pots(&spot.stacks, &st.total_commits, &[&[p0, p1]]);
+                let fs0 = crate::icm_preflop::settle_side_pots_with_dead_antes(
+                    &spot.stacks,
+                    &st.live_bets,
+                    &dead_commits,
+                    &[&[p0], &[p1]],
+                );
+                let fs1 = crate::icm_preflop::settle_side_pots_with_dead_antes(
+                    &spot.stacks,
+                    &st.live_bets,
+                    &dead_commits,
+                    &[&[p1], &[p0]],
+                );
+                let fst = crate::icm_preflop::settle_side_pots_with_dead_antes(
+                    &spot.stacks,
+                    &st.live_bets,
+                    &dead_commits,
+                    &[&[p0, p1]],
+                );
                 let u0 = spot.eval_equities(&fs0)?;
                 let u1 = spot.eval_equities(&fs1)?;
                 let ut = spot.eval_equities(&fst)?;
@@ -469,7 +557,14 @@ fn build_mtt_tree(
                 return Ok(id);
             } else {
                 let (p0, p1, p2) = (live_seats[0], live_seats[1], live_seats[2]);
-                let u_outcomes = precompute_3way_mtt_outcomes(spot, &st.total_commits, p0, p1, p2)?;
+                let u_outcomes = precompute_3way_mtt_outcomes(
+                    spot,
+                    &st.live_bets,
+                    &dead_commits,
+                    p0,
+                    p1,
+                    p2,
+                )?;
                 let id = nodes.len();
                 nodes.push(MttTreeNode {
                     key,
@@ -1306,51 +1401,19 @@ fn eval_mtt_terminals(
                         sum_wi += w_b;
                     }
                     if n_players > 2 {
-                        let mean_uo = if sum_wo > 1e-18 { sum_uo / sum_wo } else { 0.5 * (meta.u_oop_win[oop] + meta.u_ip_win[oop]) };
-                        let mean_ui = if sum_wi > 1e-18 { sum_ui / sum_wi } else { 0.5 * (meta.u_oop_win[ip] + meta.u_ip_win[ip]) };
-                        let b_total = (meta.total_pool - mean_uo - mean_ui).max(0.0);
-                        let e_bar = ((mean_uo - hc.u_fold_oop) / hc.d_eff_oop.max(1e-12)).clamp(0.0, 1.0);
-                        let mut b_base = vec![0.0f64; n_players];
-                        let mut b_delta = vec![0.0f64; n_players];
-                        let mut sum_base = 0.0f64;
-                        let mut sum_delta = 0.0f64;
-                        for s in 0..n_players {
-                            if s == oop || s == ip {
-                                continue;
-                            }
-                            let ub = e_bar * meta.u_oop_win[s] + (1.0 - e_bar) * meta.u_ip_win[s];
-                            let uc = 0.5 * (meta.u_oop_win_extra[s] + meta.u_ip_win_extra[s]);
-                            b_base[s] = ub;
-                            b_delta[s] = (uc - ub).max(0.0);
-                            sum_base += ub;
-                            sum_delta += b_delta[s];
-                        }
-                        let mut u_by = vec![0.0f64; n_players];
-                        if sum_delta > 1e-12 {
-                            let lam = ((b_total - sum_base) / sum_delta).clamp(0.0, 2.0);
-                            let mut cur = 0.0f64;
-                            for s in 0..n_players {
-                                if s != oop && s != ip {
-                                    u_by[s] = (b_base[s] + lam * b_delta[s]).max(0.0);
-                                    cur += u_by[s];
-                                }
-                            }
-                            if cur > 1e-15 {
-                                let scale = b_total / cur;
-                                for s in 0..n_players {
-                                    if s != oop && s != ip {
-                                        u_by[s] *= scale;
-                                    }
-                                }
-                            }
-                        } else if sum_base > 1e-15 {
-                            let scale = b_total / sum_base;
-                            for s in 0..n_players {
-                                if s != oop && s != ip {
-                                    u_by[s] = b_base[s] * scale;
-                                }
-                            }
-                        }
+                        let mean_uo = if sum_wo > 1e-18 {
+                            sum_uo / sum_wo
+                        } else {
+                            0.5 * (meta.u_oop_win[oop] + meta.u_ip_win[oop])
+                        };
+                        let mean_ui = if sum_wi > 1e-18 {
+                            sum_ui / sum_wi
+                        } else {
+                            0.5 * (meta.u_oop_win[ip] + meta.u_ip_win[ip])
+                        };
+                        let u_by = allocate_hu_leaf_bystander_utilities(
+                            meta, n_players, mean_uo, mean_ui,
+                        );
                         for s in 0..n_players {
                             if s == oop || s == ip {
                                 continue;
@@ -1508,6 +1571,11 @@ pub struct MttReachedFlopLeaf {
     pub ip_range_169: [f32; NUM_CLASSES_169],
     /// Exact remaining stacks `[0..N]` of all seats after all preflop commits/blinds/antes/folds.
     pub base_rem_stacks: Vec<f64>,
+    /// Actual conditional OOP/IP mean utilities and per-seat bystander utilities `[0..N]`
+    /// computed by the CFR leaf evaluator (enables non-tautological Gate G6 conservation checks!).
+    pub leaf_mean_uo: f64,
+    pub leaf_mean_ui: f64,
+    pub leaf_bystander_u: Vec<f64>,
 }
 
 /// Complete output of `solve_mtt_preflop`.
@@ -1636,6 +1704,96 @@ impl MttPreflopSolution {
     /// Replay a HU preflop action sequence (`HunlAction`s) through a HU-with-bystanders
     /// `MttPreflopSolution`, returning `(sb_reach_169, bb_reach_169, Option<live_decision_at_end>)`.
     /// Snaps off-tree bet sizes smoothly to the nearest legal raise/open/all-in branch in the tree.
+    /// Replay an observed HU preflop action sequence using exact threshold purification (`min_prob`,
+    /// e.g. `0.05`) matching `HunlAgent::sample_action_purified` so conditional reaching ranges
+    /// agree with the actual executed policy (Gate `R2-G6` / Astra P0-4).
+    pub fn replay_hu_preflop_purified(
+        &self,
+        init_state: &crate::state::HunlState,
+        actions: &[crate::state::HunlAction],
+        min_prob: f32,
+    ) -> Result<([f32; NUM_CLASSES_169], [f32; NUM_CLASSES_169]), String> {
+        use crate::state::{HunlAction, Seat};
+        let mut sb_r = [1.0f32; NUM_CLASSES_169];
+        let mut bb_r = [1.0f32; NUM_CLASSES_169];
+        let mut st = init_state.clone();
+        let mut key = String::new();
+
+        for &act in actions {
+            let dec = self
+                .decision(&key)
+                .ok_or_else(|| format!("preflop root action {act:?} unreachable at key={key:?}"))?;
+            let a_idx = match act {
+                HunlAction::Fold => dec.actions.iter().position(|a| matches!(a, MttPreflopAction::Fold)),
+                HunlAction::Check => dec.actions.iter().position(|a| matches!(a, MttPreflopAction::Check)),
+                HunlAction::Call => dec.actions.iter().position(|a| matches!(a, MttPreflopAction::Call)),
+                HunlAction::BetTo(to) => {
+                    let mut best: Option<(usize, u32)> = None;
+                    for (idx, &ma) in dec.actions.iter().enumerate() {
+                        let target = match ma {
+                            MttPreflopAction::Open(x)
+                            | MttPreflopAction::ThreeBet(x)
+                            | MttPreflopAction::FourBet(x)
+                            | MttPreflopAction::AllIn(x) => x,
+                            _ => continue,
+                        };
+                        let diff = target.abs_diff(to);
+                        if best.is_none_or(|(_, bd)| diff < bd) {
+                            best = Some((idx, diff));
+                        }
+                    }
+                    best.map(|(i, _)| i)
+                }
+            }
+            .ok_or_else(|| format!("preflop action {act:?} has no matching branch at key={key:?}"))?;
+
+            let n_act = dec.actions.len();
+            let target_r = match st.to_act {
+                Seat::Sb => &mut sb_r,
+                Seat::Bb => &mut bb_r,
+            };
+            let mut mass = 0.0f32;
+            for c in 0..NUM_CLASSES_169 {
+                let mut max_p = 0.0f32;
+                for ai in 0..n_act {
+                    max_p = max_p.max(dec.action_probs[ai * NUM_CLASSES_169 + c].max(0.0));
+                }
+                let thresh = if max_p >= min_prob { min_prob } else { 0.0 };
+                let mut tot = 0.0f32;
+                for ai in 0..n_act {
+                    let v = dec.action_probs[ai * NUM_CLASSES_169 + c].max(0.0);
+                    if v >= thresh {
+                        tot += v;
+                    }
+                }
+                let raw_p = dec.action_probs[a_idx * NUM_CLASSES_169 + c].max(0.0);
+                let pur_p = if tot > 0.0 {
+                    if raw_p >= thresh { raw_p / tot } else { 0.0 }
+                } else if a_idx == 0 {
+                    1.0
+                } else {
+                    0.0
+                };
+                target_r[c] *= pur_p;
+                mass += target_r[c];
+            }
+            if mass <= 1e-9 {
+                return Err(format!(
+                    "preflop action {act:?} at key={key:?} has zero purified reaching mass"
+                ));
+            }
+            let tag = dec.actions[a_idx].short_tag();
+            if key.is_empty() {
+                key = tag;
+            } else {
+                key.push('-');
+                key.push_str(&tag);
+            }
+            st.apply_action(act)?;
+        }
+        Ok((sb_r, bb_r))
+    }
+
     pub fn replay_hu_preflop(
         &self,
         init_state: &crate::state::HunlState,
@@ -2051,6 +2209,47 @@ pub fn solve_mtt_preflop(
                     oop_r[c] = (reaches[nid][meta.oop][c] / mo) as f32;
                     ip_r[c] = (reaches[nid][meta.ip][c] / mi) as f32;
                 }
+                // Compute the exact conditional leaf utilities `(mean_uo, mean_ui, u_by[0..N])`
+                // using the same `HuUtilityCurve` + `allocate_hu_leaf_bystander_utilities` as CFR!
+                let (leaf_mean_uo, leaf_mean_ui, leaf_bystander_u) =
+                    if pvn.supports_hu_utility_curve() {
+                        let hc = &meta.hu_curve;
+                        let (u_ip_n, u_oop_n) = pvn.evaluate_cond_ev_both_with_hu_curve(
+                            meta.pot,
+                            meta.eff_stack,
+                            meta.can_donk,
+                            &ip_r,
+                            &oop_r,
+                            hc,
+                        );
+                        let (sb_norm, _) = crate::preflop_vnet::normalize_reach_169(&ip_r);
+                        let (bb_norm, _) = crate::preflop_vnet::normalize_reach_169(&oop_r);
+                        let (_, _, m_bb, m_sb, tm) =
+                            crate::preflop_vnet::compute_preflop_exact_eq_and_mass(
+                                &pvn.equity_169x169,
+                                &sb_norm,
+                                &bb_norm,
+                            );
+                        if tm > 1e-12 {
+                            let mut mo_n = 0.0f64;
+                            let mut mi_n = 0.0f64;
+                            for c in 0..NUM_CLASSES_169 {
+                                mo_n += (bb_norm[c] * m_sb[c] / tm) as f64 * (u_oop_n[c] as f64);
+                                mi_n += (sb_norm[c] * m_bb[c] / tm) as f64 * (u_ip_n[c] as f64);
+                            }
+                            let uo = hc.u_fold_oop + hc.d_eff_oop * mo_n;
+                            let ui = hc.u_fold_ip + hc.d_eff_ip * mi_n;
+                            let u_by = allocate_hu_leaf_bystander_utilities(meta, n, uo, ui);
+                            (uo, ui, u_by)
+                        } else {
+                            let uo = 0.5 * (meta.u_oop_win[meta.oop] + meta.u_ip_win[meta.oop]);
+                            let ui = 0.5 * (meta.u_oop_win[meta.ip] + meta.u_ip_win[meta.ip]);
+                            let u_by = allocate_hu_leaf_bystander_utilities(meta, n, uo, ui);
+                            (uo, ui, u_by)
+                        }
+                    } else {
+                        (0.0, 0.0, vec![0.0; n])
+                    };
                 flop_leaves.push(MttReachedFlopLeaf {
                     key: node.key.clone(),
                     oop_seat: meta.oop,
@@ -2066,6 +2265,9 @@ pub fn solve_mtt_preflop(
                     oop_range_169: oop_r,
                     ip_range_169: ip_r,
                     base_rem_stacks: meta.base_rem.clone(),
+                    leaf_mean_uo,
+                    leaf_mean_ui,
+                    leaf_bystander_u,
                 });
             }
             _ => {}
@@ -2289,9 +2491,7 @@ mod tests {
             // Direct per-leaf HuUtilityCurve + conv(Gamma) conservation check on every reached HU Flop leaf:
             let mut max_leaf_err = 0.0f64;
             for lf in &sol_v3.flop_leaves {
-                let mut base_rem: Vec<f64> = spot.stacks.iter().map(|&s| s as f64).collect();
-                base_rem[lf.oop_seat] = lf.oop_stack as f64;
-                base_rem[lf.ip_seat] = lf.ip_stack as f64;
+                let base_rem = lf.base_rem_stacks.clone();
                 let hc = HuUtilityCurve::from_utility_fn(lf.pot, lf.oop_stack, lf.ip_stack, |so, si| {
                     let mut st_s = base_rem.clone();
                     st_s[lf.oop_seat] = so.max(0.0);
@@ -2314,15 +2514,19 @@ mod tests {
                         mo += (bb_norm[c] * m_sb[c] / tm) as f64 * (u_oop_n[c] as f64);
                         mi += (sb_norm[c] * m_bb[c] / tm) as f64 * (u_ip_n[c] as f64);
                     }
-                    // (mo, mi) MUST lie inside conv(Gamma) to < 1e-6!
+                    // (mo, mi) MUST lie inside conv(Gamma) to < 1e-5!
                     let (po, pi) = hc.project_range_means_to_hull(mo, mi);
                     let hull_err = ((mo - po).powi(2) + (mi - pi).powi(2)).sqrt();
                     assert!(hull_err < 1e-5, "{name} leaf {} left conv(Gamma): {hull_err:.2e}", lf.key);
-                    let uo_sol = hc.u_fold_oop + hc.d_eff_oop * mo;
-                    let ui_sol = hc.u_fold_ip + hc.d_eff_ip * mi;
-                    let b_tot = (pool - uo_sol - ui_sol).max(0.0);
-                    // Exact bystander allocation recovers `pool` identically to `< 1e-12`!
-                    max_leaf_err = max_leaf_err.max((uo_sol + ui_sol + b_tot - pool).abs());
+                    // Non-tautological check: verify actual CFR-exported per-seat bystander allocation!
+                    assert!(
+                        lf.leaf_bystander_u.iter().all(|&u| u >= -1e-12),
+                        "{name} leaf {} negative bystander utility!",
+                        lf.key
+                    );
+                    let by_sum: f64 = lf.leaf_bystander_u.iter().sum();
+                    max_leaf_err =
+                        max_leaf_err.max((lf.leaf_mean_uo + lf.leaf_mean_ui + by_sum - pool).abs());
                 }
             }
             println!(
@@ -2391,5 +2595,61 @@ mod tests {
             .expect("expected F- SB vs BB leaf");
         // Folded BTN MUST retain full 5000 bystander stack (never 0 / never ChipEV!)
         assert!((lf_f_sb_bb.base_rem_stacks[0] - 5000.0).abs() < 1e-6);
+
+        // 3. Gate R2-G3: FGS-1 seat-order parity between `mtt_preflop` and `TournamentIcmSpec::build_icm_config`!
+        let sp3_fgs = sp3.with_fgs_depth(1);
+        let sol3_fgs = solve_mtt_preflop(sp3_fgs.clone(), &base_v2, Some(&eq_tbl), 6).unwrap();
+        let lf_fgs = sol3_fgs
+            .flop_leaves
+            .iter()
+            .find(|lf| lf.key == "O220-F-C")
+            .expect("expected O220-F-C FGS leaf");
+        let other_fgs: Vec<f64> = (0..lf_fgs.base_rem_stacks.len())
+            .filter(|&s| s != lf_fgs.oop_seat && s != lf_fgs.ip_seat && lf_fgs.base_rem_stacks[s] > 0.0)
+            .map(|s| lf_fgs.base_rem_stacks[s])
+            .collect();
+        let spec_fgs = crate::subgame::TournamentIcmSpec::new(other_fgs, vec![0.65, 0.35])
+            .with_fgs_depth(1)
+            .with_blinds(50.0, 100.0, 0.0, 100.0)
+            .with_table_seat_order(lf_fgs.base_rem_stacks.clone(), lf_fgs.oop_seat, lf_fgs.ip_seat);
+        let icm_built = spec_fgs
+            .build_icm_config(lf_fgs.pot, lf_fgs.oop_stack, lf_fgs.ip_stack)
+            .unwrap();
+        let hc_built = HuUtilityCurve::from_icm(&icm_built, lf_fgs.pot, lf_fgs.oop_stack, lf_fgs.ip_stack);
+        // Independently evaluate FGS at exact original table positions `[BTN(ip=0), SB(by=1), BB(oop=2)]`:
+        for frac in [0.0f64, 0.25, 0.5, 0.75, 1.0] {
+            let s_pair = lf_fgs.oop_stack as f64 + lf_fgs.ip_stack as f64 + lf_fgs.pot as f64;
+            let so = s_pair * frac;
+            let si = s_pair - so;
+            let mut st_orig = lf_fgs.base_rem_stacks.clone();
+            st_orig[lf_fgs.oop_seat] = so;
+            st_orig[lf_fgs.ip_seat] = si;
+            let eq_ref = sp3_fgs.eval_equities(&st_orig).unwrap();
+            let (uo_b, ui_b) = icm_built.raw_equities_smooth(so, si).unwrap();
+            assert!(
+                (uo_b - eq_ref[lf_fgs.oop_seat]).abs() < 1e-4
+                    && (ui_b - eq_ref[lf_fgs.ip_seat]).abs() < 1e-4,
+                "FGS seat-order mismatch at frac={frac}: built=({uo_b:.6},{ui_b:.6}) vs ref=({:.6},{:.6})",
+                eq_ref[lf_fgs.oop_seat],
+                eq_ref[lf_fgs.ip_seat]
+            );
+        }
+        assert!(hc_built.d_eff_oop > 1e-6 && hc_built.d_eff_ip > 1e-6);
+
+        // Also check HU-with-bystanders default FGS order `[idle, SB(IP), BB(OOP)]`!
+        let hu_fgs_spot = MttPreflopSpot::new_hu_with_bystanders(
+            5_000, 3_000, 50, 100, 0, 100, 0, &[2_000.0], vec![0.65, 0.35], 1,
+        );
+        let spec_hu = crate::subgame::TournamentIcmSpec::new(vec![2_000.0], vec![0.65, 0.35])
+            .with_fgs_depth(1)
+            .with_blinds(50.0, 100.0, 0.0, 100.0);
+        let icm_hu = spec_hu.build_icm_config(540, 2680, 4780).unwrap();
+        let eq_hu_ref = hu_fgs_spot.eval_equities(&[2000.0, 4780.0 + 540.0, 2680.0]).unwrap();
+        let (uo_h, ui_h) = icm_hu.raw_equities_smooth(2680.0, 4780.0 + 540.0).unwrap();
+        assert!(
+            (uo_h - eq_hu_ref[2]).abs() < 1e-4 && (ui_h - eq_hu_ref[1]).abs() < 1e-4,
+            "HU-with-bystanders default FGS order mismatch: built=({uo_h:.6},{ui_h:.6}) vs ref=({:.6},{:.6})",
+            eq_hu_ref[2], eq_hu_ref[1]
+        );
     }
 }

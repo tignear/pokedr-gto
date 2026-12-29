@@ -207,17 +207,24 @@ impl IcmPreflopSpot {
 /// - `commits[p]`: total chips committed by player `p` (`init_stacks[p]` if all-in, `posted[p]` if folded).
 /// - `rank_groups`: live showdown contenders grouped from STRONGEST to WEAKEST; players inside
 ///   the same inner slice tied for that rank and split each eligible pot layer equally.
-pub fn settle_side_pots(
+/// Exact multi-way side-pot settlement separating **dead antes** (`dead_commits`, which go into
+/// the main pot and are NEVER returned as uncalled excess to a losing poster) from **live betting
+/// commitments** (`live_commits`, which build matched side pots and return true uncalled excess).
+pub fn settle_side_pots_with_dead_antes(
     init_stacks: &[u32],
-    commits: &[u32],
+    live_commits: &[u32],
+    dead_commits: &[u32],
     rank_groups: &[&[usize]],
 ) -> Vec<f64> {
     let n = init_stacks.len();
     let mut final_stacks: Vec<f64> = (0..n)
-        .map(|p| init_stacks[p].saturating_sub(commits[p]) as f64)
+        .map(|p| {
+            let tot = live_commits[p].saturating_add(dead_commits[p]);
+            init_stacks[p].saturating_sub(tot) as f64
+        })
         .collect();
+    let dead_pot: f64 = dead_commits.iter().map(|&c| c as f64).sum();
 
-    // Determine exact rank tier for every live contender (smaller = stronger).
     let mut live_tier = vec![usize::MAX; n];
     for (tier, grp) in rank_groups.iter().enumerate() {
         for &p in *grp {
@@ -225,13 +232,11 @@ pub fn settle_side_pots(
         }
     }
 
-    // Collect distinct positive commitment levels across live contenders; any folded commit
-    // contributes to the lowest pot layers up to its commit level, while any uncalled over-commit
-    // above the highest rival commit naturally returns to its sole contributor!
-    let mut levels: Vec<u32> = commits.iter().copied().filter(|&c| c > 0).collect();
+    let mut levels: Vec<u32> = live_commits.iter().copied().filter(|&c| c > 0).collect();
     levels.sort_unstable();
     levels.dedup();
 
+    let mut dead_awarded = false;
     let mut prev = 0u32;
     for lvl in levels {
         let delta = lvl - prev;
@@ -244,7 +249,7 @@ pub fn settle_side_pots(
         let mut sole_contributor: Option<usize> = None;
         let mut n_contributors = 0usize;
         for p in 0..n {
-            if commits[p] >= lvl {
+            if live_commits[p] >= lvl {
                 layer_pot += delta as f64;
                 n_contributors += 1;
                 sole_contributor = Some(p);
@@ -257,11 +262,9 @@ pub fn settle_side_pots(
             }
         }
         if eligible_live.is_empty() {
-            // Dead chips above all live stacks (shouldn't happen unless folded > live, return to contributor)
             if n_contributors == 1 {
                 final_stacks[sole_contributor.unwrap()] += layer_pot;
-            } else {
-                // Split among strongest live contenders overall
+            } else if !rank_groups.is_empty() && !rank_groups[0].is_empty() {
                 let top = rank_groups[0];
                 let share = layer_pot / top.len() as f64;
                 for &w in top {
@@ -269,6 +272,10 @@ pub fn settle_side_pots(
                 }
             }
         } else {
+            if !dead_awarded && dead_pot > 0.0 {
+                layer_pot += dead_pot;
+                dead_awarded = true;
+            }
             let winners: Vec<usize> = eligible_live
                 .into_iter()
                 .filter(|&p| live_tier[p] == best_tier)
@@ -281,7 +288,23 @@ pub fn settle_side_pots(
         prev = lvl;
     }
 
+    if !dead_awarded && dead_pot > 0.0 && !rank_groups.is_empty() && !rank_groups[0].is_empty() {
+        let top = rank_groups[0];
+        let share = dead_pot / top.len() as f64;
+        for &w in top {
+            final_stacks[w] += share;
+        }
+    }
     final_stacks
+}
+
+pub fn settle_side_pots(
+    init_stacks: &[u32],
+    commits: &[u32],
+    rank_groups: &[&[usize]],
+) -> Vec<f64> {
+    let zeros = vec![0u32; init_stacks.len()];
+    settle_side_pots_with_dead_antes(init_stacks, commits, &zeros, rank_groups)
 }
 
 /// The 13 exact strict/tied rank orderings of 3 showdown players `(0, 1, 2)`:

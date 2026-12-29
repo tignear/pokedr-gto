@@ -2383,12 +2383,16 @@ pub fn generate_preflop_icm_dataset(
     // & FGS-1, 6-Max ChipEV, 8-Max Sat & FT) so PDRPFVN3-ICM Gen-2 trains on true MTT preflop
     // distributions instead of 200BB HUNL + synthetic ranges!
     struct HarvestedMttLeaf {
+        source_group_id: u64,
         pot: u32,
         oop_stack: u32,
         ip_stack: u32,
+        oop_seat: usize,
+        ip_seat: usize,
         can_donk: bool,
         oop_range: [f32; NUM_CLASSES_169],
         ip_range: [f32; NUM_CLASSES_169],
+        full_rem_stacks: Vec<f64>,
         other_stacks: Vec<f64>,
         payouts: Vec<f64>,
         fgs_depth: u8,
@@ -2398,6 +2402,26 @@ pub fn generate_preflop_icm_dataset(
         bb_ante: f64,
         regime_tag: u32,
     }
+    let hash_source_leaf = |spot_idx: usize, sp: &crate::mtt_preflop::MttPreflopSpot, leaf_key: &str| -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |bytes: &[u8]| {
+            for &b in bytes {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        mix(b"HARVEST");
+        mix(&(spot_idx as u64).to_le_bytes());
+        for &s in &sp.stacks { mix(&s.to_le_bytes()); }
+        for &p in &sp.payouts { mix(&p.to_bits().to_le_bytes()); }
+        mix(&sp.small_blind.to_le_bytes());
+        mix(&sp.big_blind.to_le_bytes());
+        mix(&sp.ante.to_le_bytes());
+        mix(&sp.bb_ante.to_le_bytes());
+        mix(&[sp.fgs_depth]);
+        mix(leaf_key.as_bytes());
+        h
+    };
     let harvested_leaves: Vec<HarvestedMttLeaf> = if let Some(seed_pvn) = mtt_seed_pfvn {
         use crate::mtt_preflop::{MttPreflopSpot, solve_mtt_preflop};
         let specs: Vec<(u32, MttPreflopSpot)> = vec![
@@ -2430,24 +2454,29 @@ pub fn generate_preflop_icm_dataset(
             (1, MttPreflopSpot::new(vec![5800, 4600, 3400, 2900, 1850, 1100, 900, 650], 50, 100, 0, 100, vec![35.0, 21.0, 14.0, 10.0, 7.5, 5.5, 4.0, 3.0])),
         ];
         let mut out_leaves = Vec::new();
-        for (rtag, sp) in &specs {
+        for (spot_idx, (rtag, sp)) in specs.iter().enumerate() {
             if let Ok(sol) = solve_mtt_preflop(sp.clone(), seed_pvn, None, 110) {
                 for lf in sol.flop_leaves {
                     if lf.reach_prob >= 0.001 && lf.pot > 0 && lf.oop_stack.min(lf.ip_stack) >= 150 {
                         // Use exact remaining stacks of folded bystanders after all blinds/antes/commits
-                        // (NEVER `live` street bets!).
+                        // AND retain original full table action-order stack vector + `(oop_seat, ip_seat)`
+                        // so FGS blind rotation matches the real table bit-for-bit!
                         let others: Vec<f64> = (0..lf.base_rem_stacks.len())
                             .filter(|&s| s != lf.oop_seat && s != lf.ip_seat)
                             .map(|s| lf.base_rem_stacks[s])
                             .filter(|&x| x > 0.0)
                             .collect();
                         out_leaves.push(HarvestedMttLeaf {
+                            source_group_id: hash_source_leaf(spot_idx, sp, &lf.key),
                             pot: lf.pot,
                             oop_stack: lf.oop_stack,
                             ip_stack: lf.ip_stack,
+                            oop_seat: lf.oop_seat,
+                            ip_seat: lf.ip_seat,
                             can_donk: lf.can_donk,
                             oop_range: lf.oop_range_169,
                             ip_range: lf.ip_range_169,
+                            full_rem_stacks: lf.base_rem_stacks,
                             other_stacks: others,
                             payouts: sp.payouts.clone(),
                             fgs_depth: sp.fgs_depth,
@@ -2491,6 +2520,7 @@ pub fn generate_preflop_icm_dataset(
 
     let mut rng = SplitMix::new(seed);
     let mut curve_records = Vec::with_capacity(num_samples);
+    let mut source_groups = Vec::with_capacity(num_samples);
     let mut written = 0usize;
     let mut max_hull_err = 0.0f64;
 
@@ -2508,11 +2538,11 @@ pub fn generate_preflop_icm_dataset(
         let regime = rng.next_f32();
         let pot_eval = 1000u32;
         let use_harvested = !harvested_leaves.is_empty() && regime < 0.62;
-        let (eff_eval, can_donk_pf, mut sb_raw, mut bb_raw, harvested_curve_opt) = if use_harvested {
+        let (eff_eval, can_donk_pf, mut sb_raw, mut bb_raw, harvested_curve_opt, src_gid) = if use_harvested {
             let lf = &harvested_leaves[(rng.next_u64() as usize) % harvested_leaves.len()];
             let scale = pot_eval as f64 / lf.pot.max(1) as f64;
-            let oop_s = ((lf.oop_stack as f64 * scale).round() as u32).clamp(50, 50_000);
-            let ip_s = ((lf.ip_stack as f64 * scale).round() as u32).clamp(50, 50_000);
+            let oop_s = ((lf.oop_stack as f64 * scale).round() as u32).clamp(50, 250_000);
+            let ip_s = ((lf.ip_stack as f64 * scale).round() as u32).clamp(50, 250_000);
             let eff_s = oop_s.min(ip_s);
             let mut sb_r = lf.ip_range;
             let mut bb_r = lf.oop_range;
@@ -2529,13 +2559,25 @@ pub fn generate_preflop_icm_dataset(
                 .iter()
                 .map(|&x| (x * scale).max(50.0))
                 .collect();
+            let mut scaled_full: Vec<f64> = lf
+                .full_rem_stacks
+                .iter()
+                .map(|&x| if x > 0.0 { (x * scale).max(50.0) } else { 0.0 })
+                .collect();
+            if lf.oop_seat < scaled_full.len() {
+                scaled_full[lf.oop_seat] = oop_s as f64;
+            }
+            if lf.ip_seat < scaled_full.len() {
+                scaled_full[lf.ip_seat] = ip_s as f64;
+            }
             let (reg_tag, hc) = if lf.regime_tag == 0 || scaled_others.is_empty() || lf.payouts.len() <= 1 {
                 (0u32, pokedr_core::HuUtilityCurve::chipev(pot_eval, eff_s, 0, 0))
             } else {
                 let add_pko = rng.next_f32() < 0.20;
                 let spec = crate::subgame::TournamentIcmSpec::new(scaled_others.clone(), lf.payouts.clone())
                     .with_fgs_depth(if add_pko { 0 } else { lf.fgs_depth })
-                    .with_blinds(lf.sb * scale, lf.bb * scale, lf.ante * scale, lf.bb_ante * scale);
+                    .with_blinds(lf.sb * scale, lf.bb * scale, lf.ante * scale, lf.bb_ante * scale)
+                    .with_table_seat_order(scaled_full, lf.oop_seat, lf.ip_seat);
                 let mut icm = spec
                     .build_icm_config(pot_eval, oop_s, ip_s)
                     .unwrap_or_else(|_| {
@@ -2559,7 +2601,8 @@ pub fn generate_preflop_icm_dataset(
                 };
                 (rt, pokedr_core::HuUtilityCurve::from_icm(&icm, pot_eval, oop_s, ip_s))
             };
-            (eff_s, lf.can_donk, sb_r, bb_r, Some((reg_tag, oop_s, ip_s, hc)))
+            // All PKO & range perturbations of this harvested leaf inherit the SAME source_group_id!
+            (eff_s, lf.can_donk, sb_r, bb_r, Some((reg_tag, oop_s, ip_s, hc)), lf.source_group_id)
         } else {
             let (pot, eff, can_donk_pf, sb_r, bb_r) = if regime < 0.80 {
                 sample_preflop_tree_spot(&mut rng, blueprint)
@@ -2593,8 +2636,9 @@ pub fn generate_preflop_icm_dataset(
             };
             let eff_s = ((eff as f64 / pot.max(1) as f64) * pot_eval as f64)
                 .round()
-                .clamp(50.0, 50_000.0) as u32;
-            (eff_s, can_donk_pf, sb_r, bb_r, None)
+                .clamp(50.0, 250_000.0) as u32;
+            let synth_gid = (1u64 << 63) | ((seed ^ (written as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) & ((1u64 << 63) - 1));
+            (eff_s, can_donk_pf, sb_r, bb_r, None, synth_gid)
         };
         if sb_raw.iter().copied().sum::<f32>() <= 1e-8 { sb_raw.fill(1.0); }
         if bb_raw.iter().copied().sum::<f32>() <= 1e-8 { bb_raw.fill(1.0); }
@@ -2670,6 +2714,7 @@ pub fn generate_preflop_icm_dataset(
         curve_records.push(crate::tourney_dataset::HuTourneyCurveRecord::from_hu_curve(
             &hc, 0.0, reg_tag,
         ));
+        source_groups.push(src_gid);
 
         written += 1;
         if log_interval > 0 && (written % log_interval == 0 || written == num_samples) {
@@ -2685,6 +2730,23 @@ pub fn generate_preflop_icm_dataset(
     w.flush().map_err(|e| format!("flush failed: {e}"))?;
     let tc2_path = out_path.with_extension("pdrtc2");
     crate::tourney_dataset::write_pdrtc2_file(&tc2_path, 30, &curve_records)?;
+    // Write source-provenance group IDs (`.pdrgrp`) so train/val splitting guarantees
+    // zero source-leaf intersection across all range & PKO mutations!
+    let grp_path = out_path.with_extension("pdrgrp");
+    let grp_file = File::create(&grp_path)
+        .map_err(|e| format!("failed to create {}: {e}", grp_path.display()))?;
+    let mut gw = BufWriter::new(grp_file);
+    gw.write_all(b"PDRGRP01")
+        .map_err(|e| format!("write pdrgrp magic failed: {e}"))?;
+    gw.write_all(&1u32.to_le_bytes())
+        .map_err(|e| format!("write pdrgrp version failed: {e}"))?;
+    gw.write_all(&(source_groups.len() as u64).to_le_bytes())
+        .map_err(|e| format!("write pdrgrp count failed: {e}"))?;
+    for gid in &source_groups {
+        gw.write_all(&gid.to_le_bytes())
+            .map_err(|e| format!("write pdrgrp gid failed: {e}"))?;
+    }
+    gw.flush().map_err(|e| format!("flush pdrgrp failed: {e}"))?;
     Ok(())
 }
 

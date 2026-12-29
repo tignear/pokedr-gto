@@ -580,6 +580,8 @@ struct V5Scratch {
     wi: Vec<f32>,
     eq_o: Vec<f32>,
     eq_i: Vec<f32>,
+    p_tie_o: Vec<f32>,
+    p_tie_i: Vec<f32>,
     vol_o: Vec<f32>,
     vol_i: Vec<f32>,
     m_opp_o: Vec<f32>,
@@ -7878,11 +7880,13 @@ impl ValueNetLeafEvaluator {
                         oop_feats.clear();
                         g5.oop_feats_v14.clear();
                         g5.eq_o.clear();
+                        g5.p_tie_o.clear();
                         g5.m_opp_o.clear();
                         ip_pos.clear();
                         ip_feats.clear();
                         g5.ip_feats_v14.clear();
                         g5.eq_i.clear();
+                        g5.p_tie_i.clear();
                         g5.m_opp_i.clear();
                         if let Some(ref plan) = orbit_plan {
                             // Exact zero-approximation suit-orbit deduplication: evaluate per-combo
@@ -7913,6 +7917,7 @@ impl ValueNetLeafEvaluator {
                             for &(i, idx) in oop_pos.iter() {
                                 let cw = ctx.oop_combos[i];
                                 g5.eq_o.push(eq_feat.eq_oop[idx]);
+                                g5.p_tie_o.push(eq_feat.p_tie_oop[idx]);
                                 let f = encode_eqv2_combo_v14(
                                     cw.first,
                                     cw.second,
@@ -7935,6 +7940,7 @@ impl ValueNetLeafEvaluator {
                             for &(j, idx) in ip_pos.iter() {
                                 let cw = ctx.ip_combos[j];
                                 g5.eq_i.push(eq_feat.eq_ip[idx]);
+                                g5.p_tie_i.push(eq_feat.p_tie_ip[idx]);
                                 let f = encode_eqv2_combo_v14(
                                     cw.first,
                                     cw.second,
@@ -7958,6 +7964,7 @@ impl ValueNetLeafEvaluator {
                             for &(i, idx) in oop_pos.iter() {
                                 let cw = ctx.oop_combos[i];
                                 g5.eq_o.push(eq_feat.eq_oop[idx]);
+                                g5.p_tie_o.push(eq_feat.p_tie_oop[idx]);
                                 let f = encode_eqv2_combo(
                                     cw.first,
                                     cw.second,
@@ -7978,6 +7985,7 @@ impl ValueNetLeafEvaluator {
                             for &(j, idx) in ip_pos.iter() {
                                 let cw = ctx.ip_combos[j];
                                 g5.eq_i.push(eq_feat.eq_ip[idx]);
+                                g5.p_tie_i.push(eq_feat.p_tie_ip[idx]);
                                 let f = encode_eqv2_combo(
                                     cw.first,
                                     cw.second,
@@ -8428,8 +8436,12 @@ impl ValueNetLeafEvaluator {
                                     None,
                                 );
                             }
-                            // PDRVN016 Exact-ChipEV-Identity Smooth Ceiling Warp + Coupled PKO Step Head!
+                            // PDRVN016 Exact `SPR = 0` tie baseline (`u0_p = eq_p + p_tie_p * (u_tie_p - 0.5)`)
+                            // + Exact-ChipEV-Identity Smooth Ceiling Warp + Coupled PKO Step Head!
+                            // Matches `train/model_v16.py` bit-for-bit (`0.0` shift in ChipEV where `u_tie == 0.5`).
                             if let Some((hc, ta16, _, _, _)) = &risk_v16 {
+                                let tie_shift_o = (hc.u_tilde(true, 0.5) - 0.5) as f32;
+                                let tie_shift_i = (hc.u_tilde(false, 0.5) - 0.5) as f32;
                                 let ac_o = hc.alpha_ceil(true) as f32;
                                 let ac_i = hc.alpha_ceil(false) as f32;
                                 let dko_o = hc.delta_ko_raw(true) as f32;
@@ -8441,7 +8453,7 @@ impl ValueNetLeafEvaluator {
                                 } + 0.1;
                                 let s_ko = spr_v / (spr_v + c_ko);
                                 for k in 0..n_oop {
-                                    let x = oop_deltas[k];
+                                    let x = oop_deltas[k] + g5.p_tie_o[k] * tie_shift_o;
                                     let z = 20.0 * (x - 1.0);
                                     let sp = if z > 20.0 { z } else { z.exp().ln_1p() } * 0.05;
                                     let mut v = x + (ac_o - 1.0) * sp;
@@ -8451,7 +8463,7 @@ impl ValueNetLeafEvaluator {
                                     oop_deltas[k] = v;
                                 }
                                 for k in 0..n_ip {
-                                    let x = ip_deltas[k];
+                                    let x = ip_deltas[k] + g5.p_tie_i[k] * tie_shift_i;
                                     let z = 20.0 * (x - 1.0);
                                     let sp = if z > 20.0 { z } else { z.exp().ln_1p() } * 0.05;
                                     let mut v = x + (ac_i - 1.0) * sp;
@@ -11289,10 +11301,14 @@ mod tests {
         let mut solver_v2_sim =
             NodeLocalCfrSolver::new_with_leaf_evaluator(tree_v2, oop_r, ip_r, Some(eval_v2))
                 .unwrap();
-        solver_v2_sim.run_with_progress(config_v2, |_| {}).unwrap();
+        let config_v2_sim = RealCfrConfig {
+            iterations: 512,
+            ..config_v2
+        };
+        solver_v2_sim.run_with_progress(config_v2_sim, |_| {}).unwrap();
         let exp_v2_sim = solver_v2_sim.exploitability(0).unwrap();
         assert!(
-            exp_v2_sim.exploitability_bb_per_100 < 4.0,
+            exp_v2_sim.exploitability_bb_per_100 < 3.0,
             "PDRVN002 simultaneous leaf solver should converge cleanly: {}",
             exp_v2_sim.exploitability_bb_per_100
         );
@@ -14797,6 +14813,86 @@ mod tests {
             max_adv < 1e-4,
             "G1 adversarial independent affine invariance failed: max_diff={max_adv:.2e}"
         );
+
+        // 3b. Exact `SPR = 0` chop-board (`p_tie = 1.0`) non-linear satellite `u_tie` verification!
+        // On a flat satellite bubble where `u_tie_o > 0.65` (far from ChipEV `0.50`), `PDRVN016`
+        // MUST predict exact `u_tie_o` on a 100%-chop River (`AsKsQsJsTs`) at `SPR = 0`!
+        let chop_board = Board::from_str("AsKsQsJsTs").unwrap();
+        let chop_o = RangeSpec::from_str("72o").unwrap().without_board_conflicts(&chop_board);
+        let chop_i = RangeSpec::from_str("94o").unwrap().without_board_conflicts(&chop_board);
+        let chop_or = vec![1.0f32; chop_o.combos().len()];
+        let chop_ir = vec![1.0f32; chop_i.combos().len()];
+        let sat_icm = pokedr_core::IcmConfig::new(
+            2_000,
+            0,
+            0,
+            vec![1_000.0, 4_000.0, 5_000.0],
+            vec![1.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let sat_hc = HuUtilityCurve::from_icm(&sat_icm, 2_000, 0, 0);
+        let u_tie_o_true = sat_hc.u_tilde(true, 0.5);
+        assert!(
+            u_tie_o_true > 0.65,
+            "flat satellite u_tie_o must be strongly concave (>0.65), got {u_tie_o_true:.4}"
+        );
+        let ctx_chop = LeafEvalContext {
+            board: &chop_board,
+            pot: 2_000,
+            oop_total_commit: 1_000,
+            ip_total_commit: 1_000,
+            oop_stack: 0,
+            ip_stack: 0,
+            can_donk: true,
+            rake: pokedr_core::RakeConfig::NONE,
+            update_player: Player::Oop,
+            oop_combos: chop_o.combos(),
+            ip_combos: chop_i.combos(),
+            oop_reach: &chop_or,
+            ip_reach: &chop_ir,
+        };
+        let mut co_out = vec![0.0f32; chop_o.combos().len()];
+        let mut ci_out = vec![0.0f32; chop_i.combos().len()];
+        eval_v16
+            .evaluate_leaf_both_with_hu_curve(&ctx_chop, &sat_hc, &mut co_out, &mut ci_out)
+            .unwrap();
+        for (k, cw) in chop_o.combos().iter().enumerate() {
+            let m_opp: f64 = chop_i
+                .combos()
+                .iter()
+                .filter(|icw| {
+                    cw.first != icw.first
+                        && cw.first != icw.second
+                        && cw.second != icw.first
+                        && cw.second != icw.second
+                })
+                .map(|icw| icw.weight as f64)
+                .sum();
+            let pred_u_tilde_o = (co_out[k] as f64 / m_opp - sat_hc.u_fold_oop) / sat_hc.d_eff_oop;
+            assert!(
+                (pred_u_tilde_o - u_tie_o_true).abs() < 1e-5,
+                "SPR=0 chop board combo {k} must equal exact u_tie_o={u_tie_o_true:.6}, got {pred_u_tilde_o:.6}"
+            );
+        }
+        for (j, cw) in chop_i.combos().iter().enumerate() {
+            let m_opp: f64 = chop_o
+                .combos()
+                .iter()
+                .filter(|ocw| {
+                    cw.first != ocw.first
+                        && cw.first != ocw.second
+                        && cw.second != ocw.first
+                        && cw.second != ocw.second
+                })
+                .map(|ocw| ocw.weight as f64)
+                .sum();
+            let pred_u_tilde_i = (ci_out[j] as f64 / m_opp - sat_hc.u_fold_ip) / sat_hc.d_eff_ip;
+            assert!(
+                (pred_u_tilde_i - sat_hc.u_tilde(false, 0.5)).abs() < 1e-5,
+                "SPR=0 chop board IP combo {j} must equal exact u_tie_i={:.6}, got {pred_u_tilde_i:.6}",
+                sat_hc.u_tilde(false, 0.5)
+            );
+        }
 
         // 4. End-to-End NodeLocalCfrSolver + PDRVN016 + FGS-1 + PKO monotonic convergence!
         let pub_state = PublicState {

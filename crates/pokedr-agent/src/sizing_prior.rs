@@ -2669,6 +2669,8 @@ pub fn generate_plan_critic_dataset(
         scout_iterations: 20,
         kappa_leaf: 0.00025,
         max_raises: TurnGamePlanConfig::default().max_raises,
+        // Gate R2-G5 (Astra P1-1): offline Turn Critic labels MUST evaluate true 2-raise trees!
+        eval_max_raises: Some(TurnGamePlanConfig::default().max_raises),
     };
     let done_flop = AtomicUsize::new(0);
     let done_turn = AtomicUsize::new(0);

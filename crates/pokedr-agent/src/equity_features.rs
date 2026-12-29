@@ -28,12 +28,12 @@ struct PackedRiverEntry {
 }
 
 #[derive(Clone, Copy, Default)]
-#[repr(C, align(16))]
 struct ComboAcc {
     m: f32,
     e: f32,
     e2: f32,
     n: f32,
+    t: f32,
 }
 
 struct TurnActivePlan {
@@ -57,6 +57,7 @@ struct FlopIsoPlan {
     oop_canon_rows: Vec<u16>,
     oop_orbit_mult: Vec<f32>,
     oop_canon_eq_mat: Vec<f32>,
+    oop_canon_tie_mat: Vec<f32>,
     /// Flat CSR of OOP orbit members (indices into `oop_combos`).
     oop_orbit_members: Vec<u16>,
     oop_orbit_offsets: Vec<u32>,
@@ -81,6 +82,7 @@ struct FlopActivePlan {
     oop_combos: Vec<(u16, u8, u8)>,
     ip_combos: Vec<(u16, u8, u8)>,
     eq_mat: Vec<f32>,
+    tie_mat: Vec<f32>,
     slot_to_idx: Vec<u16>,
     turn49_entries: Vec<PackedRiverEntry>,
     turn49_offsets: Vec<u32>,
@@ -139,6 +141,7 @@ fn build_flop_iso_plan(
     oop_combos: &[(u16, u8, u8)],
     ip_combos: &[(u16, u8, u8)],
     eq_mat: &[f32],
+    tie_mat: &[f32],
     slot_to_idx: &[u16],
     turn49_entries: &[PackedRiverEntry],
     turn49_offsets: &[u32],
@@ -241,9 +244,11 @@ fn build_flop_iso_plan(
         oop_orbit_offsets.push(oop_orbit_members.len() as u32);
     }
     let mut oop_canon_eq_mat = Vec::with_capacity(oop_canon_rows.len() * n_i);
+    let mut oop_canon_tie_mat = Vec::with_capacity(oop_canon_rows.len() * n_i);
     for &i_u16 in &oop_canon_rows {
         let i = i_u16 as usize;
         oop_canon_eq_mat.extend_from_slice(&eq_mat[i * n_i..(i + 1) * n_i]);
+        oop_canon_tie_mat.extend_from_slice(&tie_mat[i * n_i..(i + 1) * n_i]);
     }
 
     // Build IP orbits
@@ -307,6 +312,7 @@ fn build_flop_iso_plan(
         oop_canon_rows,
         oop_orbit_mult,
         oop_canon_eq_mat,
+        oop_canon_tie_mat,
         oop_orbit_members,
         oop_orbit_offsets,
         ip_orbit_members,
@@ -588,6 +594,7 @@ fn build_flop_active_plan(
     //      bit-for-bit identical exact 1,176-runout equity!).
     let n_u = active_union.len();
     let mut eq_mat = vec![0.0f32; n_o * n_i];
+    let mut tie_mat = vec![0.0f32; n_o * n_i];
     if n_o > 0 && n_i > 0 && n_u > 1 {
         let mut runout_pairs: Vec<(Card, Card)> = Vec::with_capacity(rem.len() * (rem.len() - 1) / 2);
         for a in 0..rem.len() {
@@ -616,48 +623,56 @@ fn build_flop_active_plan(
             all_s.chunks_mut(n_u).enumerate().for_each(eval_row);
         }
 
-        // Upper-triangular row computation: `upper[u][v - (u + 1)] = wins_x2(u vs v)` for `u < v`.
-        let compute_upper_row = |u: usize| -> Vec<u16> {
+        // Upper-triangular row computation:
+        // `upper[u][v - (u + 1)] = (wins_x2(u vs v), ties(u vs v))` for `u < v`.
+        let compute_upper_row = |u: usize| -> (Vec<u16>, Vec<u16>) {
             let len = n_u - (u + 1);
-            let mut acc = vec![0u16; len];
+            let mut acc_w = vec![0u16; len];
+            let mut acc_t = vec![0u16; len];
             let mut r_off = 0usize;
             for _ in 0..n_r {
                 let su = unsafe { *all_s.get_unchecked(r_off + u) };
                 if su != 0 {
                     let row_v = &all_s[r_off + u + 1..r_off + n_u];
-                    // Branchless contiguous scan: LLVM auto-vectorizes to AVX-512/AVX2 while `acc`
-                    // (`<= 1.8 KB`) stays hot in L1 cache across all 1,176 runouts!
-                    for (dst, &sv) in acc.iter_mut().zip(row_v.iter()) {
+                    for ((dst_w, dst_t), &sv) in acc_w.iter_mut().zip(acc_t.iter_mut()).zip(row_v.iter()) {
                         let live = (sv != 0) as u16;
-                        let w = (((su > sv) as u16) << 1) | ((su == sv) as u16);
-                        *dst += live * w;
+                        let is_tie = (su == sv) as u16;
+                        let w = (((su > sv) as u16) << 1) | is_tie;
+                        *dst_w += live * w;
+                        *dst_t += live * is_tie;
                     }
                 }
                 r_off += n_u;
             }
-            acc
+            (acc_w, acc_t)
         };
-        let upper_rows: Vec<Vec<u16>> = if parallel {
+        let upper_rows: Vec<(Vec<u16>, Vec<u16>)> = if parallel {
             (0..n_u).into_par_iter().map(compute_upper_row).collect()
         } else {
             (0..n_u).map(compute_upper_row).collect()
         };
 
         const INV_1980: f32 = 1.0 / 1980.0;
+        const INV_990: f32 = 1.0 / 990.0;
         for i in 0..n_o {
             let (_, oc1, oc2) = oop_combos[i];
             let u = oop_union_pos[i];
             let e_row = &mut eq_mat[i * n_i..(i + 1) * n_i];
+            let t_row = &mut tie_mat[i * n_i..(i + 1) * n_i];
             for j in 0..n_i {
                 let (_, ic1, ic2) = ip_combos[j];
                 if oc1 != ic1 && oc1 != ic2 && oc2 != ic1 && oc2 != ic2 {
                     let v = ip_union_pos[j];
-                    let w_x2 = if u < v {
-                        upper_rows[u][v - (u + 1)]
+                    let (w_x2, t_cnt) = if u < v {
+                        (upper_rows[u].0[v - (u + 1)], upper_rows[u].1[v - (u + 1)])
                     } else {
-                        1980u16.saturating_sub(upper_rows[v][u - (v + 1)])
+                        (
+                            1980u16.saturating_sub(upper_rows[v].0[u - (v + 1)]),
+                            upper_rows[v].1[u - (v + 1)],
+                        )
                     };
                     e_row[j] = w_x2 as f32 * INV_1980;
+                    t_row[j] = t_cnt as f32 * INV_990;
                 }
             }
         }
@@ -705,6 +720,7 @@ fn build_flop_active_plan(
         &oop_combos,
         &ip_combos,
         &eq_mat,
+        &tie_mat,
         &slot_to_idx,
         &turn49_entries,
         &turn49_offsets,
@@ -714,6 +730,7 @@ fn build_flop_active_plan(
         oop_combos,
         ip_combos,
         eq_mat,
+        tie_mat,
         slot_to_idx,
         turn49_entries,
         turn49_offsets,
@@ -892,6 +909,11 @@ pub struct ExactEquityFeatures {
     /// `delta_draw = eq_7 - eq_6` cleanly exposes frontdoor FDs, BDFDs, and vulnerable made hands!
     pub eq6_oop: [f32; NUM_PRIVATE_COMBOS],
     pub eq6_ip: [f32; NUM_PRIVATE_COMBOS],
+    /// Exact conditional showdown tie probability `P(tie | own hand, opponent range)` across
+    /// River (exact 5-card), Turn (exact 48-river), and Flop (exact 1,176-runout 7-card).
+    /// Feeds `u0_p = eq_p + p_tie_p * (u_tie_p - 0.5)` in `PDRVN016` for exact chop-pot ICM/Sat/Rake!
+    pub p_tie_oop: [f32; NUM_PRIVATE_COMBOS],
+    pub p_tie_ip: [f32; NUM_PRIVATE_COMBOS],
 }
 
 impl Default for ExactEquityFeatures {
@@ -905,6 +927,8 @@ impl Default for ExactEquityFeatures {
             nut_ip: [0.0; NUM_PRIVATE_COMBOS],
             eq6_oop: [0.0; NUM_PRIVATE_COMBOS],
             eq6_ip: [0.0; NUM_PRIVATE_COMBOS],
+            p_tie_oop: [0.0; NUM_PRIVATE_COMBOS],
+            p_tie_ip: [0.0; NUM_PRIVATE_COMBOS],
         }
     }
 }
@@ -1271,6 +1295,7 @@ macro_rules! sweep_packed_boards_aos_impl {
                             .max(0.0);
                         let num_o = (win_o + 0.5 * tie_o).min(m_ip);
                         let ao = oop_acc.get_unchecked_mut(s);
+                        let tie_o_clamped = tie_o.min(m_ip);
                         if $weighted {
                             let mw = mult * m_ip;
                             let nw = mult * num_o;
@@ -1278,11 +1303,13 @@ macro_rules! sweep_packed_boards_aos_impl {
                             ao.e += nw;
                             ao.e2 += nw * num_o * inv_ip;
                             ao.n += if num_o >= 0.85 * m_ip { mw } else { 0.0 };
+                            ao.t += mult * tie_o_clamped;
                         } else {
                             ao.m += m_ip;
                             ao.e += num_o;
                             ao.e2 += num_o * num_o * inv_ip;
                             ao.n += if num_o >= 0.85 * m_ip { m_ip } else { 0.0 };
+                            ao.t += tie_o_clamped;
                         }
 
                         let m_oop =
@@ -1300,6 +1327,7 @@ macro_rules! sweep_packed_boards_aos_impl {
                             .max(0.0);
                         let num_i = (win_i + 0.5 * tie_i).min(m_oop);
                         let ai = ip_acc.get_unchecked_mut(s);
+                        let tie_i_clamped = tie_i.min(m_oop);
                         if $weighted {
                             let mw = mult * m_oop;
                             let nw = mult * num_i;
@@ -1307,11 +1335,13 @@ macro_rules! sweep_packed_boards_aos_impl {
                             ai.e += nw;
                             ai.e2 += nw * num_i * inv_oop;
                             ai.n += if num_i >= 0.85 * m_oop { mw } else { 0.0 };
+                            ai.t += mult * tie_i_clamped;
                         } else {
                             ai.m += m_oop;
                             ai.e += num_i;
                             ai.e2 += num_i * num_i * inv_oop;
                             ai.n += if num_i >= 0.85 * m_oop { m_oop } else { 0.0 };
+                            ai.t += tie_i_clamped;
                         }
                     }
                 }
@@ -1780,10 +1810,37 @@ fn compute_river_showdown_equity_masked(
         ip_need,
         eq_oop_out,
         eq_ip_out,
+        None,
+        None,
     );
     Ok(())
 }
 
+fn compute_river_showdown_equity_with_tie(
+    board: &Board,
+    oop_norm: &[f32; NUM_PRIVATE_COMBOS],
+    ip_norm: &[f32; NUM_PRIVATE_COMBOS],
+    eq_oop_out: &mut [f32; NUM_PRIVATE_COMBOS],
+    eq_ip_out: &mut [f32; NUM_PRIVATE_COMBOS],
+    p_tie_oop_out: &mut [f32; NUM_PRIVATE_COMBOS],
+    p_tie_ip_out: &mut [f32; NUM_PRIVATE_COMBOS],
+) -> Result<(), String> {
+    let prepared = PreparedTerminalBoard::cached(board)?;
+    compute_river_showdown_equity_prepared(
+        &prepared,
+        oop_norm,
+        ip_norm,
+        None,
+        None,
+        eq_oop_out,
+        eq_ip_out,
+        Some(p_tie_oop_out),
+        Some(p_tie_ip_out),
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn compute_river_showdown_equity_prepared(
     prepared: &PreparedTerminalBoard,
     oop_norm: &[f32; NUM_PRIVATE_COMBOS],
@@ -1792,12 +1849,20 @@ fn compute_river_showdown_equity_prepared(
     ip_need: Option<&[bool; NUM_PRIVATE_COMBOS]>,
     eq_oop_out: &mut [f32; NUM_PRIVATE_COMBOS],
     eq_ip_out: &mut [f32; NUM_PRIVATE_COMBOS],
+    mut p_tie_oop_out: Option<&mut [f32; NUM_PRIVATE_COMBOS]>,
+    mut p_tie_ip_out: Option<&mut [f32; NUM_PRIVATE_COMBOS]>,
 ) {
     if oop_need.is_none() {
         eq_oop_out.fill(0.0);
+        if let Some(ref mut pt) = p_tie_oop_out {
+            pt.fill(0.0);
+        }
     }
     if ip_need.is_none() {
         eq_ip_out.fill(0.0);
+        if let Some(ref mut pt) = p_tie_ip_out {
+            pt.fill(0.0);
+        }
     }
     let combos = prepared.combos();
     let order = prepared.order();
@@ -1937,26 +2002,38 @@ fn compute_river_showdown_equity_prepared(
 
             if need_o {
                 let m_ip = (ip_tot - ip_tot_card[c1] - ip_tot_card[c2] + b_ip_w[bi]).max(0.0);
-                eq_oop_out[idx] = if m_ip > 1e-12 {
+                if m_ip > 1e-12 {
                     let win_ip = (ip_lt_tot - ip_lt_card[c1] - ip_lt_card[c2]).max(0.0);
                     let tie_ip =
                         (ip_eq_tot - ip_eq_card[c1] - ip_eq_card[c2] + b_ip_w[bi]).max(0.0);
-                    ((win_ip + 0.5 * tie_ip) / m_ip).clamp(0.0, 1.0)
+                    eq_oop_out[idx] = ((win_ip + 0.5 * tie_ip) / m_ip).clamp(0.0, 1.0);
+                    if let Some(ref mut pt) = p_tie_oop_out {
+                        pt[idx] = (tie_ip / m_ip).clamp(0.0, 1.0);
+                    }
                 } else {
-                    0.0
-                };
+                    eq_oop_out[idx] = 0.0;
+                    if let Some(ref mut pt) = p_tie_oop_out {
+                        pt[idx] = 0.0;
+                    }
+                }
             }
 
             if need_i {
                 let m_oop = (oop_tot - oop_tot_card[c1] - oop_tot_card[c2] + b_oop_w[bi]).max(0.0);
-                eq_ip_out[idx] = if m_oop > 1e-12 {
+                if m_oop > 1e-12 {
                     let win_oop = (oop_lt_tot - oop_lt_card[c1] - oop_lt_card[c2]).max(0.0);
                     let tie_oop =
                         (oop_eq_tot - oop_eq_card[c1] - oop_eq_card[c2] + b_oop_w[bi]).max(0.0);
-                    ((win_oop + 0.5 * tie_oop) / m_oop).clamp(0.0, 1.0)
+                    eq_ip_out[idx] = ((win_oop + 0.5 * tie_oop) / m_oop).clamp(0.0, 1.0);
+                    if let Some(ref mut pt) = p_tie_ip_out {
+                        pt[idx] = (tie_oop / m_oop).clamp(0.0, 1.0);
+                    }
                 } else {
-                    0.0
-                };
+                    eq_ip_out[idx] = 0.0;
+                    if let Some(ref mut pt) = p_tie_ip_out {
+                        pt[idx] = 0.0;
+                    }
+                }
             }
         }
 
@@ -2025,7 +2102,15 @@ pub(crate) fn compute_exact_equity_features_for_combos_ex(
     let mut out = ExactEquityFeatures::default();
     match board.cards().len() {
         5 => {
-            compute_river_showdown_equity(board, oop_norm, ip_norm, &mut out.eq_oop, &mut out.eq_ip)?;
+            compute_river_showdown_equity_with_tie(
+                board,
+                oop_norm,
+                ip_norm,
+                &mut out.eq_oop,
+                &mut out.eq_ip,
+                &mut out.p_tie_oop,
+                &mut out.p_tie_ip,
+            )?;
             out.eq6_oop = out.eq_oop;
             out.eq6_ip = out.eq_ip;
             for i in 0..NUM_PRIVATE_COMBOS {
@@ -2035,16 +2120,18 @@ pub(crate) fn compute_exact_equity_features_for_combos_ex(
             Ok(out)
         }
         4 => {
-            // Exact expectation & variance across all 48 remaining river cards.
+            // Exact expectation, variance, & tie probability across all 48 remaining river cards.
             let mut sum_m_oop = [0.0f32; NUM_PRIVATE_COMBOS];
             let mut sum_e_oop = [0.0f32; NUM_PRIVATE_COMBOS];
             let mut sum_e2_oop = [0.0f32; NUM_PRIVATE_COMBOS];
             let mut sum_n_oop = [0.0f32; NUM_PRIVATE_COMBOS];
+            let mut sum_t_oop = [0.0f32; NUM_PRIVATE_COMBOS];
 
             let mut sum_m_ip = [0.0f32; NUM_PRIVATE_COMBOS];
             let mut sum_e_ip = [0.0f32; NUM_PRIVATE_COMBOS];
             let mut sum_e2_ip = [0.0f32; NUM_PRIVATE_COMBOS];
             let mut sum_n_ip = [0.0f32; NUM_PRIVATE_COMBOS];
+            let mut sum_t_ip = [0.0f32; NUM_PRIVATE_COMBOS];
 
             let all = all_1326_combos();
 
@@ -2101,6 +2188,7 @@ pub(crate) fn compute_exact_equity_features_for_combos_ex(
                             out.eq6_oop[idx] = mean;
                             out.std_oop[idx] = var.sqrt();
                             out.nut_oop[idx] = (ao.n * inv).clamp(0.0, 1.0);
+                            out.p_tie_oop[idx] = (ao.t * inv).clamp(0.0, 1.0);
                         }
                         let ai = scratch.ip_acc[s];
                         if ai.m > 1e-12 {
@@ -2111,13 +2199,14 @@ pub(crate) fn compute_exact_equity_features_for_combos_ex(
                             out.eq6_ip[idx] = mean;
                             out.std_ip[idx] = var.sqrt();
                             out.nut_ip[idx] = (ai.n * inv).clamp(0.0, 1.0);
+                            out.p_tie_ip[idx] = (ai.t * inv).clamp(0.0, 1.0);
                         }
                     }
                 });
                 return Ok(out);
             }
             if false {
-                let _ = (&mut sum_m_oop, &mut sum_e_oop, &mut sum_e2_oop, &mut sum_n_oop, &mut sum_m_ip, &mut sum_e_ip, &mut sum_e2_ip, &mut sum_n_ip);
+                let _ = (&mut sum_m_oop, &mut sum_e_oop, &mut sum_e2_oop, &mut sum_n_oop, &mut sum_t_oop, &mut sum_m_ip, &mut sum_e_ip, &mut sum_e2_ip, &mut sum_n_ip, &mut sum_t_ip);
             } else {
             let mut active_combos: Vec<(u16, Card, Card, f32, f32, bool, bool)> =
                 Vec::with_capacity(512);
@@ -2287,6 +2376,7 @@ pub(crate) fn compute_exact_equity_features_for_combos_ex(
                                 sum_m_oop[idx] += m_ip;
                                 sum_e_oop[idx] += m_ip * eq;
                                 sum_e2_oop[idx] += m_ip * eq * eq;
+                                sum_t_oop[idx] += tie_ip.min(m_ip);
                                 if eq >= 0.85 {
                                     sum_n_oop[idx] += m_ip;
                                 }
@@ -2305,6 +2395,7 @@ pub(crate) fn compute_exact_equity_features_for_combos_ex(
                                 sum_m_ip[idx] += m_oop;
                                 sum_e_ip[idx] += m_oop * eq;
                                 sum_e2_ip[idx] += m_oop * eq * eq;
+                                sum_t_ip[idx] += tie_oop.min(m_oop);
                                 if eq >= 0.85 {
                                     sum_n_ip[idx] += m_oop;
                                 }
@@ -2345,6 +2436,7 @@ pub(crate) fn compute_exact_equity_features_for_combos_ex(
                     out.eq6_oop[idx] = mean;
                     out.std_oop[idx] = var.sqrt();
                     out.nut_oop[idx] = (sum_n_oop[idx] / sum_m_oop[idx]).clamp(0.0, 1.0);
+                    out.p_tie_oop[idx] = (sum_t_oop[idx] / sum_m_oop[idx]).clamp(0.0, 1.0);
                 }
                 if sum_m_ip[idx] > 1e-12 {
                     let mean = (sum_e_ip[idx] / sum_m_ip[idx]).clamp(0.0, 1.0);
@@ -2353,6 +2445,7 @@ pub(crate) fn compute_exact_equity_features_for_combos_ex(
                     out.eq6_ip[idx] = mean;
                     out.std_ip[idx] = var.sqrt();
                     out.nut_ip[idx] = (sum_n_ip[idx] / sum_m_ip[idx]).clamp(0.0, 1.0);
+                    out.p_tie_ip[idx] = (sum_t_ip[idx] / sum_m_ip[idx]).clamp(0.0, 1.0);
                 }
             }
             Ok(out)
@@ -2407,13 +2500,15 @@ pub(crate) fn compute_exact_equity_features_for_combos_ex(
             let n_o = plan.oop_combos.len();
             let n_i = plan.ip_combos.len();
 
-            // Exact 1,176-runout equity GEMV (stack-allocated zero-heap scratch)
+            // Exact 1,176-runout equity + tie GEMV (stack-allocated zero-heap scratch)
             let mut oop_w_buf = [0.0f32; NUM_PRIVATE_COMBOS];
             let mut ip_w_buf = [0.0f32; NUM_PRIVATE_COMBOS];
             let mut ip_loss_buf = [0.0f32; NUM_PRIVATE_COMBOS];
+            let mut ip_tie_buf = [0.0f32; NUM_PRIVATE_COMBOS];
             let oop_w = &mut oop_w_buf[..n_o];
             let ip_w = &mut ip_w_buf[..n_i];
             let ip_loss_num = &mut ip_loss_buf[..n_i];
+            let ip_tie_num = &mut ip_tie_buf[..n_i];
             let mut oop_tot = 0.0f32;
             let mut ip_tot = 0.0f32;
             let mut oop_card = [0.0f32; 52];
@@ -2454,6 +2549,7 @@ pub(crate) fn compute_exact_equity_features_for_combos_ex(
                     let i = i_u16 as usize;
                     let (idx, c1, c2) = plan.oop_combos[i];
                     let row = &iso.oop_canon_eq_mat[ci * n_i..(ci + 1) * n_i];
+                    let tie_row = &iso.oop_canon_tie_mat[ci * n_i..(ci + 1) * n_i];
                     let m_ip = (ip_tot - ip_card[c1 as usize] - ip_card[c2 as usize]
                         + ip_norm[idx as usize])
                         .max(0.0);
@@ -2467,13 +2563,23 @@ pub(crate) fn compute_exact_equity_features_for_combos_ex(
                         wo_scaled,
                         need_dot,
                     );
+                    let oop_t_num = flop_eq_gemv_row_dispatch(
+                        simd_mode,
+                        tie_row,
+                        ip_w,
+                        ip_tie_num,
+                        wo_scaled,
+                        need_dot,
+                    );
                     if need_dot {
                         let eq_val = (oop_num / m_ip).clamp(0.0, 1.0);
+                        let tie_val = (oop_t_num / m_ip).clamp(0.0, 1.0);
                         let s = iso.oop_orbit_offsets[ci] as usize;
                         let e = iso.oop_orbit_offsets[ci + 1] as usize;
                         for &m_i in &iso.oop_orbit_members[s..e] {
                             let m_idx = plan.oop_combos[m_i as usize].0 as usize;
                             out.eq_oop[m_idx] = eq_val;
+                            out.p_tie_oop[m_idx] = tie_val;
                         }
                     }
                 }
@@ -2489,14 +2595,20 @@ pub(crate) fn compute_exact_equity_features_for_combos_ex(
                         .max(0.0);
                     if m_oop > 1e-12 {
                         let mut sum_loss = 0.0f32;
+                        let mut sum_tie = 0.0f32;
                         for &mj in members {
                             sum_loss += ip_loss_num[mj as usize];
+                            sum_tie += ip_tie_num[mj as usize];
                         }
-                        let avg_loss = sum_loss / members.len() as f32;
+                        let inv_mlen = 1.0 / members.len() as f32;
+                        let avg_loss = sum_loss * inv_mlen;
+                        let avg_tie = sum_tie * inv_mlen;
                         let eq_val = ((m_oop - avg_loss) / m_oop).clamp(0.0, 1.0);
+                        let tie_val = (avg_tie / m_oop).clamp(0.0, 1.0);
                         for &mj in members {
                             let m_idx = plan.ip_combos[mj as usize].0 as usize;
                             out.eq_ip[m_idx] = eq_val;
+                            out.p_tie_ip[m_idx] = tie_val;
                         }
                     }
                 }
@@ -2571,14 +2683,17 @@ pub(crate) fn compute_exact_equity_features_for_combos_ex(
             for i in 0..n_o {
                 let (idx, c1, c2) = plan.oop_combos[i];
                 let row = &plan.eq_mat[i * n_i..(i + 1) * n_i];
+                let tie_row = &plan.tie_mat[i * n_i..(i + 1) * n_i];
                 let m_ip = (ip_tot - ip_card[c1 as usize] - ip_card[c2 as usize]
                     + ip_norm[idx as usize])
                     .max(0.0);
                 let need_dot = m_ip > 1e-12;
                 let wo = oop_w[i];
                 let oop_num = flop_eq_gemv_row_dispatch(simd_mode, row, ip_w, ip_loss_num, wo, need_dot);
+                let oop_t_num = flop_eq_gemv_row_dispatch(simd_mode, tie_row, ip_w, ip_tie_num, wo, need_dot);
                 if need_dot {
                     out.eq_oop[idx as usize] = (oop_num / m_ip).clamp(0.0, 1.0);
+                    out.p_tie_oop[idx as usize] = (oop_t_num / m_ip).clamp(0.0, 1.0);
                 }
             }
             for j in 0..n_i {
@@ -2588,6 +2703,7 @@ pub(crate) fn compute_exact_equity_features_for_combos_ex(
                     .max(0.0);
                 if m_oop > 1e-12 {
                     out.eq_ip[idx as usize] = ((m_oop - ip_loss_num[j]) / m_oop).clamp(0.0, 1.0);
+                    out.p_tie_ip[idx as usize] = (ip_tie_num[j] / m_oop).clamp(0.0, 1.0);
                 }
             }
 
@@ -3080,6 +3196,22 @@ pub fn enrich_pdrds_with_equity(
     w.write_all(&(total as u64).to_le_bytes())
         .map_err(|e| format!("write error: {e}"))?;
 
+    // Companion `.pdrtie` sidecar (`PDRTIE01` + u32 street_tag + u64 count + [p_tie_oop[1326], p_tie_ip[1326]] f32 LE)
+    // emitted automatically alongside `.pdreq` for exact `u_tie` training in `PDRVN016`!
+    let out_pdrtie_path = out_pdreq_path.as_ref().with_extension("pdrtie");
+    let tie_file = File::create(&out_pdrtie_path)
+        .map_err(|e| format!("failed to create {}: {e}", out_pdrtie_path.display()))?;
+    let mut w_tie = BufWriter::with_capacity(8 * 1024 * 1024, tie_file);
+    w_tie
+        .write_all(b"PDRTIE01")
+        .map_err(|e| format!("write pdrtie error: {e}"))?;
+    w_tie
+        .write_all(&street_tag.to_le_bytes())
+        .map_err(|e| format!("write pdrtie error: {e}"))?;
+    w_tie
+        .write_all(&(total as u64).to_le_bytes())
+        .map_err(|e| format!("write pdrtie error: {e}"))?;
+
     let deck = Card::deck();
     let rec_bytes = 16 + NUM_PRIVATE_COMBOS * 4 * 4;
     let chunk_size = 4096usize;
@@ -3088,6 +3220,7 @@ pub fn enrich_pdrds_with_equity(
     let mut done_total = 0usize;
 
     let mut f32_buf = Vec::with_capacity(NUM_PRIVATE_COMBOS * 4 * 8);
+    let mut tie_buf = Vec::with_capacity(NUM_PRIVATE_COMBOS * 4 * 2);
     while done_total < total {
         let n = (total - done_total).min(chunk_size);
         let slice = &mut raw_chunk[..n * rec_bytes];
@@ -3160,11 +3293,22 @@ pub fn enrich_pdrds_with_equity(
             }
             w.write_all(&f32_buf)
                 .map_err(|e| format!("write error: {e}"))?;
+            tie_buf.clear();
+            for &v in &feat.p_tie_oop {
+                tie_buf.extend_from_slice(&v.to_le_bytes());
+            }
+            for &v in &feat.p_tie_ip {
+                tie_buf.extend_from_slice(&v.to_le_bytes());
+            }
+            w_tie
+                .write_all(&tie_buf)
+                .map_err(|e| format!("write pdrtie error: {e}"))?;
         }
         done_total += n;
     }
 
     w.flush().map_err(|e| format!("flush error: {e}"))?;
+    w_tie.flush().map_err(|e| format!("flush pdrtie error: {e}"))?;
     Ok((total, started.elapsed().as_secs_f64()))
 }
 
@@ -3443,5 +3587,97 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn exact_p_tie_matches_river_turn_and_flop_iso_and_chop_boards() {
+        let idx_of = |a: &str, b: &str| {
+            combo_index_1326(Card::from_str(a).unwrap(), Card::from_str(b).unwrap()).unwrap()
+        };
+        // 1. River board royal flush (`AsKsQsJsTs`): EVERY non-blocked matchup is 100% chop!
+        let b_riv = Board::from_str("AsKsQsJsTs").unwrap();
+        let mut o_r = [0.0f32; NUM_PRIVATE_COMBOS];
+        let mut i_r = [0.0f32; NUM_PRIVATE_COMBOS];
+        let h_o = idx_of("7c", "2d");
+        let h_i = idx_of("9h", "4c");
+        o_r[h_o] = 1.0;
+        i_r[h_i] = 1.0;
+        let f_riv = compute_exact_equity_features(&b_riv, &o_r, &i_r).unwrap();
+        assert!((f_riv.eq_oop[h_o] - 0.5).abs() < 1e-6);
+        assert!((f_riv.p_tie_oop[h_o] - 1.0).abs() < 1e-6);
+        assert!((f_riv.p_tie_ip[h_i] - 1.0).abs() < 1e-6);
+
+        // 2. Turn 4-to-royal (`AsKsQsJs`): `7c2d` vs `9h4c` chops on `Ts` (and any card giving board
+        //    play: none else since 9 beats 7? Wait: A-K-Q-J-X on board with X >= T -> e.g. Td/Th/Tc/Ts
+        //    makes broadway straight on board for both! That's 4 tens out of 44 rivers -> wait:
+        //    on paired board A/K/Q/J (9 cards), 9h plays kicker! On 8/7/6/5/4/3/2, 9h plays kicker
+        //    except on 7 (OOP pairs 7!). Exact p_tie(7c2d vs 9h4c) = 4/44? Let's compare `Some` vs `None`
+        //    AND exact brute-force 44-river count!).
+        let b_turn = Board::from_str("AsKsQsJs").unwrap();
+        let oc = vec![ComboWeight {
+            first: Card::from_str("7c").unwrap(),
+            second: Card::from_str("2d").unwrap(),
+            weight: 1.0,
+        }];
+        let ic = vec![ComboWeight {
+            first: Card::from_str("9h").unwrap(),
+            second: Card::from_str("4c").unwrap(),
+            weight: 1.0,
+        }];
+        let ft_full = compute_exact_equity_features_for_combos(&b_turn, &o_r, &i_r, None).unwrap();
+        let ft_fast = compute_exact_equity_features_for_combos(&b_turn, &o_r, &i_r, Some((&oc, &ic))).unwrap();
+        // Exact brute-force tie count over 44 remaining rivers
+        let mut bf_ties = 0usize;
+        let mut bf_tot = 0usize;
+        let pair_holes = [(oc[0].first, oc[0].second), (ic[0].first, ic[0].second)];
+        let mut pair_ranks = [0u32; 2];
+        for c in Card::deck() {
+            if b_turn.contains(c) || c == oc[0].first || c == oc[0].second || c == ic[0].first || c == ic[0].second {
+                continue;
+            }
+            evaluate_7_cards_batch(
+                [b_turn.cards()[0], b_turn.cards()[1], b_turn.cards()[2], b_turn.cards()[3], c],
+                &pair_holes,
+                &mut pair_ranks,
+            );
+            if pair_ranks[0] == pair_ranks[1] {
+                bf_ties += 1;
+            }
+            bf_tot += 1;
+        }
+        let exp_pt = bf_ties as f32 / bf_tot as f32;
+        assert!(exp_pt > 0.05);
+        assert!((ft_full.p_tie_oop[h_o] - exp_pt).abs() < 1e-6);
+        assert!((ft_fast.p_tie_oop[h_o] - exp_pt).abs() < 1e-6);
+        assert!((ft_fast.p_tie_ip[h_i] - exp_pt).abs() < 1e-6);
+
+        // 3. Flop (`AsKsQh` two-tone, S_2 iso active!): verify `allow_iso=true` matches `allow_iso=false`
+        //    AND exact 990-runout tie rate on symmetric `AcJc` vs `AdJd` + `7c2c`!
+        let b_flop = Board::from_str("AsKsQh").unwrap();
+        let o_rng = pokedr_core::RangeSpec::from_str("AJ,AQ,KK,72s").unwrap().without_board_conflicts(&b_flop);
+        let i_rng = pokedr_core::RangeSpec::from_str("AJ,AQ,TT,72s").unwrap().without_board_conflicts(&b_flop);
+        let mut o_nf = [0.0f32; NUM_PRIVATE_COMBOS];
+        let mut i_nf = [0.0f32; NUM_PRIVATE_COMBOS];
+        for cw in o_rng.combos() {
+            o_nf[combo_index_1326(cw.first, cw.second).unwrap()] = cw.weight;
+        }
+        for cw in i_rng.combos() {
+            i_nf[combo_index_1326(cw.first, cw.second).unwrap()] = cw.weight;
+        }
+        let ff_noiso = compute_exact_equity_features_for_combos_ex(&b_flop, &o_nf, &i_nf, Some((o_rng.combos(), i_rng.combos())), false).unwrap();
+        let ff_iso = compute_exact_equity_features_for_combos_ex(&b_flop, &o_nf, &i_nf, Some((o_rng.combos(), i_rng.combos())), true).unwrap();
+        let mut max_pt_diff = 0.0f32;
+        let mut max_pt_val = 0.0f32;
+        for cw in o_rng.combos() {
+            let k = combo_index_1326(cw.first, cw.second).unwrap();
+            max_pt_diff = max_pt_diff.max((ff_noiso.p_tie_oop[k] - ff_iso.p_tie_oop[k]).abs());
+            max_pt_val = max_pt_val.max(ff_iso.p_tie_oop[k]);
+        }
+        for cw in i_rng.combos() {
+            let k = combo_index_1326(cw.first, cw.second).unwrap();
+            max_pt_diff = max_pt_diff.max((ff_noiso.p_tie_ip[k] - ff_iso.p_tie_ip[k]).abs());
+        }
+        assert!(max_pt_val > 0.10, "expected substantial tie rate on AJ vs AJ flop");
+        assert!(max_pt_diff < 1e-5, "Flop iso vs non-iso p_tie mismatch: {max_pt_diff:.2e}");
     }
 }

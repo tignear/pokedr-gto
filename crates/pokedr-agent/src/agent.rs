@@ -1,6 +1,4 @@
-use crate::belief::{
-    BeliefState, NUM_PRIVATE_COMBOS, all_1326_combos, board_suit_signature, combo_index_1326,
-};
+use crate::belief::{BeliefState, NUM_PRIVATE_COMBOS, all_1326_combos};
 use crate::preflop::{PreflopDecision, preflop_strategy_with_blueprint};
 use crate::preflop_solver::{
     NUM_CLASSES_169, SolvedPreflopOfftreeNode, class169_from_cards,
@@ -115,8 +113,93 @@ pub struct HunlAgent {
     /// exact multiway-to-HU handoffs (e.g., 3-max/6-max MTT preflop reaching a HU Flop) so
     /// postflop subgame solving preserves the exact preflop aggressor, `can_donk`, and ranges!
     custom_preflop_ranges: Option<([f32; 169], [f32; 169], bool)>,
+    /// Last live postflop `(state, SolvedSubgameRoot)` executed by `act_slumbot` (strictly public,
+    /// `hero_hand`-independent) so zero-leak evaluators can extract the EXACT executed 1326 policy
+    /// matrix without re-solving or wall-clock jitter.
+    last_postflop_root: Option<(HunlState, SolvedSubgameRoot)>,
     /// Cached belief state at the latest seen prefix within a hand.
     last_hand_key: Option<String>,
+}
+
+/// Canonical action clamping, merging, and threshold purification shared identically by
+/// `HunlAgent::sample_action_purified` and `query_public_strategy_1326_for_seat` (`Gate R2-G6`).
+pub fn purify_distribution_for_state(
+    dist: &[(HunlAction, f32)],
+    state: &HunlState,
+    min_prob: f32,
+) -> Vec<(HunlAction, f32)> {
+    if dist.is_empty() {
+        return vec![(state.clamp_action(HunlAction::Check), 1.0)];
+    }
+    let max_p = dist.iter().map(|(_, p)| p.max(0.0)).fold(0.0f32, f32::max);
+    let thresh = if max_p >= min_prob { min_prob } else { 0.0 };
+    let total: f32 = dist
+        .iter()
+        .map(|(_, p)| {
+            let v = p.max(0.0);
+            if v >= thresh { v } else { 0.0 }
+        })
+        .sum();
+    if total <= 0.0 {
+        return vec![(state.clamp_action(dist[0].0), 1.0)];
+    }
+    let inv = 1.0 / total;
+    let mut samp: Vec<(HunlAction, f32)> = Vec::with_capacity(dist.len());
+    for &(act, p) in dist {
+        let v = p.max(0.0);
+        if v >= thresh {
+            let ca = state.clamp_action(act);
+            if let Some(slot) = samp.iter_mut().find(|(x, _)| *x == ca) {
+                slot.1 += v * inv;
+            } else {
+                samp.push((ca, v * inv));
+            }
+        }
+    }
+    samp
+}
+
+/// Extract the exact 1,326-combo purified action matrix matching `act_slumbot` bit-for-bit across
+/// EVERY legal non-board private hand (both in-range and nearest-neighbor fallback combos!).
+pub fn purified_policy_matrix_1326(
+    solved: &SolvedSubgameRoot,
+    state: &HunlState,
+    min_prob: f32,
+) -> (Vec<HunlAction>, Vec<f32>) {
+    let all_combos = all_1326_combos();
+    let mut actions: Vec<HunlAction> = Vec::with_capacity(solved.actions.len());
+    for &a in &solved.actions {
+        let ca = state.clamp_action(a);
+        if !actions.contains(&ca) {
+            actions.push(ca);
+        }
+    }
+    if actions.is_empty() {
+        actions.push(state.clamp_action(HunlAction::Check));
+    }
+    let mut per_combo: Vec<(usize, Vec<(HunlAction, f32)>)> = Vec::with_capacity(NUM_PRIVATE_COMBOS);
+    for (idx, &(c1, c2)) in all_combos.iter().enumerate() {
+        if state.board.contains(c1) || state.board.contains(c2) {
+            continue;
+        }
+        let raw = solved.action_probs_for_hand_on_board(Some(&state.board), c1, c2);
+        let pur = purify_distribution_for_state(&raw, state, min_prob);
+        for &(a, _) in &pur {
+            if !actions.contains(&a) {
+                actions.push(a);
+            }
+        }
+        per_combo.push((idx, pur));
+    }
+    let mut probs = vec![0.0f32; actions.len() * NUM_PRIVATE_COMBOS];
+    for (idx, pur) in per_combo {
+        for (a, p) in pur {
+            if let Some(ai) = actions.iter().position(|&x| x == a) {
+                probs[ai * NUM_PRIVATE_COMBOS + idx] += p;
+            }
+        }
+    }
+    (actions, probs)
 }
 
 impl HunlAgent {
@@ -136,6 +219,7 @@ impl HunlAgent {
             preflop_offtree_cache: HashMap::new(),
             icm_preflop_cache: HashMap::new(),
             custom_preflop_ranges: None,
+            last_postflop_root: None,
             last_hand_key: None,
         }
     }
@@ -218,7 +302,15 @@ impl HunlAgent {
         self.turn_game_plan_cache.clear();
         self.solved_cache.clear();
         self.executed_hero_policy.clear();
+        self.last_postflop_root = None;
         self.last_hand_key = None;
+    }
+
+    /// Return the exact public 1,326-combo purified policy matrix of the last postflop decision
+    /// executed by `act_slumbot` (strictly public, `hero_hand`-independent, zero re-solve drift).
+    pub fn last_executed_public_strategy_1326(&self) -> Option<(Vec<HunlAction>, Vec<f32>)> {
+        let (st, solved) = self.last_postflop_root.as_ref()?;
+        Some(purified_policy_matrix_1326(solved, st, 0.05))
     }
 
     /// Inspect the number of cached Flop Game Plans in the current hand (for unit tests / telemetry).
@@ -241,6 +333,7 @@ impl HunlAgent {
         board_key: &[u8],
         street_start_prefix: &str,
         hero_seat: Option<Seat>,
+        insert_cache: bool,
     ) -> Result<(Option<crate::game_plan::FlopGamePlan>, u64), String> {
         if !self.config.enable_flop_game_plan
             || state.street != HandStreet::Flop
@@ -326,7 +419,9 @@ impl HunlAgent {
             )?
         };
         let fresh_scout_ms = plan.scout_ms.round() as u64;
-        self.flop_game_plan_cache.insert(gp_key, plan.clone());
+        if insert_cache {
+            self.flop_game_plan_cache.insert(gp_key, plan.clone());
+        }
         Ok((Some(plan), fresh_scout_ms))
     }
 
@@ -341,6 +436,7 @@ impl HunlAgent {
         board_key: &[u8],
         street_start_prefix: &str,
         hero_seat: Option<Seat>,
+        insert_cache: bool,
     ) -> Result<(Option<crate::turn_game_plan::TurnGamePlan>, u64), String> {
         if !self.config.enable_turn_game_plan || state.street != HandStreet::Turn {
             return Ok((None, 0));
@@ -431,7 +527,9 @@ impl HunlAgent {
             )?
         };
         let fresh_scout_ms = plan.scout_ms.round() as u64;
-        self.turn_game_plan_cache.insert(gp_key, plan.clone());
+        if insert_cache {
+            self.turn_game_plan_cache.insert(gp_key, plan.clone());
+        }
         Ok((Some(plan), fresh_scout_ms))
     }
 
@@ -502,6 +600,7 @@ impl HunlAgent {
             self.turn_game_plan_cache.clear();
             self.solved_cache.clear();
             self.executed_hero_policy.clear();
+            self.last_postflop_root = None;
             self.last_hand_key = hand_id.map(str::to_string);
         }
 
@@ -636,6 +735,7 @@ impl HunlAgent {
             (board_key, action_str.to_string(), chosen),
             (solved.combos.clone(), exec_probs),
         );
+        self.last_postflop_root = Some((state.clone(), solved.clone()));
         Ok(AgentDecision {
             action: chosen,
             distribution: dist,
@@ -674,6 +774,25 @@ impl HunlAgent {
         hero_opt: Option<(Seat, (Card, Card))>,
         compute_exploitability: bool,
         deadline: Option<std::time::Instant>,
+    ) -> Result<(HunlState, Option<SolvedSubgameRoot>), String> {
+        self.solve_position_anchored_with_deadline_and_mode(
+            action_str,
+            board_cards,
+            hero_opt,
+            compute_exploitability,
+            deadline,
+            false,
+        )
+    }
+
+    fn solve_position_anchored_with_deadline_and_mode(
+        &mut self,
+        action_str: &str,
+        board_cards: &[Card],
+        hero_opt: Option<(Seat, (Card, Card))>,
+        compute_exploitability: bool,
+        deadline: Option<std::time::Instant>,
+        is_probe: bool,
     ) -> Result<(HunlState, Option<SolvedSubgameRoot>), String> {
         let hero_seat = hero_opt.map(|(s, _)| s);
         let hero_hand = hero_opt.map(|(_, h)| h);
@@ -759,10 +878,14 @@ impl HunlAgent {
                 .iter()
                 .map(|a| a.to_slumbot_incr())
                 .collect();
-            let solve_purpose = match hero_seat {
-                None => 0u8,
-                Some(Seat::Sb) => 1u8,
-                Some(Seat::Bb) => 2u8,
+            // Isolate hypothetical LBR probe caches (`3/4`) from live Hero caches (`1/2`) so probes
+            // NEVER contaminate or mutate live Hero's street-tree cache (Astra Round-2 P1-4).
+            let solve_purpose = match (hero_seat, is_probe) {
+                (None, _) => 0u8,
+                (Some(Seat::Sb), false) => 1u8,
+                (Some(Seat::Bb), false) => 2u8,
+                (Some(Seat::Sb), true) => 3u8,
+                (Some(Seat::Bb), true) => 4u8,
             };
             let board_key: Vec<u8> = state.board.cards().iter().map(|c| c.index() as u8).collect();
             let cache_key = StreetTreeCacheKey {
@@ -939,6 +1062,7 @@ impl HunlAgent {
                     &board_key,
                     &prefix,
                     hero_seat,
+                    !is_probe,
                 )?;
                 let (precomputed_turn_plan, fresh_turn_ms) = self.get_or_compute_turn_game_plan(
                     &state,
@@ -946,6 +1070,7 @@ impl HunlAgent {
                     &board_key,
                     &prefix,
                     hero_seat,
+                    !is_probe,
                 )?;
                 let st = solve_street_anchored_subgame_with_plan_and_deadline(
                     &state,
@@ -1146,10 +1271,12 @@ impl HunlAgent {
             return Ok((state, None));
         }
 
-        let solve_purpose = match hero_seat {
-            None => 0u8,
-            Some(Seat::Sb) => 1u8,
-            Some(Seat::Bb) => 2u8,
+        let solve_purpose = match (hero_seat, is_probe) {
+            (None, _) => 0u8,
+            (Some(Seat::Sb), false) => 1u8,
+            (Some(Seat::Bb), false) => 2u8,
+            (Some(Seat::Sb), true) => 3u8,
+            (Some(Seat::Bb), true) => 4u8,
         };
         let board_key: Vec<u8> = state.board.cards().iter().map(|c| c.index() as u8).collect();
         let cache_key = StreetTreeCacheKey {
@@ -1187,6 +1314,7 @@ impl HunlAgent {
                     &board_key,
                     &prefix,
                     hero_seat,
+                    !is_probe,
                 )?;
                 let (precomputed_turn_plan, fresh_turn_ms) = self.get_or_compute_turn_game_plan(
                     &state,
@@ -1194,6 +1322,7 @@ impl HunlAgent {
                     &board_key,
                     &prefix,
                     hero_seat,
+                    !is_probe,
                 )?;
                 let st = solve_street_anchored_subgame_with_plan_and_deadline(
                     &state,
@@ -1221,6 +1350,7 @@ impl HunlAgent {
                 &board_key,
                 &prefix,
                 hero_seat,
+                !is_probe,
             )?;
             let (precomputed_turn_plan, fresh_turn_ms) = self.get_or_compute_turn_game_plan(
                 &state,
@@ -1228,6 +1358,7 @@ impl HunlAgent {
                 &board_key,
                 &prefix,
                 hero_seat,
+                !is_probe,
             )?;
             solve_street_anchored_subgame_with_plan_and_deadline(
                 &state,
@@ -1497,12 +1628,13 @@ impl HunlAgent {
         hero_opt: Option<(Seat, (Card, Card))>,
     ) -> Result<(Vec<HunlAction>, Vec<f32>, Option<SolvedSubgameRoot>), String> {
         let deadline = hero_opt.map(|_| self.decision_deadline_from(std::time::Instant::now()));
-        let (state, solved_opt) = self.solve_position_anchored_with_deadline(
+        let (state, solved_opt) = self.solve_position_anchored_with_deadline_and_mode(
             action_str,
             board_cards,
             hero_opt,
             false,
             deadline,
+            true,
         )?;
         if state.outcome != HandOutcome::Ongoing {
             return Err("query_public_strategy_1326 called on terminal state".to_string());
@@ -1511,19 +1643,34 @@ impl HunlAgent {
         if state.street == HandStreet::Preflop {
             let preflop_prefix = action_str.split('/').next().unwrap_or("");
             let hero_seat = hero_opt.map(|(s, _)| s);
-            let live_node_opt = if let Some(ref pvn) = self.config.preflop_vnet {
-                if self.preflop_offtree_cache.len() > 512 {
-                    self.preflop_offtree_cache.clear();
+            let icm_live_opt = if let Some(icm_sol) = self.get_or_solve_icm_preflop()? {
+                let parsed_pf = parse_slumbot_action_string(preflop_prefix)?
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                let (_, _, live) =
+                    icm_sol.replay_hu_preflop(&self.config.initial_hand_state(), &parsed_pf);
+                live.filter(|(actor, acts)| *actor == state.to_act && !acts.is_empty())
+            } else {
+                None
+            };
+            let live_node_opt = if icm_live_opt.is_none() {
+                if let Some(ref pvn) = self.config.preflop_vnet {
+                    if self.preflop_offtree_cache.len() > 512 {
+                        self.preflop_offtree_cache.clear();
+                    }
+                    let trace = replay_preflop_with_realtime_solver_for_root(
+                        self.config.initial_hand_state(),
+                        preflop_prefix,
+                        self.config.preflop_blueprint.as_deref(),
+                        pvn.as_ref(),
+                        &mut self.preflop_offtree_cache,
+                        hero_seat,
+                    )?;
+                    trace.live_node.filter(|(actor, acts, _)| *actor == state.to_act && !acts.is_empty())
+                } else {
+                    None
                 }
-                let trace = replay_preflop_with_realtime_solver_for_root(
-                    self.config.initial_hand_state(),
-                    preflop_prefix,
-                    self.config.preflop_blueprint.as_deref(),
-                    pvn.as_ref(),
-                    &mut self.preflop_offtree_cache,
-                    hero_seat,
-                )?;
-                trace.live_node.filter(|(actor, acts, _)| *actor == state.to_act && !acts.is_empty())
             } else {
                 None
             };
@@ -1540,7 +1687,13 @@ impl HunlAgent {
                 }
             }
             for (ci, &(c1, c2)) in rep_cards.iter().enumerate() {
-                let raw_dec = if let Some((_, ref live_acts, ref strat)) = live_node_opt {
+                let raw_dec = if let Some((_, ref act_probs)) = icm_live_opt {
+                    let dist: Vec<(HunlAction, f32)> = act_probs
+                        .iter()
+                        .map(|(a, p)| (state.clamp_action(*a), p[ci]))
+                        .collect();
+                    PreflopDecision::normalize(dist)
+                } else if let Some((_, ref live_acts, ref strat)) = live_node_opt {
                     let mut dist = Vec::with_capacity(live_acts.len());
                     for (a_idx, &act) in live_acts.iter().enumerate() {
                         dist.push((
@@ -1558,40 +1711,8 @@ impl HunlAgent {
                         self.config.preflop_blueprint.as_deref(),
                     )
                 };
-                // Apply the EXACT same `min_prob = 0.05` purification and action clamping as `act_slumbot`!
-                let max_p = raw_dec
-                    .actions
-                    .iter()
-                    .map(|(_, p)| p.max(0.0))
-                    .fold(0.0f32, f32::max);
-                let thresh = if max_p >= 0.05 { 0.05 } else { 0.0 };
-                let total: f32 = raw_dec
-                    .actions
-                    .iter()
-                    .map(|(_, p)| {
-                        let v = p.max(0.0);
-                        if v >= thresh { v } else { 0.0 }
-                    })
-                    .sum();
-                let mut purified: Vec<(HunlAction, f32)> = Vec::with_capacity(raw_dec.actions.len());
-                if total > 0.0 {
-                    let inv = 1.0 / total;
-                    for &(a, p) in &raw_dec.actions {
-                        let v = p.max(0.0);
-                        if v >= thresh {
-                            let ca = state.clamp_action(a);
-                            if let Some(slot) = purified.iter_mut().find(|(x, _)| *x == ca) {
-                                slot.1 += v * inv;
-                            } else {
-                                purified.push((ca, v * inv));
-                            }
-                        }
-                    }
-                } else if let Some(&(a, _)) = raw_dec.actions.first() {
-                    purified.push((state.clamp_action(a), 1.0));
-                } else {
-                    purified.push((state.clamp_action(HunlAction::Check), 1.0));
-                }
+                // Apply the EXACT same `purify_distribution_for_state(..., 0.05)` as `act_slumbot`!
+                let purified = purify_distribution_for_state(&raw_dec.actions, &state, 0.05);
                 for &(a, _) in &purified {
                     if !actions.contains(&a) {
                         actions.push(a);
@@ -1614,87 +1735,8 @@ impl HunlAgent {
 
         let solved = solved_opt
             .ok_or_else(|| "postflop query_public_strategy_1326 produced no solved root".to_string())?;
-        let n_act = solved.actions.len();
-        let n_combos = solved.combos.len();
-        let mut probs = vec![0.0f32; n_act * NUM_PRIVATE_COMBOS];
-        let mut seen = [false; NUM_PRIVATE_COMBOS];
-        let mut class_sum = vec![0.0f32; n_act * NUM_CLASSES_169];
-        let mut class_cnt = [0u32; NUM_CLASSES_169];
-        // Unified 9-class rank-ordered two-suit board signature (identical to belief.rs!).
-        let use_suit_fill = board_suit_signature(&state.board, all_combos[0].0, all_combos[0].1).0;
-        let suit_bucket = |c1: Card, c2: Card| -> usize {
-            if use_suit_fill {
-                board_suit_signature(&state.board, c1, c2).1
-            } else {
-                0
-            }
-        };
-        let mut sclass_sum = vec![0.0f32; n_act * NUM_CLASSES_169 * 9];
-        let mut sclass_cnt = [0u32; NUM_CLASSES_169 * 9];
-
-        // Match purified postflop sampling distribution (`min_prob = 0.05`) so LBR tracks Hero's
-        // EXACT executed policy!
-        for (pos, cw) in solved.combos.iter().enumerate() {
-            let Some(idx) = combo_index_1326(cw.first, cw.second) else {
-                continue;
-            };
-            seen[idx] = true;
-            let ci = class169_from_cards(cw.first, cw.second);
-            let sb = suit_bucket(cw.first, cw.second);
-            let sci = ci * 9 + sb;
-            class_cnt[ci] += 1;
-            sclass_cnt[sci] += 1;
-            let mut max_p = 0.0f32;
-            for a in 0..n_act {
-                max_p = max_p.max(solved.strategy.action_major[a * n_combos + pos].max(0.0));
-            }
-            let thresh = if max_p >= 0.05 { 0.05 } else { 0.0 };
-            let mut tot = 0.0f32;
-            for a in 0..n_act {
-                let v = solved.strategy.action_major[a * n_combos + pos].max(0.0);
-                if v >= thresh {
-                    tot += v;
-                }
-            }
-            let inv = if tot > 0.0 { 1.0 / tot } else { 1.0 / n_act.max(1) as f32 };
-            for a in 0..n_act {
-                let v = solved.strategy.action_major[a * n_combos + pos].max(0.0);
-                let p = if tot > 0.0 {
-                    if v >= thresh { v * inv } else { 0.0 }
-                } else {
-                    inv
-                };
-                probs[a * NUM_PRIVATE_COMBOS + idx] = p;
-                class_sum[a * NUM_CLASSES_169 + ci] += p;
-                sclass_sum[a * (NUM_CLASSES_169 * 9) + sci] += p;
-            }
-        }
-        // Fill pruned combos from 9-class rank-ordered suit-aware mean first, then 169-class mean.
-        let uniform = 1.0 / n_act.max(1) as f32;
-        for (idx, &(c1, c2)) in all_combos.iter().enumerate() {
-            if seen[idx] || state.board.contains(c1) || state.board.contains(c2) {
-                continue;
-            }
-            let ci = class169_from_cards(c1, c2);
-            let sb = suit_bucket(c1, c2);
-            let sci = ci * 9 + sb;
-            if sclass_cnt[sci] > 0 {
-                let inv = 1.0 / sclass_cnt[sci] as f32;
-                for a in 0..n_act {
-                    probs[a * NUM_PRIVATE_COMBOS + idx] = sclass_sum[a * (NUM_CLASSES_169 * 9) + sci] * inv;
-                }
-            } else if class_cnt[ci] > 0 {
-                let inv = 1.0 / class_cnt[ci] as f32;
-                for a in 0..n_act {
-                    probs[a * NUM_PRIVATE_COMBOS + idx] = class_sum[a * NUM_CLASSES_169 + ci] * inv;
-                }
-            } else {
-                for a in 0..n_act {
-                    probs[a * NUM_PRIVATE_COMBOS + idx] = uniform;
-                }
-            }
-        }
-        Ok((solved.actions.clone(), probs, Some(solved)))
+        let (actions, probs) = purified_policy_matrix_1326(&solved, &state, 0.05);
+        Ok((actions, probs, Some(solved)))
     }
 
     fn sample_action(
@@ -1715,31 +1757,7 @@ impl HunlAgent {
         state: &HunlState,
         min_prob: f32,
     ) -> (HunlAction, Vec<(HunlAction, f32)>) {
-        if dist.is_empty() {
-            let a = state.clamp_action(HunlAction::Check);
-            return (a, vec![(a, 1.0)]);
-        }
-        let max_p = dist.iter().map(|(_, p)| p.max(0.0)).fold(0.0f32, f32::max);
-        let thresh = if max_p >= min_prob { min_prob } else { 0.0 };
-        let total: f32 = dist
-            .iter()
-            .map(|(_, p)| {
-                let v = p.max(0.0);
-                if v >= thresh { v } else { 0.0 }
-            })
-            .sum();
-        if total <= 0.0 {
-            let a = state.clamp_action(dist[0].0);
-            return (a, vec![(a, 1.0)]);
-        }
-        let inv = 1.0 / total;
-        let mut samp: Vec<(HunlAction, f32)> = Vec::with_capacity(dist.len());
-        for &(act, p) in dist {
-            let v = p.max(0.0);
-            if v >= thresh {
-                samp.push((state.clamp_action(act), v * inv));
-            }
-        }
+        let samp = purify_distribution_for_state(dist, state, min_prob);
         let r = self.rng.next_f32();
         let mut acc = 0.0f32;
         for &(act, p) in &samp {
@@ -1756,6 +1774,7 @@ impl HunlAgent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::belief::combo_index_1326;
     use std::str::FromStr;
 
     #[test]
@@ -2135,6 +2154,99 @@ mod tests {
             agent.street_tree_cache.keys().any(|k| k.solve_purpose == 1),
             "live Hero cache entry must remain isolated after public probe"
         );
+    }
+
+    #[test]
+    fn seat_aware_probe_isolates_live_caches_and_matches_executed_policy_all_1326_combos() {
+        // Gate R2-G6 / Astra P1-4:
+        // 1. Calling `query_public_strategy_1326_for_seat` must ONLY populate probe namespaces
+        //    (`solve_purpose = 3/4`) and must NOT mutate live Hero caches (`1/2`, game plans,
+        //    or `executed_hero_policy`).
+        // 2. For EVERY legal non-board combo `0..1326` (both in-range and pruned/missing!),
+        //    `purified_policy_matrix_1326` must match `purify_distribution_for_state(
+        //    solved.action_probs_for_hand_on_board(...), state, 0.05)` to < 1e-6!
+        let mut agent = HunlAgent::new(AgentMode::FastEval, 777);
+        agent.config.max_range_combos_river = Some(40); // Force routine missing-combo fallback!
+        let hand = (Card::from_str("As").unwrap(), Card::from_str("Ks").unwrap());
+        let board = vec![
+            Card::from_str("Ah").unwrap(),
+            Card::from_str("7d").unwrap(),
+            Card::from_str("2c").unwrap(),
+            Card::from_str("9s").unwrap(),
+            Card::from_str("3h").unwrap(),
+        ];
+        // Live SB Hero action populates `solve_purpose = 1` + `executed_hero_policy` + `last_postflop_root`
+        let _dec = agent
+            .act_slumbot(1, hand, &board, "b250c/kk/kk/k", Some("iso_seat_h1"))
+            .unwrap();
+        let live_keys_before: std::collections::HashSet<StreetTreeCacheKey> = agent
+            .street_tree_cache
+            .keys()
+            .filter(|k| k.solve_purpose == 1 || k.solve_purpose == 2)
+            .cloned()
+            .collect();
+        let live_fp_before = agent.flop_game_plan_cache.len();
+        let live_tp_before = agent.turn_game_plan_cache.len();
+        let live_exec_before = agent.executed_hero_policy.len();
+        assert!(!live_keys_before.is_empty());
+
+        // Seat-aware hypothetical probe on an off-path action must use `solve_purpose = 3/4` ONLY!
+        let (p_acts, p_mat, solved_opt) = agent
+            .query_public_strategy_1326_for_seat_with_solved("b250c/kk/kk/b350", &board, Seat::Sb)
+            .unwrap();
+        let live_keys_after: std::collections::HashSet<StreetTreeCacheKey> = agent
+            .street_tree_cache
+            .keys()
+            .filter(|k| k.solve_purpose == 1 || k.solve_purpose == 2)
+            .cloned()
+            .collect();
+        assert_eq!(live_keys_before, live_keys_after, "seat-aware probe mutated live street_tree_cache!");
+        assert_eq!(live_fp_before, agent.flop_game_plan_cache.len(), "probe mutated flop_game_plan_cache!");
+        assert_eq!(live_tp_before, agent.turn_game_plan_cache.len(), "probe mutated turn_game_plan_cache!");
+        assert_eq!(live_exec_before, agent.executed_hero_policy.len(), "probe mutated executed_hero_policy!");
+        assert!(
+            agent.street_tree_cache.keys().any(|k| k.solve_purpose == 3),
+            "seat-aware SB probe must use isolated solve_purpose=3"
+        );
+
+        // Bit-exact policy parity across ALL 1,326 combos (including pruned/missing combos!)
+        let solved = solved_opt.unwrap();
+        let mut st = agent.config.initial_hand_state();
+        for a in [HunlAction::BetTo(250), HunlAction::Call] {
+            st.apply_action(a).unwrap();
+        }
+        st.set_board(board[..3].to_vec()).unwrap();
+        st.apply_action(HunlAction::Check).unwrap();
+        st.apply_action(HunlAction::Check).unwrap();
+        st.set_board(board[..4].to_vec()).unwrap();
+        st.apply_action(HunlAction::Check).unwrap();
+        st.apply_action(HunlAction::Check).unwrap();
+        st.set_board(board.clone()).unwrap();
+        st.apply_action(HunlAction::BetTo(350)).unwrap();
+
+        let all = all_1326_combos();
+        let mut checked = 0usize;
+        for (idx, &(c1, c2)) in all.iter().enumerate() {
+            if st.board.contains(c1) || st.board.contains(c2) {
+                continue;
+            }
+            let raw = solved.action_probs_for_hand_on_board(Some(&st.board), c1, c2);
+            let expected = purify_distribution_for_state(&raw, &st, 0.05);
+            for (ai, &a) in p_acts.iter().enumerate() {
+                let got_p = p_mat[ai * NUM_PRIVATE_COMBOS + idx];
+                let exp_p = expected
+                    .iter()
+                    .find(|&&(ea, _)| ea == a)
+                    .map(|&(_, ep)| ep)
+                    .unwrap_or(0.0);
+                assert!(
+                    (got_p - exp_p).abs() < 1e-6,
+                    "combo {idx} ({c1}{c2}) action {a:?} mismatch: got={got_p} exp={exp_p}"
+                );
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 1081, "must verify all C(47,2)=1081 legal non-board combos");
     }
 
     #[test]
@@ -2621,6 +2733,7 @@ mod tests {
                 scout_iterations: 8,
                 kappa_leaf: 0.0010,
                 max_raises: 2,
+                eval_max_raises: None,
             };
             HunlAgent::with_config(cfg, 202)
         };

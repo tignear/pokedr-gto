@@ -4156,6 +4156,10 @@ impl NodeLocalCfrSolver {
             for (value, weight) in row.iter_mut().zip(&opponent_weights) {
                 if *weight > 0.0 {
                     *value /= *weight;
+                } else {
+                    // Zero compatible opponent mass: mark unavailable (`NaN`) rather than `0.0`
+                    // so Q-AIVAT never treats unnormalized zero as a valid conditional solver EV!
+                    *value = f32::NAN;
                 }
             }
         }
