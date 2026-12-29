@@ -449,6 +449,40 @@ def validate_v16_shard_bindings(
         seen_eq_dg[eq_dg] = eq_p
         sidecars: dict[str, tuple[Path, str]] = {req_p.suffix: (eq_p, eq_dg)}
         _check_optional_sob(ds_p, "chipev-sobolev", sidecars)
+        # Astra R9 P1-4: Freshly enriched ChipEV shards also emit a canonical `.pdrtie` sidecar
+        # bound in `.pdrmanifest.json` — validate and include it in `sidecars` so manifest
+        # inventory verification accepts valid freshly enriched ChipEV shards (and rejects corrupt/swapped ones)!
+        ti_p = ds_p.with_suffix(".pdrtie")
+        if ti_p.exists():
+            _assert_canonical_sibling(ds_p, ti_p, (".pdrtie",), "chipev-tie")
+            rti_p = ti_p.resolve()
+            if rti_p in seen_tie_paths:
+                raise ValueError(f"Duplicate .pdrtie sidecar path rejected: {ti_p}")
+            seen_tie_paths.add(rti_p)
+            with ds_p.open("rb") as fd:
+                if fd.read(8) != PDRDS_MAGIC:
+                    raise ValueError(f"Bad .pdrds magic in {ds_p}")
+                ds_street, ds_total = struct.unpack("<IQ", fd.read(12))
+            exp_tie_bytes = 20 + int(ds_total) * 2 * NUM_COMBOS * 4
+            if ti_p.stat().st_size != exp_tie_bytes:
+                raise ValueError(
+                    f"Corrupt/size-mismatch .pdrtie {ti_p}: size={ti_p.stat().st_size} != expected {exp_tie_bytes}"
+                )
+            with ti_p.open("rb") as ft:
+                if ft.read(8) != PDRTIE_MAGIC:
+                    raise ValueError(f"Bad .pdrtie magic in {ti_p}")
+                t_street, t_total = struct.unpack("<IQ", ft.read(12))
+                if t_street != ds_street or t_total != ds_total:
+                    raise ValueError(
+                        f".pdrtie header mismatch vs {ds_p}: ({t_street}, {t_total}) != ({ds_street}, {ds_total})"
+                    )
+            ti_dg = _file_sha256(ti_p)
+            if ti_dg in seen_tie_dg:
+                raise ValueError(
+                    f"Duplicate .pdrtie sidecar content rejected: {ti_p} matches {seen_tie_dg[ti_dg]} (sha256={ti_dg[:16]})"
+                )
+            seen_tie_dg[ti_dg] = ti_p
+            sidecars[".pdrtie"] = (ti_p, ti_dg)
         tgrp_p = ds_p.with_suffix(".pdrtgrp")
         if tgrp_p.exists():
             _assert_canonical_sibling(ds_p, tgrp_p, (".pdrtgrp",), "chipev-tgrp")

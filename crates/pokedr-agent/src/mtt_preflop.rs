@@ -365,8 +365,9 @@ fn allocate_hu_leaf_bystander_utilities(
     let oop = meta.oop;
     let ip = meta.ip;
     let hc = &meta.hu_curve;
+    let pool_scale = meta.total_pool.abs().max(1e-30);
     let b_total = (meta.total_pool - mean_uo - mean_ui).max(0.0);
-    let e_bar = if hc.d_eff_oop > 1e-15 {
+    let e_bar = if !hc.is_flat_oop() {
         ((mean_uo - hc.u_fold_oop) / hc.d_eff_oop).clamp(0.0, 1.0)
     } else {
         0.5
@@ -386,7 +387,7 @@ fn allocate_hu_leaf_bystander_utilities(
         sum_base += ub;
         sum_delta += b_delta[s];
     }
-    if sum_delta > 1e-12 {
+    if sum_delta > 1e-12 * pool_scale {
         let lam = ((b_total - sum_base) / sum_delta).clamp(0.0, 2.0);
         let mut cur = 0.0f64;
         for s in 0..n_players {
@@ -395,7 +396,7 @@ fn allocate_hu_leaf_bystander_utilities(
                 cur += u_by[s];
             }
         }
-        if cur > 1e-15 {
+        if cur > 1e-15 * pool_scale {
             let scale = b_total / cur;
             for s in 0..n_players {
                 if s != oop && s != ip {
@@ -403,7 +404,7 @@ fn allocate_hu_leaf_bystander_utilities(
                 }
             }
         }
-    } else if sum_base > 1e-15 {
+    } else if sum_base > 1e-15 * pool_scale {
         let scale = b_total / sum_base;
         for s in 0..n_players {
             if s != oop && s != ip {
@@ -448,7 +449,7 @@ pub fn audit_mtt_leaf_g6_backup(
     if !pool.is_finite() || pool <= 0.0 {
         return Err(format!("G6 invalid non-finite/non-positive pool: {pool}"));
     }
-    let pool_scale = pool.abs().max(1.0);
+    let pool_scale = pool.abs();
     let mut class_prob = [0.0f64; NUM_CLASSES_169];
     for c in 0..NUM_CLASSES_169 {
         class_prob[c] = class169_combo_count(c) as f64 / 1326.0;
@@ -479,6 +480,9 @@ pub fn audit_mtt_leaf_g6_backup(
         allin: allin_init,
         acted_since_raise: 0,
         highest_live_bet: highest_live_init,
+        last_full_raise_bet: highest_live_init,
+        last_full_raise_inc: spot.big_blind,
+        cannot_reopen_mask: 0,
         num_raises: 0,
         last_raiser: None,
         caller_count: 0,
@@ -524,10 +528,13 @@ pub fn audit_mtt_leaf_g6_backup(
         if !lf.reach_prob.is_finite()
             || lf.reach_prob < 0.0
             || !lf.leaf_mean_uo.is_finite()
-            || lf.leaf_mean_uo < -1e-12
+            || lf.leaf_mean_uo < -1e-12 * pool_scale
             || !lf.leaf_mean_ui.is_finite()
-            || lf.leaf_mean_ui < -1e-12
-            || lf.leaf_bystander_u.iter().any(|&u| !u.is_finite() || u < -1e-12)
+            || lf.leaf_mean_ui < -1e-12 * pool_scale
+            || lf
+                .leaf_bystander_u
+                .iter()
+                .any(|&u| !u.is_finite() || u < -1e-12 * pool_scale)
             || lf.base_rem_stacks.iter().any(|s| !s.is_finite() || *s < 0.0)
             || lf.oop_range_169.iter().any(|r| !r.is_finite() || *r < 0.0)
             || lf.ip_range_169.iter().any(|r| !r.is_finite() || *r < 0.0)
@@ -545,8 +552,15 @@ pub fn audit_mtt_leaf_g6_backup(
                 lf.leaf_bystander_u.len()
             ));
         }
-        if !(lf.leaf_bystander_u[lf.oop_seat].abs() < 1e-12
-            && lf.leaf_bystander_u[lf.ip_seat].abs() < 1e-12)
+        // Astra R9 P2-3: Validate active seat bounds BEFORE indexing `lf.leaf_bystander_u`!
+        if lf.oop_seat >= n || lf.ip_seat >= n || lf.oop_seat == lf.ip_seat {
+            return Err(format!(
+                "G6 leaf {} invalid active seat indices (oop={} ip={} n={n})",
+                lf.key, lf.oop_seat, lf.ip_seat
+            ));
+        }
+        if !(lf.leaf_bystander_u[lf.oop_seat].abs() < 1e-12 * pool_scale
+            && lf.leaf_bystander_u[lf.ip_seat].abs() < 1e-12 * pool_scale)
         {
             return Err(format!(
                 "G6 leaf {} non-zero bystander entry on active seats (oop={} ip={}): {:?}",
@@ -618,39 +632,75 @@ pub fn audit_mtt_leaf_g6_backup(
         }
         // Astra R8 P1-7: Strict reach verification — when reconstructed reach is zero/negligible
         // (`<= 1e-12`), reject any positive exported reach `> 1e-12` (never mask under `1e-4` tol!).
+        // Astra R8 P1-7 & R9 P1-7B: Strict reach verification — when reconstructed reach is
+        // structurally zero or `<= 1e-12`, explicitly require `lf.reach_prob <= 1e-12` (rejecting
+        // e.g. `expected = 8e-13, exported = 1.6e-12`) BEFORE any zero-reach skip!
         let structurally_zero = seat_masses.iter().any(|&m| m <= 1e-18);
-        let reach_tol = if structurally_zero || expected_reach <= 1e-12 {
-            1e-12
+        if structurally_zero || expected_reach <= 1e-12 {
+            if !(lf.reach_prob <= 1e-12 && (lf.reach_prob - expected_reach).abs() <= 1e-12) {
+                return Err(format!(
+                    "G6 leaf {} zero/near-zero reach_prob mismatch: exported={:.6e} vs policy-reconstructed={:.6e} (must be <= 1e-12)",
+                    lf.key, lf.reach_prob, expected_reach
+                ));
+            }
         } else {
-            1e-4 * expected_reach.max(1e-4)
-        };
-        if !((lf.reach_prob - expected_reach).abs() <= reach_tol) {
-            return Err(format!(
-                "G6 leaf {} reach_prob mismatch: exported={:.6e} vs policy-reconstructed={:.6e} (tol={reach_tol:.1e})",
-                lf.key, lf.reach_prob, expected_reach
-            ));
+            let reach_tol = (1e-4 * expected_reach).max(1e-12);
+            if !((lf.reach_prob - expected_reach).abs() <= reach_tol) {
+                return Err(format!(
+                    "G6 leaf {} reach_prob mismatch: exported={:.6e} vs policy-reconstructed={:.6e} (tol={reach_tol:.1e})",
+                    lf.key, lf.reach_prob, expected_reach
+                ));
+            }
         }
-        // Astra R7-7: ALWAYS validate BOTH exported 169-class OOP/IP ranges against
-        // policy-reconstructed reaches BEFORE any zero-reach skip, using the exporter's exact
-        // normalization convention (`mass.max(1e-12)`)!
+        // Astra R7-7 & R9 P1-7A: ALWAYS validate BOTH exported 169-class OOP/IP ranges against
+        // policy-reconstructed reaches BEFORE any zero-reach skip! When a seat has structurally
+        // zero reach (`<= 1e-18`), require exact zero support (`<= 1e-12`, NEVER `tol = 0.002`)!
+        let oop_zero = seat_masses[lf.oop_seat] <= 1e-18;
+        let ip_zero = seat_masses[lf.ip_seat] <= 1e-18;
         let mo_rec = seat_masses[lf.oop_seat].max(1e-12);
         let mi_rec = seat_masses[lf.ip_seat].max(1e-12);
         for c in 0..NUM_CLASSES_169 {
-            let exp_o = seat_reaches[lf.oop_seat][c] / mo_rec;
-            let exp_i = seat_reaches[lf.ip_seat][c] / mi_rec;
-            let tol_o = 2e-3 * exp_o.abs().max(1.0);
-            let tol_i = 2e-3 * exp_i.abs().max(1.0);
-            if !((lf.oop_range_169[c] as f64 - exp_o).abs() < tol_o) {
-                return Err(format!(
-                    "G6 leaf {} oop_range_169[{c}] mismatch: exported={:.6} vs reconstructed={exp_o:.6}",
-                    lf.key, lf.oop_range_169[c]
-                ));
+            if oop_zero {
+                if !((lf.oop_range_169[c] as f64).abs() <= 1e-12) {
+                    return Err(format!(
+                        "G6 zero-reach OOP leaf {} oop_range_169[{c}] must be 0.0, got {:.6e}",
+                        lf.key, lf.oop_range_169[c]
+                    ));
+                }
+            } else {
+                let exp_o = seat_reaches[lf.oop_seat][c] / mo_rec;
+                let tol_o = if exp_o <= 1e-12 {
+                    1e-9
+                } else {
+                    2e-3 * exp_o.abs().max(1e-3)
+                };
+                if !((lf.oop_range_169[c] as f64 - exp_o).abs() < tol_o) {
+                    return Err(format!(
+                        "G6 leaf {} oop_range_169[{c}] mismatch: exported={:.6} vs reconstructed={exp_o:.6}",
+                        lf.key, lf.oop_range_169[c]
+                    ));
+                }
             }
-            if !((lf.ip_range_169[c] as f64 - exp_i).abs() < tol_i) {
-                return Err(format!(
-                    "G6 leaf {} ip_range_169[{c}] mismatch: exported={:.6} vs reconstructed={exp_i:.6}",
-                    lf.key, lf.ip_range_169[c]
-                ));
+            if ip_zero {
+                if !((lf.ip_range_169[c] as f64).abs() <= 1e-12) {
+                    return Err(format!(
+                        "G6 zero-reach IP leaf {} ip_range_169[{c}] must be 0.0, got {:.6e}",
+                        lf.key, lf.ip_range_169[c]
+                    ));
+                }
+            } else {
+                let exp_i = seat_reaches[lf.ip_seat][c] / mi_rec;
+                let tol_i = if exp_i <= 1e-12 {
+                    1e-9
+                } else {
+                    2e-3 * exp_i.abs().max(1e-3)
+                };
+                if !((lf.ip_range_169[c] as f64 - exp_i).abs() < tol_i) {
+                    return Err(format!(
+                        "G6 leaf {} ip_range_169[{c}] mismatch: exported={:.6} vs reconstructed={exp_i:.6}",
+                        lf.key, lf.ip_range_169[c]
+                    ));
+                }
             }
         }
         // Astra R8 P1-7: Enforce explicit legal utility representation on zero/near-zero reach leaves!
@@ -658,9 +708,10 @@ pub fn audit_mtt_leaf_g6_backup(
         // - Near-zero reach (`<= 1e-12` but all seats > 1e-18): exported utilities MUST be either
         //   exact zeros OR exact pool-conserving utilities (`|uo + ui + sum(by) - pool| < 1e-12 * pool`).
         if structurally_zero || expected_reach <= 1e-12 {
-            let is_all_zero = lf.leaf_mean_uo.abs() < 1e-12
-                && lf.leaf_mean_ui.abs() < 1e-12
-                && lf.leaf_bystander_u.iter().all(|&u| u.abs() < 1e-12);
+            let zero_tol = 1e-12 * pool_scale;
+            let is_all_zero = lf.leaf_mean_uo.abs() <= zero_tol
+                && lf.leaf_mean_ui.abs() <= zero_tol
+                && lf.leaf_bystander_u.iter().all(|&u| u.abs() <= zero_tol);
             if structurally_zero {
                 if !is_all_zero {
                     return Err(format!(
@@ -771,12 +822,12 @@ pub fn audit_mtt_leaf_g6_backup(
         }
         let (po, pi) = hc_exact.project_range_means_to_hull(mo_2p, mi_2p);
         let hull_err_re = ((mo_2p - po).powi(2) + (mi_2p - pi).powi(2)).sqrt();
-        let exp_mo = if hc_exact.d_eff_oop > 1e-15 {
+        let exp_mo = if !hc_exact.is_flat_oop() {
             (lf.leaf_mean_uo - hc_exact.u_fold_oop) / hc_exact.d_eff_oop
         } else {
             0.0
         };
-        let exp_mi = if hc_exact.d_eff_ip > 1e-15 {
+        let exp_mi = if !hc_exact.is_flat_ip() {
             (lf.leaf_mean_ui - hc_exact.u_fold_ip) / hc_exact.d_eff_ip
         } else {
             0.0
@@ -841,7 +892,7 @@ pub fn audit_mtt_leaf_g6_backup(
             let u_iwe = spot.eval_terminal_equities(&s_iwe)?;
 
             let b_total = (pool - lf.leaf_mean_uo - lf.leaf_mean_ui).max(0.0);
-            let e_bar = if hc_exact.d_eff_oop > 1e-15 {
+            let e_bar = if !hc_exact.is_flat_oop() {
                 ((lf.leaf_mean_uo - hc_exact.u_fold_oop) / hc_exact.d_eff_oop).clamp(0.0, 1.0)
             } else {
                 0.5
@@ -862,7 +913,7 @@ pub fn audit_mtt_leaf_g6_backup(
                 sum_delta += b_delta[s];
             }
             let mut exp_by = vec![0.0f64; n];
-            if sum_delta > 1e-12 {
+            if sum_delta > 1e-12 * pool_scale {
                 let lam = ((b_total - sum_base) / sum_delta).clamp(0.0, 2.0);
                 let mut cur = 0.0f64;
                 for s in 0..n {
@@ -871,7 +922,7 @@ pub fn audit_mtt_leaf_g6_backup(
                         cur += exp_by[s];
                     }
                 }
-                if cur > 1e-15 {
+                if cur > 1e-15 * pool_scale {
                     let sc = b_total / cur;
                     for s in 0..n {
                         if s != lf.oop_seat && s != lf.ip_seat {
@@ -879,11 +930,18 @@ pub fn audit_mtt_leaf_g6_backup(
                         }
                     }
                 }
-            } else if sum_base > 1e-15 {
+            } else if sum_base > 1e-15 * pool_scale {
                 let sc = b_total / sum_base;
                 for s in 0..n {
                     if s != lf.oop_seat && s != lf.ip_seat {
                         exp_by[s] = b_base[s] * sc;
+                    }
+                }
+            } else if b_total > 0.0 {
+                let share = b_total / (n - 2) as f64;
+                for s in 0..n {
+                    if s != lf.oop_seat && s != lf.ip_seat {
+                        exp_by[s] = share;
                     }
                 }
             }
@@ -972,6 +1030,13 @@ struct BuildState {
     allin: u16,
     acted_since_raise: u16,
     highest_live_bet: u32,
+    /// Last full bet/raise live level (for Poker TDA Rule 49-A/B reopening semantics).
+    last_full_raise_bet: u32,
+    /// Last full-raise increment (`>= big_blind`).
+    last_full_raise_inc: u32,
+    /// Bitmask of seats that have already acted at or since `last_full_raise_bet` and therefore
+    /// CANNOT reopen betting when facing only an incomplete short all-in raise (`< last_full_raise_inc`).
+    cannot_reopen_mask: u16,
     num_raises: u8,
     last_raiser: Option<usize>,
     caller_count: usize,
@@ -1359,6 +1424,20 @@ fn build_mtt_tree(
             .count()
     };
     let other_committed_call = other_committed_at(st.highest_live_bet);
+    // Astra R9 P1-1 (Poker TDA Rule 49-A/B): An incomplete short all-in raise (< last_full_raise_inc)
+    // does NOT reopen betting for any seat that already acted on or since `last_full_raise_bet`!
+    let can_raise = (st.cannot_reopen_mask & bit) == 0;
+    let min_full_raise_to = st
+        .highest_live_bet
+        .saturating_add(bb)
+        .max(st.last_full_raise_bet.saturating_add(st.last_full_raise_inc));
+    let is_facing_allin_level = live_seats
+        .iter()
+        .any(|&p| (st.allin & (1u16 << p)) != 0 && st.live_bets[p] >= st.highest_live_bet)
+        || st
+            .last_raiser
+            .map(|r| (st.allin & (1u16 << r)) != 0)
+            .unwrap_or(false);
 
     if can_act_count == 1 && to_call > 0 {
         // Every other live seat is ALREADY all-in: only Fold or Call/AllIn-Call is legal!
@@ -1371,7 +1450,7 @@ fn build_mtt_tree(
             }
         }
     } else if st.num_raises == 0 {
-        // Unopened pot (or SB limped into BB option, or sub-BB short-stack all-ins).
+        // Unopened pot (or SB limped into BB option, or sub-min-raise short-stack all-ins).
         if to_call > 0 {
             actions.push(MttPreflopAction::Fold);
             if rem <= to_call {
@@ -1380,10 +1459,11 @@ fn build_mtt_tree(
                 }
             } else if other_committed_call < max_contenders
                 && ((seat == spot.sb_seat() && spot.allow_sb_limp && st.caller_count == 0)
-                    || active_allin_count + 1 == max_contenders)
+                    || active_allin_count + 1 == max_contenders
+                    || is_facing_allin_level)
             {
-                // Allow SB limp in unopened pot OR legal flat call when `max_contenders - 1`
-                // seats are already forced all-in (fixes Astra R5 P1-1 deep CO facing 2 forced blinds!).
+                // Allow SB limp in unopened pot, legal flat call when `max_contenders - 1` seats
+                // are already forced all-in, OR calling an incomplete short all-in over the blinds.
                 actions.push(MttPreflopAction::Call);
             }
         } else {
@@ -1391,14 +1471,15 @@ fn build_mtt_tree(
             actions.push(MttPreflopAction::Check);
         }
 
-        // Open / Iso-raise size
+        // Open / Iso-raise size (gated on `can_raise`!)
         let open_mult = if to_call == 0 && seat == spot.bb_seat() {
             3.0 // BB iso-raise vs SB limp
         } else {
             spot.open_size_bb
         };
-        let open_to = ((open_mult * bb as f32).round() as u32).max(st.highest_live_bet + bb);
-        if other_committed_at(open_to) < max_contenders
+        let open_to = ((open_mult * bb as f32).round() as u32).max(min_full_raise_to);
+        if can_raise
+            && other_committed_at(open_to) < max_contenders
             && active_allin_count + 1 < max_contenders
             && open_to < max_live_to
             && open_to < (eff_live as f32 * 0.60) as u32
@@ -1416,10 +1497,11 @@ fn build_mtt_tree(
             .unwrap_or(u32::MAX);
         let is_cover_shove = max_live_to > min_opp_live && eff_live <= 30 * bb;
         let is_cap_iso_shove = active_allin_count + 1 == max_contenders;
-        if (eff_live <= 18 * bb
-            || is_cover_shove
-            || is_cap_iso_shove
-            || open_to >= (eff_live as f32 * 0.60) as u32)
+        if can_raise
+            && (eff_live <= 18 * bb
+                || is_cover_shove
+                || is_cap_iso_shove
+                || open_to >= (eff_live as f32 * 0.60) as u32)
             && max_live_to > st.highest_live_bet
             && other_committed_at(max_live_to) < max_contenders
             && active_allin_count < max_contenders
@@ -1427,17 +1509,13 @@ fn build_mtt_tree(
             actions.push(MttPreflopAction::AllIn(max_live_to));
         }
     } else if st.num_raises == 1 {
-        // Facing a single open-raise (possibly with 1 flat caller already -> squeeze spot!).
+        // Facing a single open-raise (possibly with 1 flat caller already -> squeeze spot,
+        // or an incomplete short all-in raise over the open!).
         actions.push(MttPreflopAction::Fold);
 
-        let is_facing_allin = st
-            .last_raiser
-            .map(|r| (st.allin & (1u16 << r)) != 0)
-            .unwrap_or(false);
-
-        if is_facing_allin {
-            // Facing open-shove: can call up to `max_contenders`, OR iso-shove over a short all-in
-            // when another non-all-in player remains behind (`can_act_count > 1`)!
+        if is_facing_allin_level {
+            // Facing open-shove or short all-in over-raise: can call up to `max_contenders`,
+            // OR iso-shove ONLY if `can_raise` (betting is open for `seat`) and `can_act_count > 1`!
             if other_committed_call < max_contenders {
                 if rem <= to_call {
                     actions.push(MttPreflopAction::AllIn(max_live_to));
@@ -1445,7 +1523,8 @@ fn build_mtt_tree(
                     actions.push(MttPreflopAction::Call);
                 }
             }
-            if can_act_count > 1
+            if can_raise
+                && can_act_count > 1
                 && max_live_to > st.highest_live_bet
                 && other_committed_at(max_live_to) < max_contenders
                 && active_allin_count < max_contenders
@@ -1478,8 +1557,9 @@ fn build_mtt_tree(
             };
             let squeeze_bonus = if st.caller_count > 0 { st.highest_live_bet } else { 0 };
             let three_bet_to = ((st.highest_live_bet as f32 * mult).round() as u32 + squeeze_bonus)
-                .max(st.highest_live_bet + bb);
-            if other_committed_at(three_bet_to) < max_contenders
+                .max(min_full_raise_to);
+            if can_raise
+                && other_committed_at(three_bet_to) < max_contenders
                 && active_allin_count + 1 < max_contenders
                 && three_bet_to < max_live_to
                 && three_bet_to < (eff_live as f32 * 0.58) as u32
@@ -1487,9 +1567,10 @@ fn build_mtt_tree(
                 actions.push(MttPreflopAction::ThreeBet(three_bet_to));
             }
             // 3-Bet All-In jam (<= 35 BB effective or 3-bet commits stack or cap iso-shove)
-            if (eff_live <= 35 * bb
-                || active_allin_count + 1 == max_contenders
-                || three_bet_to >= (eff_live as f32 * 0.58) as u32)
+            if can_raise
+                && (eff_live <= 35 * bb
+                    || active_allin_count + 1 == max_contenders
+                    || three_bet_to >= (eff_live as f32 * 0.58) as u32)
                 && max_live_to > st.highest_live_bet
                 && other_committed_at(max_live_to) < max_contenders
                 && active_allin_count < max_contenders
@@ -1500,12 +1581,8 @@ fn build_mtt_tree(
     } else if st.num_raises == 2 {
         // Facing a 3-Bet (or Squeeze / 3-Bet Jam).
         actions.push(MttPreflopAction::Fold);
-        let is_facing_allin = st
-            .last_raiser
-            .map(|r| (st.allin & (1u16 << r)) != 0)
-            .unwrap_or(false);
 
-        if is_facing_allin {
+        if is_facing_allin_level {
             if other_committed_call < max_contenders {
                 if rem <= to_call {
                     actions.push(MttPreflopAction::AllIn(max_live_to));
@@ -1513,7 +1590,8 @@ fn build_mtt_tree(
                     actions.push(MttPreflopAction::Call);
                 }
             }
-            if can_act_count > 1
+            if can_raise
+                && can_act_count > 1
                 && max_live_to > st.highest_live_bet
                 && other_committed_at(max_live_to) < max_contenders
                 && active_allin_count < max_contenders
@@ -1537,8 +1615,9 @@ fn build_mtt_tree(
             }
             // 4-Bet (deep enough: >= 45 BB effective)
             let four_bet_to = ((st.highest_live_bet as f32 * spot.four_bet_mult).round() as u32)
-                .max(st.highest_live_bet + bb);
-            if other_committed_at(four_bet_to) < max_contenders
+                .max(min_full_raise_to);
+            if can_raise
+                && other_committed_at(four_bet_to) < max_contenders
                 && active_allin_count + 1 < max_contenders
                 && eff_live >= 45 * bb
                 && four_bet_to < max_live_to
@@ -1546,7 +1625,8 @@ fn build_mtt_tree(
             {
                 actions.push(MttPreflopAction::FourBet(four_bet_to));
             }
-            if max_live_to > st.highest_live_bet
+            if can_raise
+                && max_live_to > st.highest_live_bet
                 && other_committed_at(max_live_to) < max_contenders
                 && active_allin_count < max_contenders
             {
@@ -1556,16 +1636,12 @@ fn build_mtt_tree(
     } else {
         // Facing 4-Bet+ / All-In: Fold / Call (if HU closing or short all-in) / All-In
         actions.push(MttPreflopAction::Fold);
-        let is_facing_allin = st
-            .last_raiser
-            .map(|r| (st.allin & (1u16 << r)) != 0)
-            .unwrap_or(false);
         let other_unacted = live_seats.iter().any(|&p| {
             p != seat
                 && (st.allin & (1u16 << p)) == 0
                 && (st.acted_since_raise & (1u16 << p)) == 0
         });
-        if is_facing_allin {
+        if is_facing_allin_level {
             if other_committed_call < max_contenders {
                 if rem <= to_call {
                     actions.push(MttPreflopAction::AllIn(max_live_to));
@@ -1573,7 +1649,8 @@ fn build_mtt_tree(
                     actions.push(MttPreflopAction::Call);
                 }
             }
-            if can_act_count > 1
+            if can_raise
+                && can_act_count > 1
                 && max_live_to > st.highest_live_bet
                 && other_committed_at(max_live_to) < max_contenders
                 && active_allin_count < max_contenders
@@ -1588,7 +1665,8 @@ fn build_mtt_tree(
             } else if !other_unacted && st.caller_count == 0 && other_committed_call < max_contenders {
                 actions.push(MttPreflopAction::Call);
             }
-            if max_live_to > st.highest_live_bet
+            if can_raise
+                && max_live_to > st.highest_live_bet
                 && other_committed_at(max_live_to) < max_contenders
                 && active_allin_count < max_contenders
             {
@@ -1623,15 +1701,18 @@ fn build_mtt_tree(
             MttPreflopAction::Fold => {
                 ns.folded |= bit;
                 ns.acted_since_raise |= bit;
+                ns.cannot_reopen_mask |= bit;
             }
             MttPreflopAction::Check => {
                 ns.acted_since_raise |= bit;
+                ns.cannot_reopen_mask |= bit;
             }
             MttPreflopAction::Call => {
                 let pay = to_call.min(rem);
                 ns.total_commits[seat] += pay;
                 ns.live_bets[seat] += pay;
                 ns.acted_since_raise |= bit;
+                ns.cannot_reopen_mask |= bit;
                 if ns.total_commits[seat] >= spot.stacks[seat] {
                     ns.allin |= bit;
                 } else if ns.num_raises > 0 {
@@ -1646,6 +1727,14 @@ fn build_mtt_tree(
                 ns.total_commits[seat] = new_total;
                 ns.live_bets[seat] = target_live;
                 ns.highest_live_bet = ns.highest_live_bet.max(target_live);
+                let raise_inc = target_live.saturating_sub(ns.last_full_raise_bet);
+                if raise_inc >= ns.last_full_raise_inc {
+                    ns.last_full_raise_inc = raise_inc;
+                    ns.last_full_raise_bet = target_live;
+                    ns.cannot_reopen_mask = bit;
+                } else {
+                    ns.cannot_reopen_mask |= bit;
+                }
                 ns.num_raises = ns.num_raises.saturating_add(1);
                 ns.last_raiser = Some(seat);
                 ns.acted_since_raise = bit;
@@ -1660,12 +1749,24 @@ fn build_mtt_tree(
                 ns.allin |= bit;
                 if max_live_to > ns.highest_live_bet {
                     ns.highest_live_bet = max_live_to;
-                    ns.num_raises = ns.num_raises.saturating_add(1);
-                    ns.last_raiser = Some(seat);
                     ns.acted_since_raise = bit;
-                    ns.caller_count = 0;
+                    let cum_inc = max_live_to.saturating_sub(ns.last_full_raise_bet);
+                    if cum_inc >= ns.last_full_raise_inc {
+                        // Full (or cumulative full, TDA Rule 49-A/B) all-in raise reopens betting!
+                        ns.last_full_raise_inc = cum_inc;
+                        ns.last_full_raise_bet = max_live_to;
+                        ns.cannot_reopen_mask = bit;
+                        ns.num_raises = ns.num_raises.saturating_add(1);
+                        ns.last_raiser = Some(seat);
+                        ns.caller_count = 0;
+                    } else {
+                        // Incomplete short all-in raise (< last_full_raise_inc): forces live seats
+                        // to Fold/Call, NEVER reopens raising for seats already in `cannot_reopen_mask`!
+                        ns.cannot_reopen_mask |= bit;
+                    }
                 } else {
                     ns.acted_since_raise |= bit;
+                    ns.cannot_reopen_mask |= bit;
                 }
             }
         }
@@ -1721,12 +1822,17 @@ fn average_multi_strat(strat_sum: &[f64], n_acts: usize) -> Vec<[f64; NUM_CLASSE
 }
 
 /// Evaluate all terminal leaves across `0..nodes.len()` (parallelized over leaves when beneficial!).
+///
+/// `Deterministic`, `AllIn2`, and `AllIn3` terminal payoffs are already shifted by `-u_floor[s]`
+/// prior to CFR, while `HuFlop` leaves subtract `u_floor[s]` immediately before multiplying by
+/// card-removal reach weights (Astra R9 P0-1 shift-invariance decomposition!).
 fn eval_mtt_terminals(
     nodes: &[MttTreeNode],
     reaches: &[Vec<[f64; NUM_CLASSES_169]>],
     masses: &[Vec<f64>],
     eq_table: &PreflopEquityTable,
     pvn: &PreflopFlopAvgNet,
+    u_floor: &[f64],
     vals: &mut [Vec<[f64; NUM_CLASSES_169]>],
 ) {
     let n_players = reaches[0].len();
@@ -2149,13 +2255,15 @@ fn eval_mtt_terminals(
                             (0.0, 0.0, muo, mui)
                         };
                         for c in 0..NUM_CLASSES_169 {
-                            val_node[oop][c] =
-                                p_opp_o[c] * (hc.u_fold_oop + hc.d_eff_oop * (u_oop_norm[c] as f64 + do3));
-                            val_node[ip][c] =
-                                p_opp_i[c] * (hc.u_fold_ip + hc.d_eff_ip * (u_ip_norm[c] as f64 + di3));
+                            val_node[oop][c] = p_opp_o[c]
+                                * (hc.u_fold_oop + hc.d_eff_oop * (u_oop_norm[c] as f64 + do3)
+                                    - u_floor[oop]);
+                            val_node[ip][c] = p_opp_i[c]
+                                * (hc.u_fold_ip + hc.d_eff_ip * (u_ip_norm[c] as f64 + di3)
+                                    - u_floor[ip]);
                         }
                         let u_by = allocate_hu_leaf_bystander_utilities(meta, 3, mean_uo, mean_ui);
-                        let us = u_by[sb];
+                        let us = u_by[sb] - u_floor[sb];
                         for c in 0..NUM_CLASSES_169 {
                             val_node[sb][c] = p_opp_s[c] * us;
                         }
@@ -2203,8 +2311,8 @@ fn eval_mtt_terminals(
                         for c in 0..NUM_CLASSES_169 {
                             let u_a = hc.u_fold_oop + hc.d_eff_oop * (u_oop_norm[c] as f64) + shift_uo;
                             let u_b = hc.u_fold_ip + hc.d_eff_ip * (u_ip_norm[c] as f64) + shift_ui;
-                            val_node[oop][c] = m_excl[ip][c] * u_a;
-                            val_node[ip][c] = m_excl[oop][c] * u_b;
+                            val_node[oop][c] = m_excl[ip][c] * (u_a - u_floor[oop]);
+                            val_node[ip][c] = m_excl[oop][c] * (u_b - u_floor[ip]);
                         }
                         return;
                     }
@@ -2220,7 +2328,7 @@ fn eval_mtt_terminals(
                             }
                         }
                         let u_a = hc.u_fold_oop + hc.d_eff_oop * (u_oop_norm[a] as f64);
-                        val_node[oop][a] = reach_opp * u_a;
+                        val_node[oop][a] = reach_opp * (u_a - u_floor[oop]);
                         let w_a = class_prob[a] * r_oop[a] * m_excl[ip][a];
                         sum_uo += w_a * u_a;
                         sum_wo += w_a;
@@ -2233,22 +2341,22 @@ fn eval_mtt_terminals(
                             }
                         }
                         let u_b = hc.u_fold_ip + hc.d_eff_ip * (u_ip_norm[b] as f64);
-                        val_node[ip][b] = reach_opp * u_b;
+                        val_node[ip][b] = reach_opp * (u_b - u_floor[ip]);
                         let w_b = class_prob[b] * r_ip[b] * m_excl[oop][b];
                         sum_ui += w_b * u_b;
                         sum_wi += w_b;
                     }
-                    let mean_uo = if sum_wo > 1e-18 {
-                        sum_uo / sum_wo
-                    } else if hc.is_flat_oop() {
+                    let mean_uo = if hc.is_flat_oop() {
                         hc.u_fold_oop
+                    } else if sum_wo > 1e-18 {
+                        sum_uo / sum_wo
                     } else {
                         0.5 * (meta.u_oop_win[oop] + meta.u_ip_win[oop])
                     };
-                    let mean_ui = if sum_wi > 1e-18 {
-                        sum_ui / sum_wi
-                    } else if hc.is_flat_ip() {
+                    let mean_ui = if hc.is_flat_ip() {
                         hc.u_fold_ip
+                    } else if sum_wi > 1e-18 {
+                        sum_ui / sum_wi
                     } else {
                         0.5 * (meta.u_oop_win[ip] + meta.u_ip_win[ip])
                     };
@@ -2259,7 +2367,7 @@ fn eval_mtt_terminals(
                         if s == oop || s == ip {
                             continue;
                         }
-                        let us = u_by[s];
+                        let us = u_by[s] - u_floor[s];
                         for a in 0..NUM_CLASSES_169 {
                             let mut reach_s = 1.0f64;
                             for j in 0..n_players {
@@ -2361,8 +2469,8 @@ fn eval_mtt_terminals(
                         (0.0, 0.0)
                     };
                     for c in 0..NUM_CLASSES_169 {
-                        val_node[oop][c] = m_excl[ip][c] * (u_oop_arr[c] + du_o);
-                        val_node[ip][c] = m_excl[oop][c] * (u_ip_arr[c] + du_i);
+                        val_node[oop][c] = m_excl[ip][c] * (u_oop_arr[c] + du_o - u_floor[oop]);
+                        val_node[ip][c] = m_excl[oop][c] * (u_ip_arr[c] + du_i - u_floor[ip]);
                     }
                     return;
                 }
@@ -2416,12 +2524,12 @@ fn eval_mtt_terminals(
                     let (du_o, du_i, mean_uo, mean_ui) = if sum_wo > 1e-18 && sum_wi > 1e-18 {
                         let raw_uo = sum_uo / sum_wo;
                         let raw_ui = sum_ui / sum_wi;
-                        let mo3 = if hc_leg.d_eff_oop > 1e-15 {
+                        let mo3 = if !hc_leg.is_flat_oop() {
                             (raw_uo - hc_leg.u_fold_oop) / hc_leg.d_eff_oop
                         } else {
                             0.0
                         };
-                        let mi3 = if hc_leg.d_eff_ip > 1e-15 {
+                        let mi3 = if !hc_leg.is_flat_ip() {
                             (raw_ui - hc_leg.u_fold_ip) / hc_leg.d_eff_ip
                         } else {
                             0.0
@@ -2461,11 +2569,11 @@ fn eval_mtt_terminals(
                         (0.0, 0.0, muo, mui)
                     };
                     for c in 0..NUM_CLASSES_169 {
-                        val_node[oop][c] = p_opp_o[c] * (u_oop_arr[c] + du_o);
-                        val_node[ip][c] = p_opp_i[c] * (u_ip_arr[c] + du_i);
+                        val_node[oop][c] = p_opp_o[c] * (u_oop_arr[c] + du_o - u_floor[oop]);
+                        val_node[ip][c] = p_opp_i[c] * (u_ip_arr[c] + du_i - u_floor[ip]);
                     }
                     let u_by = allocate_hu_leaf_bystander_utilities(meta, 3, mean_uo, mean_ui);
-                    let us = u_by[sb];
+                    let us = u_by[sb] - u_floor[sb];
                     for c in 0..NUM_CLASSES_169 {
                         val_node[sb][c] = p_opp_s[c] * us;
                     }
@@ -2482,15 +2590,20 @@ fn eval_mtt_terminals(
                             reach_opp *= m_excl[j][a];
                         }
                     }
-                    let e = (cond_oop[a] as f64 + coercion_to_oop).clamp(0.0, 1.0 + spr_f);
-                    let u_a = map_utility(
-                        e,
-                        meta.u_ip_win[oop],
-                        meta.u_oop_win[oop],
-                        meta.u_oop_win_extra[oop],
-                        meta.u_ip_win_extra[oop],
-                    );
-                    val_node[oop][a] = reach_opp * u_a;
+                    let (e, u_a) = if hc_leg.is_flat_oop() {
+                        (0.5, hc_leg.u_fold_oop)
+                    } else {
+                        let e = (cond_oop[a] as f64 + coercion_to_oop).clamp(0.0, 1.0 + spr_f);
+                        let u_a = map_utility(
+                            e,
+                            meta.u_ip_win[oop],
+                            meta.u_oop_win[oop],
+                            meta.u_oop_win_extra[oop],
+                            meta.u_ip_win_extra[oop],
+                        );
+                        (e, u_a)
+                    };
+                    val_node[oop][a] = reach_opp * (u_a - u_floor[oop]);
                     let w_a = class_prob[a] * r_oop[a] * m_excl[ip][a];
                     oop_ev_sum += w_a * e;
                     oop_w_sum += w_a;
@@ -2503,15 +2616,19 @@ fn eval_mtt_terminals(
                             reach_opp *= m_excl[j][b];
                         }
                     }
-                    let e = (cond_ip[b] as f64 - coercion_to_oop).clamp(0.0, 1.0 + spr_f);
-                    let u_b = map_utility(
-                        e,
-                        meta.u_oop_win[ip],
-                        meta.u_ip_win[ip],
-                        meta.u_ip_win_extra[ip],
-                        meta.u_oop_win_extra[ip],
-                    );
-                    val_node[ip][b] = reach_opp * u_b;
+                    let u_b = if hc_leg.is_flat_ip() {
+                        hc_leg.u_fold_ip
+                    } else {
+                        let e = (cond_ip[b] as f64 - coercion_to_oop).clamp(0.0, 1.0 + spr_f);
+                        map_utility(
+                            e,
+                            meta.u_oop_win[ip],
+                            meta.u_ip_win[ip],
+                            meta.u_ip_win_extra[ip],
+                            meta.u_oop_win_extra[ip],
+                        )
+                    };
+                    val_node[ip][b] = reach_opp * (u_b - u_floor[ip]);
                 }
 
                 // Folded bystanders: receive exact complementary ICM tax!
@@ -2528,7 +2645,7 @@ fn eval_mtt_terminals(
                     let u_base = e_bar * meta.u_oop_win[s] + (1.0 - e_bar) * meta.u_ip_win[s];
                     let u_clash =
                         0.5 * (meta.u_oop_win_extra[s] + meta.u_ip_win_extra[s]);
-                    let us = (1.0 - clash_p) * u_base + clash_p * u_clash;
+                    let us = (1.0 - clash_p) * u_base + clash_p * u_clash - u_floor[s];
                     for a in 0..NUM_CLASSES_169 {
                         let mut reach_s = 1.0f64;
                         for j in 0..n_players {
@@ -2960,6 +3077,9 @@ pub fn solve_mtt_preflop(
         allin: allin_init,
         acted_since_raise: 0,
         highest_live_bet: highest_live_init,
+        last_full_raise_bet: highest_live_init,
+        last_full_raise_inc: spot.big_blind,
+        cannot_reopen_mask: 0,
         num_raises: 0,
         last_raiser: None,
         caller_count: 0,
@@ -2968,6 +3088,102 @@ pub fn solve_mtt_preflop(
     let mut nodes: Vec<MttTreeNode> = Vec::new();
     build_mtt_tree(&mut nodes, &spot, root_st, String::new())?;
     let n_nodes = nodes.len();
+
+    // Astra R9 P0-1: Exact shift-invariance constant-baseline decomposition `U(z, s) = u_floor[s] + Delta_U(z, s)`!
+    // Factoring out every seat's guaranteed baseline utility before card-removal multiplication makes
+    // EVERY flat tournament (`N = 2..=9`, both `PDRPFVN3-ICM` and legacy `PDRPFVN1/2`, arbitrary scale)
+    // evaluate `Delta_U == 0.0` identically (`sum_ev == N * p0`, `NashConv == 0.0000%`), AND reduces
+    // `N >= 4` ITM card-removal drift without altering any regret or equilibrium strategy!
+    let is_flat_payouts = spot.payouts.len() >= n && {
+        let p0 = spot.payouts[0];
+        let p_scale = p0.abs().max(1e-30);
+        spot.payouts[..n]
+            .iter()
+            .all(|&p| (p - p0).abs() <= 1e-12 * p_scale)
+    };
+    let u_floor: Vec<f64> = if is_flat_payouts {
+        vec![spot.payouts[0]; n]
+    } else {
+        let mut uf = vec![f64::INFINITY; n];
+        for nd in &nodes {
+            match &nd.kind {
+                MttNodeKind::Decision { .. } => {}
+                MttNodeKind::Deterministic { u, .. } => {
+                    for s in 0..n {
+                        uf[s] = uf[s].min(u[s]);
+                    }
+                }
+                MttNodeKind::AllIn2 {
+                    u_p0_wins,
+                    u_p1_wins,
+                    u_tie,
+                    ..
+                } => {
+                    for s in 0..n {
+                        uf[s] = uf[s]
+                            .min(u_p0_wins[s])
+                            .min(u_p1_wins[s])
+                            .min(u_tie[s]);
+                    }
+                }
+                MttNodeKind::AllIn3 { u_outcomes, .. } => {
+                    for uo in u_outcomes {
+                        for s in 0..n {
+                            uf[s] = uf[s].min(uo[s]);
+                        }
+                    }
+                }
+                MttNodeKind::HuFlop(meta) => {
+                    for s in 0..n {
+                        uf[s] = uf[s]
+                            .min(meta.u_oop_win[s])
+                            .min(meta.u_ip_win[s])
+                            .min(meta.u_oop_win_extra[s])
+                            .min(meta.u_ip_win_extra[s]);
+                    }
+                    uf[meta.oop] = uf[meta.oop].min(meta.hu_curve.u_fold_oop);
+                    uf[meta.ip] = uf[meta.ip].min(meta.hu_curve.u_fold_ip);
+                }
+            }
+        }
+        for v in &mut uf {
+            if !v.is_finite() {
+                *v = 0.0;
+            }
+        }
+        uf
+    };
+    if u_floor.iter().any(|&v| v != 0.0) {
+        for nd in &mut nodes {
+            match &mut nd.kind {
+                MttNodeKind::Deterministic { u, .. } => {
+                    for s in 0..n {
+                        u[s] -= u_floor[s];
+                    }
+                }
+                MttNodeKind::AllIn2 {
+                    u_p0_wins,
+                    u_p1_wins,
+                    u_tie,
+                    ..
+                } => {
+                    for s in 0..n {
+                        u_p0_wins[s] -= u_floor[s];
+                        u_p1_wins[s] -= u_floor[s];
+                        u_tie[s] -= u_floor[s];
+                    }
+                }
+                MttNodeKind::AllIn3 { u_outcomes, .. } => {
+                    for uo in u_outcomes {
+                        for s in 0..n {
+                            uo[s] -= u_floor[s];
+                        }
+                    }
+                }
+                MttNodeKind::Decision { .. } | MttNodeKind::HuFlop(_) => {}
+            }
+        }
+    }
 
     let mut class_prob = [0.0f64; NUM_CLASSES_169];
     for c in 0..NUM_CLASSES_169 {
@@ -3033,7 +3249,7 @@ pub fn solve_mtt_preflop(
         }
 
         // Evaluate all terminals (Fold / 2-way AllIn / 3-way AllIn / HU Flop PDRPFVN2!)
-        eval_mtt_terminals(&nodes, &reaches, &masses, eq_table, pvn, &mut vals);
+        eval_mtt_terminals(&nodes, &reaches, &masses, eq_table, pvn, &u_floor, &mut vals);
 
         // Bottom-up counterfactual value backup + DCFR+ regret & average strategy update.
         for nid in (0..n_nodes).rev() {
@@ -3116,7 +3332,7 @@ pub fn solve_mtt_preflop(
         }
     }
 
-    eval_mtt_terminals(&nodes, &reaches, &masses, eq_table, pvn, &mut vals);
+    eval_mtt_terminals(&nodes, &reaches, &masses, eq_table, pvn, &u_floor, &mut vals);
 
     // Equilibrium backup + exact per-player unilateral Best-Response backup!
     let mut br_vals = vals.clone();
@@ -3156,15 +3372,19 @@ pub fn solve_mtt_preflop(
         }
     }
 
-    let pool: f64 = spot.payouts.iter().take(n).sum::<f64>().max(1e-12);
+    let pool: f64 = spot.payouts.iter().take(n).sum::<f64>().max(1e-300);
     let mut eq_ev = vec![0.0f64; n];
     let mut br_ev = vec![0.0f64; n];
     let mut exp_pct = vec![0.0f64; n];
     for s in 0..n {
+        let mut d_eq = 0.0f64;
+        let mut d_br = 0.0f64;
         for c in 0..NUM_CLASSES_169 {
-            eq_ev[s] += class_prob[c] * vals[0][s][c];
-            br_ev[s] += class_prob[c] * br_vals[0][s][c];
+            d_eq += class_prob[c] * vals[0][s][c];
+            d_br += class_prob[c] * br_vals[0][s][c];
         }
+        eq_ev[s] = u_floor[s] + d_eq;
+        br_ev[s] = u_floor[s] + d_br;
         exp_pct[s] = ((br_ev[s] - eq_ev[s]).max(0.0) / pool) * 100.0;
     }
     let total_exploitability_pct: f64 = exp_pct.iter().sum();
@@ -3214,16 +3434,25 @@ pub fn solve_mtt_preflop(
             MttNodeKind::HuFlop(meta) => {
                 let mut oop_r = [0.0f32; NUM_CLASSES_169];
                 let mut ip_r = [0.0f32; NUM_CLASSES_169];
-                let mo = masses[nid][meta.oop].max(1e-12);
-                let mi = masses[nid][meta.ip].max(1e-12);
-                for c in 0..NUM_CLASSES_169 {
-                    oop_r[c] = (reaches[nid][meta.oop][c] / mo) as f32;
-                    ip_r[c] = (reaches[nid][meta.ip][c] / mi) as f32;
+                if masses[nid][meta.oop] > 1e-18 {
+                    let mo = masses[nid][meta.oop].max(1e-12);
+                    for c in 0..NUM_CLASSES_169 {
+                        oop_r[c] = (reaches[nid][meta.oop][c] / mo) as f32;
+                    }
+                }
+                if masses[nid][meta.ip] > 1e-18 {
+                    let mi = masses[nid][meta.ip].max(1e-12);
+                    for c in 0..NUM_CLASSES_169 {
+                        ip_r[c] = (reaches[nid][meta.ip][c] / mi) as f32;
+                    }
                 }
                 // Directly observe the ACTUAL per-seat CFR backup values `vals[nid][s]` written by
                 // `eval_mtt_terminals` (ZERO recomputation of `pvn` or `allocate_hu_leaf_bystander_utilities`),
                 // making Gate G6 a strictly independent audit of the live CFR backup!
-                let (leaf_mean_uo, leaf_mean_ui, leaf_bystander_u) = if n == 3 {
+                let any_zero_seat = masses[nid].iter().any(|&m| m <= 1e-18);
+                let (leaf_mean_uo, leaf_mean_ui, leaf_bystander_u) = if any_zero_seat || reach_prob <= 1e-18 {
+                    (0.0, 0.0, vec![0.0f64; n])
+                } else if n == 3 {
                     let sb = 3 - meta.oop - meta.ip;
                     let p_opp_o = eval_2opp_joint_prob_52(&reaches[nid][meta.ip], &reaches[nid][sb]);
                     let p_opp_i = eval_2opp_joint_prob_52(&reaches[nid][meta.oop], &reaches[nid][sb]);
@@ -3246,10 +3475,22 @@ pub fn solve_mtt_preflop(
                         den_s += rs * p_opp_s[c];
                     }
                     let mut by_u = vec![0.0f64; 3];
-                    by_u[sb] = if den_s > 1e-18 { num_s / den_s } else { 0.0 };
+                    by_u[sb] = if den_s > 1e-18 {
+                        u_floor[sb] + num_s / den_s
+                    } else {
+                        0.0
+                    };
                     (
-                        if den_o > 1e-18 { num_o / den_o } else { 0.0 },
-                        if den_i > 1e-18 { num_i / den_i } else { 0.0 },
+                        if den_o > 1e-18 {
+                            u_floor[meta.oop] + num_o / den_o
+                        } else {
+                            0.0
+                        },
+                        if den_i > 1e-18 {
+                            u_floor[meta.ip] + num_i / den_i
+                        } else {
+                            0.0
+                        },
                         by_u,
                     )
                 } else {
@@ -3285,13 +3526,13 @@ pub fn solve_mtt_preflop(
                             }
                         }
                         if reach_opp_o > 1e-18 {
-                            let u_c = vals[nid][meta.oop][c] / reach_opp_o;
+                            let u_c = u_floor[meta.oop] + vals[nid][meta.oop][c] / reach_opp_o;
                             let w_c = class_prob[c] * reaches[nid][meta.oop][c] * m_excl[meta.ip][c];
                             sum_uo += w_c * u_c;
                             sum_wo += w_c;
                         }
                         if reach_opp_i > 1e-18 {
-                            let u_c = vals[nid][meta.ip][c] / reach_opp_i;
+                            let u_c = u_floor[meta.ip] + vals[nid][meta.ip][c] / reach_opp_i;
                             let w_c = class_prob[c] * reaches[nid][meta.ip][c] * m_excl[meta.oop][c];
                             sum_ui += w_c * u_c;
                             sum_wi += w_c;
@@ -3313,9 +3554,12 @@ pub fn solve_mtt_preflop(
                                     reach_s *= m_excl[j][c];
                                 }
                             }
-                            let w_c = class_prob[c] * reaches[nid][s][c] * reach_s;
-                            num += class_prob[c] * reaches[nid][s][c] * vals[nid][s][c];
-                            den += w_c;
+                            if reach_s > 1e-18 {
+                                let u_c = u_floor[s] + vals[nid][s][c] / reach_s;
+                                let w_c = class_prob[c] * reaches[nid][s][c];
+                                num += w_c * u_c;
+                                den += w_c;
+                            }
                         }
                         leaf_bystander_u[s] = if den > 1e-18 { num / den } else { 0.0 };
                     }
@@ -3907,7 +4151,7 @@ mod tests {
         ]];
         let m_b2 = vec![vec![0.0, 1.0, 1.0]];
         let mut v_b2 = vec![vec![[0.0f64; NUM_CLASSES_169]; 3]];
-        eval_mtt_terminals(&[nd_a2.clone()], &r_b2, &m_b2, &eq_tbl, &v3_nz, &mut v_b2);
+        eval_mtt_terminals(&[nd_a2.clone()], &r_b2, &m_b2, &eq_tbl, &v3_nz, &[0.0; 3], &mut v_b2);
         for c in 0..NUM_CLASSES_169 {
             assert!(
                 (v_b2[0][0][c] - 0.4).abs() < 1e-12,
@@ -3925,7 +4169,7 @@ mod tests {
         let r_aa = vec![vec![[0.0f64; NUM_CLASSES_169], only_aa, only_aa]];
         let m_aa = vec![vec![0.0, aa_mass, aa_mass]];
         let mut v_aa = vec![vec![[0.0f64; NUM_CLASSES_169]; 3]];
-        eval_mtt_terminals(&[nd_a2], &r_aa, &m_aa, &eq_tbl, &v3_nz, &mut v_aa);
+        eval_mtt_terminals(&[nd_a2], &r_aa, &m_aa, &eq_tbl, &v3_nz, &[0.0; 3], &mut v_aa);
         assert_eq!(v_aa[0][0][aa_cls], 0.0, "R7-3 MTT AA/AA/AA bystander must be exact 0.0");
         let exp_kk = 0.4 * 6.0 / (1225.0 * 1128.0);
         assert!(
@@ -4185,6 +4429,231 @@ mod tests {
             res_shu.is_ok(),
             "HU replay must map HunlAction::Call to short-stack AllIn(150), got: {:?}",
             res_shu
+        );
+
+        // 9. Astra R9 P1-1 (Poker TDA Rule 49-A/B): Incomplete short all-in raises MUST NOT reopen
+        //    betting for seats that already acted on the last full raise, while unacted seats &
+        //    cumulative full raises (>= last_full_raise_inc) DO reopen!
+        //    (a) `[2000, 2000, 250]` 50/100: BTN opens O200 (+100), SB calls C, BB shoves A250 (+50 < +100).
+        //        Neither BTN (`O200-C-A250`) nor SB (`O200-C-A250-C`) may raise/shove `A2000`!
+        let sp_tda_a = MttPreflopSpot::new(vec![2000, 2000, 250], 50, 100, 0, 0, vec![0.65, 0.35]);
+        let sol_tda_a = solve_mtt_preflop(sp_tda_a, &base_v2, Some(&eq_tbl), 6).unwrap();
+        let d_btn = sol_tda_a
+            .decision("O200-C-A250")
+            .expect("expected BTN facing BB incomplete A250");
+        assert_eq!(
+            d_btn.actions,
+            vec![MttPreflopAction::Fold, MttPreflopAction::Call],
+            "TDA 49-A: BTN at O200-C-A250 must ONLY have [Fold, Call], got {:?}",
+            d_btn.actions
+        );
+        let d_sb = sol_tda_a
+            .decision("O200-C-A250-C")
+            .expect("expected SB facing BTN call of BB incomplete A250");
+        assert_eq!(
+            d_sb.actions,
+            vec![MttPreflopAction::Fold, MttPreflopAction::Call],
+            "TDA 49-A: SB at O200-C-A250-C must ONLY have [Fold, Call], got {:?}",
+            d_sb.actions
+        );
+        //    (b) TDA 49-B cumulative full raise `[2000, 2000, 250, 300]`:
+        //        UTG O200 (+100), BTN C, SB A250 (+50, incomplete -> BB unacted CAN raise!),
+        //        BB A300 (cum +100 >= +100 -> REOPENS for UTG!).
+        let sp_tda_b = MttPreflopSpot::new(
+            vec![2000, 2000, 250, 300],
+            50,
+            100,
+            0,
+            0,
+            vec![0.50, 0.30, 0.20],
+        );
+        let sol_tda_b = solve_mtt_preflop(sp_tda_b, &base_v2, Some(&eq_tbl), 4).unwrap();
+        let d_bb_unacted = sol_tda_b
+            .decision("O200-C-A250")
+            .expect("expected unacted BB facing O200-C-A250");
+        assert!(
+            d_bb_unacted.actions.contains(&MttPreflopAction::AllIn(300)),
+            "TDA 49-A: unacted BB facing incomplete A250 must still be allowed to shove A300, got {:?}",
+            d_bb_unacted.actions
+        );
+        let d_utg_reopen = sol_tda_b
+            .decision("O200-C-A250-A300")
+            .expect("expected UTG facing cumulative full raise A250+A300");
+        assert!(
+            d_utg_reopen.actions.contains(&MttPreflopAction::AllIn(2000)),
+            "TDA 49-B: cumulative full raise O200-C-A250-A300 (+100) MUST reopen for UTG, got {:?}",
+            d_utg_reopen.actions
+        );
+        //    (c) Sub-cumulative double short all-in `[2000, 2000, 240, 280]`:
+        //        `280 - 200 = 80 < 100` -> STILL does NOT reopen for UTG!
+        let sp_tda_sub = MttPreflopSpot::new(
+            vec![2000, 2000, 240, 280],
+            50,
+            100,
+            0,
+            0,
+            vec![0.50, 0.30, 0.20],
+        );
+        let sol_tda_sub = solve_mtt_preflop(sp_tda_sub, &base_v2, Some(&eq_tbl), 4).unwrap();
+        let d_utg_locked = sol_tda_sub
+            .decision("O200-C-A240-A280")
+            .expect("expected UTG facing sub-cumulative A240-A280");
+        assert!(
+            !d_utg_locked.actions.contains(&MttPreflopAction::AllIn(2000)),
+            "TDA 49-B: sub-cumulative O200-C-A240-A280 (+80 < +100) must NOT reopen for UTG, got {:?}",
+            d_utg_locked.actions
+        );
+        //    (d) Astra R8 P1-1 regression preserved: `[40, 40, 2000, 2000]` `A40-A40` still gives SB [F, A2000] (no Call)!
+        let sp_40 = MttPreflopSpot::new(
+            vec![40, 40, 2000, 2000],
+            50,
+            100,
+            0,
+            0,
+            vec![0.50, 0.30, 0.20],
+        );
+        let sol_40 = solve_mtt_preflop(sp_40, &base_v2, Some(&eq_tbl), 4).unwrap();
+        let d_sb40 = sol_40.decision("A40-A40").expect("expected SB at A40-A40");
+        assert_eq!(
+            d_sb40.actions,
+            vec![MttPreflopAction::Fold, MttPreflopAction::AllIn(2000)],
+            "[40,40,2000,2000] A40-A40 must offer [F, A2000] only, got {:?}",
+            d_sb40.actions
+        );
+    }
+
+    #[test]
+    fn r9_flat_n4_plus_exact_and_g6_strict_bounds_zero_reach() {
+        let eq_tbl = compute_preflop_equity_table(400, 2026_1231);
+        let base_v2 = PreflopFlopAvgNet::neutral_test_model(&eq_tbl);
+        let v3_nz = {
+            let mut m = base_v2.clone();
+            m.version = 3;
+            let mut ta = crate::preflop_vnet::PreflopIcmAdapterV3::zero_init(m.global_h, m.combo_h);
+            for (i, w) in ta.nzs_transfer_sb.weight.iter_mut().enumerate() {
+                *w = ((i % 7) as f32 - 3.0) * 0.02;
+            }
+            for (i, w) in ta.nzs_transfer_bb.weight.iter_mut().enumerate() {
+                *w = ((i % 5) as f32 - 2.0) * 0.02;
+            }
+            m.icm_v3 = Some(ta);
+            m
+        };
+
+        // 1. Astra R9 P0-1: 4-player & 6-player flat tournaments MUST yield EXACT `p0` per seat,
+        //    EXACT `sum_ev == N * p0`, and EXACT `0.0000%` NashConv on BOTH `PDRPFVN3-ICM` AND legacy `v2`!
+        for (stacks, payouts) in [
+            (vec![2000, 2000, 2000, 2000], vec![1.0; 4]),
+            (vec![2000, 2000, 2000, 2000], vec![1e8; 4]),
+            (vec![2000, 1500, 1000, 500], vec![0.1; 4]),
+            (vec![2000, 2000, 2000, 2000, 2000, 2000], vec![0.5; 6]),
+        ] {
+            let n = stacks.len();
+            let p0 = payouts[0];
+            let pool = p0 * n as f64;
+            let sp = MttPreflopSpot::new(stacks.clone(), 50, 100, 0, 0, payouts.clone());
+            for (tag, net) in [("PFVN3", &v3_nz), ("legacy_v2", &base_v2)] {
+                let sol = solve_mtt_preflop(sp.clone(), net, Some(&eq_tbl), 12).unwrap();
+                let sum_ev: f64 = sol.eq_ev.iter().sum();
+                assert!(
+                    (sum_ev - pool).abs() <= 1e-12 * pool,
+                    "R9 P0-1 {tag} N={n} flat p0={p0:e}: sum_ev={sum_ev:.12e} != pool={pool:.12e}"
+                );
+                assert!(
+                    sol.total_exploitability_pct <= 1e-10,
+                    "R9 P0-1 {tag} N={n} flat p0={p0:e}: NashConv={:.8}% > 0",
+                    sol.total_exploitability_pct
+                );
+                for s in 0..n {
+                    assert!(
+                        (sol.eq_ev[s] - p0).abs() <= 1e-12 * p0,
+                        "R9 P0-1 {tag} N={n} flat seat {s}: eq={:.12e} != {p0:.12e}",
+                        sol.eq_ev[s]
+                    );
+                }
+                if tag == "PFVN3" {
+                    audit_mtt_leaf_g6_backup(&sp, net, &sol).unwrap_or_else(|e| {
+                        panic!("R9 P0-1 PFVN3 N={n} flat p0={p0:e} G6 audit failed: {e}")
+                    });
+                }
+            }
+        }
+
+        // 2. Astra R9 P2-3 & P1-7A/B: G6 bounds check (no panic) + strict zero-reach range & reach checks!
+        let sp3 = MttPreflopSpot::new(vec![2000, 2000, 2000], 50, 100, 0, 50, vec![0.65, 0.35]);
+        let sol3 = solve_mtt_preflop(sp3.clone(), &v3_nz, Some(&eq_tbl), 8).unwrap();
+        audit_mtt_leaf_g6_backup(&sp3, &v3_nz, &sol3).expect("clean sol3 G6 must pass");
+
+        // (a) P2-3: out-of-bounds `oop_seat = n` MUST return `Err(...)` (NOT panic!)
+        let mut bad_seat = sol3.clone();
+        bad_seat.flop_leaves[0].oop_seat = 3;
+        assert!(
+            audit_mtt_leaf_g6_backup(&sp3, &v3_nz, &bad_seat).is_err(),
+            "R9 P2-3: oop_seat = n must return Err without panicking"
+        );
+
+        // (b) P1-7A: structurally zero-reach seat with `oop_range_169.fill(0.001)` MUST be rejected!
+        let mut bad_zrange = sol3.clone();
+        let target_key = bad_zrange.flop_leaves[0].key.clone();
+        let first_tag = target_key.split('-').next().unwrap().to_string();
+        {
+            let root_idx = bad_zrange.by_key[""];
+            let root_dec = &mut bad_zrange.decisions[root_idx];
+            let a_idx = root_dec
+                .actions
+                .iter()
+                .position(|a| a.short_tag() == first_tag)
+                .unwrap();
+            let other_idx = if a_idx == 0 { 1 } else { 0 };
+            for c in 0..NUM_CLASSES_169 {
+                let old = root_dec.action_probs[a_idx * NUM_CLASSES_169 + c];
+                root_dec.action_probs[a_idx * NUM_CLASSES_169 + c] = 0.0;
+                root_dec.action_probs[other_idx * NUM_CLASSES_169 + c] += old;
+            }
+        }
+        for lf in &mut bad_zrange.flop_leaves {
+            if lf.key == target_key || lf.key.starts_with(&format!("{first_tag}-")) {
+                lf.reach_prob = 0.0;
+                lf.leaf_mean_uo = 0.0;
+                lf.leaf_mean_ui = 0.0;
+                lf.leaf_bystander_u.fill(0.0);
+                lf.oop_range_169.fill(0.0);
+                lf.ip_range_169.fill(0.0);
+            }
+        }
+        // Corrupt the zero-reach leaf's range with small 0.001 noise (previously slipped past `tol = 0.002`!)
+        let lf0 = &mut bad_zrange.flop_leaves[0];
+        lf0.oop_range_169.fill(0.001);
+        lf0.ip_range_169.fill(0.001);
+        assert!(
+            audit_mtt_leaf_g6_backup(&sp3, &v3_nz, &bad_zrange).is_err(),
+            "R9 P1-7A: zero-reach leaf with 0.001 range corruption MUST be rejected!"
+        );
+
+        // (c) P1-7B: near-zero `expected_reach = 8e-13`, `exported = 1.6e-12` MUST be rejected!
+        let mut bad_zreach = bad_zrange.clone();
+        bad_zreach.flop_leaves[0].oop_range_169.fill(0.0);
+        bad_zreach.flop_leaves[0].ip_range_169.fill(0.0);
+        // Set tiny positive reach `expected_reach ~ 8e-13` on root branch by setting root action prob to ~8e-13
+        {
+            let root_idx = bad_zreach.by_key[""];
+            let root_dec = &mut bad_zreach.decisions[root_idx];
+            let a_idx = root_dec
+                .actions
+                .iter()
+                .position(|a| a.short_tag() == first_tag)
+                .unwrap();
+            let other_idx = if a_idx == 0 { 1 } else { 0 };
+            for c in 0..NUM_CLASSES_169 {
+                root_dec.action_probs[a_idx * NUM_CLASSES_169 + c] = 8e-13_f32;
+                root_dec.action_probs[other_idx * NUM_CLASSES_169 + c] =
+                    (root_dec.action_probs[other_idx * NUM_CLASSES_169 + c] - 8e-13_f32).max(0.0);
+            }
+        }
+        bad_zreach.flop_leaves[0].reach_prob = 1.6e-12;
+        assert!(
+            audit_mtt_leaf_g6_backup(&sp3, &v3_nz, &bad_zreach).is_err(),
+            "R9 P1-7B: near-zero leaf with exported reach_prob=1.6e-12 > 1e-12 MUST be rejected!"
         );
     }
 }

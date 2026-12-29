@@ -178,6 +178,161 @@ pub fn sha256_hex(digest: &[u8; 32]) -> String {
     s
 }
 
+/// RAII cross-process lockfile (`<stem>.pdrmanifest.lock`) serializing concurrent
+/// read-modify-rename updates to `<stem>.pdrmanifest.json` (Astra R9 P2-4).
+struct ManifestFileLock {
+    path: std::path::PathBuf,
+}
+
+impl ManifestFileLock {
+    fn acquire(manifest_path: &Path) -> Result<Self, String> {
+        let lock_path = manifest_path.with_extension("lock");
+        for attempt in 0..200u32 {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "pid={}", std::process::id());
+                    return Ok(Self { path: lock_path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // Recover stale lockfiles left by crashed processes (> 60s old).
+                    if let Ok(meta) = std::fs::metadata(&lock_path) {
+                        if let Ok(mod_t) = meta.modified() {
+                            if mod_t.elapsed().unwrap_or_default().as_secs() > 60 {
+                                let _ = std::fs::remove_file(&lock_path);
+                                continue;
+                            }
+                        }
+                    }
+                    if attempt + 1 == 200 {
+                        return Err(format!(
+                            "timed out acquiring shard manifest lock {}",
+                            lock_path.display()
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "create shard manifest lock {} failed: {e}",
+                        lock_path.display()
+                    ));
+                }
+            }
+        }
+        Err(format!(
+            "timed out acquiring shard manifest lock {}",
+            lock_path.display()
+        ))
+    }
+}
+
+impl Drop for ManifestFileLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn parse_manifest_sidecars_for_primary(
+    manifest_path: &Path,
+    expected_primary_hex: &str,
+) -> Result<Option<std::collections::BTreeMap<String, String>>, String> {
+    if !manifest_path.exists() {
+        return Ok(None);
+    }
+    if std::fs::symlink_metadata(manifest_path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(format!(
+            "symlink shard manifest rejected: {}",
+            manifest_path.display()
+        ));
+    }
+    let existing = std::fs::read_to_string(manifest_path)
+        .map_err(|e| format!("read shard manifest {} failed: {e}", manifest_path.display()))?;
+    let key_needle = format!("\"primary_sha256\": \"{expected_primary_hex}\"");
+    if !existing.contains(&key_needle) {
+        return Ok(None);
+    }
+    let mut sidecars = std::collections::BTreeMap::new();
+    if let Some(sc_start) = existing.find("\"sidecars\"") {
+        let tail = &existing[sc_start..];
+        if let (Some(lb), Some(rb)) = (tail.find('{'), tail.find('}')) {
+            for entry in tail[lb + 1..rb].split(',') {
+                let parts: Vec<&str> = entry.split(':').collect();
+                if parts.len() == 2 {
+                    let k = parts[0].trim().trim_matches('"');
+                    let v = parts[1].trim().trim_matches('"');
+                    if !k.is_empty() && v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        sidecars.insert(k.to_string(), v.to_string());
+                    }
+                }
+            }
+        }
+    }
+    Ok(Some(sidecars))
+}
+
+/// Verify an existing canonical sidecar (such as `.pdrsob`) against `<stem>.pdrmanifest.json`
+/// WITHOUT mutating or minting its cryptographic binding (Astra R9 P1-5).
+///
+/// Prevents re-enrichment (`enrich-dataset`) from legitimizing a swapped or forged `.pdrsob`!
+pub fn verify_existing_manifest_sidecar(
+    primary_path: impl AsRef<Path>,
+    sidecar_ext: &str,
+) -> Result<(), String> {
+    let p_in = primary_path.as_ref();
+    let p_hex = sha256_hex(&sha256_file(p_in)?);
+    let manifest_path = p_in.with_extension("pdrmanifest.json");
+    let Some(sidecars) = parse_manifest_sidecars_for_primary(&manifest_path, &p_hex)? else {
+        return Ok(());
+    };
+    let ext_no_dot = sidecar_ext.trim_start_matches('.');
+    let sc_path = p_in.with_extension(ext_no_dot);
+    if let Some(declared_hex) = sidecars.get(sidecar_ext) {
+        if !sc_path.exists() {
+            return Err(format!(
+                "manifest {} declares {} sidecar which is missing on disk ({})",
+                manifest_path.display(),
+                sidecar_ext,
+                sc_path.display()
+            ));
+        }
+        if std::fs::symlink_metadata(&sc_path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true)
+        {
+            return Err(format!(
+                "symlink {} sidecar rejected: {}",
+                sidecar_ext,
+                sc_path.display()
+            ));
+        }
+        let actual_hex = sha256_hex(&sha256_file(&sc_path)?);
+        if &actual_hex != declared_hex {
+            return Err(format!(
+                "refusing to overwrite tampered {} sidecar {}: SHA-256 {} != manifest {}",
+                sidecar_ext,
+                sc_path.display(),
+                &actual_hex[..16],
+                &declared_hex[..16]
+            ));
+        }
+    } else if sc_path.exists() {
+        return Err(format!(
+            "unregistered {} sidecar {} found alongside existing manifest {} (refusing to legitimize ungenerated sidecar)",
+            sidecar_ext,
+            sc_path.display(),
+            manifest_path.display()
+        ));
+    }
+    Ok(())
+}
+
 fn write_manifest_atomic(
     primary_path: &Path,
     new_sidecar: Option<(&str, &Path)>,
@@ -190,29 +345,10 @@ fn write_manifest_atomic(
         .unwrap_or_default();
     let p_hex = sha256_hex(&sha256_file(primary_path)?);
     let manifest_path = primary_path.with_extension("pdrmanifest.json");
+    let _lock = ManifestFileLock::acquire(&manifest_path)?;
 
-    let mut sidecars: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
-    if let Ok(existing) = std::fs::read_to_string(&manifest_path) {
-        let key_needle = format!("\"primary_sha256\": \"{p_hex}\"");
-        if existing.contains(&key_needle) {
-            // Preserve existing bindings for this exact primary file!
-            if let Some(sc_start) = existing.find("\"sidecars\"") {
-                let tail = &existing[sc_start..];
-                if let (Some(lb), Some(rb)) = (tail.find('{'), tail.find('}')) {
-                    for entry in tail[lb + 1..rb].split(',') {
-                        let parts: Vec<&str> = entry.split(':').collect();
-                        if parts.len() == 2 {
-                            let k = parts[0].trim().trim_matches('"');
-                            let v = parts[1].trim().trim_matches('"');
-                            if !k.is_empty() && v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()) {
-                                sidecars.insert(k.to_string(), v.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let mut sidecars =
+        parse_manifest_sidecars_for_primary(&manifest_path, &p_hex)?.unwrap_or_default();
     if let Some((sidecar_ext, s_path)) = new_sidecar {
         let s_hex = sha256_hex(&sha256_file(s_path)?);
         sidecars.insert(sidecar_ext.to_string(), s_hex);
@@ -910,7 +1046,7 @@ fn pack_tourney_node_sample(
             let opp_mass = ip_sum * m_ip;
             if opp_mass > 1e-9 {
                 let cond_u = (oop_cfv_raw[i] as f64) / (opp_mass as f64);
-                let u_tilde = if hu_curve.d_eff_oop > 1e-15 {
+                let u_tilde = if !hu_curve.is_flat_oop() {
                     ((cond_u - hu_curve.u_fold_oop) / hu_curve.d_eff_oop)
                         .clamp(0.0, hu_curve.u_max(true))
                 } else {
@@ -934,7 +1070,7 @@ fn pack_tourney_node_sample(
             let opp_mass = oop_sum * m_oop;
             if opp_mass > 1e-9 {
                 let cond_u = (ip_cfv_raw[j] as f64) / (opp_mass as f64);
-                let u_tilde = if hu_curve.d_eff_ip > 1e-15 {
+                let u_tilde = if !hu_curve.is_flat_ip() {
                     ((cond_u - hu_curve.u_fold_ip) / hu_curve.d_eff_ip)
                         .clamp(0.0, hu_curve.u_max(false))
                 } else {
@@ -1538,5 +1674,61 @@ mod tests {
         let _ = std::fs::remove_file(&tmp_tc2);
         let _ = std::fs::remove_file(&tmp_tgrp);
         let _ = std::fs::remove_file(&tmp_manifest);
+    }
+
+    #[test]
+    fn manifest_lock_concurrency_and_immutable_pdrsob_verification() {
+        let dir = std::env::temp_dir().join(format!(
+            "pokedr_r9_manifest_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ds = dir.join("shard.pdrds");
+        std::fs::write(&ds, b"primary-dataset-bytes").unwrap();
+        let exts = [".pdreq2", ".pdrtie", ".pdrtc2", ".pdrtgrp"];
+        for (i, ext) in exts.iter().enumerate() {
+            let p = ds.with_extension(ext.trim_start_matches('.'));
+            std::fs::write(&p, format!("sidecar-{i}-{ext}").as_bytes()).unwrap();
+        }
+        // 1. Concurrent manifest updates across 4 threads must lose ZERO sidecars (Astra R9 P2-4)!
+        std::thread::scope(|sc| {
+            for ext in exts {
+                let ds_ref = &ds;
+                sc.spawn(move || {
+                    let p = ds_ref.with_extension(ext.trim_start_matches('.'));
+                    update_shard_manifest(ds_ref, ext, &p).unwrap();
+                });
+            }
+        });
+        let mf = ds.with_extension("pdrmanifest.json");
+        let mf_txt = std::fs::read_to_string(&mf).unwrap();
+        for ext in exts {
+            assert!(
+                mf_txt.contains(&format!("\"{ext}\"")),
+                "concurrent manifest update lost {ext}: {mf_txt}"
+            );
+        }
+
+        // 2. Unregistered `.pdrsob` dropped alongside an existing manifest MUST be rejected!
+        let sob = ds.with_extension("pdrsob");
+        std::fs::write(&sob, b"foreign-sobolev").unwrap();
+        assert!(
+            verify_existing_manifest_sidecar(&ds, ".pdrsob").is_err(),
+            "unregistered .pdrsob must be rejected by verify_existing_manifest_sidecar"
+        );
+
+        // 3. Legitimately bound `.pdrsob` passes verification, while tampered/swapped `.pdrsob` fails!
+        update_shard_manifest(&ds, ".pdrsob", &sob).unwrap();
+        verify_existing_manifest_sidecar(&ds, ".pdrsob")
+            .expect("legitimately bound .pdrsob must pass");
+        std::fs::write(&sob, b"swapped-sobolev-from-other-shard").unwrap();
+        assert!(
+            verify_existing_manifest_sidecar(&ds, ".pdrsob").is_err(),
+            "tampered/swapped .pdrsob must be rejected without modifying manifest!"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

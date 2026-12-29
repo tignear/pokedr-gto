@@ -30,56 +30,96 @@ from train_value_net import PDRDS_MAGIC, RECORD_DTYPE
 PDRSOB_MAGIC = b"PDRSOB01"
 
 
-def _load_optional_pdrsob(pdrds_path: Path, expected_street: int, expected_total: int) -> np.ndarray:
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _verify_v4_manifest_header(rp: Path, mp: Path) -> dict[str, str]:
+    """Strictly validate `.pdrmanifest.json` version, primary_ext, primary_sha256, and sidecars map (Astra R9 P1-6)."""
+    if mp.is_symlink():
+        raise ValueError(f"Symlink shard manifest rejected: {mp}")
+    try:
+        mdata = json.loads(mp.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ValueError(f"Corrupt shard manifest {mp}: {exc}") from exc
+    if not isinstance(mdata, dict) or mdata.get("version") != 1:
+        raise ValueError(f"Invalid shard manifest version in {mp}: {mdata.get('version') if isinstance(mdata, dict) else None!r}")
+    if mdata.get("primary_ext") != rp.suffix:
+        raise ValueError(
+            f"Shard manifest primary_ext mismatch in {mp}: {mdata.get('primary_ext')!r} != {rp.suffix!r}"
+        )
+    actual_primary_dg = _sha256_file(rp)
+    if mdata.get("primary_sha256") != actual_primary_dg:
+        raise ValueError(
+            f"Shard manifest primary SHA-256 mismatch in {mp}: "
+            f"manifest={str(mdata.get('primary_sha256'))[:16]} != actual {actual_primary_dg[:16]}"
+        )
+    sc_map = mdata.get("sidecars")
+    if not isinstance(sc_map, dict):
+        raise ValueError(f"Corrupt sidecars map in shard manifest {mp}")
+    for decl_ext, decl_dg in sc_map.items():
+        if not isinstance(decl_ext, str) or not isinstance(decl_dg, str) or len(decl_dg) != 64:
+            raise ValueError(f"Malformed sidecar entry in shard manifest {mp}: {decl_ext!r}: {decl_dg!r}")
+    return sc_map
+
+
+def _load_optional_pdrsob(
+    pdrds_path: Path,
+    expected_street: int,
+    expected_total: int,
+    seen_sob_paths: set[Path] | None = None,
+    seen_sob_digests: dict[str, Path] | None = None,
+) -> np.ndarray:
     """Load companion `.pdrsob` Sobolev `dV_O*/d[ln(1+s)]` sidecar if present, else all-NaN.
 
     Enforces canonical non-symlink sibling path, exact byte size `20 + expected_total * 4`,
-    and cryptographic `.pdrmanifest.json` SHA-256 verification whenever a manifest is present
-    (Astra R8 P1-5 / Carbon R8 P1-2).
+    duplicate `.pdrsob` path/content rejection across shards, and full cryptographic
+    `.pdrmanifest.json` verification (`version`, `primary_ext`, `primary_sha256`, and
+    `sidecars[".pdrsob"]`) whenever a manifest is present (Astra R8 P1-5 & R9 P1-6 / Carbon R8 P1-2).
     """
     rp = pdrds_path.resolve()
     mp = rp.with_suffix(".pdrmanifest.json")
     sob_path = pdrds_path.with_suffix(".pdrsob")
+    sc_map = _verify_v4_manifest_header(rp, mp) if mp.exists() else None
     if not sob_path.exists():
-        if mp.exists():
-            try:
-                mdata = json.loads(mp.read_text(encoding="utf-8"))
-            except Exception as exc:
-                raise ValueError(f"Corrupt shard manifest {mp}: {exc}") from exc
-            sc_map = mdata.get("sidecars") if isinstance(mdata, dict) else None
-            if isinstance(sc_map, dict) and ".pdrsob" in sc_map:
-                raise ValueError(
-                    f"Shard manifest {mp} declares .pdrsob companion which is missing on disk for {pdrds_path}"
-                )
+        if sc_map is not None and ".pdrsob" in sc_map:
+            raise ValueError(
+                f"Shard manifest {mp} declares .pdrsob companion which is missing on disk for {pdrds_path}"
+            )
         return np.full((expected_total,), np.nan, dtype=np.float32)
     if sob_path.is_symlink():
         raise ValueError(f"Symlink .pdrsob sidecar rejected: {sob_path}")
     exp_canon = rp.with_suffix(".pdrsob")
-    if sob_path.resolve() != exp_canon:
+    rsob = sob_path.resolve()
+    if rsob != exp_canon:
         raise ValueError(
-            f"Non-canonical .pdrsob sibling rejected: {sob_path} resolves to {sob_path.resolve()} != {exp_canon}"
+            f"Non-canonical .pdrsob sibling rejected: {sob_path} resolves to {rsob} != {exp_canon}"
         )
+    if seen_sob_paths is not None:
+        if rsob in seen_sob_paths:
+            raise ValueError(f"Duplicate .pdrsob sidecar path rejected: {sob_path}")
+        seen_sob_paths.add(rsob)
     exp_bytes = 20 + int(expected_total) * 4
     actual_bytes = sob_path.stat().st_size
     if actual_bytes != exp_bytes:
         raise ValueError(
             f"Corrupt/size-mismatch .pdrsob {sob_path}: size={actual_bytes} != expected {exp_bytes}"
         )
-    if mp.exists():
-        if mp.is_symlink():
-            raise ValueError(f"Symlink shard manifest rejected: {mp}")
-        try:
-            mdata = json.loads(mp.read_text(encoding="utf-8"))
-        except Exception as exc:
-            raise ValueError(f"Corrupt shard manifest {mp}: {exc}") from exc
-        sc_map = mdata.get("sidecars") if isinstance(mdata, dict) else None
-        if not isinstance(sc_map, dict) or ".pdrsob" not in sc_map:
+    actual_dg = _sha256_file(sob_path)
+    if seen_sob_digests is not None:
+        if actual_dg in seen_sob_digests:
+            raise ValueError(
+                f"Duplicate .pdrsob sidecar content rejected: {sob_path} matches "
+                f"{seen_sob_digests[actual_dg]} (sha256={actual_dg[:16]})"
+            )
+        seen_sob_digests[actual_dg] = sob_path
+    if sc_map is not None:
+        if ".pdrsob" not in sc_map:
             raise ValueError(f"Shard manifest {mp} is missing cryptographic binding for .pdrsob ({sob_path})")
-        h = hashlib.sha256()
-        with sob_path.open("rb") as fh:
-            for chunk in iter(lambda: fh.read(1 << 20), b""):
-                h.update(chunk)
-        actual_dg = h.hexdigest()
         if sc_map[".pdrsob"] != actual_dg:
             raise ValueError(
                 f"Sidecar {sob_path} SHA-256 mismatch vs shard manifest {mp}: "
@@ -135,6 +175,8 @@ def load_weighted_shards_to_gpu(
     va_parts: list[list[np.ndarray]] = [[] for _ in range(num_cols)]
     shard_val_slices: list[tuple[str, int, int]] = []
     va_cursor = 0
+    seen_sob_paths: set[Path] = set()
+    seen_sob_digests: dict[str, Path] = {}
 
     for shard_idx, (pdrds_path, pdreq_path, sw) in enumerate(zip(pdrds_paths, pdreq_paths, weights)):
         with pdrds_path.open("rb") as f:
@@ -225,7 +267,13 @@ def load_weighted_shards_to_gpu(
             pw = np.clip((pot / max(pot_ref, 1.0)) ** float(pot_weight_power), 0.3, 4.0).astype(np.float32)
             pw /= max(float(pw.mean()), 1e-6)
             w_arr = w_arr * pw
-        sob_arr = _load_optional_pdrsob(pdrds_path, st, total)
+        sob_arr = _load_optional_pdrsob(
+            pdrds_path,
+            st,
+            total,
+            seen_sob_paths=seen_sob_paths,
+            seen_sob_digests=seen_sob_digests,
+        )
         cols = [
             meta,
             np.ascontiguousarray(mm_ds["oop_range"]),

@@ -2734,7 +2734,7 @@ pub fn generate_preflop_icm_dataset(
         let mut mean_i = 0.0f64;
         for c in 0..NUM_CLASSES_169 {
             sb_ev[c] = if m_bb[c] > 1e-12 {
-                if hc.d_eff_ip > 1e-15 {
+                if !hc.is_flat_ip() {
                     let cond = sb_cfv[c] as f64 / m_bb[c] as f64;
                     ((cond - hc.u_fold_ip) / hc.d_eff_ip).clamp(0.0, umax_i) as f32
                 } else {
@@ -2744,7 +2744,7 @@ pub fn generate_preflop_icm_dataset(
                 eq_sb[c]
             };
             bb_ev[c] = if m_sb[c] > 1e-12 {
-                if hc.d_eff_oop > 1e-15 {
+                if !hc.is_flat_oop() {
                     let cond = bb_cfv[c] as f64 / m_sb[c] as f64;
                     ((cond - hc.u_fold_oop) / hc.d_eff_oop).clamp(0.0, umax_o) as f32
                 } else {

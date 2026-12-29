@@ -59,6 +59,18 @@ pub fn malmuth_harville_equities(stacks: &[f64], payouts: &[f64]) -> Result<Vec<
     if n_alive == 0 || payouts.is_empty() {
         return Ok(eq);
     }
+    // Exact constant-payout short-circuit (Astra R9 P1-3): when every finishing place `0..n_total`
+    // pays identically `p0`, every player (alive or busted) is mathematically guaranteed exact `p0`
+    // with zero bitmask-DP rounding drift!
+    if payouts.len() >= n_total {
+        let p0 = payouts[0];
+        if payouts[..n_total]
+            .iter()
+            .all(|&p| (p - p0).abs() <= 1e-15 * p0.abs())
+        {
+            return Ok(vec![p0; n_total]);
+        }
+    }
     if n_alive == 1 {
         eq[alive[0].0] = payouts[0];
         return Ok(eq);
@@ -467,31 +479,44 @@ impl LeafUtilityCurve {
         let mut span_o = (u_o_win - u_o_fold).abs();
         let mut span_i = (u_i_win - u_i_fold).abs();
         for &xi in &[-s, -0.5 * s, 0.5, 1.0 + 0.5 * s, 1.0 + s] {
-            let (uo, ui) = eval_raw(so0 + xi * p, si0 + (1.0 - xi) * p);
+            let (so, si) = if (xi - (-s)).abs() < 1e-12 {
+                ((so0 - eff).max(0.0), si0 + p + eff)
+            } else if (xi - (1.0 + s)).abs() < 1e-12 {
+                (so0 + p + eff, (si0 - eff).max(0.0))
+            } else {
+                (so0 + xi * p, si0 + (1.0 - xi) * p)
+            };
+            let (uo, ui) = eval_raw(so, si);
             span_o = span_o.max((uo - u_o_fold).abs());
             span_i = span_i.max((ui - u_i_fold).abs());
         }
-        let flat_o = span_o <= 1e-15 * u_o_fold.abs().max(1.0);
-        let flat_i = span_i <= 1e-15 * u_i_fold.abs().max(1.0);
+        // Preserve exact constant utility on flat seats (Astra R9 P2-1): never substitute fake linear ChipEV!
+        let scale_ref_o = u_o_fold.abs().max(p).max(1.0);
+        let scale_ref_i = u_i_fold.abs().max(p).max(1.0);
+        let flat_o = span_o <= 1e-12 * scale_ref_o;
+        let flat_i = span_i <= 1e-12 * scale_ref_i;
         let d_o = if flat_o {
-            1.0
+            0.0
         } else {
             (u_o_win - u_o_fold).max(1e-6 * span_o)
         };
         let d_i = if flat_i {
-            1.0
+            0.0
         } else {
             (u_i_win - u_i_fold).max(1e-6 * span_i)
         };
         let d_sum = d_o + d_i;
-        let w_oop = (d_o / d_sum) as f32;
-        let w_ip = (d_i / d_sum) as f32;
+        let (w_oop, w_ip) = if d_sum > 0.0 {
+            ((d_o / d_sum) as f32, (d_i / d_sum) as f32)
+        } else {
+            (0.5f32, 0.5f32)
+        };
 
         // Pot-normalized helper: OOP chip share `xi_o in [-s, 1+s]` means `so = so0 + xi_o * p`, `si = si0 + (1 - xi_o) * p`.
         let u_tilde_o = |xi_o: f64| -> f64 {
             let x = xi_o.clamp(-s, 1.0 + s);
             if flat_o {
-                return x;
+                return 0.0;
             }
             let (uo, _) = eval_raw(so0 + x * p, si0 + (1.0 - x) * p);
             (uo - u_o_fold) / d_o
@@ -499,7 +524,7 @@ impl LeafUtilityCurve {
         let u_tilde_i = |xi_i: f64| -> f64 {
             let x = xi_i.clamp(-s, 1.0 + s);
             if flat_i {
-                return x;
+                return 0.0;
             }
             let (_, ui) = eval_raw(so0 + (1.0 - x) * p, si0 + x * p);
             (ui - u_i_fold) / d_i
@@ -514,9 +539,9 @@ impl LeafUtilityCurve {
         let u_tie_oop = u_tilde_o(0.5) as f32;
         let u_tie_ip = u_tilde_i(0.5) as f32;
         let u_min_oop = 0.0f32;
-        let u_max_oop = u_tilde_o(1.0 + s).max(1.0) as f32;
+        let u_max_oop = if flat_o { 0.0 } else { u_tilde_o(1.0 + s).max(1.0) as f32 };
         let u_min_ip = 0.0f32;
-        let u_max_ip = u_tilde_i(1.0 + s).max(1.0) as f32;
+        let u_max_ip = if flat_i { 0.0 } else { u_tilde_i(1.0 + s).max(1.0) as f32 };
 
         // Sample exact feasible `[s_min, s_max]` of `weighted_sum(xi)` across `xi in [-s, 1 + s]`.
         let probe_xis = [
@@ -578,7 +603,9 @@ impl LeafUtilityCurve {
             .chain(kappa_ip.iter())
             .map(|x| x.abs())
             .fold(0.0f32, f32::max);
-        let is_chipev = max_k < 1e-5
+        let is_chipev = !flat_o
+            && !flat_i
+            && max_k < 1e-5
             && (w_oop - 0.5).abs() < 1e-5
             && (s_max - s_min).abs() < 1e-5
             && (s_min - 0.5).abs() < 1e-5;
@@ -963,6 +990,33 @@ impl HuUtilityCurve {
         bust_drop_o: f64,
         bust_drop_i: f64,
     ) -> Self {
+        Self::from_utility_fn_with_jumps_and_scale(
+            leaf_pot,
+            oop_stack,
+            ip_stack,
+            u_fn,
+            ko_jump_o,
+            ko_jump_i,
+            bust_drop_o,
+            bust_drop_i,
+            0.0,
+            0.0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_utility_fn_with_jumps_and_scale(
+        leaf_pot: u32,
+        oop_stack: u32,
+        ip_stack: u32,
+        u_fn: impl Fn(f64, f64) -> (f64, f64),
+        ko_jump_o: f64,
+        ko_jump_i: f64,
+        bust_drop_o: f64,
+        bust_drop_i: f64,
+        scale_hint_o: f64,
+        scale_hint_i: f64,
+    ) -> Self {
         let p = leaf_pot.max(1) as f64;
         let eff = oop_stack.min(ip_stack) as f64;
         let s = eff / p;
@@ -1019,8 +1073,13 @@ impl HuUtilityCurve {
             .max((raw_i[0] - u_i_fold).abs())
             .max((raw_i[HU_CURVE_KNOTS - 1] - u_i_fold).abs());
 
-        let flat_o = span_o <= 1e-15 * u_o_fold.abs().max(1.0);
-        let flat_i = span_i <= 1e-15 * u_i_fold.abs().max(1.0);
+        // Scale-aware flatness detection (Astra R9 P1-3): use the underlying utility magnitude
+        // (including subtracted baseline `scale_hint` for centered `IcmConfig`) so float noise around
+        // zero-centered flat utilities can never blow up into a fake 1e6-range normalized curve!
+        let max_abs_o = raw_o.iter().fold(u_o_fold.abs(), |m, &v| m.max(v.abs())).max(scale_hint_o);
+        let max_abs_i = raw_i.iter().fold(u_i_fold.abs(), |m, &v| m.max(v.abs())).max(scale_hint_i);
+        let flat_o = span_o == 0.0 || (max_abs_o > 0.0 && span_o <= 1e-12 * max_abs_o);
+        let flat_i = span_i == 0.0 || (max_abs_i > 0.0 && span_i <= 1e-12 * max_abs_i);
         let d_o_eff = if flat_o {
             0.0
         } else {
@@ -1119,7 +1178,16 @@ impl HuUtilityCurve {
         } else {
             0.0
         };
-        Self::from_utility_fn_with_jumps(
+        let base_scale = icm
+            .payouts
+            .first()
+            .copied()
+            .unwrap_or(0.0)
+            .abs()
+            * icm.utility_scale;
+        let scale_o = icm.oop_baseline.abs().max(base_scale);
+        let scale_i = icm.ip_baseline.abs().max(base_scale);
+        Self::from_utility_fn_with_jumps_and_scale(
             leaf_pot,
             oop_stack,
             ip_stack,
@@ -1128,6 +1196,8 @@ impl HuUtilityCurve {
             ko_i,
             0.0,
             0.0,
+            scale_o,
+            scale_i,
         )
     }
 
@@ -1447,10 +1517,12 @@ impl HuUtilityCurve {
         if poly.is_empty() {
             return (v_o.clamp(0.0, hi_o), v_i.clamp(0.0, hi_i));
         }
-        if point_in_convex_polygon((v_o, v_i), &poly) {
-            return (v_o, v_i);
-        }
-        nearest_point_on_polygon_boundary((v_o, v_i), &poly)
+        let (px, py) = if point_in_convex_polygon((v_o, v_i), &poly) {
+            (v_o, v_i)
+        } else {
+            nearest_point_on_polygon_boundary((v_o, v_i), &poly)
+        };
+        (px.clamp(0.0, hi_o), py.clamp(0.0, hi_i))
     }
 
     /// Decoupled 1D box-clamped translation shifting `(pred_oop, pred_ip)` so their weighted means
@@ -1656,6 +1728,17 @@ fn point_in_convex_polygon(pt: (f64, f64), poly: &[(f64, f64)]) -> bool {
     if poly.len() < 3 {
         return false;
     }
+    // Carbon R9 P1-1 / Astra R9 P2-2: Reject 1D collinear / zero-area degenerate polygons
+    // (such as one-sided flat curves or 2-player constant-sum nonlinear FGS curves after
+    // Sutherland-Hodgman box clipping!) so `nearest_point_on_polygon_boundary` clamps collinear
+    // out-of-segment points strictly to the finite segment endpoints!
+    let mut area2 = 0.0f64;
+    for i in 1..(poly.len() - 1) {
+        area2 += cross_2d(poly[0], poly[i], poly[i + 1]);
+    }
+    if area2.abs() <= 1e-12 {
+        return false;
+    }
     for i in 0..poly.len() {
         let a = poly[i];
         let b = poly[(i + 1) % poly.len()];
@@ -1804,6 +1887,51 @@ mod tests {
         let (pfo, pfi) = flat_one.project_range_means_to_hull(0.8, 0.5);
         assert_eq!(pfo, 0.0);
         assert!((pfi - 0.5).abs() < 1e-12);
+        // Carbon R9 P1-1 & Astra R9 P2-2: Collinear 1D hull endpoints MUST clamp strictly!
+        assert_eq!(flat_one.project_range_means_to_hull(0.0, -5.0), (0.0, 0.0));
+        let (c_o, c_i) = flat_one.project_range_means_to_hull(0.0, 999.0);
+        assert_eq!(c_o, 0.0);
+        assert!((c_i - 10.5).abs() < 1e-12, "expected 10.5, got {c_i}");
+        // 2-player constant-sum nonlinear FGS-like collinear hull: (1.8, -0.8) MUST clamp to (1.0, 0.0)!
+        let hu_nl = HuUtilityCurve::from_utility_fn(200, 200, 4000, |so, _si| {
+            let t = (so / 4400.0).powi(2);
+            (0.35 + 0.30 * t, 0.65 - 0.30 * t)
+        });
+        assert!(!hu_nl.is_chipev);
+        let (nl_o, nl_i) = hu_nl.project_range_means_to_hull(1.8, -0.8);
+        assert!(
+            (nl_o - 1.0).abs() < 1e-12 && nl_i.abs() < 1e-12,
+            "2p nonlinear collinear hull failed to clamp (1.8, -0.8): got ({nl_o}, {nl_i})"
+        );
+
+        // Astra R9 P1-3: Centered `IcmConfig::new` flat payouts at `0.1`, `1.0`, `1e8` AND
+        // one-sided PKO bounty on flat payouts MUST stay exactly flat on flat seat(s)!
+        for &pay in &[0.1f64, 1.0, 1e8] {
+            let cfg_f = IcmConfig::new(200, 1900, 1900, vec![2000.0], vec![pay, pay, pay]).unwrap();
+            let hc_f = HuUtilityCurve::from_icm(&cfg_f, 200, 1900, 1900);
+            assert!(
+                hc_f.is_flat_oop() && hc_f.is_flat_ip() && !hc_f.is_chipev,
+                "centered IcmConfig flat pay={pay} failed: d_o={} d_i={}",
+                hc_f.d_eff_oop,
+                hc_f.d_eff_ip
+            );
+            assert_eq!(hc_f.u_max(true), 0.0);
+            assert!(hc_f.u_o_knots.iter().all(|&x| x == 0.0));
+        }
+        let cfg_pko1 = IcmConfig::new(200, 1900, 1900, vec![2000.0], vec![0.1, 0.1, 0.1])
+            .unwrap()
+            .with_pko_bounties(200, 0.05, 0.0)
+            .unwrap();
+        let hc_pko1 = HuUtilityCurve::from_icm(&cfg_pko1, 200, 1900, 1900);
+        assert!(
+            !hc_pko1.is_flat_oop() && hc_pko1.is_flat_ip(),
+            "one-sided PKO bounty on flat payout must keep OOP non-flat and IP flat!"
+        );
+        // Astra R9 P2-1: Legacy `LeafUtilityCurve` flat preservation!
+        let lc_flat = LeafUtilityCurve::from_utility_fn(200, 1900, 1900, |_, _| (1.0, 1.0));
+        assert!(!lc_flat.is_chipev);
+        assert!((lc_flat.to_solver_cfv_oop(0.5, 1.0) - 1.0).abs() < 1e-6);
+        assert!((lc_flat.to_solver_cfv_ip(0.5, 1.0) - 1.0).abs() < 1e-6);
     }
 
     #[test]

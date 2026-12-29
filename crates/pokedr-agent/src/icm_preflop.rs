@@ -195,6 +195,7 @@ impl IcmPreflopSpot {
         let n = self.stacks.len();
         let base: Vec<f64> = self.stacks.iter().map(|&s| s as f64).collect();
         let eq0 = malmuth_harville_equities(&base, &self.payouts)?;
+        let pool_scale = self.payouts.iter().take(n).sum::<f64>().abs().max(1e-300);
         let mut bf = vec![vec![1.0f64; n]; n];
         for i in 0..n {
             for j in 0..n {
@@ -210,9 +211,13 @@ impl IcmPreflopSpot {
                 sl[j] += risk;
                 let eq_w = malmuth_harville_equities(&sw, &self.payouts)?;
                 let eq_l = malmuth_harville_equities(&sl, &self.payouts)?;
-                let gain = (eq_w[i] - eq0[i]).max(1e-12);
+                let raw_gain = (eq_w[i] - eq0[i]).max(0.0);
                 let loss = (eq0[i] - eq_l[i]).max(0.0);
-                bf[i][j] = loss / gain;
+                bf[i][j] = if raw_gain <= 1e-12 * pool_scale && loss <= 1e-12 * pool_scale {
+                    1.0
+                } else {
+                    loss / raw_gain.max(1e-12 * pool_scale)
+                };
             }
         }
         Ok(bf)
@@ -1263,12 +1268,15 @@ pub(crate) fn eval_3way_showdown_exact(
 ) -> ([[f64; NUM_CLASSES_169]; 3], Vec<f64>) {
     let n_players = u_outcomes[0].len();
     // Fast Path 0: Constant utility across all 13 outcomes (e.g. flat satellite / `[1, 1, 1]`):
+    // Strictly scale-invariant (ZERO absolute `1.0` floor, fixes Astra R9 P1-2 on `payout = 1e-14`!):
     // Exact O(169 * 52) 52-card joint distribution (15 microseconds, exact to 1e-15!).
-    let is_constant = (1..NUM_3WAY_OUTCOMES).all(|o| {
-        (0..n_players).all(|s| {
-            let scale = u_outcomes[0][s].abs().max(1.0);
-            (u_outcomes[o][s] - u_outcomes[0][s]).abs() <= 1e-14 * scale
-        })
+    let is_constant = (0..n_players).all(|s| {
+        let max_u = (0..NUM_3WAY_OUTCOMES)
+            .map(|o| u_outcomes[o][s].abs())
+            .fold(0.0f64, f64::max);
+        max_u == 0.0
+            || (1..NUM_3WAY_OUTCOMES)
+                .all(|o| (u_outcomes[o][s] - u_outcomes[0][s]).abs() <= 1e-14 * max_u)
     });
     if is_constant {
         let p0_j = eval_2opp_joint_prob_52(r1, r2);
@@ -2828,6 +2836,79 @@ pub fn solve_icm_push_fold_with_table(
         }
     }
 
+    // Shift-invariance constant-baseline decomposition `U(z, s) = u_floor[s] + Delta_U(z, s)`
+    // (Astra R9 P0-1): subtracting each seat's exact guaranteed minimum utility across all terminals
+    // before card-removal multiplication and adding it back at the root preserves every exact
+    // regret/strategy AND guarantees exact `< 1e-14 * Pool` conservation and `0.0000%` NashConv on
+    // any `N = 2..=9` flat-payout tournament (plus eliminates ITM floor drift on multi-way tables!).
+    let mut u_floor = vec![f64::INFINITY; n_players];
+    for nd in &nodes {
+        match &nd.kind {
+            IcmNodeKind::Decision { .. } => {}
+            IcmNodeKind::Deterministic { u, .. } => {
+                for s in 0..n_players {
+                    u_floor[s] = u_floor[s].min(u[s]);
+                }
+            }
+            IcmNodeKind::AllIn2 {
+                u_p0_wins,
+                u_p1_wins,
+                u_tie,
+                ..
+            } => {
+                for s in 0..n_players {
+                    u_floor[s] = u_floor[s]
+                        .min(u_p0_wins[s])
+                        .min(u_p1_wins[s])
+                        .min(u_tie[s]);
+                }
+            }
+            IcmNodeKind::AllIn3 { u_outcomes, .. } => {
+                for o in u_outcomes {
+                    for s in 0..n_players {
+                        u_floor[s] = u_floor[s].min(o[s]);
+                    }
+                }
+            }
+        }
+    }
+    for f in &mut u_floor {
+        if !f.is_finite() || *f < 0.0 {
+            *f = 0.0;
+        }
+    }
+    if u_floor.iter().any(|&f| f > 0.0) {
+        for nd in &mut nodes {
+            match &mut nd.kind {
+                IcmNodeKind::Decision { .. } => {}
+                IcmNodeKind::Deterministic { u, .. } => {
+                    for s in 0..n_players {
+                        u[s] -= u_floor[s];
+                    }
+                }
+                IcmNodeKind::AllIn2 {
+                    u_p0_wins,
+                    u_p1_wins,
+                    u_tie,
+                    ..
+                } => {
+                    for s in 0..n_players {
+                        u_p0_wins[s] -= u_floor[s];
+                        u_p1_wins[s] -= u_floor[s];
+                        u_tie[s] -= u_floor[s];
+                    }
+                }
+                IcmNodeKind::AllIn3 { u_outcomes, .. } => {
+                    for o in u_outcomes.iter_mut() {
+                        for s in 0..n_players {
+                            o[s] -= u_floor[s];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut class_prob = [0.0f64; NUM_CLASSES_169];
     for c in 0..NUM_CLASSES_169 {
         class_prob[c] = class169_combo_count(c) as f64 / 1326.0;
@@ -3019,6 +3100,8 @@ pub fn solve_icm_push_fold_with_table(
             eq_s += class_prob[c] * vals[0][s][c];
             br_s += class_prob[c] * br_vals[0][s][c];
         }
+        eq_s += u_floor[s];
+        br_s += u_floor[s];
         equilibrium_icm[s] = eq_s;
         br_gap_pct[s] = 100.0 * (br_s - eq_s).max(0.0) / total_payout;
     }
@@ -3400,6 +3483,29 @@ mod tests {
                 sol_all3.equilibrium_icm[i]
             );
         }
+        // Astra R9 P1-2: Scale-invariance of 3-way constant shortcut across extreme payout units (`1e-14`, `1e14`)!
+        for &p_scale in &[1e-14_f64, 1e14_f64] {
+            let sp_sc = IcmPreflopSpot::new(vec![10, 60, 110], 50, 100, 10, 0, vec![p_scale]);
+            let sol_sc = solve_icm_push_fold_with_table(&sp_sc, 1, &eq, 17).unwrap();
+            for (i, &exp_chips) in [10.0f64, 60.0, 110.0].iter().enumerate() {
+                let norm_eq = sol_sc.equilibrium_icm[i] / p_scale;
+                let exp_eq = exp_chips / 180.0;
+                assert!(
+                    (norm_eq - exp_eq).abs() < 1e-12,
+                    "R9 P1-2 payout={p_scale:.1e} seat {i} expected {exp_eq:.12}, got {norm_eq:.12}"
+                );
+            }
+        }
+        // Astra R9 P0-1: 4-player flat tournament `[2000; 4]` payouts `[1, 1, 1, 1]` exact conservation & 0% NashConv!
+        let sp_flat4 = IcmPreflopSpot::new(vec![2000; 4], 50, 100, 0, 0, vec![1.0; 4]);
+        let sol_flat4 = solve_icm_push_fold_with_table(&sp_flat4, 10, &eq, 53).unwrap();
+        assert!(
+            (sol_flat4.equilibrium_icm.iter().sum::<f64>() - 4.0).abs() < 1e-12
+                && sol_flat4.total_exploitability_pct < 1e-12,
+            "R9 P0-1 4p flat ICM failed: eq={:?} exp={:.3e}%",
+            sol_flat4.equilibrium_icm,
+            sol_flat4.total_exploitability_pct
+        );
 
         // Astra R7-2 Counterexamples: Exact 3-player conservation under constant utility `[1,1,1]`,
         // WTA `[1.0]`, and multi-iteration CFR on `[100, 50, 100]` (zero board-sampling drift!).
