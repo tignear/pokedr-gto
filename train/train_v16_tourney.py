@@ -470,7 +470,7 @@ def main() -> int:
                     g_c, fo_c, fi_c, eqo_c, eqi_c, or_c, ir_c, wo_c, wi_c, combo_cards
                 )
                 po_c, pi_c, dpo_proj, _ = project_box_zs_with_deriv(
-                    po_c_raw, pi_c_raw, dpo_c, dpi_c, wo_c, wi_c, pm_c, spr_c.squeeze(1)
+                    po_c_raw, pi_c_raw, dpo_c, dpi_c, wo_c, wi_c, pm_c, spr_c
                 )
                 loss_c, _, _ = weighted_eqv2_loss(
                     po_c, pi_c, or_c, ir_c, oy_c, iy_c, mip_c, moop_c, pm_c, torch.ones_like(sw_c),
@@ -478,8 +478,7 @@ def main() -> int:
                 )
                 sob_mask = torch.isfinite(sob_c)
                 if args.sobolev_weight > 0.0 and sob_mask.any():
-                    ev_d = (wo_c * dpo_proj).sum(dim=1) / pm_c.clamp_min(1e-8)
-                    sob_loss = F.huber_loss(ev_d[sob_mask], sob_c[sob_mask].float(), delta=0.05)
+                    sob_loss = F.huber_loss(dpo_proj[sob_mask], sob_c[sob_mask].float(), delta=0.05)
                 else:
                     sob_loss = torch.zeros((), device=device)
 
