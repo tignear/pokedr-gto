@@ -23,7 +23,14 @@ import torch.nn.functional as F
 from model_pfv3 import PreflopIcmV3Net
 from model_v16 import project_conv_gamma_torch
 from train_preflop_vnet import NUM_CLASSES, PDRPFDS2_MAGIC
-from train_v16_tourney import PDRTC2_DTYPE, PDRTC2_MAGIC
+from train_v16_tourney import (
+    PDRTC2_DTYPE,
+    PDRTC2_MAGIC,
+    _assert_canonical_sibling,
+    _file_sha256,
+    assign_global_disjoint_partitions,
+    verify_shard_manifest,
+)
 
 
 PDRGRP01_MAGIC = b"PDRGRP01"
@@ -64,7 +71,8 @@ def load_pdrpfds2_with_counts(paths: list[Path], device: torch.device):
                 ("eq_bb", "<f4", (NUM_CLASSES,)),
             ]
         )
-        assert dt.itemsize == rec_bytes
+        if dt.itemsize != rec_bytes:
+            raise RuntimeError(f"Unexpected PDRPFDS2 record size {dt.itemsize} != {rec_bytes}")
         arr = np.frombuffer(raw, dtype=dt, count=count, offset=off)
         pots.append(arr["pot"].astype(np.float32))
         effs.append(arr["eff"].astype(np.float32))
@@ -133,77 +141,277 @@ def validate_unique_shards(
     chipev_paths: list[Path],
     icm_paths: list[Path],
     icm_curve2_paths: list[Path],
-    grp_paths: list[Path] | None = None,
-) -> None:
-    """Reject duplicate paths, duplicate content across COMBINED ChipEV+ICM shards, or misbound sidecars (Astra R6 P1-7 & P1-8)."""
+    icm_grp_paths: list[Path] | None = None,
+    chipev_grp_paths: list[Path] | None = None,
+    allow_legacy_unbound_sidecars: bool = False,
+) -> dict[Path, str]:
+    """Reject duplicate paths, duplicate content across COMBINED ChipEV+ICM shards, misbound/duplicate
+    sidecars (`.pdrtc2` and BOTH ChipEV & ICM `.pdrgrp`), or missing/tampered `.pdrmanifest.json` (Astra R6/R7-6)."""
     if len(icm_paths) != len(icm_curve2_paths):
         raise ValueError(
             f"Shard list length mismatch: {len(icm_paths)} --icm-pfds vs {len(icm_curve2_paths)} --icm-curve2"
         )
+    if icm_grp_paths is not None and len(icm_grp_paths) != len(icm_paths):
+        raise ValueError(f"ICM .pdrgrp list length mismatch: {len(icm_grp_paths)} vs {len(icm_paths)}")
+    if chipev_grp_paths is not None and len(chipev_grp_paths) != len(chipev_paths):
+        raise ValueError(f"ChipEV .pdrgrp list length mismatch: {len(chipev_grp_paths)} vs {len(chipev_paths)}")
+
     seen_paths: set[Path] = set()
     seen_digests: dict[str, Path] = {}
+    primary_digests: dict[Path, str] = {}
     for label, plist in (("--chipev-pfds", chipev_paths), ("--icm-pfds", icm_paths)):
         for pp in plist:
             rp = pp.resolve()
             if rp in seen_paths:
                 raise ValueError(f"Duplicate {label} shard path rejected across combined shard list: {pp}")
             seen_paths.add(rp)
-            digest = hashlib.sha256(pp.read_bytes()).hexdigest()
+            digest = _file_sha256(pp)
             if digest in seen_digests:
                 raise ValueError(
                     f"Duplicate {label} shard content rejected: {pp} matches {seen_digests[digest]} (sha256={digest[:16]})"
                 )
             seen_digests[digest] = pp
+            primary_digests[rp] = digest
 
     seen_tc_paths: set[Path] = set()
     seen_tc_digests: dict[str, Path] = {}
-    for pp, tp in zip(icm_paths, icm_curve2_paths):
-        rp = pp.resolve()
+    seen_grp_paths: set[Path] = set()
+    seen_grp_digests: dict[str, Path] = {}
+
+    for si, pp in enumerate(chipev_paths):
+        sidecars: dict[str, tuple[Path, str]] = {}
+        if chipev_grp_paths is not None:
+            gp = chipev_grp_paths[si]
+            _assert_canonical_sibling(pp, gp, (".pdrgrp",), "chipev-pdrgrp")
+            rg = gp.resolve()
+            if rg in seen_grp_paths:
+                raise ValueError(f"Duplicate .pdrgrp sidecar path rejected: {gp}")
+            seen_grp_paths.add(rg)
+            gdg = _file_sha256(gp)
+            if gdg in seen_grp_digests:
+                raise ValueError(
+                    f"Duplicate .pdrgrp sidecar content rejected: {gp} matches {seen_grp_digests[gdg]} (sha256={gdg[:16]})"
+                )
+            seen_grp_digests[gdg] = gp
+            sidecars[".pdrgrp"] = (gp, gdg)
+        verify_shard_manifest(
+            pp,
+            primary_digests[pp.resolve()],
+            sidecars,
+            allow_legacy_unbound=allow_legacy_unbound_sidecars,
+        )
+
+    for si, (pp, tp) in enumerate(zip(icm_paths, icm_curve2_paths)):
+        _assert_canonical_sibling(pp, tp, (".pdrtc2",), "icm-curve2")
         rt = tp.resolve()
-        if rt != rp.with_suffix(".pdrtc2"):
-            raise ValueError(
-                f"Misbound --icm-curve2 sidecar rejected: {tp} is not canonical sibling {rp.with_suffix('.pdrtc2')} of {pp}"
-            )
         if rt in seen_tc_paths:
             raise ValueError(f"Duplicate --icm-curve2 sidecar path rejected: {tp}")
         seen_tc_paths.add(rt)
-        dg = hashlib.sha256(tp.read_bytes()).hexdigest()
+        dg = _file_sha256(tp)
         if dg in seen_tc_digests:
             raise ValueError(
                 f"Duplicate --icm-curve2 sidecar content rejected: {tp} matches {seen_tc_digests[dg]} (sha256={dg[:16]})"
             )
         seen_tc_digests[dg] = tp
-
-    if grp_paths is not None:
-        if len(grp_paths) != len(icm_paths):
-            raise ValueError(f".pdrgrp list length mismatch: {len(grp_paths)} vs {len(icm_paths)}")
-        seen_grp_digests: dict[str, Path] = {}
-        for pp, gp in zip(icm_paths, grp_paths):
-            if gp.resolve() != pp.resolve().with_suffix(".pdrgrp"):
-                raise ValueError(f"Misbound .pdrgrp sidecar rejected: {gp} vs {pp}")
-            digest = hashlib.sha256(gp.read_bytes()).hexdigest()
-            if digest in seen_grp_digests:
+        sidecars = {".pdrtc2": (tp, dg)}
+        if icm_grp_paths is not None:
+            gp = icm_grp_paths[si]
+            _assert_canonical_sibling(pp, gp, (".pdrgrp",), "icm-pdrgrp")
+            rg = gp.resolve()
+            if rg in seen_grp_paths:
+                raise ValueError(f"Duplicate .pdrgrp sidecar path rejected: {gp}")
+            seen_grp_paths.add(rg)
+            gdg = _file_sha256(gp)
+            if gdg in seen_grp_digests:
                 raise ValueError(
-                    f"Duplicate .pdrgrp sidecar content rejected: {gp} matches {seen_grp_digests[digest]} (sha256={digest[:16]})"
+                    f"Duplicate .pdrgrp sidecar content rejected: {gp} matches {seen_grp_digests[gdg]} (sha256={gdg[:16]})"
                 )
-            seen_grp_digests[digest] = gp
+            seen_grp_digests[gdg] = gp
+            sidecars[".pdrgrp"] = (gp, gdg)
+        verify_shard_manifest(
+            pp,
+            primary_digests[pp.resolve()],
+            sidecars,
+            allow_legacy_unbound=allow_legacy_unbound_sidecars,
+        )
+    return primary_digests
 
 
-def load_pdrgrp_shard(path: Path) -> np.ndarray:
+def load_pdrgrp_shard(
+    path: Path,
+    primary_path: Path | None = None,
+    primary_digest: str | None = None,
+    allow_legacy_unbound_sidecars: bool = False,
+) -> np.ndarray:
+    if primary_path is not None:
+        _assert_canonical_sibling(primary_path, path, (".pdrgrp",), "pdrgrp")
     raw = path.read_bytes()
     if len(raw) < 20 or raw[:8] != PDRGRP01_MAGIC:
         raise ValueError(f"Bad .pdrgrp magic/header in {path}: {raw[:8]!r}")
     ver, count = struct.unpack_from("<IQ", raw, 8)
-    if ver != 2:
+    if ver == 3:
+        if len(raw) < 52:
+            raise ValueError(f"Truncated/corrupt .pdrgrp v3 header in {path}: len={len(raw)}")
+        emb_sha = raw[20:52].hex()
+        hdr_len = 52
+        expected_dg = primary_digest
+        if expected_dg is None and primary_path is not None:
+            expected_dg = _file_sha256(primary_path)
+        if expected_dg is not None and emb_sha != expected_dg:
+            raise ValueError(
+                f".pdrgrp v3 primary SHA-256 mismatch in {path}: embedded={emb_sha[:16]} != "
+                f"actual {expected_dg[:16]} (renamed/swapped/stale .pdrgrp rejected!)"
+            )
+    elif ver == 2:
+        if not allow_legacy_unbound_sidecars:
+            raise ValueError(
+                f"Legacy unbound .pdrgrp v2 in {path} rejected (lacks embedded primary SHA-256; "
+                "re-generate with updated `pokedr-cli` or pass --allow-legacy-unbound-sidecars)."
+            )
+        hdr_len = 20
+    else:
         raise ValueError(
-            f"Unsupported .pdrgrp version in {path}: {ver} (expected 2; legacy v1 files lacked MSB bit-63 masking "
+            f"Unsupported .pdrgrp version in {path}: {ver} (expected 3; legacy v1 files lacked MSB bit-63 masking "
             "for harvested leaves and must be regenerated)"
         )
-    expected_bytes = 20 + int(count) * 8
+    expected_bytes = hdr_len + int(count) * 8
     if len(raw) != expected_bytes:
         raise ValueError(f"Truncated/corrupt .pdrgrp {path}: len={len(raw)} != expected {expected_bytes}")
-    arr = np.frombuffer(raw, dtype="<u8", count=count, offset=20).copy()
-    return arr
+    return np.frombuffer(raw, dtype="<u8", count=count, offset=hdr_len).copy()
+
+
+def validate_pf_shard_counts(
+    icm_paths: list[Path],
+    icm_curve2_paths: list[Path],
+    pf_counts: list[int],
+    tc_counts: list[int],
+) -> None:
+    """Explicit exception-based count validation (never stripped under `python -O`, Astra R7-6)."""
+    if len(icm_paths) != len(icm_curve2_paths) or len(pf_counts) != len(tc_counts) or len(pf_counts) != len(icm_paths):
+        raise ValueError(
+            f"Shard list length mismatch: pfds={len(icm_paths)} tc2={len(icm_curve2_paths)} "
+            f"pf_counts={len(pf_counts)} tc_counts={len(tc_counts)}"
+        )
+    for si, (pp, tp, pc, tc) in enumerate(zip(icm_paths, icm_curve2_paths, pf_counts, tc_counts)):
+        if int(pc) != int(tc):
+            raise ValueError(f"Shard #{si} count mismatch: {pp} ({pc}) vs {tp} ({tc})")
+
+
+def compute_global_pf_splits(
+    ce_pot: np.ndarray,
+    ce_eff: np.ndarray,
+    ce_donk: np.ndarray,
+    ce_sb: np.ndarray,
+    ce_bb: np.ndarray,
+    ce_gids: np.ndarray | None,
+    icm_pot: np.ndarray,
+    icm_eff: np.ndarray,
+    icm_donk: np.ndarray,
+    icm_sb: np.ndarray,
+    icm_bb: np.ndarray,
+    icm_gids: np.ndarray | None,
+    icm_reg: np.ndarray,
+    icm_sc: np.ndarray,
+    icm_ko: np.ndarray,
+    icm_ki: np.ndarray,
+    val_frac: float,
+    seed: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, str]:
+    """Build ONE global cross-role source-provenance partition across BOTH ChipEV and ICM preflop datasets (Astra R7-5).
+
+    Links rows sharing raw `.pdrgrp` provenance IDs OR identical preflop public states `(pot, eff, donk, sb, bb)`
+    into unified global connected components, then verifies combined post-filter raw-ID & state disjointness
+    using explicit `ValueError` checks (never `assert`).
+    """
+    n_ce = int(ce_pot.shape[0])
+    n_icm = int(icm_pot.shape[0])
+    if ce_gids is not None and ce_gids.shape[0] != n_ce:
+        raise ValueError(f"ChipEV gids length mismatch: {ce_gids.shape[0]} != {n_ce}")
+    if icm_gids is not None and icm_gids.shape[0] != n_icm:
+        raise ValueError(f"ICM gids length mismatch: {icm_gids.shape[0]} != {n_icm}")
+
+    def pf_state_sig(pot: float, eff: float, donk: float, sb: np.ndarray, bb: np.ndarray) -> bytes:
+        h = hashlib.blake2b(digest_size=16)
+        h.update(struct.pack("<fff", float(pot), float(eff), float(donk)))
+        h.update(np.ascontiguousarray(sb, dtype=np.float32).tobytes())
+        h.update(np.ascontiguousarray(bb, dtype=np.float32).tobytes())
+        return h.digest()
+
+    ce_rows: list[tuple[int, int, tuple[object, ...]]] = []
+    for i in range(n_ce):
+        keys: list[object] = [("pf_state", pf_state_sig(ce_pot[i], ce_eff[i], ce_donk[i], ce_sb[i], ce_bb[i]))]
+        if ce_gids is not None:
+            gid = int(ce_gids[i])
+            keys.append(("pdrgrp", gid >> 63, gid))
+        ce_rows.append((0, i, tuple(keys)))
+
+    icm_rows: list[tuple[int, int, tuple[object, ...]]] = []
+    n_harv = 0
+    n_synth = 0
+    for i in range(n_icm):
+        keys = [("pf_state", pf_state_sig(icm_pot[i], icm_eff[i], icm_donk[i], icm_sb[i], icm_bb[i]))]
+        if icm_gids is not None:
+            gid = int(icm_gids[i])
+            if (gid >> 63) == 0:
+                n_harv += 1
+            else:
+                n_synth += 1
+            keys.append(("pdrgrp", gid >> 63, gid))
+        else:
+            keys.append(
+                (
+                    "legacy_icm_curve",
+                    int(icm_reg[i]),
+                    int(icm_donk[i] > 0.5),
+                    int(round(float(icm_eff[i]))),
+                    round(float(icm_sc[i, 4]), 3),
+                    round(float(icm_sc[i, 5]), 3),
+                    round(float(icm_ko[i, 0]), 3),
+                    round(float(icm_ki[i, 0]), 3),
+                )
+            )
+        icm_rows.append((0, i, tuple(keys)))
+
+    per_role, stats = assign_global_disjoint_partitions([ce_rows, icm_rows], [val_frac, val_frac], seed=seed)
+    ce_tr_l, ce_va_l = per_role[0].get(0, ([], []))
+    icm_tr_l, icm_va_l = per_role[1].get(0, ([], []))
+
+    # Explicit combined post-filter raw-ID disjointness check across BOTH ChipEV and ICM!
+    comb_tr_gids: set[tuple[int, int]] = set()
+    comb_va_gids: set[tuple[int, int]] = set()
+    if ce_gids is not None:
+        for i in ce_tr_l:
+            g = int(ce_gids[i])
+            comb_tr_gids.add((g >> 63, g))
+        for i in ce_va_l:
+            g = int(ce_gids[i])
+            comb_va_gids.add((g >> 63, g))
+    if icm_gids is not None:
+        for i in icm_tr_l:
+            g = int(icm_gids[i])
+            comb_tr_gids.add((g >> 63, g))
+        for i in icm_va_l:
+            g = int(icm_gids[i])
+            comb_va_gids.add((g >> 63, g))
+    if not comb_tr_gids.isdisjoint(comb_va_gids):
+        raise ValueError(
+            f"Combined ChipEV+ICM raw .pdrgrp provenance leakage: {len(comb_tr_gids & comb_va_gids)} shared IDs!"
+        )
+
+    rng_shuf = np.random.default_rng(seed + 17)
+    ce_tr_arr = np.array(ce_tr_l, dtype=np.int64)
+    ce_va_arr = np.array(ce_va_l, dtype=np.int64)
+    icm_tr_arr = np.array(icm_tr_l, dtype=np.int64)
+    icm_va_arr = np.array(icm_va_l, dtype=np.int64)
+    rng_shuf.shuffle(ce_tr_arr)
+    rng_shuf.shuffle(ce_va_arr)
+    rng_shuf.shuffle(icm_tr_arr)
+    rng_shuf.shuffle(icm_va_arr)
+    mode = (
+        f"global-union({stats[0]} comps | ce_pdrgrp={ce_gids is not None}, "
+        f"icm_pdrgrp={icm_gids is not None}, harvested={n_harv}, synthetic={n_synth})"
+    )
+    return ce_tr_arr, ce_va_arr, icm_tr_arr, icm_va_arr, mode
 
 
 def weighted_pf_loss(pred_sb, pred_bb, y_sb, y_bb, sb_norm, bb_norm, m_bb, m_sb, total_mass, huber_delta=0.025):
@@ -245,6 +453,7 @@ def main() -> int:
         action="store_true",
         help="Explicitly allow legacy shards that ALL lack .pdrgrp sidecars (never mixes legacy and .pdrgrp shards)",
     )
+    parser.add_argument("--allow-legacy-unbound-sidecars", action="store_true")
     parser.add_argument("--seed", type=int, default=20261603)
     args = parser.parse_args()
 
@@ -253,7 +462,7 @@ def main() -> int:
     np.random.seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    # Reject duplicate shard paths/contents across BOTH ChipEV & ICM AND misbound sidecars (Astra R6 P1-7 & P1-8)!
+    # Reject duplicate shard paths/contents across BOTH ChipEV & ICM AND misbound/unbound sidecars (Astra R6/R7-6)!
     grp_paths = [pp.with_suffix(".pdrgrp") for pp in args.icm_pfds]
     present_flags = [gp.exists() for gp in grp_paths]
     missing_paths = [str(gp) for gp, ok in zip(grp_paths, present_flags) if not ok]
@@ -262,24 +471,25 @@ def main() -> int:
             "Mixed provenance shards rejected (some .pdrgrp present, some missing): "
             f"missing={missing_paths}. Refusing to degrade provenance!"
         )
-    validate_unique_shards(args.chipev_pfds, args.icm_pfds, args.icm_curve2, None if missing_paths else grp_paths)
+    ce_grp_paths = [pp.with_suffix(".pdrgrp") for pp in args.chipev_pfds]
+    ce_grp_present = [gp.exists() for gp in ce_grp_paths]
+    if any(ce_grp_present) and not all(ce_grp_present):
+        raise ValueError("Mixed ChipEV .pdrgrp provenance shards rejected")
+
+    primary_digests = validate_unique_shards(
+        args.chipev_pfds,
+        args.icm_pfds,
+        args.icm_curve2,
+        None if missing_paths else grp_paths,
+        ce_grp_paths if all(ce_grp_present) else None,
+        allow_legacy_unbound_sidecars=args.allow_legacy_unbound_sidecars,
+    )
 
     _, ce_all, ce_counts = load_pdrpfds2_with_counts(args.chipev_pfds, device)
     _, icm_all, pf_counts = load_pdrpfds2_with_counts(args.icm_pfds, device)
     tc_all, tc_counts = load_pdrtc2_flat_with_counts(args.icm_curve2, device, expected_street_tag=30)
-    assert len(args.icm_pfds) == len(args.icm_curve2), (
-        f"Shard list length mismatch: {len(args.icm_pfds)} .pdrpfds vs {len(args.icm_curve2)} .pdrtc2"
-    )
-    for si, (pp, tp, pc, tc) in enumerate(zip(args.icm_pfds, args.icm_curve2, pf_counts, tc_counts)):
-        assert pc == tc, f"Shard #{si} count mismatch: {pp} ({pc}) vs {tp} ({tc})"
+    validate_pf_shard_counts(args.icm_pfds, args.icm_curve2, pf_counts, tc_counts)
 
-    # Strictly enforce complete `.pdrgrp` v2 source-provenance coverage for Gen-3:
-    # - By default EVERY `--icm-pfds` shard MUST have a valid `.pdrgrp` v2 sidecar (fail fast on missing/v1).
-    # - Mixing shards with and without `.pdrgrp` is ALWAYS rejected (even with `--allow-legacy-no-pdrgrp`).
-    # - Provenance policy (globally grouped by raw 64-bit provenance ID, NEVER split by shard_idx!):
-    #     * Harvested leaves (MSB == 0): global pre-mutation leaf ID shared across all PKO/range mutations & shards.
-    #     * Synthetic rows  (MSB == 1): global 63-bit `(seed, row_idx)` provenance ID; identical synthetic IDs
-    #       across shards stay grouped in the same partition and raw global synthetic disjointness is asserted!
     if missing_paths:
         if not args.allow_legacy_no_pdrgrp:
             raise FileNotFoundError(
@@ -289,12 +499,32 @@ def main() -> int:
         source_gids_all = None
     else:
         grp_parts: list[np.ndarray] = []
-        for si, (gp, pc) in enumerate(zip(grp_paths, pf_counts)):
-            arr = load_pdrgrp_shard(gp)
+        for si, (pp, gp, pc) in enumerate(zip(args.icm_pfds, grp_paths, pf_counts)):
+            arr = load_pdrgrp_shard(
+                gp,
+                primary_path=pp,
+                primary_digest=primary_digests[pp.resolve()],
+                allow_legacy_unbound_sidecars=args.allow_legacy_unbound_sidecars,
+            )
             if arr.shape[0] != pc:
                 raise ValueError(f"Shard #{si} .pdrgrp count mismatch: {gp} ({arr.shape[0]}) vs {pc}")
             grp_parts.append(arr)
         source_gids_all = np.concatenate(grp_parts, axis=0)
+
+    ce_gids_all: np.ndarray | None = None
+    if all(ce_grp_present):
+        ce_gid_parts: list[np.ndarray] = []
+        for si, (pp, gp, pc) in enumerate(zip(args.chipev_pfds, ce_grp_paths, ce_counts)):
+            arr = load_pdrgrp_shard(
+                gp,
+                primary_path=pp,
+                primary_digest=primary_digests[pp.resolve()],
+                allow_legacy_unbound_sidecars=args.allow_legacy_unbound_sidecars,
+            )
+            if arr.shape[0] != pc:
+                raise ValueError(f"ChipEV shard #{si} .pdrgrp count mismatch: {gp} ({arr.shape[0]}) vs {pc}")
+            ce_gid_parts.append(arr)
+        ce_gids_all = np.concatenate(ce_gid_parts, axis=0)
 
     # Filter degenerate d_eff ~ 1e-6 outlier leaves (u_max > max_umax) with per-regime logging.
     um_max = torch.maximum(tc_all[2][:, 4], tc_all[2][:, 5])
@@ -325,133 +555,35 @@ def main() -> int:
         if source_gids_all is not None:
             source_gids_all = source_gids_all[keep_np]
 
-    n_icm = icm_all[0].shape[0]
-    groups: dict[object, list[int]] = {}
-    if source_gids_all is not None:
-        n_harvested_rows = 0
-        n_synth_rows = 0
-        for idx in range(n_icm):
-            gid = int(source_gids_all[idx])
-            if (gid >> 63) == 0:
-                # Harvested MTT leaf: global pre-mutation provenance key across all PKO/range mutations & shards
-                gkey = (0, gid)
-                n_harvested_rows += 1
-            else:
-                # Synthetic row: global 63-bit `(seed, row_idx)` provenance key (never split across shards!)
-                gkey = (1, gid)
-                n_synth_rows += 1
-            groups.setdefault(gkey, []).append(idx)
-        split_mode = (
-            f"strict .pdrgrp v2 global provenance (harvested_rows={n_harvested_rows}, "
-            f"synthetic_rows={n_synth_rows})"
-        )
-    else:
-        eff_np = icm_all[1].cpu().numpy()
-        donk_np = icm_all[2].cpu().numpy()
-        reg_np = tc_all[4].cpu().numpy()
-        sc_np = tc_all[2].cpu().numpy()
-        ko_np = tc_all[0].cpu().numpy()
-        ki_np = tc_all[1].cpu().numpy()
-        for idx in range(n_icm):
-            key = (
-                int(reg_np[idx]),
-                int(donk_np[idx] > 0.5),
-                int(round(float(eff_np[idx]))),
-                round(float(sc_np[idx, 4]), 3),
-                round(float(sc_np[idx, 5]), 3),
-                round(float(ko_np[idx, 0]), 3),
-                round(float(ki_np[idx, 0]), 3),
-            )
-            groups.setdefault(key, []).append(idx)
-        split_mode = "explicit --allow-legacy-no-pdrgrp fallback curve-signature keys"
-    if len(groups) < 2:
-        raise ValueError(f"Need at least 2 provenance groups for train/val split, got {len(groups)}")
-    rng_split = np.random.default_rng(args.seed + 77)
-    group_keys = list(groups.keys())
-    rng_split.shuffle(group_keys)
-    target_val = max(1, int(n_icm * args.val_frac))
-    val_idx, tr_idx = [], []
-    val_gkeys, tr_gkeys = set(), set()
-    for gk in group_keys:
-        if len(val_idx) < target_val and len(val_gkeys) + 1 < len(group_keys):
-            val_idx.extend(groups[gk])
-            val_gkeys.add(gk)
-        else:
-            tr_idx.extend(groups[gk])
-            tr_gkeys.add(gk)
-    assert tr_gkeys.isdisjoint(val_gkeys), "Grouped split violation: shared group key!"
-    if source_gids_all is not None:
-        # Post-filter GLOBAL raw-ID disjointness check across ALL shards (both harvested & synthetic)!
-        tr_harv = {int(source_gids_all[i]) for i in tr_idx if (int(source_gids_all[i]) >> 63) == 0}
-        va_harv = {int(source_gids_all[i]) for i in val_idx if (int(source_gids_all[i]) >> 63) == 0}
-        assert tr_harv.isdisjoint(va_harv), (
-            f"Post-filter harvested .pdrgrp provenance leakage: {len(tr_harv & va_harv)} shared leaf IDs!"
-        )
-        tr_synth = {int(source_gids_all[i]) for i in tr_idx if (int(source_gids_all[i]) >> 63) == 1}
-        va_synth = {int(source_gids_all[i]) for i in val_idx if (int(source_gids_all[i]) >> 63) == 1}
-        assert tr_synth.isdisjoint(va_synth), (
-            f"Post-filter global synthetic .pdrgrp provenance leakage: {len(tr_synth & va_synth)} shared IDs!"
-        )
-    rng_split.shuffle(tr_idx)
-    rng_split.shuffle(val_idx)
-    tr_idx_t = torch.tensor(tr_idx, dtype=torch.long, device=device)
-    val_idx_t = torch.tensor(val_idx, dtype=torch.long, device=device)
+    ce_tr_idx, ce_va_idx, tr_idx, val_idx, split_mode = compute_global_pf_splits(
+        ce_all[0].cpu().numpy(),
+        ce_all[1].cpu().numpy(),
+        ce_all[2].cpu().numpy(),
+        ce_all[3].cpu().numpy(),
+        ce_all[4].cpu().numpy(),
+        ce_gids_all,
+        icm_all[0].cpu().numpy(),
+        icm_all[1].cpu().numpy(),
+        icm_all[2].cpu().numpy(),
+        icm_all[3].cpu().numpy(),
+        icm_all[4].cpu().numpy(),
+        source_gids_all,
+        tc_all[4].cpu().numpy(),
+        tc_all[2].cpu().numpy(),
+        tc_all[0].cpu().numpy(),
+        tc_all[1].cpu().numpy(),
+        args.val_frac,
+        args.seed + 77,
+    )
     print(
-        f"Grouped split [{split_mode}]: {len(groups)} groups -> "
-        f"icm_tr={len(tr_idx)} icm_va={len(val_idx)} (disjoint verified)",
+        f"Global cross-role split [{split_mode}]: "
+        f"ce_tr={len(ce_tr_idx)} ce_va={len(ce_va_idx)} | icm_tr={len(tr_idx)} icm_va={len(val_idx)} (disjoint verified)",
         flush=True,
     )
-
-    # Provenance-disjoint grouped split for ChipEV replay as well (Astra R6 P1-7):
-    # uses `.pdrgrp` v2 when present on all ChipEV shards, else exact content digest grouping!
-    ce_grp_paths = [pp.with_suffix(".pdrgrp") for pp in args.chipev_pfds]
-    ce_grp_present = [gp.exists() for gp in ce_grp_paths]
-    if any(ce_grp_present) and not all(ce_grp_present):
-        raise ValueError("Mixed ChipEV .pdrgrp provenance shards rejected")
-    n_ce_all = ce_all[0].shape[0]
-    ce_groups: dict[object, list[int]] = {}
-    if all(ce_grp_present):
-        ce_gid_parts = []
-        for si, (gp, pc) in enumerate(zip(ce_grp_paths, ce_counts)):
-            arr = load_pdrgrp_shard(gp)
-            if arr.shape[0] != pc:
-                raise ValueError(f"ChipEV shard #{si} .pdrgrp count mismatch: {gp} ({arr.shape[0]}) vs {pc}")
-            ce_gid_parts.append(arr)
-        ce_gids = np.concatenate(ce_gid_parts, axis=0)
-        for i in range(n_ce_all):
-            gid = int(ce_gids[i])
-            ce_groups.setdefault((gid >> 63, gid), []).append(i)
-    else:
-        ce_pot_np = ce_all[0].cpu().numpy()
-        ce_eff_np = ce_all[1].cpu().numpy()
-        ce_donk_np = ce_all[2].cpu().numpy()
-        ce_sb_np = ce_all[3].cpu().numpy()
-        ce_bb_np = ce_all[4].cpu().numpy()
-        for i in range(n_ce_all):
-            h = hashlib.blake2b(digest_size=16)
-            h.update(struct.pack("<fff", float(ce_pot_np[i]), float(ce_eff_np[i]), float(ce_donk_np[i])))
-            h.update(ce_sb_np[i].tobytes())
-            h.update(ce_bb_np[i].tobytes())
-            ce_groups.setdefault(h.digest(), []).append(i)
-    if len(ce_groups) < 2:
-        raise ValueError(f"Need at least 2 distinct ChipEV groups for train/val split, got {len(ce_groups)}")
-    ce_gkeys = list(ce_groups.keys())
-    rng_split.shuffle(ce_gkeys)
-    ce_target_val = max(1, int(n_ce_all * args.val_frac))
-    ce_va_idx, ce_tr_idx = [], []
-    ce_va_gkeys, ce_tr_gkeys = set(), set()
-    for gk in ce_gkeys:
-        if len(ce_va_idx) < ce_target_val and len(ce_va_gkeys) + 1 < len(ce_gkeys):
-            ce_va_idx.extend(ce_groups[gk])
-            ce_va_gkeys.add(gk)
-        else:
-            ce_tr_idx.extend(ce_groups[gk])
-            ce_tr_gkeys.add(gk)
-    assert ce_tr_gkeys.isdisjoint(ce_va_gkeys), "ChipEV replay train/val provenance leakage!"
-    rng_split.shuffle(ce_tr_idx)
-    rng_split.shuffle(ce_va_idx)
     ce_tr_idx_t = torch.tensor(ce_tr_idx, dtype=torch.long, device=device)
     ce_va_idx_t = torch.tensor(ce_va_idx, dtype=torch.long, device=device)
+    tr_idx_t = torch.tensor(tr_idx, dtype=torch.long, device=device)
+    val_idx_t = torch.tensor(val_idx, dtype=torch.long, device=device)
     ce_tr = tuple(t.index_select(0, ce_tr_idx_t) for t in ce_all)
     ce_va = tuple(t.index_select(0, ce_va_idx_t) for t in ce_all)
     icm_tr = tuple(t.index_select(0, tr_idx_t) for t in icm_all)

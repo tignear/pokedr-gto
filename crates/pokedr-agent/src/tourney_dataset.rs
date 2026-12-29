@@ -33,13 +33,163 @@ pub const PDRTC2_MAGIC: &[u8; 8] = b"PDRTC002";
 pub const HU_HULL_MAX: usize = 68;
 pub const PDRTC2_RECORD_BYTES: usize = 1240;
 
-pub const PDRTGRP_MAGIC: &[u8; 8] = b"PDRTGRP1";
+pub const PDRTGRP_MAGIC: &[u8; 8] = b"PDRTGRP2";
 
-/// Write aligned per-sample source-tree provenance group IDs (`PDRTGRP1`, 20-byte header + `8*N` bytes)
-/// so V16 training splits WHOLE solved trees cleanly with zero sibling-leaf leakage (Astra R6 P1-6).
+/// Minimal FIPS 180-4 SHA-256 implementation (zero external dependencies) for cryptographic
+/// primary-to-sidecar shard binding (`.pdrtgrp`, `.pdrgrp`, `.pdrmanifest.json`, Astra R7-6).
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let compress = |h: &mut [u32; 8], block: &[u8]| {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(block[4 * i..4 * i + 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (dst, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *dst = dst.wrapping_add(add);
+        }
+    };
+    let mut chunks = data.chunks_exact(64);
+    for blk in &mut chunks {
+        compress(&mut h, blk);
+    }
+    let rem = chunks.remainder();
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let total_tail = if rem.len() < 56 { 64 } else { 128 };
+    tail[total_tail - 8..total_tail].copy_from_slice(&bit_len.to_be_bytes());
+    for blk in tail[..total_tail].chunks_exact(64) {
+        compress(&mut h, blk);
+    }
+    let mut out = [0u8; 32];
+    for i in 0..8 {
+        out[4 * i..4 * i + 4].copy_from_slice(&h[i].to_be_bytes());
+    }
+    out
+}
+
+pub fn sha256_file(path: impl AsRef<Path>) -> Result<[u8; 32], String> {
+    use std::io::Read;
+    let file = File::open(path.as_ref())
+        .map_err(|e| format!("sha256_file open {} failed: {e}", path.as_ref().display()))?;
+    let mut r = std::io::BufReader::with_capacity(1 << 20, file);
+    let mut buf = Vec::new();
+    r.read_to_end(&mut buf)
+        .map_err(|e| format!("sha256_file read {} failed: {e}", path.as_ref().display()))?;
+    Ok(sha256_bytes(&buf))
+}
+
+pub fn sha256_hex(digest: &[u8; 32]) -> String {
+    let mut s = String::with_capacity(64);
+    for &b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+/// Atomically create or update the canonical `<stem>.pdrmanifest.json` cryptographic shard manifest
+/// binding `primary_path` to its companion sidecar `sidecar_path` (Astra R7-6).
+pub fn update_shard_manifest(
+    primary_path: impl AsRef<Path>,
+    sidecar_ext: &str,
+    sidecar_path: impl AsRef<Path>,
+) -> Result<(), String> {
+    let p_path = primary_path.as_ref();
+    let s_path = sidecar_path.as_ref();
+    let primary_ext = p_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default();
+    let p_hex = sha256_hex(&sha256_file(p_path)?);
+    let s_hex = sha256_hex(&sha256_file(s_path)?);
+    let manifest_path = p_path.with_extension("pdrmanifest.json");
+
+    let mut sidecars: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    if let Ok(existing) = std::fs::read_to_string(&manifest_path) {
+        let key_needle = format!("\"primary_sha256\": \"{p_hex}\"");
+        if existing.contains(&key_needle) {
+            // Preserve existing bindings for this exact primary file!
+            if let Some(sc_start) = existing.find("\"sidecars\"") {
+                let tail = &existing[sc_start..];
+                if let (Some(lb), Some(rb)) = (tail.find('{'), tail.find('}')) {
+                    for entry in tail[lb + 1..rb].split(',') {
+                        let parts: Vec<&str> = entry.split(':').collect();
+                        if parts.len() == 2 {
+                            let k = parts[0].trim().trim_matches('"');
+                            let v = parts[1].trim().trim_matches('"');
+                            if !k.is_empty() && v.len() == 64 {
+                                sidecars.insert(k.to_string(), v.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sidecars.insert(sidecar_ext.to_string(), s_hex);
+
+    let mut json = String::new();
+    json.push_str("{\n");
+    json.push_str("  \"version\": 1,\n");
+    json.push_str(&format!("  \"primary_ext\": \"{primary_ext}\",\n"));
+    json.push_str(&format!("  \"primary_sha256\": \"{p_hex}\",\n"));
+    json.push_str("  \"sidecars\": {\n");
+    let entries: Vec<(&String, &String)> = sidecars.iter().collect();
+    for (idx, (k, v)) in entries.iter().enumerate() {
+        let comma = if idx + 1 < entries.len() { "," } else { "" };
+        json.push_str(&format!("    \"{k}\": \"{v}\"{comma}\n"));
+    }
+    json.push_str("  }\n");
+    json.push_str("}\n");
+    std::fs::write(&manifest_path, json)
+        .map_err(|e| format!("write shard manifest {} failed: {e}", manifest_path.display()))
+}
+
+/// Write aligned per-sample source-tree provenance group IDs (`PDRTGRP2`, 52-byte header with
+/// embedded primary `.pdrds` SHA-256 + `8*N` bytes) so V16 training splits WHOLE solved trees
+/// cleanly with cryptographic primary-file binding (Astra R6 P1-6 & R7-6).
 pub fn write_pdrtgrp_file(
     path: impl AsRef<Path>,
     street_tag: u32,
+    primary_sha256: &[u8; 32],
     tree_gids: &[u64],
 ) -> Result<(), String> {
     if let Some(parent) = path.as_ref().parent() {
@@ -57,6 +207,8 @@ pub fn write_pdrtgrp_file(
         .map_err(|e| format!("write .pdrtgrp street_tag failed: {e}"))?;
     w.write_all(&(tree_gids.len() as u64).to_le_bytes())
         .map_err(|e| format!("write .pdrtgrp count failed: {e}"))?;
+    w.write_all(primary_sha256)
+        .map_err(|e| format!("write .pdrtgrp primary_sha256 failed: {e}"))?;
     for &gid in tree_gids {
         w.write_all(&gid.to_le_bytes())
             .map_err(|e| format!("write .pdrtgrp gid failed: {e}"))?;
@@ -1190,11 +1342,14 @@ pub fn generate_tourney_flop_end_dataset(
 
     let street_tag = if cfg.flop_end_vnet.is_some() { 30u32 } else { 3u32 };
     write_pdrds_file(&out_pdrds, street_tag, &samples)?;
+    let primary_sha = sha256_file(&out_pdrds)?;
     write_pdrtc_file(&out_pdrtc, street_tag, &curves)?;
     let out_pdrtc2 = out_pdrtc.as_ref().with_extension("pdrtc2");
     write_pdrtc2_file(&out_pdrtc2, street_tag, &hu_curves)?;
     let out_pdrtgrp = out_pdrds.as_ref().with_extension("pdrtgrp");
-    write_pdrtgrp_file(&out_pdrtgrp, street_tag, &tree_gids)?;
+    write_pdrtgrp_file(&out_pdrtgrp, street_tag, &primary_sha, &tree_gids)?;
+    update_shard_manifest(&out_pdrds, ".pdrtc2", &out_pdrtc2)?;
+    update_shard_manifest(&out_pdrds, ".pdrtgrp", &out_pdrtgrp)?;
 
     Ok(TourneyDatasetGenStats {
         trees_attempted: cfg.num_trees,
@@ -1243,22 +1398,44 @@ mod tests {
             20 + stats.end_samples * PDRTC2_RECORD_BYTES,
             "exact .pdrtc2 binary file size mismatch"
         );
+        // Verify NIST FIPS 180-4 SHA-256 test vectors
+        assert_eq!(
+            sha256_hex(&sha256_bytes(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(&sha256_bytes(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(&sha256_bytes(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+
         let tmp_tgrp = tmp_ds.with_extension("pdrtgrp");
         let tgrp_bytes = std::fs::read(&tmp_tgrp).unwrap();
+        let ds_sha = sha256_file(&tmp_ds).unwrap();
         assert_eq!(&tgrp_bytes[..8], PDRTGRP_MAGIC);
         assert_eq!(u32::from_le_bytes(tgrp_bytes[8..12].try_into().unwrap()), 3u32);
         assert_eq!(
             u64::from_le_bytes(tgrp_bytes[12..20].try_into().unwrap()) as usize,
             stats.end_samples
         );
-        assert_eq!(tgrp_bytes.len(), 20 + stats.end_samples * 8);
+        assert_eq!(&tgrp_bytes[20..52], &ds_sha, "PDRTGRP2 must embed exact primary .pdrds SHA-256");
+        assert_eq!(tgrp_bytes.len(), 52 + stats.end_samples * 8);
         let gids: std::collections::HashSet<u64> = (0..stats.end_samples)
-            .map(|i| u64::from_le_bytes(tgrp_bytes[20 + i * 8..28 + i * 8].try_into().unwrap()))
+            .map(|i| u64::from_le_bytes(tgrp_bytes[52 + i * 8..60 + i * 8].try_into().unwrap()))
             .collect();
         assert_eq!(gids.len(), stats.trees_kept, "each kept tree must produce a distinct .pdrtgrp ID");
+        let tmp_manifest = tmp_ds.with_extension("pdrmanifest.json");
+        let mf_text = std::fs::read_to_string(&tmp_manifest).unwrap();
+        assert!(mf_text.contains(&sha256_hex(&ds_sha)));
+        assert!(mf_text.contains("\".pdrtc2\""));
+        assert!(mf_text.contains("\".pdrtgrp\""));
         let _ = std::fs::remove_file(&tmp_ds);
         let _ = std::fs::remove_file(&tmp_tc);
         let _ = std::fs::remove_file(&tmp_tc2);
         let _ = std::fs::remove_file(&tmp_tgrp);
+        let _ = std::fs::remove_file(&tmp_manifest);
     }
 }

@@ -3309,6 +3309,20 @@ pub fn enrich_pdrds_with_equity(
 
     w.flush().map_err(|e| format!("flush error: {e}"))?;
     w_tie.flush().map_err(|e| format!("flush pdrtie error: {e}"))?;
+    drop(w);
+    drop(w_tie);
+    // Cryptographically bind canonical sibling `.pdreq` & `.pdrtie` sidecars into `.pdrmanifest.json` (Astra R7-6)!
+    let p_in = pdrds_path.as_ref();
+    let p_eq = out_pdreq_path.as_ref();
+    if p_in.parent() == p_eq.parent() && p_in.file_stem() == p_eq.file_stem() {
+        let eq_ext = p_eq
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{e}"))
+            .unwrap_or_else(|| ".pdreq".to_string());
+        crate::tourney_dataset::update_shard_manifest(p_in, &eq_ext, p_eq)?;
+        crate::tourney_dataset::update_shard_manifest(p_in, ".pdrtie", &out_pdrtie_path)?;
+    }
     Ok((total, started.elapsed().as_secs_f64()))
 }
 

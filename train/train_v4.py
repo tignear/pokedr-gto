@@ -211,7 +211,8 @@ def load_weighted_shards_to_gpu(
             flush=True,
         )
 
-    assert street_tag is not None and has_draw_stats is not None
+    if street_tag is None or has_draw_stats is None:
+        raise ValueError("No .pdrds/.pdreq shards loaded")
 
     def pack_gpu(parts: list[list[np.ndarray]]):
         out = []

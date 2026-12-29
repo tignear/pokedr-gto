@@ -2730,25 +2730,33 @@ pub fn generate_preflop_icm_dataset(
         }
     }
     w.flush().map_err(|e| format!("flush failed: {e}"))?;
+    drop(w);
+    let primary_sha = crate::tourney_dataset::sha256_file(&out_path)?;
     let tc2_path = out_path.with_extension("pdrtc2");
     crate::tourney_dataset::write_pdrtc2_file(&tc2_path, 30, &curve_records)?;
-    // Write `.pdrgrp` v2 source-provenance group IDs (MSB bit 63 strictly reserved:
-    // `0` = harvested global leaf ID across shards/mutations, `1` = synthetic row provenance).
+    // Write `.pdrgrp` v3 source-provenance group IDs (52-byte header embedding exact primary
+    // `.pdrpfds` SHA-256 + MSB bit 63 strictly reserved: `0` = harvested global leaf ID,
+    // `1` = synthetic row provenance; Astra R7-6).
     let grp_path = out_path.with_extension("pdrgrp");
     let grp_file = File::create(&grp_path)
         .map_err(|e| format!("failed to create {}: {e}", grp_path.display()))?;
     let mut gw = BufWriter::new(grp_file);
     gw.write_all(b"PDRGRP01")
         .map_err(|e| format!("write pdrgrp magic failed: {e}"))?;
-    gw.write_all(&2u32.to_le_bytes())
+    gw.write_all(&3u32.to_le_bytes())
         .map_err(|e| format!("write pdrgrp version failed: {e}"))?;
     gw.write_all(&(source_groups.len() as u64).to_le_bytes())
         .map_err(|e| format!("write pdrgrp count failed: {e}"))?;
+    gw.write_all(&primary_sha)
+        .map_err(|e| format!("write pdrgrp primary_sha256 failed: {e}"))?;
     for gid in &source_groups {
         gw.write_all(&gid.to_le_bytes())
             .map_err(|e| format!("write pdrgrp gid failed: {e}"))?;
     }
     gw.flush().map_err(|e| format!("flush pdrgrp failed: {e}"))?;
+    drop(gw);
+    crate::tourney_dataset::update_shard_manifest(&out_path, ".pdrtc2", &tc2_path)?;
+    crate::tourney_dataset::update_shard_manifest(&out_path, ".pdrgrp", &grp_path)?;
     Ok(())
 }
 

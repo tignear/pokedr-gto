@@ -272,53 +272,62 @@ pub fn fgs_equities(
         }
 
         // Exact uniform strict-ranking side-pot settlement for ANY `k = 1..=9` contenders via
-        // nested side-pot winner-chain recursion (Astra R6 P1-4):
-        // Because `(indiv_ante_posted, live_vec)` is totally ordered across contenders (any seat
-        // short on `indiv_ante` is already all-in with `live == 0`), the eligible sets form a
-        // nested chain. Choosing the best-ranked winner uniformly from each remaining eligible
-        // suffix `start..k` reproduces the EXACT uniform `k!` permutation distribution in at most
-        // `2^{k-1}` branches (<= 32 for k=6, <= 256 for k=9) with ZERO seat bias!
-        let mut sorted_c = contenders;
-        sorted_c.sort_by(|&a, &b| {
-            indiv_ante_posted[a]
-                .total_cmp(&indiv_ante_posted[b])
-                .then_with(|| live_vec[a].total_cmp(&live_vec[b]))
-                .then_with(|| a.cmp(&b))
-        });
+        // 2D-frontier `(max_ante, max_live)` bitmask recursion (Astra R7-4 / Carbon R7 P1-1):
+        // Under TDA blind-first posting order (`live_posted` before `indiv_ante_posted`), a
+        // short-stacked blind can have `(indiv_ante = 0, live > 0)` while an ante-only seat has
+        // `(indiv_ante > 0, live = 0)`, so eligibility sets can CROSS and are NOT totally ordered.
+        // Maintaining the 2D frontier `(max_ante, max_live)` of already-resolved layers ensures
+        // every remaining seat still eligible for ANY unresolved ante OR live layer stays in
+        // `elig_mask` and is chosen uniformly (`1 / |elig_mask|`) by permutation exchangeability,
+        // matching all `k!` permutations to `< 1e-15` in at most `<= 3 * 2^{k-1}` branches!
+        let k = contenders.len();
+        debug_assert!(k <= 16);
         let mut chains: Vec<(f64, Vec<usize>)> = Vec::new();
-        fn enum_nested_winner_chains(
-            sorted_c: &[usize],
+        fn enum_2d_winner_chains(
+            contenders: &[usize],
             indiv_ante: &[f64],
             live_vec: &[f64],
-            start: usize,
+            elig_mask: u16,
+            max_ante: f64,
+            max_live: f64,
             prob: f64,
             chain: &mut Vec<usize>,
             out: &mut Vec<(f64, Vec<usize>)>,
         ) {
-            let k = sorted_c.len();
-            let rem = k - start;
+            let rem = elig_mask.count_ones() as usize;
             if rem == 0 {
                 return;
             }
             let p_step = prob / rem as f64;
-            for w_idx in start..k {
-                let w = sorted_c[w_idx];
-                chain.push(w);
-                let mut next_start = w_idx + 1;
-                while next_start < k
-                    && indiv_ante[sorted_c[next_start]] <= indiv_ante[w] + 1e-12
-                    && live_vec[sorted_c[next_start]] <= live_vec[w] + 1e-12
-                {
-                    next_start += 1;
+            let k = contenders.len();
+            for i in 0..k {
+                if (elig_mask & (1u16 << i)) == 0 {
+                    continue;
                 }
-                if next_start >= k {
+                let w = contenders[i];
+                chain.push(w);
+                let na = max_ante.max(indiv_ante[w]);
+                let nl = max_live.max(live_vec[w]);
+                let mut next_mask = 0u16;
+                for j in 0..k {
+                    if j == i || (elig_mask & (1u16 << j)) == 0 {
+                        continue;
+                    }
+                    let c = contenders[j];
+                    if indiv_ante[c] > na + 1e-12 || live_vec[c] > nl + 1e-12 {
+                        next_mask |= 1u16 << j;
+                    }
+                }
+                if next_mask == 0 {
                     out.push((p_step, chain.clone()));
                 } else {
-                    enum_nested_winner_chains(
-                        sorted_c,
+                    enum_2d_winner_chains(
+                        contenders,
                         indiv_ante,
                         live_vec,
-                        next_start,
+                        next_mask,
+                        na,
+                        nl,
                         p_step,
                         chain,
                         out,
@@ -327,12 +336,15 @@ pub fn fgs_equities(
                 chain.pop();
             }
         }
-        let mut chain_buf = Vec::with_capacity(sorted_c.len());
-        enum_nested_winner_chains(
-            &sorted_c,
+        let init_mask: u16 = ((1u32 << k) - 1) as u16;
+        let mut chain_buf = Vec::with_capacity(k);
+        enum_2d_winner_chains(
+            &contenders,
             &indiv_ante_posted,
             &live_vec,
-            0,
+            init_mask,
+            -1.0,
+            -1.0,
             1.0,
             &mut chain_buf,
             &mut chains,
@@ -752,5 +764,226 @@ mod tests {
             "6-way FGS ICM equal-stack seats must have identical equity: {eq6_icm:?}"
         );
         assert!((eq6_icm.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+
+        // 10. Astra R7-4 & Carbon R7 P1-1: Crossing ante/live eligibility sets under TDA
+        //     blind-first posting order (`(indiv_ante=0, live=100)` vs `(indiv_ante=10, live=0)`).
+        //     (a) Astra R7-4: `[100, 10, 60]`, ante 10, BBA 0, WTA `[1.0]` -> exact `[100,10,60]/170`!
+        let eq_r7_a = fgs_equities(&[100.0, 10.0, 60.0], &[1.0], 50.0, 100.0, 10.0, 0.0, 1).unwrap();
+        for (i, &s) in [100.0, 10.0, 60.0].iter().enumerate() {
+            assert!(
+                (eq_r7_a[i] - s / 170.0).abs() < 1e-12,
+                "R7-4 [100,10,60] seat {i}: got {:.12} vs exact {:.12}",
+                eq_r7_a[i],
+                s / 170.0
+            );
+        }
+        //     (b) Carbon R7 P1-1: `[100, 10, 1000]`, ante 10, BBA 0, WTA `[1.0]` -> exact `[100,10,1000]/1110`!
+        let eq_r7_c = fgs_equities(&[100.0, 10.0, 1000.0], &[1.0], 50.0, 100.0, 10.0, 0.0, 1).unwrap();
+        for (i, &s) in [100.0, 10.0, 1000.0].iter().enumerate() {
+            assert!(
+                (eq_r7_c[i] - s / 1110.0).abs() < 1e-12,
+                "Carbon P1-1 [100,10,1000] seat {i}: got {:.12} vs exact {:.12}",
+                eq_r7_c[i],
+                s / 1110.0
+            );
+        }
+
+        //     (c) Exhaustive `k!` strict-ranking parity across crossing eligibility sets for EVERY
+        //         supported player count `k = 2..=7` (plus exact WTA & ICM exchangeability for `k = 8, 9`)!
+        fn next_perm(a: &mut [usize]) -> bool {
+            let n = a.len();
+            if n < 2 {
+                return false;
+            }
+            let mut i = n - 2;
+            while a[i] >= a[i + 1] {
+                if i == 0 {
+                    return false;
+                }
+                i -= 1;
+            }
+            let mut j = n - 1;
+            while a[j] <= a[i] {
+                j -= 1;
+            }
+            a.swap(i, j);
+            a[i + 1..].reverse();
+            true
+        }
+        fn brute_fgs_depth1(
+            stacks: &[f64],
+            payouts: &[f64],
+            sb: f64,
+            bb: f64,
+            ante: f64,
+            bb_ante: f64,
+        ) -> Vec<f64> {
+            let m = stacks.len();
+            let mut rot_orig = Vec::with_capacity(m);
+            let mut rot_stacks = Vec::with_capacity(m);
+            for k in 0..m {
+                let idx = (k + 1) % m;
+                rot_orig.push(idx);
+                rot_stacks.push(stacks[idx]);
+            }
+            let new_sb = m - 2;
+            let new_bb = m - 1;
+            let mut live_posted = vec![0.0f64; m];
+            let mut indiv_ante = vec![0.0f64; m];
+            live_posted[new_sb] = sb.min(rot_stacks[new_sb]);
+            live_posted[new_bb] = bb.min(rot_stacks[new_bb]);
+            for i in 0..m {
+                indiv_ante[i] = ante.min((rot_stacks[i] - live_posted[i]).max(0.0));
+            }
+            let c_bba = bb_ante.min((rot_stacks[new_bb] - live_posted[new_bb] - indiv_ante[new_bb]).max(0.0));
+            let mut rem_vec: Vec<f64> = (0..m)
+                .map(|i| {
+                    let bba_i = if i == new_bb { c_bba } else { 0.0 };
+                    (rot_stacks[i] - live_posted[i] - indiv_ante[i] - bba_i).max(0.0)
+                })
+                .collect();
+            let mut live_vec = live_posted.clone();
+            let forced: Vec<usize> = (0..m).filter(|&i| rem_vec[i] <= 1e-9).collect();
+            let mut contenders = forced.clone();
+            if forced.len() < m {
+                let caller = if rem_vec[new_bb] > 1e-9 {
+                    new_bb
+                } else if rem_vec[new_sb] > 1e-9 {
+                    new_sb
+                } else {
+                    (0..m)
+                        .filter(|&i| rem_vec[i] > 1e-9)
+                        .max_by(|&a, &b| rot_stacks[a].total_cmp(&rot_stacks[b]))
+                        .unwrap()
+                };
+                contenders.push(caller);
+                let target_live = forced.iter().map(|&s| live_posted[s]).fold(0.0f64, f64::max);
+                let extra = (target_live - live_posted[caller]).max(0.0).min(rem_vec[caller]);
+                live_vec[caller] += extra;
+                rem_vec[caller] = (rem_vec[caller] - extra).max(0.0);
+            }
+            contenders.sort_unstable();
+            let mut perm = contenders.clone();
+            let mut acc = vec![0.0f64; m];
+            let mut n_perms = 0usize;
+            loop {
+                n_perms += 1;
+                let mut fs = rem_vec.clone();
+                let mut rank_of = vec![usize::MAX; m];
+                for (r, &s) in perm.iter().enumerate() {
+                    rank_of[s] = r;
+                }
+                fs[perm[0]] += c_bba;
+                let mut d_lvls: Vec<f64> = indiv_ante.iter().copied().filter(|&x| x > 1e-12).collect();
+                d_lvls.sort_by(|a, b| a.total_cmp(b));
+                d_lvls.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
+                let mut d_prev = 0.0;
+                for dlvl in d_lvls {
+                    let delta = (dlvl - d_prev).max(0.0);
+                    let mut layer = 0.0;
+                    let mut best = None;
+                    let mut best_r = usize::MAX;
+                    for i in 0..m {
+                        if indiv_ante[i] + 1e-12 >= dlvl {
+                            layer += delta;
+                            if rank_of[i] < best_r {
+                                best_r = rank_of[i];
+                                best = Some(i);
+                            }
+                        }
+                    }
+                    fs[best.unwrap_or(perm[0])] += layer;
+                    d_prev = dlvl;
+                }
+                let mut lvls: Vec<f64> = live_vec.iter().copied().filter(|&x| x > 1e-12).collect();
+                lvls.sort_by(|a, b| a.total_cmp(b));
+                lvls.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
+                let mut prev = 0.0;
+                for lvl in lvls {
+                    let delta = (lvl - prev).max(0.0);
+                    let mut layer = 0.0;
+                    let mut best = None;
+                    let mut best_r = usize::MAX;
+                    let mut nc = 0usize;
+                    let mut sole = 0usize;
+                    for i in 0..m {
+                        if live_vec[i] + 1e-12 >= lvl {
+                            layer += delta;
+                            nc += 1;
+                            sole = i;
+                            if rank_of[i] < best_r {
+                                best_r = rank_of[i];
+                                best = Some(i);
+                            }
+                        }
+                    }
+                    if let Some(w) = best {
+                        fs[w] += layer;
+                    } else if nc == 1 {
+                        fs[sole] += layer;
+                    } else {
+                        fs[perm[0]] += layer;
+                    }
+                    prev = lvl;
+                }
+                let eq = terminal_tournament_equities(&fs, &rot_stacks, payouts, sb, bb, ante, bb_ante, 0).unwrap();
+                for i in 0..m {
+                    acc[i] += eq[i];
+                }
+                if !next_perm(&mut perm) {
+                    break;
+                }
+            }
+            let mut out = vec![0.0f64; m];
+            for k in 0..m {
+                out[rot_orig[k]] = acc[k] / n_perms as f64;
+            }
+            out
+        }
+        // Crossing eligibility sets at every k = 2..=7: seat 0 rotates to new_bb (stack 100 -> indiv=0, live=100),
+        // last seat rotates to new_sb (stack 55 or 60 -> indiv=5..10, live=50), middle seats have indiv=4..10, live=0!
+        let crossing_cases: &[(&[f64], &[f64], f64)] = &[
+            (&[100.0, 55.0], &[0.65, 0.35], 0.0),
+            (&[100.0, 10.0, 60.0], &[0.50, 0.30, 0.20], 0.0),
+            (&[100.0, 10.0, 1000.0], &[0.50, 0.30, 0.20], 0.0),
+            (&[100.0, 7.0, 10.0, 55.0], &[0.50, 0.30, 0.20], 0.0),
+            (&[100.0, 4.0, 10.0, 10.0, 55.0], &[0.45, 0.30, 0.15, 0.10], 0.0),
+            (&[100.0, 3.0, 7.0, 10.0, 10.0, 55.0], &[0.45, 0.25, 0.15, 0.10, 0.05], 0.0),
+            (&[100.0, 2.0, 5.0, 8.0, 10.0, 10.0, 55.0], &[0.40, 0.25, 0.15, 0.10, 0.06, 0.04], 0.0),
+            (&[105.0, 5.0, 10.0, 55.0], &[0.50, 0.30, 0.20], 50.0), // crossing + communal BBA!
+        ];
+        for (stacks, pays_c, bba_c) in crossing_cases {
+            let fast = fgs_equities(stacks, pays_c, 50.0, 100.0, 10.0, *bba_c, 1).unwrap();
+            let exact = brute_fgs_depth1(stacks, pays_c, 50.0, 100.0, 10.0, *bba_c);
+            for i in 0..stacks.len() {
+                assert!(
+                    (fast[i] - exact[i]).abs() < 1e-12,
+                    "Crossing FGS k={} bba={bba_c} seat {i} mismatch: fast={:.12} vs exact={:.12} (stacks={stacks:?})",
+                    stacks.len(),
+                    fast[i],
+                    exact[i]
+                );
+            }
+        }
+        // k = 8 and k = 9 crossing eligibility sets: exact WTA stack-ratio & ICM exchangeability!
+        for stacks_hi in [
+            &[100.0, 2.0, 2.0, 5.0, 8.0, 10.0, 10.0, 55.0][..],
+            &[100.0, 2.0, 2.0, 5.0, 5.0, 8.0, 10.0, 10.0, 55.0][..],
+        ] {
+            let tot_h: f64 = stacks_hi.iter().sum();
+            let eq_wta = fgs_equities(stacks_hi, &[1.0], 50.0, 100.0, 10.0, 0.0, 1).unwrap();
+            for (i, &s) in stacks_hi.iter().enumerate() {
+                assert!(
+                    (eq_wta[i] - s / tot_h).abs() < 1e-12,
+                    "Crossing FGS k={} WTA seat {i}: got {:.12} vs {:.12}",
+                    stacks_hi.len(),
+                    eq_wta[i],
+                    s / tot_h
+                );
+            }
+            let eq_icm = fgs_equities(stacks_hi, &[0.40, 0.25, 0.15, 0.10, 0.06, 0.04], 50.0, 100.0, 10.0, 0.0, 1).unwrap();
+            assert!((eq_icm[1] - eq_icm[2]).abs() < 1e-12);
+            assert!((eq_icm.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+        }
     }
 }
