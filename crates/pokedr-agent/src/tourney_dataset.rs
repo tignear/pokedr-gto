@@ -14,9 +14,9 @@ use crate::preflop_solver::{canonical_1755_flops, class169_from_cards};
 use crate::state::Seat;
 use pokedr_core::{
     ActionAbstraction, BetSizeSpec, Board, Card, ChanceExpansion, ComboWeight, DepthLimit,
-    IcmConfig, KAPPA_DIM, LeafUtilityCurve, NodeLocalCfrSolver, Player, PublicState, RakeConfig,
-    RaiseSizeSpec, RealCfrAverageStrategy, RealCfrConfig, RealCfrVariant, Street, StreetTemplate,
-    TreeBuilder, TreeTemplate,
+    HU_CURVE_KNOTS, HuUtilityCurve, IcmConfig, KAPPA_DIM, KAPPA_V16_DIM, LeafUtilityCurve,
+    NodeLocalCfrSolver, Player, PublicState, RakeConfig, RaiseSizeSpec, RealCfrAverageStrategy,
+    RealCfrConfig, RealCfrVariant, Street, StreetTemplate, TreeBuilder, TreeTemplate,
 };
 use rayon::prelude::*;
 use std::fs::File;
@@ -28,6 +28,133 @@ use std::time::Instant;
 
 pub const PDRTC_MAGIC: &[u8; 8] = b"PDRTC001";
 pub const PDRTC_RECORD_BYTES: usize = 144;
+
+pub const PDRTC2_MAGIC: &[u8; 8] = b"PDRTC002";
+pub const HU_HULL_MAX: usize = 68;
+pub const PDRTC2_RECORD_BYTES: usize = 1240;
+
+/// Companion per-sample unified `HuUtilityCurve` record (`PDRTC002`, 1,240 bytes) for `PDRVN016-ICM`.
+/// Exact byte layout mirrors `PDRTC2_DTYPE` in `train/train_v16_tourney.py`!
+#[derive(Debug, Clone)]
+pub struct HuTourneyCurveRecord {
+    pub kappa_oop: [f32; KAPPA_V16_DIM],
+    pub kappa_ip: [f32; KAPPA_V16_DIM],
+    pub u_o_knots: [f32; HU_CURVE_KNOTS],
+    pub u_i_knots: [f32; HU_CURVE_KNOTS],
+    pub u_o_bust_plus: f32,
+    pub u_o_ko_minus: f32,
+    pub u_i_bust_plus: f32,
+    pub u_i_ko_minus: f32,
+    pub alpha_ceil_o: f32,
+    pub alpha_ceil_i: f32,
+    pub delta_ko_raw_o: f32,
+    pub delta_ko_raw_i: f32,
+    pub u_tie_o: f32,
+    pub u_tie_i: f32,
+    pub u_max_o: f32,
+    pub u_max_i: f32,
+    pub hull_pts: [[f32; 2]; HU_HULL_MAX],
+    pub nash_conv_pot: f32,
+    /// `0=6max-MTT-ChipEV`, `1=Bubble/FT-ICM`, `2=FGS`, `3=Satellite`, `4=RakeCap`, `5=PKO/Mystery`
+    pub regime_tag: u32,
+}
+
+impl HuTourneyCurveRecord {
+    pub fn from_hu_curve(hc: &HuUtilityCurve, nash_conv_pot: f32, regime_tag: u32) -> Self {
+        let mut u_o_knots = [0.0f32; HU_CURVE_KNOTS];
+        let mut u_i_knots = [0.0f32; HU_CURVE_KNOTS];
+        for k in 0..HU_CURVE_KNOTS {
+            u_o_knots[k] = hc.u_o_knots[k] as f32;
+            u_i_knots[k] = hc.u_i_knots[k] as f32;
+        }
+        let mut hull_pts = [[0.0f32; 2]; HU_HULL_MAX];
+        if !hc.hull_2d.is_empty() {
+            let n = hc.hull_2d.len().min(HU_HULL_MAX);
+            for i in 0..n {
+                hull_pts[i] = [hc.hull_2d[i].0 as f32, hc.hull_2d[i].1 as f32];
+            }
+            let last = hull_pts[n - 1];
+            for slot in &mut hull_pts[n..HU_HULL_MAX] {
+                *slot = last;
+            }
+        }
+        Self {
+            kappa_oop: hc.kappa_v16(true),
+            kappa_ip: hc.kappa_v16(false),
+            u_o_knots,
+            u_i_knots,
+            u_o_bust_plus: hc.u_o_bust_plus as f32,
+            u_o_ko_minus: hc.u_o_ko_minus as f32,
+            u_i_bust_plus: hc.u_i_bust_plus as f32,
+            u_i_ko_minus: hc.u_i_ko_minus as f32,
+            alpha_ceil_o: hc.alpha_ceil(true) as f32,
+            alpha_ceil_i: hc.alpha_ceil(false) as f32,
+            delta_ko_raw_o: hc.delta_ko_raw(true) as f32,
+            delta_ko_raw_i: hc.delta_ko_raw(false) as f32,
+            u_tie_o: hc.u_tilde(true, 0.5) as f32,
+            u_tie_i: hc.u_tilde(false, 0.5) as f32,
+            u_max_o: hc.u_max(true) as f32,
+            u_max_i: hc.u_max(false) as f32,
+            hull_pts,
+            nash_conv_pot,
+            regime_tag,
+        }
+    }
+
+    pub fn write_le<W: Write>(&self, w: &mut W) -> Result<(), String> {
+        let mut buf = [0u8; PDRTC2_RECORD_BYTES];
+        let mut off = 0usize;
+        let mut put_f32 = |v: f32| {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            off += 4;
+        };
+        for &v in &self.kappa_oop { put_f32(v); }
+        for &v in &self.kappa_ip { put_f32(v); }
+        for &v in &self.u_o_knots { put_f32(v); }
+        for &v in &self.u_i_knots { put_f32(v); }
+        for v in [
+            self.u_o_bust_plus, self.u_o_ko_minus, self.u_i_bust_plus, self.u_i_ko_minus,
+            self.alpha_ceil_o, self.alpha_ceil_i, self.delta_ko_raw_o, self.delta_ko_raw_i,
+            self.u_tie_o, self.u_tie_i, self.u_max_o, self.u_max_i,
+        ] {
+            put_f32(v);
+        }
+        for &[x, y] in &self.hull_pts {
+            put_f32(x);
+            put_f32(y);
+        }
+        put_f32(self.nash_conv_pot);
+        buf[off..off + 4].copy_from_slice(&self.regime_tag.to_le_bytes());
+        debug_assert_eq!(off + 4, 1232); // + 8 bytes zero padding -> 1240 bytes
+        w.write_all(&buf).map_err(|e| format!("write .pdrtc2 failed: {e}"))
+    }
+}
+
+pub fn write_pdrtc2_file(
+    path: impl AsRef<Path>,
+    street_tag: u32,
+    records: &[HuTourneyCurveRecord],
+) -> Result<(), String> {
+    if let Some(parent) = path.as_ref().parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create dir {}: {e}", parent.display()))?;
+        }
+    }
+    let file = File::create(path.as_ref())
+        .map_err(|e| format!("failed to create {}: {e}", path.as_ref().display()))?;
+    let mut w = BufWriter::new(file);
+    w.write_all(PDRTC2_MAGIC)
+        .map_err(|e| format!("write .pdrtc2 magic failed: {e}"))?;
+    w.write_all(&street_tag.to_le_bytes())
+        .map_err(|e| format!("write .pdrtc2 header failed: {e}"))?;
+    w.write_all(&(records.len() as u64).to_le_bytes())
+        .map_err(|e| format!("write .pdrtc2 count failed: {e}"))?;
+    for r in records {
+        r.write_le(&mut w)?;
+    }
+    w.flush().map_err(|e| format!("flush .pdrtc2 failed: {e}"))
+}
 
 /// Companion per-sample general-utility curve + exact ground-truth bystander/rake tax record (144 B).
 /// Byte layout matches `PDRTC_DTYPE` in `train/train_v15_tourney.py`.
@@ -125,7 +252,7 @@ pub struct TourneyDatasetGenStats {
     pub trees_attempted: usize,
     pub trees_kept: usize,
     pub end_samples: usize,
-    pub regime_counts: [usize; 5],
+    pub regime_counts: [usize; 6],
     pub mean_nash_conv_pot: f64,
     pub elapsed_s: f64,
 }
@@ -217,84 +344,107 @@ fn sample_utility_regime(
     eff_stack: u32,
 ) -> (u32, u32, u32, UtilityRegime) {
     // Returns (regime_tag, oop_stack, ip_stack, regime) where min(oop_stack, ip_stack) == eff_stack!
+    // 6 unified regimes:
+    //   0: 6-max MTT ChipEV (8%)
+    //   1: 3..=9-max MH-ICM Bubble & Final Table (35%)
+    //   2: FGS-1 / FGS-2 short-stack blinds pressure (15%)
+    //   3: Extreme 4..=10-player Satellites (20%)
+    //   4: Cash-Game Capped Rake (7%)
+    //   5: PKO / Mystery Bounty step-function (15%)
     let u = rng.next_f32();
-    if u < 0.50 {
-        // 50%: 3..=7-max Malmuth-Harville ICM Bubble & Final Table
-        let n_other = rng.next_range(1, 6); // 1..=5 other players -> 3..=7-max table
+    if u < 0.35 {
+        let n_other = rng.next_range(1, 8); // 1..=7 other players -> 3..=9-max table
         let asym_u = rng.next_f32();
-        let (oop_s, ip_s) = if asym_u < 0.35 {
-            // Symmetric stacks (high mutual bubble pressure)
+        let (oop_s, ip_s) = if asym_u < 0.32 {
             let mult = 1.0 + 0.18 * rng.next_f32();
             if rng.next_f32() < 0.5 {
                 (((eff_stack as f32 * mult).round() as u32), eff_stack)
             } else {
                 (eff_stack, ((eff_stack as f32 * mult).round() as u32))
             }
-        } else if asym_u < 0.675 {
-            // OOP covers IP (1.3x..3.2x)
-            let mult = 1.3 + 1.9 * rng.next_f32();
+        } else if asym_u < 0.66 {
+            let mult = 1.3 + 4.2 * rng.next_f32();
             (((eff_stack as f32 * mult).round() as u32), eff_stack)
         } else {
-            // IP covers OOP (1.3x..3.2x) — exact positional symmetry!
-            let mult = 1.3 + 1.9 * rng.next_f32();
+            let mult = 1.3 + 4.2 * rng.next_f32();
             (eff_stack, ((eff_stack as f32 * mult).round() as u32))
         };
         let mut others = Vec::with_capacity(n_other);
         for k in 0..n_other {
-            // Mix short bubble stacks (0.25..0.90 eff) and bigger stacks (0.8..2.2 eff)
             let frac = if k == 0 && rng.next_f32() < 0.65 {
-                0.22 + 0.65 * rng.next_f32()
+                0.20 + 0.65 * rng.next_f32()
             } else {
-                0.35 + 1.85 * rng.next_f32()
+                0.35 + 2.15 * rng.next_f32()
             };
-            others.push(((eff_stack as f64) * (frac as f64)).max(pot as f64 * 0.5));
+            others.push(((eff_stack as f64) * (frac as f64)).max(pot as f64 * 0.45));
         }
         let n_players = 2 + n_other;
         let payouts: Vec<f64> = match n_players {
-            3 => {
-                if rng.next_f32() < 0.70 {
-                    vec![0.65, 0.35] // Stone 3-max bubble!
-                } else {
-                    vec![0.50, 0.30, 0.20]
-                }
-            }
-            4 => {
-                if rng.next_f32() < 0.55 {
-                    vec![0.50, 0.30, 0.20] // 4-max bubble (pays 3)
-                } else {
-                    vec![0.65, 0.35]
-                }
-            }
+            3 => if rng.next_f32() < 0.70 { vec![0.65, 0.35] } else { vec![0.50, 0.30, 0.20] },
+            4 => if rng.next_f32() < 0.55 { vec![0.50, 0.30, 0.20] } else { vec![0.65, 0.35] },
             5 => vec![0.42, 0.26, 0.19, 0.13],
-            6 => {
-                if rng.next_f32() < 0.5 {
-                    vec![0.38, 0.24, 0.17, 0.12, 0.09]
-                } else {
-                    vec![0.42, 0.26, 0.19, 0.13]
-                }
-            }
-            _ => vec![0.35, 0.23, 0.16, 0.11, 0.08, 0.07],
+            6 => if rng.next_f32() < 0.5 { vec![0.38, 0.24, 0.17, 0.12, 0.09] } else { vec![0.42, 0.26, 0.19, 0.13] },
+            7 => vec![0.35, 0.23, 0.16, 0.11, 0.08, 0.07],
+            8 => vec![0.31, 0.21, 0.15, 0.11, 0.08, 0.06, 0.045, 0.035],
+            _ => vec![0.28, 0.19, 0.14, 0.105, 0.08, 0.065, 0.055, 0.045, 0.04],
         };
         let icm = IcmConfig::new(pot, oop_s, ip_s, others, payouts).expect("valid ICM regime");
         (1, oop_s, ip_s, UtilityRegime::Icm(icm))
-    } else if u < 0.75 {
-        // 25%: Extreme Satellites (equal tickets, both locked big-stack vs bubble AND symmetric bubble!)
-        let k_seats = rng.next_range(2, 6); // 2..=5 seats
-        let n_extra_bust = if rng.next_f32() < 0.75 { 1 } else { 2 }; // stone bubble mostly
-        let n_players = k_seats + n_extra_bust;
-        let n_other = n_players - 2;
-        let payouts = vec![1.0; k_seats];
-        let lock_mode = rng.next_f32();
-        let (oop_s, ip_s) = if lock_mode < 0.35 {
-            // OOP locked big stack (3x..9x eff_stack) vs IP bubble stack!
-            let mult = 2.8 + 6.5 * rng.next_f32();
+    } else if u < 0.50 {
+        let fgs_depth: u8 = if rng.next_f32() < 0.72 { 1 } else { 2 };
+        let n_other = if fgs_depth == 2 {
+            rng.next_range(1, 3)
+        } else {
+            rng.next_range(1, 5)
+        };
+        let asym_u = rng.next_f32();
+        let (oop_s, ip_s) = if asym_u < 0.35 {
+            (eff_stack, eff_stack)
+        } else if asym_u < 0.675 {
+            let mult = 1.4 + 2.8 * rng.next_f32();
             (((eff_stack as f32 * mult).round() as u32), eff_stack)
-        } else if lock_mode < 0.70 {
-            // IP locked big stack (3x..9x eff_stack) vs OOP bubble stack!
-            let mult = 2.8 + 6.5 * rng.next_f32();
+        } else {
+            let mult = 1.4 + 2.8 * rng.next_f32();
+            (eff_stack, ((eff_stack as f32 * mult).round() as u32))
+        };
+        let mut others = Vec::with_capacity(n_other);
+        for k in 0..n_other {
+            let frac = if k == 0 {
+                0.25 + 0.55 * rng.next_f32()
+            } else {
+                0.45 + 1.65 * rng.next_f32()
+            };
+            others.push(((eff_stack as f64) * (frac as f64)).max(pot as f64 * 0.4));
+        }
+        let n_players = 2 + n_other;
+        let payouts: Vec<f64> = match n_players {
+            3 => vec![0.65, 0.35],
+            4 => vec![0.50, 0.30, 0.20],
+            5 => vec![0.42, 0.26, 0.19, 0.13],
+            _ => vec![0.38, 0.24, 0.17, 0.12, 0.09],
+        };
+        let bb = ((eff_stack as f64) / (5.0 + 20.0 * rng.next_f32() as f64)).max(20.0);
+        let spec = crate::subgame::TournamentIcmSpec::new(others, payouts)
+            .with_fgs_depth(fgs_depth)
+            .with_blinds(0.5 * bb, bb, 0.0, bb);
+        let icm = spec
+            .build_icm_config(pot, oop_s, ip_s)
+            .expect("valid FGS regime");
+        (2, oop_s, ip_s, UtilityRegime::Icm(icm))
+    } else if u < 0.70 {
+        let k_seats = rng.next_range(2, 9);
+        let n_extra_bust = if k_seats >= 7 || rng.next_f32() < 0.72 { 1 } else { 2 };
+        let n_players = (k_seats + n_extra_bust).min(10);
+        let n_other = n_players - 2;
+        let payouts = vec![1.0; k_seats.min(n_players - 1)];
+        let lock_mode = rng.next_f32();
+        let (oop_s, ip_s) = if lock_mode < 0.36 {
+            let mult = 2.5 + 7.5 * rng.next_f32();
+            (((eff_stack as f32 * mult).round() as u32), eff_stack)
+        } else if lock_mode < 0.72 {
+            let mult = 2.5 + 7.5 * rng.next_f32();
             (eff_stack, ((eff_stack as f32 * mult).round() as u32))
         } else {
-            // Symmetric bubble-vs-bubble clash (mutual extreme BF 3..8!)
             let mult = 1.0 + 0.25 * rng.next_f32();
             if rng.next_f32() < 0.5 {
                 (((eff_stack as f32 * mult).round() as u32), eff_stack)
@@ -304,31 +454,62 @@ fn sample_utility_regime(
         };
         let mut others = Vec::with_capacity(n_other);
         for j in 0..n_other {
-            // Include at least one short/comparable bubble rival so bubble tension is real!
             let frac = if j == 0 {
-                0.45 + 0.65 * rng.next_f32()
+                0.35 + 0.65 * rng.next_f32()
             } else if rng.next_f32() < 0.45 {
-                1.5 + 3.5 * rng.next_f32()
+                1.5 + 4.0 * rng.next_f32()
             } else {
-                0.55 + 1.15 * rng.next_f32()
+                0.55 + 1.25 * rng.next_f32()
             };
             others.push(((eff_stack as f64) * (frac as f64)).max(pot as f64 * 0.4));
         }
         let icm = IcmConfig::new(pot, oop_s, ip_s, others, payouts).expect("valid Satellite regime");
         (3, oop_s, ip_s, UtilityRegime::Icm(icm))
-    } else if u < 0.90 {
-        // 15%: Cash-Game Rake Cap (5% rake, cap spans uncapped -> capped across pot multiples!)
-        let rate = 0.04 + 0.03 * rng.next_f32(); // 4%..7%
-        let cap_frac = 0.04 + 0.45 * rng.next_f32(); // cap = 4%..49% of root pot
+    } else if u < 0.85 {
+        let n_other = rng.next_range(1, 6);
+        let asym_u = rng.next_f32();
+        let (oop_s, ip_s) = if asym_u < 0.25 {
+            (eff_stack, eff_stack)
+        } else if asym_u < 0.625 {
+            let mult = 1.25 + 2.75 * rng.next_f32();
+            (((eff_stack as f32 * mult).round() as u32), eff_stack)
+        } else {
+            let mult = 1.25 + 2.75 * rng.next_f32();
+            (eff_stack, ((eff_stack as f32 * mult).round() as u32))
+        };
+        let mut others = Vec::with_capacity(n_other);
+        for _ in 0..n_other {
+            let frac = 0.4 + 1.8 * rng.next_f32();
+            others.push(((eff_stack as f64) * (frac as f64)).max(pot as f64 * 0.5));
+        }
+        let n_players = 2 + n_other;
+        let payouts: Vec<f64> = match n_players {
+            3 => vec![0.65, 0.35],
+            4 => vec![0.50, 0.30, 0.20],
+            5 => vec![0.42, 0.26, 0.19, 0.13],
+            6 => vec![0.38, 0.24, 0.17, 0.12, 0.09],
+            _ => vec![0.35, 0.23, 0.16, 0.11, 0.08, 0.07],
+        };
+        let avg_share = 1.0 / (n_players as f64);
+        let b_o = avg_share * (0.15 + 1.45 * rng.next_f32() as f64);
+        let b_i = avg_share * (0.15 + 1.45 * rng.next_f32() as f64);
+        let icm = IcmConfig::new(pot, oop_s, ip_s, others, payouts)
+            .expect("valid PKO base ICM")
+            .with_pko_bounties(pot, b_o, b_i)
+            .expect("valid PKO bounties");
+        (5, oop_s, ip_s, UtilityRegime::Icm(icm))
+    } else if u < 0.92 {
+        let rate = 0.04 + 0.03 * rng.next_f32();
+        let cap_frac = 0.04 + 0.45 * rng.next_f32();
         let cap = ((pot as f32) * cap_frac).round().max(20.0) as u32;
         let rake = RakeConfig::new(rate, cap as f32).expect("valid rake");
         (4, eff_stack, eff_stack, UtilityRegime::Rake(rake))
     } else {
-        // 10%: 6-max MTT Position-Asymmetric ChipEV
         (0, eff_stack, eff_stack, UtilityRegime::ChipEv)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pack_tourney_node_sample(
     board: &Board,
     pot: u32,
@@ -336,6 +517,7 @@ fn pack_tourney_node_sample(
     ip_stack: u32,
     can_donk: bool,
     curve: &LeafUtilityCurve,
+    hu_curve: &HuUtilityCurve,
     oop_combos: &[ComboWeight],
     ip_combos: &[ComboWeight],
     oop_reach: &[f32],
@@ -344,7 +526,7 @@ fn pack_tourney_node_sample(
     ip_cfv_raw: &[f32],
     nash_conv_pot: f32,
     regime_tag: u32,
-) -> Option<(DatasetSample, TourneyCurveRecord)> {
+) -> Option<(DatasetSample, TourneyCurveRecord, HuTourneyCurveRecord)> {
     let oop_sum: f32 = oop_reach.iter().sum();
     let ip_sum: f32 = ip_reach.iter().sum();
     if oop_sum <= 1e-9 || ip_sum <= 1e-9 || pot == 0 {
@@ -406,8 +588,8 @@ fn pack_tourney_node_sample(
             let opp_mass = ip_sum * m_ip;
             if opp_mass > 1e-9 {
                 let cond_u = (oop_cfv_raw[i] as f64) / (opp_mass as f64);
-                let u_tilde = ((cond_u - curve.u_fold_oop) / curve.delta_u_pot_oop)
-                    .clamp(curve.u_min_oop as f64, curve.u_max_oop as f64);
+                let u_tilde = ((cond_u - hu_curve.u_fold_oop) / hu_curve.d_eff_oop)
+                    .clamp(0.0, hu_curve.u_max(true));
                 oop_cfv_1326[idx] = u_tilde as f32;
                 let w = (oop_range_1326[idx] as f64) * (m_ip as f64);
                 if w > 0.0 {
@@ -426,8 +608,8 @@ fn pack_tourney_node_sample(
             let opp_mass = oop_sum * m_oop;
             if opp_mass > 1e-9 {
                 let cond_u = (ip_cfv_raw[j] as f64) / (opp_mass as f64);
-                let u_tilde = ((cond_u - curve.u_fold_ip) / curve.delta_u_pot_ip)
-                    .clamp(curve.u_min_ip as f64, curve.u_max_ip as f64);
+                let u_tilde = ((cond_u - hu_curve.u_fold_ip) / hu_curve.d_eff_ip)
+                    .clamp(0.0, hu_curve.u_max(false));
                 ip_cfv_1326[idx] = u_tilde as f32;
                 let w = (ip_range_1326[idx] as f64) * (m_oop as f64);
                 if w > 0.0 {
@@ -443,14 +625,15 @@ fn pack_tourney_node_sample(
 
     let mean_eq_o = (sum_eq_o / pair_mass) as f32;
     let mean_eq_i = (sum_eq_i / pair_mass) as f32;
-    let mean_u_o = (sum_u_o / pair_mass) as f32;
-    let mean_u_i = (sum_u_i / pair_mass) as f32;
-    let c_sd_true = curve.c_sd(mean_eq_o, mean_eq_i);
-    let raw_sum = curve.w_oop * mean_u_o + curve.w_ip * mean_u_i;
-    // Strict conservation guard: reject any misaligned stack/curve sample instead of poisoning training!
-    if !raw_sum.is_finite() || raw_sum < curve.s_min - 0.08 || raw_sum > curve.s_max + 0.08 {
+    let mean_u_o = sum_u_o / pair_mass;
+    let mean_u_i = sum_u_i / pair_mass;
+    let (proj_o, proj_i) = hu_curve.project_range_means_to_hull(mean_u_o, mean_u_i);
+    let hull_dist = ((mean_u_o - proj_o).powi(2) + (mean_u_i - proj_i).powi(2)).sqrt();
+    if !hull_dist.is_finite() || hull_dist > 0.12 {
         return None;
     }
+    let c_sd_true = curve.c_sd(mean_eq_o, mean_eq_i);
+    let raw_sum = curve.w_oop * (mean_u_o as f32) + curve.w_ip * (mean_u_i as f32);
     let actual_sum = raw_sum.clamp(curve.s_min, curve.s_max);
     let tau_true = if curve.is_chipev {
         0.0
@@ -492,14 +675,15 @@ fn pack_tourney_node_sample(
         nash_conv_pot,
         regime_tag,
     };
-    Some((sample, tc))
+    let tc2 = HuTourneyCurveRecord::from_hu_curve(hu_curve, nash_conv_pot, regime_tag);
+    Some((sample, tc, tc2))
 }
 
 fn solve_single_tourney_tree(
     cfg: &TourneyDatasetGenConfig,
     mtt_leaves: &[MttReachedFlopLeaf],
     tree_idx: usize,
-) -> Result<Option<(Vec<(DatasetSample, TourneyCurveRecord)>, f32)>, String> {
+) -> Result<Option<(Vec<(DatasetSample, TourneyCurveRecord, HuTourneyCurveRecord)>, f32)>, String> {
     let mut rng = FastRng::new(
         cfg.seed
             .wrapping_mul(6_364_136_223_846_793_005)
@@ -661,35 +845,62 @@ fn solve_single_tourney_tree(
     let chance_nodes = solver.flop_chance_nodes_cfv(cfg.min_chance_reach_frac)?;
     let mut emitted = Vec::with_capacity(chance_nodes.len());
     for cn in chance_nodes {
-        let curve = match &regime {
-            UtilityRegime::ChipEv => LeafUtilityCurve::chipev(
-                cn.pot,
-                cn.oop_stack.min(cn.ip_stack),
-                cn.oop_total_commit,
-                cn.ip_total_commit,
+        let (curve, hu_curve) = match &regime {
+            UtilityRegime::ChipEv => (
+                LeafUtilityCurve::chipev(
+                    cn.pot,
+                    cn.oop_stack.min(cn.ip_stack),
+                    cn.oop_total_commit,
+                    cn.ip_total_commit,
+                ),
+                HuUtilityCurve::chipev(
+                    cn.pot,
+                    cn.oop_stack.min(cn.ip_stack),
+                    cn.oop_total_commit,
+                    cn.ip_total_commit,
+                ),
             ),
-            UtilityRegime::Icm(icm) => LeafUtilityCurve::from_icm_at_commit(
-                icm,
-                cn.pot,
-                cn.oop_total_commit,
-                cn.ip_total_commit,
+            UtilityRegime::Icm(icm) => (
+                LeafUtilityCurve::from_icm_at_commit(
+                    icm,
+                    cn.pot,
+                    cn.oop_total_commit,
+                    cn.ip_total_commit,
+                ),
+                HuUtilityCurve::from_icm_at_commit(
+                    icm,
+                    cn.pot,
+                    cn.oop_total_commit,
+                    cn.ip_total_commit,
+                ),
             ),
-            UtilityRegime::Rake(rake) => LeafUtilityCurve::from_rake(
-                *rake,
-                cn.pot,
-                cn.oop_stack,
-                cn.ip_stack,
-                cn.oop_total_commit,
-                cn.ip_total_commit,
+            UtilityRegime::Rake(rake) => (
+                LeafUtilityCurve::from_rake(
+                    *rake,
+                    cn.pot,
+                    cn.oop_stack,
+                    cn.ip_stack,
+                    cn.oop_total_commit,
+                    cn.ip_total_commit,
+                ),
+                HuUtilityCurve::from_rake(
+                    *rake,
+                    cn.pot,
+                    cn.oop_stack,
+                    cn.ip_stack,
+                    cn.oop_total_commit,
+                    cn.ip_total_commit,
+                ),
             ),
         };
-        if let Some(pair) = pack_tourney_node_sample(
+        if let Some(triple) = pack_tourney_node_sample(
             &cn.board,
             cn.pot,
             cn.oop_stack,
             cn.ip_stack,
             cn.can_donk,
             &curve,
+            &hu_curve,
             solver.oop_combos(),
             solver.ip_combos(),
             &cn.oop_reach,
@@ -699,7 +910,7 @@ fn solve_single_tourney_tree(
             nash_conv_pot,
             regime_tag,
         ) {
-            emitted.push(pair);
+            emitted.push(triple);
         }
     }
     Ok(Some((emitted, nash_conv_pot)))
@@ -723,49 +934,54 @@ pub fn generate_tourney_flop_end_dataset(
     let kept_trees = AtomicUsize::new(0);
     let emitted_samples = AtomicUsize::new(0);
 
-    let per_tree: Vec<Option<(Vec<(DatasetSample, TourneyCurveRecord)>, f32)>> = (0..cfg.num_trees)
-        .into_par_iter()
-        .map(|idx| {
-            let res = solve_single_tourney_tree(cfg, &mtt_leaves, idx)?;
-            let d = done_trees.fetch_add(1, Ordering::Relaxed) + 1;
-            if let Some((ref pairs, _)) = res {
-                kept_trees.fetch_add(1, Ordering::Relaxed);
-                emitted_samples.fetch_add(pairs.len(), Ordering::Relaxed);
-            }
-            if log_interval > 0 && (d % log_interval == 0 || d == cfg.num_trees) {
-                let el = started.elapsed().as_secs_f64();
-                let kt = kept_trees.load(Ordering::Relaxed);
-                let es = emitted_samples.load(Ordering::Relaxed);
-                println!(
-                    "tourney-dataset trees={d}/{} kept={kt} samples={es} rate={:.2} samp/s elapsed_s={:.1}",
-                    cfg.num_trees,
-                    es as f64 / el.max(1e-3),
-                    el
-                );
-            }
-            Ok::<_, String>(res)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let per_tree: Vec<Option<(Vec<(DatasetSample, TourneyCurveRecord, HuTourneyCurveRecord)>, f32)>> =
+        (0..cfg.num_trees)
+            .into_par_iter()
+            .map(|idx| {
+                let res = solve_single_tourney_tree(cfg, &mtt_leaves, idx)?;
+                let d = done_trees.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Some((ref triples, _)) = res {
+                    kept_trees.fetch_add(1, Ordering::Relaxed);
+                    emitted_samples.fetch_add(triples.len(), Ordering::Relaxed);
+                }
+                if log_interval > 0 && (d % log_interval == 0 || d == cfg.num_trees) {
+                    let el = started.elapsed().as_secs_f64();
+                    let kt = kept_trees.load(Ordering::Relaxed);
+                    let es = emitted_samples.load(Ordering::Relaxed);
+                    println!(
+                        "tourney-dataset trees={d}/{} kept={kt} samples={es} rate={:.2} samp/s elapsed_s={:.1}",
+                        cfg.num_trees,
+                        es as f64 / el.max(1e-3),
+                        el
+                    );
+                }
+                Ok::<_, String>(res)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
     let mut samples = Vec::new();
     let mut curves = Vec::new();
-    let mut regime_counts = [0usize; 5];
+    let mut hu_curves = Vec::new();
+    let mut regime_counts = [0usize; 6];
     let mut nc_sum = 0.0f64;
     let mut nc_cnt = 0usize;
     for item in per_tree.into_iter().flatten() {
         nc_sum += item.1 as f64;
         nc_cnt += 1;
-        for (s, c) in item.0 {
-            if (c.regime_tag as usize) < 5 {
+        for (s, c, c2) in item.0 {
+            if (c.regime_tag as usize) < 6 {
                 regime_counts[c.regime_tag as usize] += 1;
             }
             samples.push(s);
             curves.push(c);
+            hu_curves.push(c2);
         }
     }
 
     write_pdrds_file(&out_pdrds, 3, &samples)?;
     write_pdrtc_file(&out_pdrtc, 3, &curves)?;
+    let out_pdrtc2 = out_pdrtc.as_ref().with_extension("pdrtc2");
+    write_pdrtc2_file(&out_pdrtc2, 3, &hu_curves)?;
 
     Ok(TourneyDatasetGenStats {
         trees_attempted: cfg.num_trees,
@@ -805,7 +1021,15 @@ mod tests {
             20 + stats.end_samples * PDRTC_RECORD_BYTES,
             "exact .pdrtc binary file size mismatch"
         );
+        let tmp_tc2 = tmp_tc.with_extension("pdrtc2");
+        let meta_tc2 = std::fs::metadata(&tmp_tc2).unwrap();
+        assert_eq!(
+            meta_tc2.len() as usize,
+            20 + stats.end_samples * PDRTC2_RECORD_BYTES,
+            "exact .pdrtc2 binary file size mismatch"
+        );
         let _ = std::fs::remove_file(&tmp_ds);
         let _ = std::fs::remove_file(&tmp_tc);
+        let _ = std::fs::remove_file(&tmp_tc2);
     }
 }

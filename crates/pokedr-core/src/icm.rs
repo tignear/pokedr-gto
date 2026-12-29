@@ -139,6 +139,13 @@ pub struct IcmConfig {
     pub oop_baseline: f64,
     /// Constant baseline utility subtracted from IP's raw scaled ICM equity (does not alter Nash).
     pub ip_baseline: f64,
+    /// Optional PKO / Mystery Bounty raw equity bonus awarded to OOP strictly upon busting IP (`si == 0`).
+    pub pko_bounty_oop: f64,
+    /// Optional PKO / Mystery Bounty raw equity bonus awarded to IP strictly upon busting OOP (`so == 0`).
+    pub pko_bounty_ip: f64,
+    /// Optional precomputed 1D smooth equity table `(oop_end_stack, u_oop, u_ip)` (e.g., FGS-1/2),
+    /// sorted ascending by `oop_end_stack`, enabling O(log K) exact FGS terminal & leaf lookups!
+    pub custom_curve: Option<Vec<(f64, f64, f64)>>,
 }
 
 impl IcmConfig {
@@ -185,6 +192,9 @@ impl IcmConfig {
             utility_scale,
             oop_baseline: 0.0,
             ip_baseline: 0.0,
+            pko_bounty_oop: 0.0,
+            pko_bounty_ip: 0.0,
+            custom_curve: None,
         };
         cfg.validate()?;
         let (u_o_fold, _) = cfg.raw_equities(oop_root_stack as f64, ip_root_stack as f64 + root_pot as f64)?;
@@ -192,6 +202,57 @@ impl IcmConfig {
         cfg.oop_baseline = u_o_fold * utility_scale;
         cfg.ip_baseline = u_i_fold * utility_scale;
         Ok(cfg)
+    }
+
+    /// Attach PKO / Mystery Bounty step bonuses (in raw equity units, same scale as `payouts`),
+    /// awarded strictly when the opponent ends at 0 chips.
+    pub fn with_pko_bounties(
+        mut self,
+        root_pot: u32,
+        bounty_oop: f64,
+        bounty_ip: f64,
+    ) -> Result<Self, String> {
+        self.pko_bounty_oop = bounty_oop.max(0.0);
+        self.pko_bounty_ip = bounty_ip.max(0.0);
+        let (u_o_fold, _) = self.raw_equities(
+            self.oop_root_stack,
+            self.ip_root_stack + root_pot as f64,
+        )?;
+        let (_, u_i_fold) = self.raw_equities(
+            self.oop_root_stack + root_pot as f64,
+            self.ip_root_stack,
+        )?;
+        self.oop_baseline = u_o_fold * self.utility_scale;
+        self.ip_baseline = u_i_fold * self.utility_scale;
+        Ok(self)
+    }
+
+    /// Attach a precomputed 1D smooth equity table `(oop_end_stack, u_oop, u_ip)` (e.g., FGS-1/2).
+    pub fn with_custom_curve(
+        mut self,
+        root_pot: u32,
+        knots: Vec<(f64, f64, f64)>,
+    ) -> Result<Self, String> {
+        if knots.len() < 2 {
+            return Err("custom_curve requires at least 2 knots".to_string());
+        }
+        for w in knots.windows(2) {
+            if !w[0].0.is_finite() || !w[1].0.is_finite() || w[1].0 <= w[0].0 {
+                return Err("custom_curve knots must be strictly increasing and finite".to_string());
+            }
+        }
+        self.custom_curve = Some(knots);
+        let (u_o_fold, _) = self.raw_equities(
+            self.oop_root_stack,
+            self.ip_root_stack + root_pot as f64,
+        )?;
+        let (_, u_i_fold) = self.raw_equities(
+            self.oop_root_stack + root_pot as f64,
+            self.ip_root_stack,
+        )?;
+        self.oop_baseline = u_o_fold * self.utility_scale;
+        self.ip_baseline = u_i_fold * self.utility_scale;
+        Ok(self)
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -212,15 +273,58 @@ impl IcmConfig {
         Ok(())
     }
 
-    /// Raw (unscaled, unshifted) Malmuth-Harville ICM equities `(u_oop, u_ip)` for final stacks
-    /// `(oop_end_stack, ip_end_stack)`.
-    pub fn raw_equities(&self, oop_end_stack: f64, ip_end_stack: f64) -> Result<(f64, f64), String> {
+    /// Smooth (excluding PKO boundary step bonuses) raw equities `(u_oop, u_ip)` from either
+    /// `custom_curve` (FGS-1/2) or exact Malmuth-Harville ICM.
+    pub fn raw_equities_smooth(
+        &self,
+        oop_end_stack: f64,
+        ip_end_stack: f64,
+    ) -> Result<(f64, f64), String> {
+        let so = oop_end_stack.max(0.0);
+        if let Some(ref knots) = self.custom_curve {
+            let n = knots.len();
+            if so <= knots[0].0 {
+                return Ok((knots[0].1, knots[0].2));
+            }
+            if so >= knots[n - 1].0 {
+                return Ok((knots[n - 1].1, knots[n - 1].2));
+            }
+            let idx = knots.partition_point(|k| k.0 <= so).saturating_sub(1).min(n - 2);
+            let (x0, o0, i0) = knots[idx];
+            let (x1, o1, i1) = knots[idx + 1];
+            let t = ((so - x0) / (x1 - x0).max(1e-12)).clamp(0.0, 1.0);
+            return Ok((o0 + t * (o1 - o0), i0 + t * (i1 - i0)));
+        }
         let mut stacks = Vec::with_capacity(2 + self.other_stacks.len());
-        stacks.push(oop_end_stack.max(0.0));
+        stacks.push(so);
         stacks.push(ip_end_stack.max(0.0));
         stacks.extend_from_slice(&self.other_stacks);
         let eq = malmuth_harville_equities(&stacks, &self.payouts)?;
         Ok((eq[0], eq[1]))
+    }
+
+    /// Raw (unscaled, unshifted) equities `(u_oop, u_ip)` including any exact PKO boundary step bonus.
+    pub fn raw_equities(&self, oop_end_stack: f64, ip_end_stack: f64) -> Result<(f64, f64), String> {
+        let (mut uo, mut ui) = self.raw_equities_smooth(oop_end_stack, ip_end_stack)?;
+        if self.pko_bounty_oop > 0.0 && ip_end_stack <= 1e-9 {
+            uo += self.pko_bounty_oop;
+        }
+        if self.pko_bounty_ip > 0.0 && oop_end_stack <= 1e-9 {
+            ui += self.pko_bounty_ip;
+        }
+        Ok((uo, ui))
+    }
+
+    /// Scaled & baseline-shifted smooth terminal utilities in `f64` (excluding PKO step jumps).
+    #[inline]
+    pub fn terminal_utilities_f64_smooth(&self, oop_end_stack: f64, ip_end_stack: f64) -> (f64, f64) {
+        let (uo, ui) = self
+            .raw_equities_smooth(oop_end_stack, ip_end_stack)
+            .expect("validated IcmConfig cannot fail equity evaluation");
+        (
+            uo * self.utility_scale - self.oop_baseline,
+            ui * self.utility_scale - self.ip_baseline,
+        )
     }
 
     /// Scaled & baseline-shifted ICM terminal utilities `(u_oop, u_ip)` for final stacks.
@@ -992,11 +1096,28 @@ impl HuUtilityCurve {
     }
 
     pub fn from_icm(icm: &IcmConfig, leaf_pot: u32, oop_stack: u32, ip_stack: u32) -> Self {
-        Self::from_utility_fn(leaf_pot, oop_stack, ip_stack, |so, si| {
-            // Evaluate raw f64 MH equities directly (no f32 truncation!) for maximum precision.
-            icm.raw_equities(so, si)
-                .expect("validated IcmConfig cannot fail equity evaluation")
-        })
+        let eff = oop_stack.min(ip_stack);
+        // PKO KO step occurs strictly at `xi_p = 1 + s` when winning all-in busts opponent (`opp_stack == eff`).
+        let ko_o = if eff > 0 && ip_stack == eff && icm.pko_bounty_oop > 0.0 {
+            icm.pko_bounty_oop * icm.utility_scale
+        } else {
+            0.0
+        };
+        let ko_i = if eff > 0 && oop_stack == eff && icm.pko_bounty_ip > 0.0 {
+            icm.pko_bounty_ip * icm.utility_scale
+        } else {
+            0.0
+        };
+        Self::from_utility_fn_with_jumps(
+            leaf_pot,
+            oop_stack,
+            ip_stack,
+            |so, si| icm.terminal_utilities_f64_smooth(so, si),
+            ko_o,
+            ko_i,
+            0.0,
+            0.0,
+        )
     }
 
     pub fn from_icm_at_commit(
@@ -1234,6 +1355,42 @@ impl HuUtilityCurve {
         out[12] = c12[10];
         out[13] = c12[11];
         out
+    }
+
+    /// Global 28-dim strictly independently affine-invariant risk vector `[kappa_oop(14), kappa_ip(14)]`.
+    #[inline]
+    pub fn risk_global_28(&self) -> [f32; 2 * KAPPA_V16_DIM] {
+        let mut out = [0.0f32; 2 * KAPPA_V16_DIM];
+        out[..KAPPA_V16_DIM].copy_from_slice(&self.kappa_v16(true));
+        out[KAPPA_V16_DIM..].copy_from_slice(&self.kappa_v16(false));
+        out
+    }
+
+    /// Role-ordered 28-dim risk vector `[kappa_own(14), kappa_opp(14)]`.
+    #[inline]
+    pub fn risk_role_28(&self, is_oop: bool) -> [f32; 2 * KAPPA_V16_DIM] {
+        let mut out = [0.0f32; 2 * KAPPA_V16_DIM];
+        let ko = self.kappa_v16(true);
+        let ki = self.kappa_v16(false);
+        if is_oop {
+            out[..KAPPA_V16_DIM].copy_from_slice(&ko);
+            out[KAPPA_V16_DIM..].copy_from_slice(&ki);
+        } else {
+            out[..KAPPA_V16_DIM].copy_from_slice(&ki);
+            out[KAPPA_V16_DIM..].copy_from_slice(&ko);
+        }
+        out
+    }
+
+    /// Map pot-normalized conditional utility `u_tilde_p` to solver CFV (`opp_mass * (u_fold + d_eff * u_tilde)`).
+    #[inline]
+    pub fn to_solver_cfv_oop(&self, u_tilde_oop: f32, opp_mass: f32) -> f32 {
+        (opp_mass as f64 * (self.u_fold_oop + self.d_eff_oop * u_tilde_oop as f64)) as f32
+    }
+
+    #[inline]
+    pub fn to_solver_cfv_ip(&self, u_tilde_ip: f32, opp_mass: f32) -> f32 {
+        (opp_mass as f64 * (self.u_fold_ip + self.d_eff_ip * u_tilde_ip as f64)) as f32
     }
 
     /// Project a 2D range-mean utility pair `(bar_v_O, bar_v_I)` onto the exact feasible region

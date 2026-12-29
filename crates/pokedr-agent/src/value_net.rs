@@ -6,8 +6,9 @@ use crate::equity_features::{
     encode_eqv2_global, minimal_suit_generators,
 };
 use pokedr_core::{
-    Board, ComboWeight, KAPPA_DIM, LeafEvalContext, LeafUtilityCurve, LeafValueEvaluator, Player,
-    SuitPermutation, all_suit_permutations, project_tourney_cons,
+    Board, ComboWeight, HuUtilityCurve, KAPPA_DIM, KAPPA_V16_DIM, LeafEvalContext,
+    LeafUtilityCurve, LeafValueEvaluator, Player, SuitPermutation, all_suit_permutations,
+    project_tourney_cons,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -31,11 +32,15 @@ pub const PDRVN12_MAGIC: &[u8; 8] = b"PDRVN012";
 pub const PDRVN13_MAGIC: &[u8; 8] = b"PDRVN013";
 pub const PDRVN14_MAGIC: &[u8; 8] = b"PDRVN014";
 pub const PDRVN15_MAGIC: &[u8; 8] = b"PDRVN015";
+pub const PDRVN16_MAGIC: &[u8; 8] = b"PDRVN016";
 pub const PDRVNQ_MAGIC: &[u8; 8] = b"PDRVNQ01";
 
 pub const V15_RISK_GLOBAL_DIM: usize = 2 * KAPPA_DIM + 1;
 pub const V15_RISK_ROLE_DIM: usize = 2 * KAPPA_DIM;
 pub const V15_TAU_HIDDEN_DIM: usize = 64;
+
+pub const V16_RISK_GLOBAL_DIM: usize = 2 * KAPPA_V16_DIM;
+pub const V16_RISK_ROLE_DIM: usize = 2 * KAPPA_V16_DIM;
 
 /// Compact storage codec for `.pdrvn` and `.pdrpfvn` ValueNet artifacts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -604,6 +609,18 @@ struct V5Scratch {
     state2: Vec<[f32; 16]>,
     buf2_1: Vec<[f32; 16]>,
     ffn_buf: Vec<[f32; 16]>,
+    // Zero-alloc reusable buffers for PDRVN015 & PDRVN016 tournament risk adapters & projection
+    risk_c1_o: Vec<f32>,
+    risk_c1_i: Vec<f32>,
+    risk_dom_o: Vec<f32>,
+    risk_dom_i: Vec<f32>,
+    risk_dec_o: Vec<f32>,
+    risk_dec_i: Vec<f32>,
+    risk_tau_in: Vec<f32>,
+    ko_o: Vec<f32>,
+    ko_i: Vec<f32>,
+    weight_oop: Vec<f32>,
+    weight_ip: Vec<f32>,
 }
 
 /// Precomputed exact board-suit orbit decomposition for `EquityGridDominanceV5` leaf inference.
@@ -2666,6 +2683,92 @@ pub struct EquityGridDominanceModel {
     pub combo_nl: Option<SmoothComboNlWeights>,
     pub diff_game: Option<DiffGameHeadWeights>,
     pub tourney: Option<TourneyAdapterV15>,
+    pub tourney_v16: Option<TourneyAdapterV16>,
+}
+
+/// Strictly Independently Affine-Invariant `PDRVN016-ICM` General-Utility Adapter.
+///
+/// Replaces `PDRVN015`'s `w_oop - w_ip` & `tau_fc1/tau_fc2` with:
+/// - Unbounded `kappa_v16[14]` (`28`-dim global & role risk inputs, 0 dependence on `w_O/w_I`)
+/// - Zero-init non-zero-sum bin transfer residual (`nzs_transfer_o/i[r]`)
+/// - Coupled PKO step head (`ko_head`, `c_ko_raw`, identically 0 on all non-PKO games)
+/// - Curve-Native `SmoothLegalRaiseGameHead` + Smooth Ceiling Warp + 2D `conv(Gamma)` projection!
+#[derive(Debug, Clone)]
+pub struct TourneyAdapterV16 {
+    pub g_risk_proj: LinearWeights,
+    pub c1_ada_risk: LinearWeights,
+    pub dec_ada_risk: Vec<LinearWeights>,
+    pub dom_risk: Vec<LinearWeights>,
+    pub nzs_transfer_o: Vec<LinearWeights>,
+    pub nzs_transfer_i: Vec<LinearWeights>,
+    pub ko_head: LinearWeights,
+    pub c_ko_raw: f32,
+}
+
+impl TourneyAdapterV16 {
+    pub fn zero_init(
+        global_h: usize,
+        combo_h: usize,
+        num_rounds: usize,
+        num_spr_basis: usize,
+    ) -> Self {
+        Self {
+            g_risk_proj: LinearWeights::new(
+                V16_RISK_GLOBAL_DIM,
+                global_h,
+                vec![0.0; global_h * V16_RISK_GLOBAL_DIM],
+                vec![0.0; global_h],
+            ),
+            c1_ada_risk: LinearWeights::new(
+                V16_RISK_ROLE_DIM,
+                combo_h * 3,
+                vec![0.0; combo_h * 3 * V16_RISK_ROLE_DIM],
+                vec![0.0; combo_h * 3],
+            ),
+            dec_ada_risk: (0..num_rounds)
+                .map(|_| {
+                    LinearWeights::new(
+                        V16_RISK_ROLE_DIM,
+                        combo_h * 3,
+                        vec![0.0; combo_h * 3 * V16_RISK_ROLE_DIM],
+                        vec![0.0; combo_h * 3],
+                    )
+                })
+                .collect(),
+            dom_risk: (0..num_rounds)
+                .map(|_| {
+                    LinearWeights::new(
+                        V16_RISK_ROLE_DIM,
+                        combo_h,
+                        vec![0.0; combo_h * V16_RISK_ROLE_DIM],
+                        vec![0.0; combo_h],
+                    )
+                })
+                .collect(),
+            nzs_transfer_o: (0..num_rounds)
+                .map(|_| {
+                    LinearWeights::new(
+                        V16_RISK_ROLE_DIM,
+                        num_spr_basis,
+                        vec![0.0; num_spr_basis * V16_RISK_ROLE_DIM],
+                        vec![0.0; num_spr_basis],
+                    )
+                })
+                .collect(),
+            nzs_transfer_i: (0..num_rounds)
+                .map(|_| {
+                    LinearWeights::new(
+                        V16_RISK_ROLE_DIM,
+                        num_spr_basis,
+                        vec![0.0; num_spr_basis * V16_RISK_ROLE_DIM],
+                        vec![0.0; num_spr_basis],
+                    )
+                })
+                .collect(),
+            ko_head: LinearWeights::new(combo_h, 1, vec![0.0; combo_h], vec![0.0; 1]),
+            c_ko_raw: 0.0,
+        }
+    }
 }
 
 /// Zero-initialized, bias-free `PDRVN015-Tourney` General-Utility Adapter (~35K params).
@@ -2766,47 +2869,51 @@ fn write_adaln_block_coded<W: Write>(
 
 impl EquityGridDominanceModel {
     pub fn read_after_magic<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned_coded(r, false, false, false, false, false, false, false, false, false, false, WeightCodec::F32)
+        Self::read_after_magic_versioned_coded(r, false, false, false, false, false, false, false, false, false, false, false, WeightCodec::F32)
     }
 
     pub fn read_after_magic_v6<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned_coded(r, true, false, false, false, false, false, false, false, false, false, WeightCodec::F32)
+        Self::read_after_magic_versioned_coded(r, true, false, false, false, false, false, false, false, false, false, false, WeightCodec::F32)
     }
 
     pub fn read_after_magic_v7<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned_coded(r, true, true, false, false, false, false, false, false, false, false, WeightCodec::F32)
+        Self::read_after_magic_versioned_coded(r, true, true, false, false, false, false, false, false, false, false, false, WeightCodec::F32)
     }
 
     pub fn read_after_magic_v8<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned_coded(r, true, true, true, false, false, false, false, false, false, false, WeightCodec::F32)
+        Self::read_after_magic_versioned_coded(r, true, true, true, false, false, false, false, false, false, false, false, WeightCodec::F32)
     }
 
     pub fn read_after_magic_v9<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned_coded(r, true, true, true, true, false, false, false, false, false, false, WeightCodec::F32)
+        Self::read_after_magic_versioned_coded(r, true, true, true, true, false, false, false, false, false, false, false, WeightCodec::F32)
     }
 
     pub fn read_after_magic_v10<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned_coded(r, true, true, true, true, true, false, false, false, false, false, WeightCodec::F32)
+        Self::read_after_magic_versioned_coded(r, true, true, true, true, true, false, false, false, false, false, false, WeightCodec::F32)
     }
 
     pub fn read_after_magic_v11<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, false, false, false, false, WeightCodec::F32)
+        Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, false, false, false, false, false, WeightCodec::F32)
     }
 
     pub fn read_after_magic_v12<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, true, false, false, false, WeightCodec::F32)
+        Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, true, false, false, false, false, WeightCodec::F32)
     }
 
     pub fn read_after_magic_v13<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, true, true, false, false, WeightCodec::F32)
+        Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, true, true, false, false, false, WeightCodec::F32)
     }
 
     pub fn read_after_magic_v14<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, true, true, true, false, WeightCodec::F32)
+        Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, true, true, true, false, false, WeightCodec::F32)
     }
 
     pub fn read_after_magic_v15<R: Read>(r: &mut R) -> Result<Self, String> {
-        Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, true, true, true, true, WeightCodec::F32)
+        Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, true, true, true, true, false, WeightCodec::F32)
+    }
+
+    pub fn read_after_magic_v16<R: Read>(r: &mut R) -> Result<Self, String> {
+        Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, true, true, true, false, true, WeightCodec::F32)
     }
 
     pub fn read_quantized_after_magic<R: Read>(r: &mut R) -> Result<Self, String> {
@@ -2816,27 +2923,29 @@ impl EquityGridDominanceModel {
         let codec = WeightCodec::from_u8(hdr[0])?;
         let inner = &hdr[1..9];
         if inner == PDRVN5_MAGIC {
-            Self::read_after_magic_versioned_coded(r, false, false, false, false, false, false, false, false, false, false, codec)
+            Self::read_after_magic_versioned_coded(r, false, false, false, false, false, false, false, false, false, false, false, codec)
         } else if inner == PDRVN6_MAGIC {
-            Self::read_after_magic_versioned_coded(r, true, false, false, false, false, false, false, false, false, false, codec)
+            Self::read_after_magic_versioned_coded(r, true, false, false, false, false, false, false, false, false, false, false, codec)
         } else if inner == PDRVN7_MAGIC {
-            Self::read_after_magic_versioned_coded(r, true, true, false, false, false, false, false, false, false, false, codec)
+            Self::read_after_magic_versioned_coded(r, true, true, false, false, false, false, false, false, false, false, false, codec)
         } else if inner == PDRVN8_MAGIC {
-            Self::read_after_magic_versioned_coded(r, true, true, true, false, false, false, false, false, false, false, codec)
+            Self::read_after_magic_versioned_coded(r, true, true, true, false, false, false, false, false, false, false, false, codec)
         } else if inner == PDRVN9_MAGIC {
-            Self::read_after_magic_versioned_coded(r, true, true, true, true, false, false, false, false, false, false, codec)
+            Self::read_after_magic_versioned_coded(r, true, true, true, true, false, false, false, false, false, false, false, codec)
         } else if inner == PDRVN10_MAGIC {
-            Self::read_after_magic_versioned_coded(r, true, true, true, true, true, false, false, false, false, false, codec)
+            Self::read_after_magic_versioned_coded(r, true, true, true, true, true, false, false, false, false, false, false, codec)
         } else if inner == PDRVN11_MAGIC {
-            Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, false, false, false, false, codec)
+            Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, false, false, false, false, false, codec)
         } else if inner == PDRVN12_MAGIC {
-            Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, true, false, false, false, codec)
+            Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, true, false, false, false, false, codec)
         } else if inner == PDRVN13_MAGIC {
-            Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, true, true, false, false, codec)
+            Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, true, true, false, false, false, codec)
         } else if inner == PDRVN14_MAGIC {
-            Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, true, true, true, false, codec)
+            Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, true, true, true, false, false, codec)
         } else if inner == PDRVN15_MAGIC {
-            Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, true, true, true, true, codec)
+            Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, true, true, true, true, false, codec)
+        } else if inner == PDRVN16_MAGIC {
+            Self::read_after_magic_versioned_coded(r, true, true, true, true, true, true, true, true, true, false, true, codec)
         } else {
             Err(format!("unsupported inner magic inside PDRVNQ01: {inner:?}"))
         }
@@ -2863,6 +2972,7 @@ impl EquityGridDominanceModel {
             false,
             false,
             false,
+            false,
             WeightCodec::F32,
         )
     }
@@ -2880,6 +2990,7 @@ impl EquityGridDominanceModel {
         full_spr_backbone: bool,
         has_draw_geom: bool,
         has_tourney_adapter: bool,
+        has_tourney_v16_adapter: bool,
         codec: WeightCodec,
     ) -> Result<Self, String> {
         let global_in = read_u32(r)? as usize;
@@ -3136,6 +3247,71 @@ impl EquityGridDominanceModel {
         } else {
             None
         };
+        let tourney_v16 = if has_tourney_v16_adapter {
+            let m_cnt = spr_basis_raw.len();
+            let g_risk_w = read_table_coded(r, global_h * V16_RISK_GLOBAL_DIM, codec)?;
+            let g_risk_proj = LinearWeights::new(
+                V16_RISK_GLOBAL_DIM,
+                global_h,
+                g_risk_w,
+                vec![0.0; global_h],
+            );
+            let c1_ada_w = read_table_coded(r, combo_h * 3 * V16_RISK_ROLE_DIM, codec)?;
+            let c1_ada_risk = LinearWeights::new(
+                V16_RISK_ROLE_DIM,
+                combo_h * 3,
+                c1_ada_w,
+                vec![0.0; combo_h * 3],
+            );
+            let mut dec_ada_risk = Vec::with_capacity(num_rounds);
+            let mut dom_risk = Vec::with_capacity(num_rounds);
+            let mut nzs_transfer_o = Vec::with_capacity(num_rounds);
+            let mut nzs_transfer_i = Vec::with_capacity(num_rounds);
+            for _ in 0..num_rounds {
+                let dw = read_table_coded(r, combo_h * 3 * V16_RISK_ROLE_DIM, codec)?;
+                dec_ada_risk.push(LinearWeights::new(
+                    V16_RISK_ROLE_DIM,
+                    combo_h * 3,
+                    dw,
+                    vec![0.0; combo_h * 3],
+                ));
+                let bw = read_table_coded(r, combo_h * V16_RISK_ROLE_DIM, codec)?;
+                dom_risk.push(LinearWeights::new(
+                    V16_RISK_ROLE_DIM,
+                    combo_h,
+                    bw,
+                    vec![0.0; combo_h],
+                ));
+                let nzo_w = read_table_coded(r, m_cnt * V16_RISK_ROLE_DIM, codec)?;
+                nzs_transfer_o.push(LinearWeights::new(
+                    V16_RISK_ROLE_DIM,
+                    m_cnt,
+                    nzo_w,
+                    vec![0.0; m_cnt],
+                ));
+                let nzi_w = read_table_coded(r, m_cnt * V16_RISK_ROLE_DIM, codec)?;
+                nzs_transfer_i.push(LinearWeights::new(
+                    V16_RISK_ROLE_DIM,
+                    m_cnt,
+                    nzi_w,
+                    vec![0.0; m_cnt],
+                ));
+            }
+            let ko_head = read_linear_coded(r, combo_h, 1, codec)?;
+            let c_ko_raw = read_f32_vec(r, 1)?[0];
+            Some(TourneyAdapterV16 {
+                g_risk_proj,
+                c1_ada_risk,
+                dec_ada_risk,
+                dom_risk,
+                nzs_transfer_o,
+                nzs_transfer_i,
+                ko_head,
+                c_ko_raw,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             global_in,
             combo_in,
@@ -3171,12 +3347,15 @@ impl EquityGridDominanceModel {
             combo_nl,
             diff_game,
             tourney,
+            tourney_v16,
         })
     }
 
     pub fn inner_magic(&self) -> &'static [u8; 8] {
         if self.is_smooth_spr {
-            if self.tourney.is_some() {
+            if self.tourney_v16.is_some() {
+                PDRVN16_MAGIC
+            } else if self.tourney.is_some() {
                 PDRVN15_MAGIC
             } else if self.has_draw_geom {
                 PDRVN14_MAGIC
@@ -3327,6 +3506,18 @@ impl EquityGridDominanceModel {
             write_linear_coded(w, &ta.tau_fc2, codec)?;
             write_f32_slice(w, &[ta.c_tau_raw])?;
         }
+        if let Some(ta16) = &self.tourney_v16 {
+            write_table_coded(w, &ta16.g_risk_proj.weight, codec)?;
+            write_table_coded(w, &ta16.c1_ada_risk.weight, codec)?;
+            for r in 0..self.num_rounds {
+                write_table_coded(w, &ta16.dec_ada_risk[r].weight, codec)?;
+                write_table_coded(w, &ta16.dom_risk[r].weight, codec)?;
+                write_table_coded(w, &ta16.nzs_transfer_o[r].weight, codec)?;
+                write_table_coded(w, &ta16.nzs_transfer_i[r].weight, codec)?;
+            }
+            write_linear_coded(w, &ta16.ko_head, codec)?;
+            write_f32_slice(w, &[ta16.c_ko_raw])?;
+        }
         Ok(())
     }
 
@@ -3339,14 +3530,14 @@ impl EquityGridDominanceModel {
         ctx: &mut Vec<f32>,
         g_emb_out: &mut Vec<f32>,
     ) {
-        self.forward_global_ctx_with_risk_into(g_in, None, state, buf1, buf2, ctx, g_emb_out);
+        self.forward_global_ctx_with_risk_slice_into(g_in, None, state, buf1, buf2, ctx, g_emb_out);
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn forward_global_ctx_with_risk_into(
+    pub fn forward_global_ctx_with_risk_slice_into(
         &self,
         g_in: &[f32],
-        risk_g23: Option<&[f32; V15_RISK_GLOBAL_DIM]>,
+        risk_g: Option<&[f32]>,
         state: &mut Vec<f32>,
         buf1: &mut Vec<f32>,
         buf2: &mut Vec<f32>,
@@ -3361,10 +3552,21 @@ impl EquityGridDominanceModel {
         g_emb_out.resize(self.combo_h, 0.0);
 
         linear_forward(&self.g_in_proj, g_in, buf1);
-        if let (Some(ta), Some(r23)) = (&self.tourney, risk_g23) {
-            linear_forward(&ta.g_risk_proj, r23, buf2);
-            for (b, &d) in buf1.iter_mut().zip(buf2.iter()) {
-                *b += d;
+        if let Some(rg) = risk_g {
+            if let Some(ta16) = &self.tourney_v16 {
+                if rg.len() == V16_RISK_GLOBAL_DIM {
+                    linear_forward(&ta16.g_risk_proj, rg, buf2);
+                    for (b, &d) in buf1.iter_mut().zip(buf2.iter()) {
+                        *b += d;
+                    }
+                }
+            } else if let Some(ta) = &self.tourney {
+                if rg.len() == V15_RISK_GLOBAL_DIM {
+                    linear_forward(&ta.g_risk_proj, rg, buf2);
+                    for (b, &d) in buf1.iter_mut().zip(buf2.iter()) {
+                        *b += d;
+                    }
+                }
             }
         }
         layer_norm_into(&self.g_in_norm, buf1, state);
@@ -5451,13 +5653,45 @@ impl EquityGridDominanceModel {
         t_side: &[f32],
         spr_val: f32,
         out_preds: &mut [f32],
+        out_dpreds: Option<&mut [f32]>,
+        state: &mut Vec<[f32; 16]>,
+        buf1: &mut Vec<[f32; 16]>,
+    ) {
+        self.forward_smooth_eqr_head_ex_into(
+            c_emb,
+            eq_side,
+            t_side,
+            spr_val,
+            out_preds,
+            out_dpreds,
+            None,
+            None,
+            state,
+            buf1,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_smooth_eqr_head_ex_into(
+        &self,
+        c_emb: &[f32],
+        eq_side: &[f32],
+        t_side: &[f32],
+        spr_val: f32,
+        out_preds: &mut [f32],
         mut out_dpreds: Option<&mut [f32]>,
+        ko_head: Option<&LinearWeights>,
+        mut out_ko_probs: Option<&mut Vec<f32>>,
         state: &mut Vec<[f32; 16]>,
         buf1: &mut Vec<[f32; 16]>,
     ) {
         let ch = self.combo_h;
         let m_cnt = self.spr_basis_raw.len();
         let n = eq_side.len();
+        if let Some(kp) = out_ko_probs.as_deref_mut() {
+            kp.clear();
+            kp.resize(n, 0.0);
+        }
         const B: usize = 16;
         let s = spr_val.max(0.0);
         let mut phi = [0.0f32; 16];
@@ -5580,6 +5814,21 @@ impl EquityGridDominanceModel {
                     dp[k] = dv_acc;
                 }
             }
+            if let (Some(kh), Some(kp)) = (ko_head, out_ko_probs.as_deref_mut()) {
+                let w_ko = &kh.weight[..ch];
+                let b_ko = kh.bias[0];
+                let mut z_ko = [b_ko; B];
+                for j in 0..ch {
+                    let wj = w_ko[j];
+                    let xj = &buf1[j];
+                    for b in 0..B {
+                        z_ko[b] += wj * xj[b];
+                    }
+                }
+                for b in 0..count {
+                    kp[start + b] = 1.0 / (1.0 + (-z_ko[b]).exp());
+                }
+            }
             start += count;
         }
     }
@@ -5598,6 +5847,34 @@ impl EquityGridDominanceModel {
         vol_o: &[f32],
         vol_i: &[f32],
         spr_val: f32,
+        out_oop: &mut [f32],
+        out_ip: &mut [f32],
+        dout_oop: Option<&mut [f32]>,
+        dout_ip: Option<&mut [f32]>,
+    ) {
+        self.forward_smooth_legal_raise_game_ex_into(
+            gh, tokens, jn, jn_row, jn_col, eq_o, eq_i, vol_o, vol_i, spr_val, None, out_oop,
+            out_ip, dout_oop, dout_ip,
+        );
+    }
+
+    /// `PDRVN011`..`PDRVN016` Curve-Native C^inf Smooth `LegalRaiseGameHead`.
+    /// When `hu_curve` is `Some(hc)` and `!want_deriv`: replaces linear ChipEV calling odds & zero-sum
+    /// payoffs with exact `(hc.u_tilde(O, .), hc.u_tilde(I, .))` at every anchor bet & raise size (0 new params!).
+    #[allow(clippy::too_many_arguments)]
+    fn forward_smooth_legal_raise_game_ex_into(
+        &self,
+        gh: &DiffGameHeadWeights,
+        tokens: &[f32],
+        jn: &[f32],
+        jn_row: &[f32],
+        jn_col: &[f32],
+        eq_o: &[f32],
+        eq_i: &[f32],
+        vol_o: &[f32],
+        vol_i: &[f32],
+        spr_val: f32,
+        hu_curve: Option<&HuUtilityCurve>,
         out_oop: &mut [f32],
         out_ip: &mut [f32],
         mut dout_oop: Option<&mut [f32]>,
@@ -5784,6 +6061,150 @@ impl EquityGridDominanceModel {
                 pi_o_chk[b] = 1.0 - so;
                 pi_i_chk[b] = 1.0 - si;
             }
+            if let Some(hc) = hu_curve.filter(|c| !c.is_chipev) {
+                // Curve-Native non-zero-sum GameHead (`PDRVN016-ICM`, exact mirror of `train/model_v16.py`)!
+                let mut g_mat_o_buf = [0.0f32; 64 * 64];
+                let mut g_mat_i_buf = [0.0f32; 64 * 64];
+                let g_mat_o = &mut g_mat_o_buf[..nb * nb];
+                let g_mat_i = &mut g_mat_i_buf[..nb * nb];
+                for k in 0..nb {
+                    let pok = pi_o_chk[k];
+                    for l in 0..nb {
+                        let chk_kl = pok * pi_i_chk[l];
+                        let wkl = w_mat[k * nb + l];
+                        g_mat_o[k * nb + l] = chk_kl * wkl;
+                        g_mat_i[k * nb + l] = chk_kl * (1.0 - wkl);
+                    }
+                }
+                let mut p_fold_i = [0.0f32; 64];
+                let mut p_call_i = [0.0f32; 64];
+                let mut p_raise_i = [0.0f32; 64];
+                let mut co_vs_r = [0.0f32; 64];
+                let mut p_fold_o = [0.0f32; 64];
+                let mut p_call_o = [0.0f32; 64];
+                let mut p_xr_o = [0.0f32; 64];
+                let mut ci_vs_xr = [0.0f32; 64];
+                for a in 0..3 {
+                    let ba = b_sizes[a] as f64;
+                    let ra = r_sizes[a] as f64;
+                    let mra = mr_legal[a];
+                    let uo_bw = hc.u_tilde(true, 1.0 + ba) as f32;
+                    let uo_bl = hc.u_tilde(true, -ba) as f32;
+                    let ui_bw = hc.u_tilde(false, 1.0 + ba) as f32;
+                    let ui_bl = hc.u_tilde(false, -ba) as f32;
+                    let uo_rw = hc.u_tilde(true, 1.0 + ra) as f32;
+                    let uo_rl = hc.u_tilde(true, -ra) as f32;
+                    let ui_rw = hc.u_tilde(false, 1.0 + ra) as f32;
+                    let ui_rl = hc.u_tilde(false, -ra) as f32;
+                    let du_ob = uo_bw - uo_bl;
+                    let du_ib = ui_bw - ui_bl;
+                    let du_or = uo_rw - uo_rl;
+                    let du_ir = ui_rw - ui_rl;
+                    for l in 0..nb {
+                        let mut num = 0.0f32;
+                        let mut den = 1e-7f32;
+                        for k in 0..nb {
+                            let pob = jn[k * nb + l] * pi_o_bets[k][a];
+                            den += pob;
+                            num += pob * (1.0 - w_mat[k * nb + l]);
+                        }
+                        let eq_i_b = num / den;
+                        let ev_call_i = ui_bl + du_ib * eq_i_b;
+                        let c_tot = sigmoid(beta_call * ev_call_i + li[l][4 + a]);
+                        let rho = sigmoid(li[l][7 + a] - 1.5) * mra;
+                        p_raise_i[l] = c_tot * rho;
+                        p_call_i[l] = c_tot - p_raise_i[l];
+                        p_fold_i[l] = 1.0 - c_tot;
+                    }
+                    for k in 0..nb {
+                        let mut num = 0.0f32;
+                        let mut den = 1e-7f32;
+                        for l in 0..nb {
+                            let pir = jn[k * nb + l] * p_raise_i[l];
+                            den += pir;
+                            num += pir * w_mat[k * nb + l];
+                        }
+                        let eq_o_r = num / den;
+                        let ev_o_r = (uo_rl + du_or * eq_o_r) - uo_bl;
+                        co_vs_r[k] = sigmoid(beta_call * ev_o_r + lo[k][10 + a]);
+                    }
+                    for k in 0..nb {
+                        let mut num = 0.0f32;
+                        let mut den = 1e-7f32;
+                        for l in 0..nb {
+                            let pis = jn[k * nb + l] * pi_i_bets[l][a];
+                            den += pis;
+                            num += pis * w_mat[k * nb + l];
+                        }
+                        let eq_o_s = num / den;
+                        let ev_call_o = uo_bl + du_ob * eq_o_s;
+                        let c_tot = sigmoid(beta_call * ev_call_o + lo[k][4 + a]);
+                        let rho = sigmoid(lo[k][7 + a] - 1.5) * mra;
+                        p_xr_o[k] = c_tot * rho;
+                        p_call_o[k] = c_tot - p_xr_o[k];
+                        p_fold_o[k] = 1.0 - c_tot;
+                    }
+                    for l in 0..nb {
+                        let mut num = 0.0f32;
+                        let mut den = 1e-7f32;
+                        for k in 0..nb {
+                            let poxr = jn[k * nb + l] * pi_o_chk[k] * p_xr_o[k];
+                            den += poxr;
+                            num += poxr * (1.0 - w_mat[k * nb + l]);
+                        }
+                        let eq_i_xr = num / den;
+                        let ev_i_xr = (ui_rl + du_ir * eq_i_xr) - ui_bl;
+                        ci_vs_xr[l] = sigmoid(beta_call * ev_i_xr + li[l][10 + a]);
+                    }
+                    for k in 0..nb {
+                        let p_ob = pi_o_bets[k][a];
+                        let p_oc = pi_o_chk[k];
+                        let co_r = co_vs_r[k];
+                        let p_fo = p_fold_o[k];
+                        let p_co = p_call_o[k];
+                        let p_xo = p_xr_o[k];
+                        for l in 0..nb {
+                            let wkl = w_mat[k * nb + l];
+                            let w_ip = 1.0 - wkl;
+                            let pay_o_call = uo_bl + du_ob * wkl;
+                            let pay_i_call = ui_bl + du_ib * w_ip;
+                            let pay_o_rc = uo_rl + du_or * wkl;
+                            let pay_i_rc = ui_rl + du_ir * w_ip;
+
+                            let pay_o_vs_r = (1.0 - co_r) * uo_bl + co_r * pay_o_rc;
+                            let pay_i_vs_r = (1.0 - co_r) * ui_bw + co_r * pay_i_rc;
+                            let pay_o_a = p_fold_i[l]
+                                + p_call_i[l] * pay_o_call
+                                + p_raise_i[l] * pay_o_vs_r;
+                            let pay_i_a =
+                                p_call_i[l] * pay_i_call + p_raise_i[l] * pay_i_vs_r;
+
+                            let ci_r = ci_vs_xr[l];
+                            let pay_o_xr = (1.0 - ci_r) * uo_bw + ci_r * pay_o_rc;
+                            let pay_i_xr = (1.0 - ci_r) * ui_bl + ci_r * pay_i_rc;
+                            let pay_o_b = p_co * pay_o_call + p_xo * pay_o_xr;
+                            let pay_i_b = p_fo + p_co * pay_i_call + p_xo * pay_i_xr;
+
+                            let rb = p_oc * pi_i_bets[l][a];
+                            g_mat_o[k * nb + l] += p_ob * pay_o_a + rb * pay_o_b;
+                            g_mat_i[k * nb + l] += p_ob * pay_i_a + rb * pay_i_b;
+                        }
+                    }
+                }
+                for k in 0..nb {
+                    let mut acc_o = 0.0f32;
+                    for l in 0..nb {
+                        let jkl = jn[k * nb + l] * g_scale;
+                        let wkl = w_mat[k * nb + l];
+                        acc_o += jkl * (g_mat_o[k * nb + l] - wkl);
+                        g_bin_i[l] += jkl * (g_mat_i[k * nb + l] - (1.0 - wkl));
+                    }
+                    g_bin_o[k] = if jn_row[k] > 0.0 { acc_o / jn_row[k] } else { 0.0 };
+                }
+                for l in 0..nb {
+                    g_bin_i[l] = if jn_col[l] > 0.0 { g_bin_i[l] / jn_col[l] } else { 0.0 };
+                }
+            } else {
             let mut g_mat_buf = [0.0f32; 64 * 64];
             let g_mat = &mut g_mat_buf[..nb * nb];
             for k in 0..nb {
@@ -5886,6 +6307,7 @@ impl EquityGridDominanceModel {
             }
             for l in 0..nb {
                 g_bin_i[l] = if jn_col[l] > 0.0 { g_bin_i[l] / jn_col[l] } else { 0.0 };
+            }
             }
         } else {
             // Exact Dual-Number forward pass (v, d/dw) with s_dual = (s, 1 + s)
@@ -6225,6 +6647,9 @@ impl ValueNetLeafEvaluator {
         } else if &magic == PDRVN15_MAGIC {
             let model = EquityGridDominanceModel::read_after_magic_v15(&mut reader)?;
             Ok(Self::new_v5(model))
+        } else if &magic == PDRVN16_MAGIC {
+            let model = EquityGridDominanceModel::read_after_magic_v16(&mut reader)?;
+            Ok(Self::new_v5(model))
         } else if &magic == PDRVNQ_MAGIC {
             let model = EquityGridDominanceModel::read_quantized_after_magic(&mut reader)?;
             Ok(Self::new_v5(model))
@@ -6284,7 +6709,8 @@ impl LeafValueEvaluator for ValueNetLeafEvaluator {
     fn supports_utility_curve(&self) -> bool {
         matches!(
             &self.backend,
-            ValueNetBackend::EquityGridDominanceV5(model) if model.tourney.is_some()
+            ValueNetBackend::EquityGridDominanceV5(model)
+                if model.tourney.is_some() || model.tourney_v16.is_some()
         )
     }
 
@@ -6295,8 +6721,8 @@ impl LeafValueEvaluator for ValueNetLeafEvaluator {
         out: &mut [f32],
     ) -> Result<(), String> {
         match ctx.update_player {
-            Player::Oop => self.evaluate_leaf_inner(ctx, Some(curve), Some(out), None),
-            Player::Ip => self.evaluate_leaf_inner(ctx, Some(curve), None, Some(out)),
+            Player::Oop => self.evaluate_leaf_inner_both_curves(ctx, Some(curve), None, Some(out), None),
+            Player::Ip => self.evaluate_leaf_inner_both_curves(ctx, Some(curve), None, None, Some(out)),
         }
     }
 
@@ -6307,7 +6733,36 @@ impl LeafValueEvaluator for ValueNetLeafEvaluator {
         out_oop: &mut [f32],
         out_ip: &mut [f32],
     ) -> Result<(), String> {
-        self.evaluate_leaf_inner(ctx, Some(curve), Some(out_oop), Some(out_ip))
+        self.evaluate_leaf_inner_both_curves(ctx, Some(curve), None, Some(out_oop), Some(out_ip))
+    }
+
+    fn supports_hu_utility_curve(&self) -> bool {
+        matches!(
+            &self.backend,
+            ValueNetBackend::EquityGridDominanceV5(model) if model.tourney_v16.is_some()
+        )
+    }
+
+    fn evaluate_leaf_with_hu_curve(
+        &self,
+        ctx: &LeafEvalContext<'_>,
+        curve: &HuUtilityCurve,
+        out: &mut [f32],
+    ) -> Result<(), String> {
+        match ctx.update_player {
+            Player::Oop => self.evaluate_leaf_inner_both_curves(ctx, None, Some(curve), Some(out), None),
+            Player::Ip => self.evaluate_leaf_inner_both_curves(ctx, None, Some(curve), None, Some(out)),
+        }
+    }
+
+    fn evaluate_leaf_both_with_hu_curve(
+        &self,
+        ctx: &LeafEvalContext<'_>,
+        curve: &HuUtilityCurve,
+        out_oop: &mut [f32],
+        out_ip: &mut [f32],
+    ) -> Result<(), String> {
+        self.evaluate_leaf_inner_both_curves(ctx, None, Some(curve), Some(out_oop), Some(out_ip))
     }
 }
 
@@ -6319,10 +6774,28 @@ impl ValueNetLeafEvaluator {
         out_oop: Option<&mut [f32]>,
         out_ip: Option<&mut [f32]>,
     ) -> Result<(), String> {
+        self.evaluate_leaf_inner_both_curves(ctx, curve_opt, None, out_oop, out_ip)
+    }
+
+    fn evaluate_leaf_inner_both_curves(
+        &self,
+        ctx: &LeafEvalContext<'_>,
+        curve_opt: Option<&LeafUtilityCurve>,
+        hu_curve_opt: Option<&HuUtilityCurve>,
+        out_oop: Option<&mut [f32]>,
+        out_ip: Option<&mut [f32]>,
+    ) -> Result<(), String> {
         static ISO_DISABLED: OnceLock<bool> = OnceLock::new();
         let allow_iso = !*ISO_DISABLED
             .get_or_init(|| std::env::var_os("POKEDR_DISABLE_ISO_LEAF").is_some());
-        self.evaluate_leaf_inner_ex_with_curve(ctx, curve_opt, out_oop, out_ip, allow_iso)
+        self.evaluate_leaf_inner_ex_with_curves(
+            ctx,
+            curve_opt,
+            hu_curve_opt,
+            out_oop,
+            out_ip,
+            allow_iso,
+        )
     }
 
     #[cfg(test)]
@@ -6333,20 +6806,21 @@ impl ValueNetLeafEvaluator {
         out_ip: Option<&mut [f32]>,
         allow_iso: bool,
     ) -> Result<(), String> {
-        self.evaluate_leaf_inner_ex_with_curve(ctx, None, out_oop, out_ip, allow_iso)
+        self.evaluate_leaf_inner_ex_with_curves(ctx, None, None, out_oop, out_ip, allow_iso)
     }
 
-    pub(crate) fn evaluate_leaf_inner_ex_with_curve(
+    pub(crate) fn evaluate_leaf_inner_ex_with_curves(
         &self,
         ctx: &LeafEvalContext<'_>,
         curve_opt: Option<&LeafUtilityCurve>,
+        hu_curve_opt: Option<&HuUtilityCurve>,
         mut out_oop: Option<&mut [f32]>,
         mut out_ip: Option<&mut [f32]>,
         allow_iso: bool,
     ) -> Result<(), String> {
-        let auto_rake_curve: Option<LeafUtilityCurve> = if curve_opt.is_none() && ctx.rake.is_raked() {
-            if self.supports_utility_curve() {
-                Some(LeafUtilityCurve::from_rake(
+        let auto_rake_hu: Option<HuUtilityCurve> =
+            if hu_curve_opt.is_none() && curve_opt.is_none() && ctx.rake.is_raked() && self.supports_hu_utility_curve() {
+                Some(HuUtilityCurve::from_rake(
                     ctx.rake,
                     ctx.pot,
                     ctx.oop_stack,
@@ -6355,17 +6829,41 @@ impl ValueNetLeafEvaluator {
                     ctx.ip_total_commit,
                 ))
             } else {
-                return Err(format!(
-                    "ValueNetLeafEvaluator does not support non-zero rake (rate={}, cap={}); use exact DepthLimit::None or a PDRVN015-Tourney ValueNet",
-                    ctx.rake.rate, ctx.rake.cap
-                ));
-            }
-        } else {
-            None
-        };
-        let active_curve: Option<&LeafUtilityCurve> = curve_opt
-            .or(auto_rake_curve.as_ref())
+                None
+            };
+        let auto_rake_curve: Option<LeafUtilityCurve> =
+            if hu_curve_opt.is_none() && auto_rake_hu.is_none() && curve_opt.is_none() && ctx.rake.is_raked() {
+                if self.supports_utility_curve() {
+                    Some(LeafUtilityCurve::from_rake(
+                        ctx.rake,
+                        ctx.pot,
+                        ctx.oop_stack,
+                        ctx.ip_stack,
+                        ctx.oop_total_commit,
+                        ctx.ip_total_commit,
+                    ))
+                } else {
+                    return Err(format!(
+                        "ValueNetLeafEvaluator does not support non-zero rake (rate={}, cap={}); use exact DepthLimit::None or a PDRVN015/016-Tourney ValueNet",
+                        ctx.rake.rate, ctx.rake.cap
+                    ));
+                }
+            } else {
+                None
+            };
+        let active_hu_curve: Option<&HuUtilityCurve> = hu_curve_opt
+            .or(auto_rake_hu.as_ref())
             .filter(|c| !c.is_chipev);
+        let active_curve: Option<&LeafUtilityCurve> = if active_hu_curve.is_some() {
+            None
+        } else {
+            curve_opt.or(auto_rake_curve.as_ref()).filter(|c| !c.is_chipev)
+        };
+        if active_hu_curve.is_some() && !self.supports_hu_utility_curve() {
+            return Err(
+                "non-ChipEV HuUtilityCurve evaluation requires a PDRVN016-ICM ValueNet".to_string(),
+            );
+        }
         if active_curve.is_some() && !self.supports_utility_curve() {
             return Err(
                 "non-ChipEV LeafUtilityCurve evaluation requires a PDRVN015-Tourney ValueNet"
@@ -6488,7 +6986,7 @@ impl ValueNetLeafEvaluator {
         let eff_stack = ctx.oop_stack.min(ctx.ip_stack);
         let pot_f = ctx.pot as f32;
         let spr = eff_stack as f32 / pot_f.max(1.0);
-        let use_cache = !both_requested && active_curve.is_none();
+        let use_cache = !both_requested && active_curve.is_none() && active_hu_curve.is_none();
         let cache_key = if !use_cache {
             (0u64, 0u64)
         } else {
@@ -7340,6 +7838,14 @@ impl ValueNetLeafEvaluator {
                         } else {
                             spr_feat
                         };
+                        let risk_v16 = active_hu_curve.and_then(|hc| {
+                            model.tourney_v16.as_ref().map(|ta16| {
+                                let r28 = hc.risk_global_28();
+                                let ro28 = hc.risk_role_28(true);
+                                let ri28 = hc.risk_role_28(false);
+                                (hc, ta16, r28, ro28, ri28)
+                            })
+                        });
                         let risk_bundle = active_curve.and_then(|curve| {
                             model.tourney.as_ref().map(|ta| {
                                 let r23 = curve.risk_global_23();
@@ -7348,9 +7854,16 @@ impl ValueNetLeafEvaluator {
                                 (curve, ta, r23, ro22, ri22)
                             })
                         });
-                        model.forward_global_ctx_with_risk_into(
+                        let risk_g_slice: Option<&[f32]> = if let Some((_, _, ref r28, _, _)) = risk_v16 {
+                            Some(r28.as_slice())
+                        } else if let Some((_, _, ref r23, _, _)) = risk_bundle {
+                            Some(r23.as_slice())
+                        } else {
+                            None
+                        };
+                        model.forward_global_ctx_with_risk_slice_into(
                             &g_in_ext[..model.global_in],
-                            risk_bundle.as_ref().map(|(_, _, r23, _, _)| r23),
+                            risk_g_slice,
                             g_state,
                             g_buf1,
                             g_buf2,
@@ -7573,21 +8086,27 @@ impl ValueNetLeafEvaluator {
                             (None, None, None, None)
                         };
 
-                        // Round-1 AdaLN combo encoder (+ optional V15 Role-Ordered risk modulation)
+                        // Round-1 AdaLN combo encoder (+ zero-alloc V15/V16 Role-Ordered risk modulation)
                         if model.has_draw_geom {
-                            let (c1_ro, c1_ri) = if let Some((_, ta, _, ro22, ri22)) = &risk_bundle {
-                                let mut d_o = vec![0.0f32; model.combo_h * 3];
-                                let mut d_i = vec![0.0f32; model.combo_h * 3];
-                                linear_forward(&ta.c1_ada_risk, ro22, &mut d_o);
-                                linear_forward(&ta.c1_ada_risk, ri22, &mut d_i);
-                                (Some(d_o), Some(d_i))
+                            let has_c1_risk = if let Some((_, ta16, _, ro28, ri28)) = &risk_v16 {
+                                g5.risk_c1_o.resize(model.combo_h * 3, 0.0);
+                                g5.risk_c1_i.resize(model.combo_h * 3, 0.0);
+                                linear_forward(&ta16.c1_ada_risk, ro28, &mut g5.risk_c1_o);
+                                linear_forward(&ta16.c1_ada_risk, ri28, &mut g5.risk_c1_i);
+                                true
+                            } else if let Some((_, ta, _, ro22, ri22)) = &risk_bundle {
+                                g5.risk_c1_o.resize(model.combo_h * 3, 0.0);
+                                g5.risk_c1_i.resize(model.combo_h * 3, 0.0);
+                                linear_forward(&ta.c1_ada_risk, ro22, &mut g5.risk_c1_o);
+                                linear_forward(&ta.c1_ada_risk, ri22, &mut g5.risk_c1_i);
+                                true
                             } else {
-                                (None, None)
+                                false
                             };
                             model.forward_round1_adaln_v14_with_risk_into(
                                 g_emb,
                                 &g5.ctx_silu,
-                                c1_ro.as_deref(),
+                                has_c1_risk.then_some(g5.risk_c1_o.as_slice()),
                                 &g5.oop_feats_v14,
                                 spec_o_opt,
                                 &mut g5.c_oop,
@@ -7599,7 +8118,7 @@ impl ValueNetLeafEvaluator {
                             model.forward_round1_adaln_v14_with_risk_into(
                                 g_emb,
                                 &g5.ctx_silu,
-                                c1_ri.as_deref(),
+                                has_c1_risk.then_some(g5.risk_c1_i.as_slice()),
                                 &g5.ip_feats_v14,
                                 spec_i_opt,
                                 &mut g5.c_ip,
@@ -7704,20 +8223,29 @@ impl ValueNetLeafEvaluator {
                                 &mut g5.buf2_1,
                                 c_buf2,
                             );
-                            let (dr_o, dr_i, dec_ro, dec_ri) =
-                                if let Some((_, ta, _, ro22, ri22)) = &risk_bundle {
-                                    let mut bo = vec![0.0f32; model.combo_h];
-                                    let mut bi = vec![0.0f32; model.combo_h];
-                                    let mut do3 = vec![0.0f32; model.combo_h * 3];
-                                    let mut di3 = vec![0.0f32; model.combo_h * 3];
-                                    linear_forward(&ta.dom_risk[r], ro22, &mut bo);
-                                    linear_forward(&ta.dom_risk[r], ri22, &mut bi);
-                                    linear_forward(&ta.dec_ada_risk[r], ro22, &mut do3);
-                                    linear_forward(&ta.dec_ada_risk[r], ri22, &mut di3);
-                                    (Some(bo), Some(bi), Some(do3), Some(di3))
-                                } else {
-                                    (None, None, None, None)
-                                };
+                            let has_round_risk = if let Some((_, ta16, _, ro28, ri28)) = &risk_v16 {
+                                g5.risk_dom_o.resize(model.combo_h, 0.0);
+                                g5.risk_dom_i.resize(model.combo_h, 0.0);
+                                g5.risk_dec_o.resize(model.combo_h * 3, 0.0);
+                                g5.risk_dec_i.resize(model.combo_h * 3, 0.0);
+                                linear_forward(&ta16.dom_risk[r], ro28, &mut g5.risk_dom_o);
+                                linear_forward(&ta16.dom_risk[r], ri28, &mut g5.risk_dom_i);
+                                linear_forward(&ta16.dec_ada_risk[r], ro28, &mut g5.risk_dec_o);
+                                linear_forward(&ta16.dec_ada_risk[r], ri28, &mut g5.risk_dec_i);
+                                true
+                            } else if let Some((_, ta, _, ro22, ri22)) = &risk_bundle {
+                                g5.risk_dom_o.resize(model.combo_h, 0.0);
+                                g5.risk_dom_i.resize(model.combo_h, 0.0);
+                                g5.risk_dec_o.resize(model.combo_h * 3, 0.0);
+                                g5.risk_dec_i.resize(model.combo_h * 3, 0.0);
+                                linear_forward(&ta.dom_risk[r], ro22, &mut g5.risk_dom_o);
+                                linear_forward(&ta.dom_risk[r], ri22, &mut g5.risk_dom_i);
+                                linear_forward(&ta.dec_ada_risk[r], ro22, &mut g5.risk_dec_o);
+                                linear_forward(&ta.dec_ada_risk[r], ri22, &mut g5.risk_dec_i);
+                                true
+                            } else {
+                                false
+                            };
                             model.forward_dominance_block_with_legal_pair_and_risk_into(
                                 &model.dom_blocks[r],
                                 &g5.c_oop,
@@ -7729,8 +8257,8 @@ impl ValueNetLeafEvaluator {
                                 &g5.wo,
                                 &g5.wi,
                                 legal_pair_opt,
-                                dr_o.as_deref(),
-                                dr_i.as_deref(),
+                                has_round_risk.then_some(g5.risk_dom_o.as_slice()),
+                                has_round_risk.then_some(g5.risk_dom_i.as_slice()),
                                 &mut g5.dom_oop,
                                 &mut g5.dom_ip,
                                 &mut g5.bin_mass,
@@ -7753,10 +8281,30 @@ impl ValueNetLeafEvaluator {
                                 &mut g5.buf2_1,
                                 &mut g5.ffn_buf,
                             );
+                            // V16 zero-init non-zero-sum bin transfer residual (identically 0 when kappa == 0!)
+                            if let Some((_, ta16, _, ro28, ri28)) = &risk_v16 {
+                                let m_cnt = model.spr_basis_raw.len();
+                                let mut nz_o = [0.0f32; 16];
+                                let mut nz_i = [0.0f32; 16];
+                                linear_forward(&ta16.nzs_transfer_o[r], ro28, &mut nz_o[..m_cnt]);
+                                linear_forward(&ta16.nzs_transfer_i[r], ri28, &mut nz_i[..m_cnt]);
+                                for k in 0..n_oop {
+                                    let row = &mut g5.t_oop[k * m_cnt..(k + 1) * m_cnt];
+                                    for m in 0..m_cnt {
+                                        row[m] += nz_o[m];
+                                    }
+                                }
+                                for k in 0..n_ip {
+                                    let row = &mut g5.t_ip[k * m_cnt..(k + 1) * m_cnt];
+                                    for m in 0..m_cnt {
+                                        row[m] += nz_i[m];
+                                    }
+                                }
+                            }
                             model.forward_adaln_dec_with_risk_inplace(
                                 &model.dec_blocks[r],
                                 &g5.ctx_silu,
-                                dec_ro.as_deref(),
+                                has_round_risk.then_some(g5.risk_dec_o.as_slice()),
                                 &mut g5.c_oop,
                                 &g5.blk_oop,
                                 &g5.dom_oop,
@@ -7769,7 +8317,7 @@ impl ValueNetLeafEvaluator {
                             model.forward_adaln_dec_with_risk_inplace(
                                 &model.dec_blocks[r],
                                 &g5.ctx_silu,
-                                dec_ri.as_deref(),
+                                has_round_risk.then_some(g5.risk_dec_i.as_slice()),
                                 &mut g5.c_ip,
                                 &g5.blk_ip,
                                 &g5.dom_ip,
@@ -7781,28 +8329,26 @@ impl ValueNetLeafEvaluator {
                             );
                         }
 
-                        // Optional PDRVN015 post-attention bystander/rake tax scalar head
+                        // Optional PDRVN015 post-attention bystander/rake tax scalar head (zero-alloc)
                         if let Some((curve, ta, r23, _, _)) = &risk_bundle {
                             let ch = model.combo_h;
                             let nb = model.num_bins;
                             let inv_nb = 1.0 / (nb.max(1) as f32);
-                            let mut tau_in = Vec::with_capacity(
-                                model.context_dim + 2 * ch + V15_RISK_GLOBAL_DIM,
-                            );
-                            tau_in.extend_from_slice(g_ctx);
-                            let mean_o_start = tau_in.len();
-                            tau_in.resize(mean_o_start + 2 * ch, 0.0);
+                            g5.risk_tau_in.clear();
+                            g5.risk_tau_in.extend_from_slice(g_ctx);
+                            let mean_o_start = g5.risk_tau_in.len();
+                            g5.risk_tau_in.resize(mean_o_start + 2 * ch, 0.0);
                             for bi in 0..nb {
                                 let row_o = &g5.tokens[bi * ch..(bi + 1) * ch];
                                 let row_i = &g5.tokens[(nb + bi) * ch..(nb + bi + 1) * ch];
                                 for d in 0..ch {
-                                    tau_in[mean_o_start + d] += row_o[d] * inv_nb;
-                                    tau_in[mean_o_start + ch + d] += row_i[d] * inv_nb;
+                                    g5.risk_tau_in[mean_o_start + d] += row_o[d] * inv_nb;
+                                    g5.risk_tau_in[mean_o_start + ch + d] += row_i[d] * inv_nb;
                                 }
                             }
-                            tau_in.extend_from_slice(r23);
+                            g5.risk_tau_in.extend_from_slice(r23);
                             let mut h_tau = [0.0f32; V15_TAU_HIDDEN_DIM];
-                            linear_forward(&ta.tau_fc1, &tau_in, &mut h_tau);
+                            linear_forward(&ta.tau_fc1, &g5.risk_tau_in, &mut h_tau);
                             silu_inplace(&mut h_tau);
                             let mut raw_tau_arr = [0.0f32; 1];
                             linear_forward(&ta.tau_fc2, &h_tau, &mut raw_tau_arr);
@@ -7827,33 +8373,44 @@ impl ValueNetLeafEvaluator {
                             tourney_target_sum = c_sd - tau_pred;
                         }
 
-                        // Dual EQR + Bluff output head (+ optional PDRVN006..014 Transfer + SPR Gate/Basis)
+                        // Dual EQR + Bluff output head (+ optional PDRVN006..016 Transfer + Curve-Native GameHead)
                         oop_deltas.resize(n_oop, 0.0);
                         ip_deltas.resize(n_ip, 0.0);
                         if model.is_smooth_spr {
                             let spr_v = ((spr_feat * 4.0).clamp(-2.0, 6.0).exp_m1()).max(0.0);
-                            model.forward_smooth_eqr_head_into(
+                            let want_ko_o = risk_v16
+                                .as_ref()
+                                .is_some_and(|(hc, _, _, _, _)| hc.delta_ko_raw(true) > 0.0);
+                            let want_ko_i = risk_v16
+                                .as_ref()
+                                .is_some_and(|(hc, _, _, _, _)| hc.delta_ko_raw(false) > 0.0);
+                            let ko_head_opt = risk_v16.as_ref().map(|(_, ta16, _, _, _)| &ta16.ko_head);
+                            model.forward_smooth_eqr_head_ex_into(
                                 &g5.c_oop,
                                 &g5.eq_o,
                                 &g5.t_oop,
                                 spr_v,
                                 oop_deltas,
                                 None,
+                                if want_ko_o { ko_head_opt } else { None },
+                                if want_ko_o { Some(&mut g5.ko_o) } else { None },
                                 c_state,
                                 c_buf1,
                             );
-                            model.forward_smooth_eqr_head_into(
+                            model.forward_smooth_eqr_head_ex_into(
                                 &g5.c_ip,
                                 &g5.eq_i,
                                 &g5.t_ip,
                                 spr_v,
                                 ip_deltas,
                                 None,
+                                if want_ko_i { ko_head_opt } else { None },
+                                if want_ko_i { Some(&mut g5.ko_i) } else { None },
                                 c_state,
                                 c_buf1,
                             );
                             if let Some(gh) = &model.diff_game {
-                                model.forward_smooth_legal_raise_game_into(
+                                model.forward_smooth_legal_raise_game_ex_into(
                                     gh,
                                     &g5.tokens,
                                     &g5.jn,
@@ -7864,11 +8421,45 @@ impl ValueNetLeafEvaluator {
                                     &g5.vol_o,
                                     &g5.vol_i,
                                     spr_v,
+                                    risk_v16.as_ref().map(|(hc, _, _, _, _)| *hc),
                                     oop_deltas,
                                     ip_deltas,
                                     None,
                                     None,
                                 );
+                            }
+                            // PDRVN016 Exact-ChipEV-Identity Smooth Ceiling Warp + Coupled PKO Step Head!
+                            if let Some((hc, ta16, _, _, _)) = &risk_v16 {
+                                let ac_o = hc.alpha_ceil(true) as f32;
+                                let ac_i = hc.alpha_ceil(false) as f32;
+                                let dko_o = hc.delta_ko_raw(true) as f32;
+                                let dko_i = hc.delta_ko_raw(false) as f32;
+                                let c_ko = if ta16.c_ko_raw > 20.0 {
+                                    ta16.c_ko_raw
+                                } else {
+                                    ta16.c_ko_raw.exp().ln_1p()
+                                } + 0.1;
+                                let s_ko = spr_v / (spr_v + c_ko);
+                                for k in 0..n_oop {
+                                    let x = oop_deltas[k];
+                                    let z = 20.0 * (x - 1.0);
+                                    let sp = if z > 20.0 { z } else { z.exp().ln_1p() } * 0.05;
+                                    let mut v = x + (ac_o - 1.0) * sp;
+                                    if want_ko_o {
+                                        v += dko_o * g5.eq_o[k] * g5.ko_o[k] * s_ko;
+                                    }
+                                    oop_deltas[k] = v;
+                                }
+                                for k in 0..n_ip {
+                                    let x = ip_deltas[k];
+                                    let z = 20.0 * (x - 1.0);
+                                    let sp = if z > 20.0 { z } else { z.exp().ln_1p() } * 0.05;
+                                    let mut v = x + (ac_i - 1.0) * sp;
+                                    if want_ko_i {
+                                        v += dko_i * g5.eq_i[k] * g5.ko_i[k] * s_ko;
+                                    }
+                                    ip_deltas[k] = v;
+                                }
                             }
                         } else {
                             let (t_o_opt, t_i_opt, spr_gate) = if model.use_invariants {
@@ -7966,52 +8557,148 @@ impl ValueNetLeafEvaluator {
         if total_pair_mass <= 1e-12 {
             return Ok(());
         }
+        // Non-ChipEV Tournament / FGS / Satellite / PKO / Rake path (`PDRVN016-ICM`):
+        // strictly independently affine-invariant 2D `conv(Gamma)` projection + affine map to solver scale!
+        if let Some(hc) = active_hu_curve {
+            VNET5_SCRATCH.with(|cell5| {
+                let mut g5 = cell5.borrow_mut();
+                g5.weight_oop.clear();
+                g5.weight_oop.resize(oop_slice_len, 0.0);
+                for (i, cw) in ctx.oop_combos.iter().enumerate() {
+                    if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
+                        continue;
+                    }
+                    if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                        let r = oop_norm[idx];
+                        if r > 0.0 {
+                            let m_opp = (1.0
+                                - ip_card_sum[cw.first.index()]
+                                - ip_card_sum[cw.second.index()]
+                                + ip_norm[idx])
+                                .max(0.0);
+                            g5.weight_oop[i] = r * m_opp;
+                        }
+                    }
+                }
+                g5.weight_ip.clear();
+                g5.weight_ip.resize(ip_slice_len, 0.0);
+                for (j, cw) in ctx.ip_combos.iter().enumerate() {
+                    if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
+                        continue;
+                    }
+                    if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                        let r = ip_norm[idx];
+                        if r > 0.0 {
+                            let m_opp = (1.0
+                                - oop_card_sum[cw.first.index()]
+                                - oop_card_sum[cw.second.index()]
+                                + oop_norm[idx])
+                                .max(0.0);
+                            g5.weight_ip[j] = r * m_opp;
+                        }
+                    }
+                }
+                hc.project_combos_to_conv_gamma(
+                    &mut pred_oop,
+                    &mut pred_ip,
+                    &g5.weight_oop,
+                    &g5.weight_ip,
+                    total_pair_mass,
+                );
+            });
+            if write_oop {
+                if let Some(out) = out_oop.as_deref_mut() {
+                    for (i, cw) in ctx.oop_combos.iter().enumerate() {
+                        if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
+                            out[i] = 0.0;
+                            continue;
+                        }
+                        if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                            let m_opp = (1.0
+                                - ip_card_sum[cw.first.index()]
+                                - ip_card_sum[cw.second.index()]
+                                + ip_norm[idx])
+                                .max(0.0);
+                            out[i] = hc.to_solver_cfv_oop(pred_oop[i], ip_sum * m_opp);
+                        } else {
+                            out[i] = 0.0;
+                        }
+                    }
+                }
+            }
+            if write_ip {
+                if let Some(out) = out_ip.as_deref_mut() {
+                    for (j, cw) in ctx.ip_combos.iter().enumerate() {
+                        if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
+                            out[j] = 0.0;
+                            continue;
+                        }
+                        if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                            let m_opp = (1.0
+                                - oop_card_sum[cw.first.index()]
+                                - oop_card_sum[cw.second.index()]
+                                + oop_norm[idx])
+                                .max(0.0);
+                            out[j] = hc.to_solver_cfv_ip(pred_ip[j], oop_sum * m_opp);
+                        } else {
+                            out[j] = 0.0;
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
         // Non-ChipEV Tournament / Rake path (`PDRVN015-Tourney`): exact KKT scale-weighted
         // box-clamped bystander conservation projection + affine curve mapping into solver scale!
         if let Some(curve) = active_curve {
-            let mut weight_oop = vec![0.0f32; oop_slice_len];
-            for (i, cw) in ctx.oop_combos.iter().enumerate() {
-                if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
-                    continue;
-                }
-                if let Some(idx) = combo_index_1326(cw.first, cw.second) {
-                    let r = oop_norm[idx];
-                    if r > 0.0 {
-                        let m_opp = (1.0
-                            - ip_card_sum[cw.first.index()]
-                            - ip_card_sum[cw.second.index()]
-                            + ip_norm[idx])
-                            .max(0.0);
-                        weight_oop[i] = r * m_opp;
+            VNET5_SCRATCH.with(|cell5| {
+                let mut g5 = cell5.borrow_mut();
+                g5.weight_oop.clear();
+                g5.weight_oop.resize(oop_slice_len, 0.0);
+                for (i, cw) in ctx.oop_combos.iter().enumerate() {
+                    if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
+                        continue;
+                    }
+                    if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                        let r = oop_norm[idx];
+                        if r > 0.0 {
+                            let m_opp = (1.0
+                                - ip_card_sum[cw.first.index()]
+                                - ip_card_sum[cw.second.index()]
+                                + ip_norm[idx])
+                                .max(0.0);
+                            g5.weight_oop[i] = r * m_opp;
+                        }
                     }
                 }
-            }
-            let mut weight_ip = vec![0.0f32; ip_slice_len];
-            for (j, cw) in ctx.ip_combos.iter().enumerate() {
-                if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
-                    continue;
-                }
-                if let Some(idx) = combo_index_1326(cw.first, cw.second) {
-                    let r = ip_norm[idx];
-                    if r > 0.0 {
-                        let m_opp = (1.0
-                            - oop_card_sum[cw.first.index()]
-                            - oop_card_sum[cw.second.index()]
-                            + oop_norm[idx])
-                            .max(0.0);
-                        weight_ip[j] = r * m_opp;
+                g5.weight_ip.clear();
+                g5.weight_ip.resize(ip_slice_len, 0.0);
+                for (j, cw) in ctx.ip_combos.iter().enumerate() {
+                    if ctx.board.contains(cw.first) || ctx.board.contains(cw.second) {
+                        continue;
+                    }
+                    if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                        let r = ip_norm[idx];
+                        if r > 0.0 {
+                            let m_opp = (1.0
+                                - oop_card_sum[cw.first.index()]
+                                - oop_card_sum[cw.second.index()]
+                                + oop_norm[idx])
+                                .max(0.0);
+                            g5.weight_ip[j] = r * m_opp;
+                        }
                     }
                 }
-            }
-            project_tourney_cons(
-                &mut pred_oop,
-                &mut pred_ip,
-                &weight_oop,
-                &weight_ip,
-                total_pair_mass,
-                curve,
-                tourney_target_sum,
-            );
+                project_tourney_cons(
+                    &mut pred_oop,
+                    &mut pred_ip,
+                    &g5.weight_oop,
+                    &g5.weight_ip,
+                    total_pair_mass,
+                    curve,
+                    tourney_target_sum,
+                );
+            });
             if write_oop {
                 if let Some(out) = out_oop.as_deref_mut() {
                     for (i, cw) in ctx.oop_combos.iter().enumerate() {
@@ -12106,6 +12793,7 @@ mod tests {
             combo_nl: None,
             diff_game: None,
             tourney: None,
+            tourney_v16: None,
         };
         let mut buf = Vec::new();
         model.write_to(&mut buf).unwrap();
@@ -12587,6 +13275,7 @@ mod tests {
             combo_nl: None,
             diff_game: Some(diff_game),
             tourney: None,
+            tourney_v16: None,
         }
     }
 
@@ -13842,6 +14531,470 @@ mod tests {
             assert!(
                 max_v_err < 1e-3,
                 "case {ci}: PDRVN015 Rust<->PyTorch parity mismatch: max_u_err={max_v_err:.2e}"
+            );
+        }
+    }
+
+    #[test]
+    fn pdrvn16_g1_independent_affine_g2_chipev_parity_and_pko_fgs_cfr_convergence() {
+        use pokedr_core::{
+            ActionAbstraction, Board, ChanceExpansion, DepthLimit, NodeLocalCfrSolver, PublicState,
+            RangeSpec, RealCfrAverageStrategy, RealCfrConfig, RealCfrVariant, Street, TreeBuilder,
+            TreeTemplate,
+        };
+        use std::str::FromStr;
+
+        // Build a synthetic PDRVN014 backbone + PDRVN016 adapter (zero-init first for G2, then non-zero for G1!)
+        let mut v14 = make_synthetic_pdrvn11_model();
+        let mut st = 0x1616_2026u64;
+        let mut rng_f32 = |scale: f32| -> f32 {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((st >> 40) as f32) / ((1u32 << 24) as f32);
+            (u * 2.0 - 1.0) * scale
+        };
+        v14.global_in = EQV2_GLOBAL_DIM_V14;
+        v14.combo_in = EQV2_COMBO_DIM_V14;
+        v14.full_spr_backbone = true;
+        v14.has_draw_geom = true;
+        v14.g_in_proj = LinearWeights::new(
+            v14.global_in,
+            v14.global_h,
+            (0..v14.global_h * v14.global_in).map(|_| rng_f32(0.08)).collect(),
+            vec![0.0; v14.global_h],
+        );
+        v14.c1_f_proj = LinearWeights::new(
+            v14.combo_in,
+            v14.combo_h,
+            (0..v14.combo_h * v14.combo_in).map(|_| rng_f32(0.08)).collect(),
+            vec![0.0; v14.combo_h],
+        );
+        if let Some(sp) = v14.c1_spec_proj.as_mut() {
+            sp.bias.fill(0.0);
+        }
+        v14.combo_nl = Some(SmoothComboNlWeights {
+            hidden: 8,
+            c_proj: LinearWeights::new(v14.combo_h, 8, vec![0.01; 8 * v14.combo_h], vec![0.0; 8]),
+            s_weight: vec![0.02; 8 * v14.spr_basis_raw.len()],
+            out_weight: vec![0.01; 8],
+        });
+        if let Some(gh_ref) = v14.diff_game.as_mut() {
+            gh_ref.smooth_min_p4 = true;
+            gh_ref.spr_strat_mod = Some(SprStratModWeights {
+                num_modes: 2,
+                mix_weight: vec![0.05; 2 * v14.spr_basis_raw.len()],
+                oop_delta: LinearWeights::new(v14.combo_h, 26, vec![0.01; 26 * v14.combo_h], vec![0.0; 26]),
+                ip_delta: LinearWeights::new(v14.combo_h, 26, vec![-0.01; 26 * v14.combo_h], vec![0.0; 26]),
+            });
+        }
+        let mut v16_zero = v14.clone();
+        v16_zero.tourney_v16 = Some(TourneyAdapterV16::zero_init(
+            v14.global_h,
+            v14.combo_h,
+            v14.num_rounds,
+            v14.spr_basis_raw.len(),
+        ));
+
+        // 1. Roundtrip serialization (F32 + BF16 quantized)
+        let mut buf_f32 = Vec::new();
+        v16_zero.write_to(&mut buf_f32).unwrap();
+        assert_eq!(&buf_f32[0..8], PDRVN16_MAGIC);
+        let v16_rt = EquityGridDominanceModel::read_after_magic_v16(&mut &buf_f32[8..]).unwrap();
+        assert!(v16_rt.tourney_v16.is_some());
+
+        let mut buf_q = Vec::new();
+        v16_zero.write_quantized_to(&mut buf_q, WeightCodec::Bf16).unwrap();
+        let v16_q = EquityGridDominanceModel::read_quantized_after_magic(&mut &buf_q[8..]).unwrap();
+        assert!(v16_q.tourney_v16.is_some());
+
+        let eval_v14 = ValueNetLeafEvaluator::new_v5(v14);
+        let eval_v16_zero = ValueNetLeafEvaluator::new_v5(v16_rt);
+        assert!(!eval_v14.supports_utility_curve());
+        assert!(!eval_v14.supports_hu_utility_curve());
+        assert!(eval_v16_zero.supports_utility_curve());
+        assert!(eval_v16_zero.supports_hu_utility_curve());
+
+        // 2. G2 ChipEV identity parity (`PDRVN014` vs zero-init `PDRVN016`!)
+        let board = Board::from_str("AsKh7d").unwrap();
+        let oop_range = RangeSpec::from_str("AA,KK,QQ,AKs,AQo,KQs,87s,76s").unwrap();
+        let ip_range = RangeSpec::from_str("AA,KK,JJ,AKs,AJs,KJs,QJs,98s").unwrap();
+        let oop_combos = oop_range.combos();
+        let ip_combos = ip_range.combos();
+        let oop_r: Vec<f32> = oop_combos.iter().map(|c| c.weight).collect();
+        let ip_r: Vec<f32> = ip_combos.iter().map(|c| c.weight).collect();
+        let ctx = LeafEvalContext {
+            board: &board,
+            pot: 1_000,
+            oop_total_commit: 500,
+            ip_total_commit: 500,
+            oop_stack: 4_000,
+            ip_stack: 4_000,
+            can_donk: true,
+            rake: pokedr_core::RakeConfig::NONE,
+            update_player: Player::Oop,
+            oop_combos,
+            ip_combos,
+            oop_reach: &oop_r,
+            ip_reach: &ip_r,
+        };
+        let mut o14 = vec![0.0f32; oop_combos.len()];
+        let mut i14 = vec![0.0f32; ip_combos.len()];
+        let mut o16 = vec![0.0f32; oop_combos.len()];
+        let mut i16 = vec![0.0f32; ip_combos.len()];
+        eval_v14.evaluate_leaf_both(&ctx, &mut o14, &mut i14).unwrap();
+        let chipev_hc = HuUtilityCurve::chipev(1_000, 4_000, 500, 500);
+        eval_v16_zero
+            .evaluate_leaf_both_with_hu_curve(&ctx, &chipev_hc, &mut o16, &mut i16)
+            .unwrap();
+        let max_g2 = o14
+            .iter()
+            .zip(o16.iter())
+            .chain(i14.iter().zip(i16.iter()))
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_g2 < 1e-4, "G2 ChipEV parity failed: max_diff={max_g2:.2e}");
+
+        // 3. G1 STRICT INDEPENDENT AFFINE INVARIANCE on NON-ZERO V16 adapter + PKO step!
+        let mut v16_nz = v16_zero;
+        if let Some(ref mut ta) = v16_nz.tourney_v16 {
+            for w in &mut ta.g_risk_proj.weight { *w = rng_f32(0.05); }
+            for w in &mut ta.c1_ada_risk.weight { *w = rng_f32(0.05); }
+            for r in 0..ta.dec_ada_risk.len() {
+                for w in &mut ta.dec_ada_risk[r].weight { *w = rng_f32(0.05); }
+                for w in &mut ta.dom_risk[r].weight { *w = rng_f32(0.05); }
+                for w in &mut ta.nzs_transfer_o[r].weight { *w = rng_f32(0.05); }
+                for w in &mut ta.nzs_transfer_i[r].weight { *w = rng_f32(0.05); }
+            }
+            for w in &mut ta.ko_head.weight { *w = rng_f32(0.15); }
+            ta.ko_head.bias[0] = 0.25;
+            ta.c_ko_raw = 0.3;
+        }
+        let eval_v16 = ValueNetLeafEvaluator::new_v5(v16_nz);
+        // Asymmetric 5-max Bubble + PKO step jump!
+        let base_fn = |so: f64, si: f64| -> (f64, f64) {
+            let eq = pokedr_core::malmuth_harville_equities(
+                &[so, si, 1_200.0, 4_500.0, 900.0],
+                &[0.50, 0.30, 0.20],
+            )
+            .unwrap();
+            (eq[0], eq[1])
+        };
+        let hc_base = HuUtilityCurve::from_utility_fn_with_jumps(
+            1_000, 6_000, 3_000, base_fn, 0.14, 0.0, 0.02, 0.03,
+        );
+        // Independent power-of-2 scaling `(a_O = 32.0, a_I = 0.125)` -> MUST BE 0.000000 normalized diff!
+        let hc_p2 = HuUtilityCurve::from_utility_fn_with_jumps(
+            1_000,
+            6_000,
+            3_000,
+            |so, si| {
+                let (uo, ui) = base_fn(so, si);
+                (32.0 * uo, 0.125 * ui)
+            },
+            32.0 * 0.14,
+            0.0,
+            32.0 * 0.02,
+            0.125 * 0.03,
+        );
+        // Independent adversarial affine `(a_O = 137.5, b_O = -42.1, a_I = 0.0073, b_I = 919.4)`:
+        // 1) Verify `HuUtilityCurve` normalized features are invariant to `< 1e-6` even with 10^6 shift/scale ratio!
+        let hc_adv_huge_b = HuUtilityCurve::from_utility_fn_with_jumps(
+            1_000,
+            6_000,
+            3_000,
+            |so, si| {
+                let (uo, ui) = base_fn(so, si);
+                (137.5 * uo - 42.1, 0.0073 * ui + 919.4)
+            },
+            137.5 * 0.14,
+            0.0,
+            137.5 * 0.02,
+            0.0073 * 0.03,
+        );
+        let k_base = hc_base.risk_global_28();
+        let k_huge = hc_adv_huge_b.risk_global_28();
+        let max_k_huge = k_base
+            .iter()
+            .zip(k_huge.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_k_huge < 1e-5,
+            "G1 huge-offset curve feature invariance failed: max_k_diff={max_k_huge:.2e}"
+        );
+        // 2) Full end-to-end `f32` ValueNet output invariance under 18,835x independent scale + non-zero offsets
+        //    (offsets sized so `u_fold + d_eff * u_tilde` does not overflow f32's 24-bit mantissa):
+        let hc_adv = HuUtilityCurve::from_utility_fn_with_jumps(
+            1_000,
+            6_000,
+            3_000,
+            |so, si| {
+                let (uo, ui) = base_fn(so, si);
+                (137.5 * uo - 1.25, 0.0073 * ui + 0.004)
+            },
+            137.5 * 0.14,
+            0.0,
+            137.5 * 0.02,
+            0.0073 * 0.03,
+        );
+        let mut bo = vec![0.0f32; oop_combos.len()];
+        let mut bi = vec![0.0f32; ip_combos.len()];
+        let mut p2o = vec![0.0f32; oop_combos.len()];
+        let mut p2i = vec![0.0f32; ip_combos.len()];
+        let mut ao = vec![0.0f32; oop_combos.len()];
+        let mut ai = vec![0.0f32; ip_combos.len()];
+        eval_v16.evaluate_leaf_both_with_hu_curve(&ctx, &hc_base, &mut bo, &mut bi).unwrap();
+        eval_v16.evaluate_leaf_both_with_hu_curve(&ctx, &hc_p2, &mut p2o, &mut p2i).unwrap();
+        eval_v16.evaluate_leaf_both_with_hu_curve(&ctx, &hc_adv, &mut ao, &mut ai).unwrap();
+        let mut max_p2 = 0.0f64;
+        let mut max_adv = 0.0f64;
+        for (k, cw) in oop_combos.iter().enumerate() {
+            if board.contains(cw.first) || board.contains(cw.second) {
+                continue;
+            }
+            let mut m_opp = 0.0f64;
+            for (j, icw) in ip_combos.iter().enumerate() {
+                if board.contains(icw.first) || board.contains(icw.second) {
+                    continue;
+                }
+                if cw.first != icw.first && cw.first != icw.second && cw.second != icw.first && cw.second != icw.second {
+                    m_opp += ip_r[j] as f64;
+                }
+            }
+            if m_opp > 1e-6 {
+                let ub = (bo[k] as f64 / m_opp - hc_base.u_fold_oop) / hc_base.d_eff_oop;
+                let up2 = (p2o[k] as f64 / m_opp - hc_p2.u_fold_oop) / hc_p2.d_eff_oop;
+                let ua = (ao[k] as f64 / m_opp - hc_adv.u_fold_oop) / hc_adv.d_eff_oop;
+                max_p2 = max_p2.max((ub - up2).abs());
+                max_adv = max_adv.max((ub - ua).abs());
+            }
+        }
+        for (j, cw) in ip_combos.iter().enumerate() {
+            if board.contains(cw.first) || board.contains(cw.second) {
+                continue;
+            }
+            let mut m_opp = 0.0f64;
+            for (k, ocw) in oop_combos.iter().enumerate() {
+                if board.contains(ocw.first) || board.contains(ocw.second) {
+                    continue;
+                }
+                if cw.first != ocw.first && cw.first != ocw.second && cw.second != ocw.first && cw.second != ocw.second {
+                    m_opp += oop_r[k] as f64;
+                }
+            }
+            if m_opp > 1e-6 {
+                let ub = (bi[j] as f64 / m_opp - hc_base.u_fold_ip) / hc_base.d_eff_ip;
+                let up2 = (p2i[j] as f64 / m_opp - hc_p2.u_fold_ip) / hc_p2.d_eff_ip;
+                let ua = (ai[j] as f64 / m_opp - hc_adv.u_fold_ip) / hc_adv.d_eff_ip;
+                max_p2 = max_p2.max((ub - up2).abs());
+                max_adv = max_adv.max((ub - ua).abs());
+            }
+        }
+        assert!(
+            max_p2 < 1e-6,
+            "G1 power-of-2 independent affine invariance failed: max_diff={max_p2:.2e}"
+        );
+        assert!(
+            max_adv < 1e-4,
+            "G1 adversarial independent affine invariance failed: max_diff={max_adv:.2e}"
+        );
+
+        // 4. End-to-End NodeLocalCfrSolver + PDRVN016 + FGS-1 + PKO monotonic convergence!
+        let pub_state = PublicState {
+            street: Street::Flop,
+            board,
+            pot: 1_000,
+            oop_stack: 4_000,
+            ip_stack: 3_000,
+            oop_street_commit: 0,
+            ip_street_commit: 0,
+            last_raise_size: 0,
+            raises_this_street: 0,
+            checks_this_street: 0,
+            player: Player::Oop,
+            can_donk: true,
+        };
+        let tree = TreeBuilder::new(TreeTemplate {
+            action_abstraction: ActionAbstraction::postflop_solver_basic(),
+            chance_expansion: ChanceExpansion::Isomorphic,
+        })
+        .unwrap()
+        .build_from_state(
+            pub_state,
+            oop_range.clone(),
+            ip_range.clone(),
+            DepthLimit::BeforeChance(Street::Flop),
+        )
+        .unwrap();
+        let icm_spec = crate::subgame::TournamentIcmSpec::new(
+            vec![1_200.0, 4_500.0],
+            vec![0.50, 0.30, 0.20],
+        )
+        .with_fgs_depth(1)
+        .with_pko_bounties(0.12, 0.0);
+        let icm_cfg = icm_spec.build_icm_config(1_000, 4_000, 3_000).unwrap();
+        let mut solver = NodeLocalCfrSolver::new_with_leaf_evaluator(
+            tree,
+            oop_range,
+            ip_range,
+            Some(Arc::new(eval_v16)),
+        )
+        .unwrap();
+        solver.set_icm(icm_cfg).unwrap();
+        let cfg1 = RealCfrConfig {
+            iterations: 32,
+            variant: RealCfrVariant::DcfrPlus { alpha: 1.5, gamma: 2.0 },
+            average_strategy: RealCfrAverageStrategy::ReachWeighted,
+        };
+        solver.run_with_progress(cfg1, |_| {}).unwrap();
+        let exp1 = solver.exploitability(0).unwrap();
+        let cfg2 = RealCfrConfig {
+            iterations: 96,
+            variant: RealCfrVariant::DcfrPlus { alpha: 1.5, gamma: 2.0 },
+            average_strategy: RealCfrAverageStrategy::ReachWeighted,
+        };
+        solver.run_with_progress(cfg2, |_| {}).unwrap();
+        let exp2 = solver.exploitability(0).unwrap();
+        assert!(
+            exp2.profile_oop_value.is_finite()
+                && exp2.profile_ip_value.is_finite()
+                && exp2.exploitability_chips < exp1.exploitability_chips,
+            "PDRVN016 + FGS-1 + PKO solver should converge monotonically: exp1={exp1:?} exp2={exp2:?}"
+        );
+    }
+
+    #[test]
+    fn pdrvn16_pytorch_rust_bit_parity_gate() {
+        // Optional fixture-driven exact PyTorch <-> Rust parity test for a NON-ZERO random-adapter
+        // PDRVN016 model across ChipEV, 5-max Bubble ICM, Extreme Satellite, and PKO Mystery Bounty!
+        let Ok(fixture_dir) = std::env::var("POKEDR_V16_PARITY_DIR") else {
+            return;
+        };
+        use pokedr_core::{Board, IcmConfig};
+        use std::str::FromStr;
+
+        let dir = Path::new(&fixture_dir);
+        let eval = ValueNetLeafEvaluator::load_file(dir.join("v16_rand.pdrvn")).unwrap();
+        assert!(eval.supports_hu_utility_curve());
+
+        let mut f = File::open(dir.join("v16_parity.bin")).unwrap();
+        let n_cases = read_u32(&mut f).unwrap() as usize;
+        for ci in 0..n_cases {
+            let mut b_bytes = [0u8; 6];
+            f.read_exact(&mut b_bytes).unwrap();
+            let b_str = std::str::from_utf8(&b_bytes).unwrap();
+            let board = Board::from_str(b_str).unwrap();
+            let pot = read_u32(&mut f).unwrap();
+            let oop_stack = read_u32(&mut f).unwrap();
+            let ip_stack = read_u32(&mut f).unwrap();
+            let can_donk = read_u32(&mut f).unwrap() != 0;
+            let pko_o = read_f32_vec(&mut f, 1).unwrap()[0] as f64;
+            let pko_i = read_f32_vec(&mut f, 1).unwrap()[0] as f64;
+            let n_other = read_u32(&mut f).unwrap() as usize;
+            let other_stacks: Vec<f64> = read_f32_vec(&mut f, n_other)
+                .unwrap()
+                .into_iter()
+                .map(|x| x as f64)
+                .collect();
+            let n_pay = read_u32(&mut f).unwrap() as usize;
+            let payouts: Vec<f64> = read_f32_vec(&mut f, n_pay)
+                .unwrap()
+                .into_iter()
+                .map(|x| x as f64)
+                .collect();
+            let oop_r_1326 = read_f32_vec(&mut f, NUM_PRIVATE_COMBOS).unwrap();
+            let ip_r_1326 = read_f32_vec(&mut f, NUM_PRIVATE_COMBOS).unwrap();
+            let pt_po = read_f32_vec(&mut f, NUM_PRIVATE_COMBOS).unwrap();
+            let pt_pi = read_f32_vec(&mut f, NUM_PRIVATE_COMBOS).unwrap();
+
+            let mut oop_combos = Vec::new();
+            let mut oop_r = Vec::new();
+            let mut oop_idx_list = Vec::new();
+            let mut ip_combos = Vec::new();
+            let mut ip_r = Vec::new();
+            let mut ip_idx_list = Vec::new();
+            for (idx, &(c1, c2)) in crate::belief::all_1326_combos().iter().enumerate() {
+                if board.contains(c1) || board.contains(c2) {
+                    continue;
+                }
+                if oop_r_1326[idx] > 0.0 {
+                    oop_combos.push(ComboWeight { first: c1, second: c2, weight: oop_r_1326[idx] });
+                    oop_r.push(oop_r_1326[idx]);
+                    oop_idx_list.push(idx);
+                }
+                if ip_r_1326[idx] > 0.0 {
+                    ip_combos.push(ComboWeight { first: c1, second: c2, weight: ip_r_1326[idx] });
+                    ip_r.push(ip_r_1326[idx]);
+                    ip_idx_list.push(idx);
+                }
+            }
+            let mut icm = IcmConfig::new(pot, oop_stack, ip_stack, other_stacks, payouts).unwrap();
+            if pko_o > 0.0 || pko_i > 0.0 {
+                icm = icm.with_pko_bounties(pot, pko_o, pko_i).unwrap();
+            }
+            let hc = HuUtilityCurve::from_icm(&icm, pot, oop_stack, ip_stack);
+            let ctx = LeafEvalContext {
+                board: &board,
+                pot,
+                oop_total_commit: 0,
+                ip_total_commit: 0,
+                oop_stack,
+                ip_stack,
+                can_donk,
+                rake: pokedr_core::RakeConfig::NONE,
+                update_player: Player::Oop,
+                oop_combos: &oop_combos,
+                ip_combos: &ip_combos,
+                oop_reach: &oop_r,
+                ip_reach: &ip_r,
+            };
+            let mut out_o = vec![0.0f32; oop_combos.len()];
+            let mut out_i = vec![0.0f32; ip_combos.len()];
+            eval.evaluate_leaf_both_with_hu_curve(&ctx, &hc, &mut out_o, &mut out_i).unwrap();
+
+            let oop_sum: f32 = oop_r.iter().sum();
+            let ip_sum: f32 = ip_r.iter().sum();
+            let mut oop_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+            let mut ip_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+            let mut oop_card = [0.0f32; 52];
+            let mut ip_card = [0.0f32; 52];
+            for (k, &idx) in oop_idx_list.iter().enumerate() {
+                let v = oop_r[k] / oop_sum;
+                oop_norm[idx] = v;
+                oop_card[oop_combos[k].first.index()] += v;
+                oop_card[oop_combos[k].second.index()] += v;
+            }
+            for (k, &idx) in ip_idx_list.iter().enumerate() {
+                let v = ip_r[k] / ip_sum;
+                ip_norm[idx] = v;
+                ip_card[ip_combos[k].first.index()] += v;
+                ip_card[ip_combos[k].second.index()] += v;
+            }
+            let mut max_v_err = 0.0f32;
+            for (k, &idx) in oop_idx_list.iter().enumerate() {
+                let cw = oop_combos[k];
+                let m_ip = (1.0 - ip_card[cw.first.index()] - ip_card[cw.second.index()] + ip_norm[idx]).max(0.0);
+                let opp_mass = ip_sum * m_ip;
+                if opp_mass > 1e-4 {
+                    let rs_u = ((out_o[k] as f64 / opp_mass as f64 - hc.u_fold_oop) / hc.d_eff_oop) as f32;
+                    max_v_err = max_v_err.max((rs_u - pt_po[idx]).abs());
+                }
+            }
+            for (k, &idx) in ip_idx_list.iter().enumerate() {
+                let cw = ip_combos[k];
+                let m_oop = (1.0 - oop_card[cw.first.index()] - oop_card[cw.second.index()] + oop_norm[idx]).max(0.0);
+                let opp_mass = oop_sum * m_oop;
+                if opp_mass > 1e-4 {
+                    let rs_u = ((out_i[k] as f64 / opp_mass as f64 - hc.u_fold_ip) / hc.d_eff_ip) as f32;
+                    max_v_err = max_v_err.max((rs_u - pt_pi[idx]).abs());
+                }
+            }
+            println!(
+                "PDRVN016 E2E parity case {ci} ({b_str}, chipev={}, pko=({:.2},{:.2}), ac=({:.3},{:.3})): max_u_err={max_v_err:.2e}",
+                hc.is_chipev, pko_o, pko_i, hc.alpha_ceil(true), hc.alpha_ceil(false)
+            );
+            assert!(
+                max_v_err < 1e-3,
+                "case {ci}: PDRVN016 Rust<->PyTorch parity mismatch: max_u_err={max_v_err:.2e}"
             );
         }
     }

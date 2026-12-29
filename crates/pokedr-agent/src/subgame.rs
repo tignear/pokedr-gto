@@ -49,7 +49,7 @@ pub enum AgentMode {
     Match,
 }
 
-/// Tournament Malmuth-Harville ICM / FGS table context attached to a 2-player subgame.
+/// Tournament Malmuth-Harville ICM / FGS / PKO table context attached to a 2-player subgame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TournamentIcmSpec {
     /// Stacks of all other live (folded/idle) players at the table (in chips).
@@ -58,6 +58,14 @@ pub struct TournamentIcmSpec {
     pub payouts: Vec<f64>,
     /// Future Game Simulation lookahead horizon (`0` = static MH-ICM, `1` = FGS-1, `2` = FGS-2).
     pub fgs_depth: u8,
+    /// Table blinds / antes for FGS lookahead (chips).
+    pub sb: f64,
+    pub bb: f64,
+    pub ante: f64,
+    pub bb_ante: f64,
+    /// Optional PKO / Mystery Bounty raw equity bonus awarded when knocking out IP / OOP.
+    pub pko_bounty_oop: f64,
+    pub pko_bounty_ip: f64,
 }
 
 impl TournamentIcmSpec {
@@ -66,12 +74,78 @@ impl TournamentIcmSpec {
             other_stacks,
             payouts,
             fgs_depth: 0,
+            sb: 50.0,
+            bb: 100.0,
+            ante: 0.0,
+            bb_ante: 100.0,
+            pko_bounty_oop: 0.0,
+            pko_bounty_ip: 0.0,
         }
     }
 
     pub fn with_fgs_depth(mut self, depth: u8) -> Self {
         self.fgs_depth = depth;
         self
+    }
+
+    pub fn with_blinds(mut self, sb: f64, bb: f64, ante: f64, bb_ante: f64) -> Self {
+        self.sb = sb;
+        self.bb = bb;
+        self.ante = ante;
+        self.bb_ante = bb_ante;
+        self
+    }
+
+    pub fn with_pko_bounties(mut self, bounty_oop: f64, bounty_ip: f64) -> Self {
+        self.pko_bounty_oop = bounty_oop.max(0.0);
+        self.pko_bounty_ip = bounty_ip.max(0.0);
+        self
+    }
+
+    /// Build a fully configured `IcmConfig` (including FGS-1/2 65-knot curve and PKO bounties!).
+    pub fn build_icm_config(
+        &self,
+        root_pot: u32,
+        root_oop_stack: u32,
+        root_ip_stack: u32,
+    ) -> Result<pokedr_core::IcmConfig, String> {
+        let mut icm_cfg = pokedr_core::IcmConfig::new(
+            root_pot,
+            root_oop_stack,
+            root_ip_stack,
+            self.other_stacks.clone(),
+            self.payouts.clone(),
+        )?;
+        if self.fgs_depth > 0 {
+            let s_pair = root_oop_stack as f64 + root_ip_stack as f64 + root_pot as f64;
+            let n_knots = 65usize;
+            let mut knots = Vec::with_capacity(n_knots);
+            let mut stacks = Vec::with_capacity(2 + self.other_stacks.len());
+            for k in 0..n_knots {
+                let so = s_pair * (k as f64) / ((n_knots - 1) as f64);
+                let si = (s_pair - so).max(0.0);
+                stacks.clear();
+                stacks.push(so);
+                stacks.push(si);
+                stacks.extend_from_slice(&self.other_stacks);
+                let eq = crate::fgs::tournament_equities(
+                    &stacks,
+                    &self.payouts,
+                    self.sb,
+                    self.bb,
+                    self.ante,
+                    self.bb_ante,
+                    self.fgs_depth,
+                )?;
+                knots.push((so, eq[0], eq[1]));
+            }
+            icm_cfg = icm_cfg.with_custom_curve(root_pot, knots)?;
+        }
+        if self.pko_bounty_oop > 0.0 || self.pko_bounty_ip > 0.0 {
+            icm_cfg =
+                icm_cfg.with_pko_bounties(root_pot, self.pko_bounty_oop, self.pko_bounty_ip)?;
+        }
+        Ok(icm_cfg)
     }
 }
 
@@ -1221,13 +1295,7 @@ fn solve_postflop_subgame_inner(
                     .to_string(),
             );
         }
-        let icm_cfg = pokedr_core::IcmConfig::new(
-            root_pot,
-            root_oop_stack,
-            root_ip_stack,
-            icm_spec.other_stacks.clone(),
-            icm_spec.payouts.clone(),
-        )?;
+        let icm_cfg = icm_spec.build_icm_config(root_pot, root_oop_stack, root_ip_stack)?;
         solver.set_icm(icm_cfg)?;
     } else if config.rake.is_raked()
         && leaf_eval
@@ -2149,13 +2217,7 @@ pub fn solve_street_anchored_subgame_with_plan_and_deadline(
                     .to_string(),
             );
         }
-        let icm_cfg = pokedr_core::IcmConfig::new(
-            root_pot,
-            root_oop_stack,
-            root_ip_stack,
-            icm_spec.other_stacks.clone(),
-            icm_spec.payouts.clone(),
-        )?;
+        let icm_cfg = icm_spec.build_icm_config(root_pot, root_oop_stack, root_ip_stack)?;
         solver.set_icm(icm_cfg)?;
     } else if config.rake.is_raked()
         && leaf_eval

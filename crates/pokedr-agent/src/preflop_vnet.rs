@@ -20,7 +20,7 @@ use crate::value_net::{
     read_linear_coded, read_ln, read_table_coded, read_u32, silu_batch16, silu_inplace,
     write_f32_slice, write_linear_coded, write_ln, write_table_coded, write_u32,
 };
-use pokedr_core::{Card, LeafValueEvaluator};
+use pokedr_core::{Card, HuUtilityCurve, KAPPA_V16_DIM, LeafValueEvaluator};
 use std::cell::RefCell;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -30,10 +30,15 @@ use std::time::Instant;
 
 pub const PDRPFDS_MAGIC: &[u8; 8] = b"PDRPFDS1";
 pub const PDRPFDS2_MAGIC: &[u8; 8] = b"PDRPFDS2";
+pub const PDRPFDS3_MAGIC: &[u8; 8] = b"PDRPFDS3";
 pub const PDRPFVN_MAGIC: &[u8; 8] = b"PDRPFVN1";
 pub const PDRPFVN2_MAGIC: &[u8; 8] = b"PDRPFVN2";
+pub const PDRPFVN3_MAGIC: &[u8; 8] = b"PDRPFVN3";
 pub const PDRPFQ_MAGIC: &[u8; 8] = b"PDRPFQ01";
 pub const PDRPFQ2_MAGIC: &[u8; 8] = b"PDRPFQ02";
+pub const PDRPFQ3_MAGIC: &[u8; 8] = b"PDRPFQ03";
+
+pub const PF3_RISK_DIM: usize = 2 * KAPPA_V16_DIM;
 
 pub const PF_GLOBAL_DIM: usize = 39;
 pub const PF2_GLOBAL_DIM: usize = 42;
@@ -441,8 +446,74 @@ pub struct PreflopFlopAvgNet {
     // Round 2 AdaLN Decoder + EQR / SmoothSPR Head
     pub dec_block: AdaLNResBlockWeights,
     pub out_norm: LayerNormWeights,
-    pub out_proj: LinearWeights, // C -> 2 (v1) or C -> 6 (v2)
+    pub out_proj: LinearWeights, // C -> 2 (v1) or C -> 6 (v2/v3)
     pub spr_scale: f32,
+    pub icm_v3: Option<PreflopIcmAdapterV3>,
+}
+
+/// Strictly Independently Affine-Invariant `PDRPFVN3-ICM` General-Utility Adapter (~20K params).
+///
+/// Conditions 1,755-Flop-Integrated `PreflopFlopAvgNet` (`PDRPFVN2`) on ANY `HuUtilityCurve`
+/// (ChipEV, 2..9-max MH-ICM, FGS-1/2, Satellites, PKO/Mystery Bounty, or Capped Rake):
+/// - Zero-initialized, bias-free risk adapters (`kappa_v16[14]`, zero `w_O - w_I`) -> 0 ULPs ChipEV parity!
+/// - Non-zero-sum transfer residual (`nzs_transfer_sb / nzs_transfer_bb`)
+/// - Exact-ChipEV-Identity Smooth Ceiling Warp + Coupled PKO Step Head (`ko_head`, `c_ko_raw`)
+/// - Exact 2D `conv(Gamma)` projection guaranteeing bystander prize-pool conservation in `mtt_preflop.rs`!
+#[derive(Debug, Clone)]
+pub struct PreflopIcmAdapterV3 {
+    pub g_risk_proj: LinearWeights,
+    pub c1_ada_risk: LinearWeights,
+    pub dom_risk: LinearWeights,
+    pub dec_ada_risk: LinearWeights,
+    pub nzs_transfer_sb: LinearWeights,
+    pub nzs_transfer_bb: LinearWeights,
+    pub ko_head: LinearWeights,
+    pub c_ko_raw: f32,
+}
+
+impl PreflopIcmAdapterV3 {
+    pub fn zero_init(global_h: usize, combo_h: usize) -> Self {
+        Self {
+            g_risk_proj: LinearWeights::new(
+                PF3_RISK_DIM,
+                global_h,
+                vec![0.0; global_h * PF3_RISK_DIM],
+                vec![0.0; global_h],
+            ),
+            c1_ada_risk: LinearWeights::new(
+                PF3_RISK_DIM,
+                combo_h * 3,
+                vec![0.0; combo_h * 3 * PF3_RISK_DIM],
+                vec![0.0; combo_h * 3],
+            ),
+            dom_risk: LinearWeights::new(
+                PF3_RISK_DIM,
+                combo_h,
+                vec![0.0; combo_h * PF3_RISK_DIM],
+                vec![0.0; combo_h],
+            ),
+            dec_ada_risk: LinearWeights::new(
+                PF3_RISK_DIM,
+                combo_h * 3,
+                vec![0.0; combo_h * 3 * PF3_RISK_DIM],
+                vec![0.0; combo_h * 3],
+            ),
+            nzs_transfer_sb: LinearWeights::new(
+                PF3_RISK_DIM,
+                1,
+                vec![0.0; PF3_RISK_DIM],
+                vec![0.0; 1],
+            ),
+            nzs_transfer_bb: LinearWeights::new(
+                PF3_RISK_DIM,
+                1,
+                vec![0.0; PF3_RISK_DIM],
+                vec![0.0; 1],
+            ),
+            ko_head: LinearWeights::new(combo_h, 1, vec![0.0; combo_h], vec![0.0; 1]),
+            c_ko_raw: 0.0,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -474,6 +545,13 @@ struct PfVnetScratch {
     state2: Vec<[f32; 16]>,
     buf2_1: Vec<[f32; 16]>,
     ffn_buf: Vec<[f32; 16]>,
+    // Zero-alloc reusable buffers for PDRPFVN3-ICM risk conditioning
+    risk_c1_sb: Vec<f32>,
+    risk_c1_bb: Vec<f32>,
+    risk_dom_sb: Vec<f32>,
+    risk_dom_bb: Vec<f32>,
+    risk_dec_sb: Vec<f32>,
+    risk_dec_bb: Vec<f32>,
 }
 
 thread_local! {
@@ -528,7 +606,13 @@ impl PreflopFlopAvgNet {
         if codec == WeightCodec::F32 {
             return self.write_to_coded(w, WeightCodec::F32);
         }
-        let qmagic = if self.version >= 2 { PDRPFQ2_MAGIC } else { PDRPFQ_MAGIC };
+        let qmagic = if self.icm_v3.is_some() {
+            PDRPFQ3_MAGIC
+        } else if self.version >= 2 {
+            PDRPFQ2_MAGIC
+        } else {
+            PDRPFQ_MAGIC
+        };
         w.write_all(qmagic)
             .map_err(|e| format!("write pdrpfq magic failed: {e}"))?;
         w.write_all(&[codec as u8])
@@ -538,7 +622,13 @@ impl PreflopFlopAvgNet {
 
     fn write_to_coded<W: Write>(&self, w: &mut W, codec: WeightCodec) -> Result<(), String> {
         if codec == WeightCodec::F32 {
-            let magic = if self.version >= 2 { PDRPFVN2_MAGIC } else { PDRPFVN_MAGIC };
+            let magic = if self.icm_v3.is_some() {
+                PDRPFVN3_MAGIC
+            } else if self.version >= 2 {
+                PDRPFVN2_MAGIC
+            } else {
+                PDRPFVN_MAGIC
+            };
             w.write_all(magic)
                 .map_err(|e| format!("write magic failed: {e}"))?;
         }
@@ -602,7 +692,18 @@ impl PreflopFlopAvgNet {
         write_linear_coded(w, &self.dec_block.ada, codec)?;
         write_ln(w, &self.out_norm)?;
         write_linear_coded(w, &self.out_proj, codec)?;
-        write_f32_slice(w, &[self.spr_scale])
+        write_f32_slice(w, &[self.spr_scale])?;
+        if let Some(ta) = &self.icm_v3 {
+            write_table_coded(w, &ta.g_risk_proj.weight, codec)?;
+            write_table_coded(w, &ta.c1_ada_risk.weight, codec)?;
+            write_table_coded(w, &ta.dom_risk.weight, codec)?;
+            write_table_coded(w, &ta.dec_ada_risk.weight, codec)?;
+            write_table_coded(w, &ta.nzs_transfer_sb.weight, codec)?;
+            write_table_coded(w, &ta.nzs_transfer_bb.weight, codec)?;
+            write_linear_coded(w, &ta.ko_head, codec)?;
+            write_f32_slice(w, &[ta.c_ko_raw])?;
+        }
+        Ok(())
     }
 
     pub fn read_from<R: Read>(r: &mut R) -> Result<Self, String> {
@@ -613,6 +714,8 @@ impl PreflopFlopAvgNet {
             (1u32, WeightCodec::F32)
         } else if &magic == PDRPFVN2_MAGIC {
             (2u32, WeightCodec::F32)
+        } else if &magic == PDRPFVN3_MAGIC {
+            (3u32, WeightCodec::F32)
         } else if &magic == PDRPFQ_MAGIC {
             let mut c = [0u8; 1];
             r.read_exact(&mut c)
@@ -623,6 +726,11 @@ impl PreflopFlopAvgNet {
             r.read_exact(&mut c)
                 .map_err(|e| format!("failed to read pdrpfq2 codec: {e}"))?;
             (2u32, WeightCodec::from_u8(c[0])?)
+        } else if &magic == PDRPFQ3_MAGIC {
+            let mut c = [0u8; 1];
+            r.read_exact(&mut c)
+                .map_err(|e| format!("failed to read pdrpfq3 codec: {e}"))?;
+            (3u32, WeightCodec::from_u8(c[0])?)
         } else {
             return Err(format!("invalid pdrpfvn magic: {magic:?}"));
         };
@@ -698,6 +806,28 @@ impl PreflopFlopAvgNet {
         let out_norm = read_ln(r, ch)?;
         let out_proj = read_linear_coded(r, ch, out_dim, codec)?;
         let spr_scale = read_f32_vec(r, 1)?[0];
+        let icm_v3 = if version >= 3 {
+            let g_w = read_table_coded(r, gh * PF3_RISK_DIM, codec)?;
+            let c1_w = read_table_coded(r, ch * 3 * PF3_RISK_DIM, codec)?;
+            let dm_w = read_table_coded(r, ch * PF3_RISK_DIM, codec)?;
+            let dc_w = read_table_coded(r, ch * 3 * PF3_RISK_DIM, codec)?;
+            let nzs_sb = read_table_coded(r, PF3_RISK_DIM, codec)?;
+            let nzs_bb = read_table_coded(r, PF3_RISK_DIM, codec)?;
+            let ko_head = read_linear_coded(r, ch, 1, codec)?;
+            let c_ko_raw = read_f32_vec(r, 1)?[0];
+            Some(PreflopIcmAdapterV3 {
+                g_risk_proj: LinearWeights::new(PF3_RISK_DIM, gh, g_w, vec![0.0; gh]),
+                c1_ada_risk: LinearWeights::new(PF3_RISK_DIM, ch * 3, c1_w, vec![0.0; ch * 3]),
+                dom_risk: LinearWeights::new(PF3_RISK_DIM, ch, dm_w, vec![0.0; ch]),
+                dec_ada_risk: LinearWeights::new(PF3_RISK_DIM, ch * 3, dc_w, vec![0.0; ch * 3]),
+                nzs_transfer_sb: LinearWeights::new(PF3_RISK_DIM, 1, nzs_sb, vec![0.0; 1]),
+                nzs_transfer_bb: LinearWeights::new(PF3_RISK_DIM, 1, nzs_bb, vec![0.0; 1]),
+                ko_head,
+                c_ko_raw,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             version,
             global_h: gh,
@@ -725,7 +855,12 @@ impl PreflopFlopAvgNet {
             out_norm,
             out_proj,
             spr_scale,
+            icm_v3,
         })
+    }
+
+    pub fn supports_hu_utility_curve(&self) -> bool {
+        self.icm_v3.is_some()
     }
 
     /// Construct a zero-delta neutral test network (predicts exact all-in showdown equity).
@@ -800,6 +935,7 @@ impl PreflopFlopAvgNet {
             out_norm: z_ln(ch),
             out_proj: z_lin(ch, 6),
             spr_scale: 0.0,
+            icm_v3: None,
         }
     }
 
@@ -821,6 +957,26 @@ impl PreflopFlopAvgNet {
         can_donk: bool,
         sb_norm: &[f32; NUM_CLASSES_169],
         bb_norm: &[f32; NUM_CLASSES_169],
+    ) -> (
+        [f32; NUM_CLASSES_169],
+        [f32; NUM_CLASSES_169],
+        [f32; NUM_CLASSES_169],
+        [f32; NUM_CLASSES_169],
+        f32,
+    ) {
+        self.forward_raw_cond_ev_ex(pot, eff_stack, can_donk, sb_norm, bb_norm, None)
+    }
+
+    /// Raw (unprojected) conditional utility prediction `(pred_sb [IP], pred_bb [OOP])` with optional
+    /// unified `HuUtilityCurve` conditioning (`PDRPFVN3-ICM`).
+    pub fn forward_raw_cond_ev_ex(
+        &self,
+        pot: u32,
+        eff_stack: u32,
+        can_donk: bool,
+        sb_norm: &[f32; NUM_CLASSES_169],
+        bb_norm: &[f32; NUM_CLASSES_169],
+        hu_curve: Option<&HuUtilityCurve>,
     ) -> (
         [f32; NUM_CLASSES_169],
         [f32; NUM_CLASSES_169],
@@ -875,6 +1031,16 @@ impl PreflopFlopAvgNet {
 
         let mut pred_sb = [0.0f32; NUM_CLASSES_169];
         let mut pred_bb = [0.0f32; NUM_CLASSES_169];
+        let active_v3 = hu_curve
+            .filter(|c| !c.is_chipev)
+            .and_then(|hc| {
+                self.icm_v3.as_ref().map(|ta| {
+                    // Seat convention: SB = IP (is_oop=false), BB = OOP (is_oop=true)!
+                    let r_sb = hc.risk_role_28(false);
+                    let r_bb = hc.risk_role_28(true);
+                    (hc, ta, r_sb, r_bb)
+                })
+            });
 
         PF_VNET_SCRATCH.with(|cell| {
             let mut guard = cell.borrow_mut();
@@ -898,8 +1064,26 @@ impl PreflopFlopAvgNet {
             s.buf2_1.resize(ch * 2, [0.0; B]);
             s.ffn_buf.resize(ch * 2, [0.0; B]);
 
-            // 1. Global trunk
+            // 1. Global trunk (+ zero-init PDRPFVN3-ICM risk projection)
             linear_forward(&self.g_in_proj, g_in, &mut s.g_buf1);
+            if let Some((_, ta, ref r_sb, ref r_bb)) = active_v3 {
+                linear_forward(&ta.g_risk_proj, r_sb, &mut s.g_buf2);
+                for i in 0..gh {
+                    s.g_buf1[i] += s.g_buf2[i];
+                }
+                s.risk_c1_sb.resize(ch * 3, 0.0);
+                s.risk_c1_bb.resize(ch * 3, 0.0);
+                s.risk_dom_sb.resize(ch, 0.0);
+                s.risk_dom_bb.resize(ch, 0.0);
+                s.risk_dec_sb.resize(ch * 3, 0.0);
+                s.risk_dec_bb.resize(ch * 3, 0.0);
+                linear_forward(&ta.c1_ada_risk, r_sb, &mut s.risk_c1_sb);
+                linear_forward(&ta.c1_ada_risk, r_bb, &mut s.risk_c1_bb);
+                linear_forward(&ta.dom_risk, r_sb, &mut s.risk_dom_sb);
+                linear_forward(&ta.dom_risk, r_bb, &mut s.risk_dom_bb);
+                linear_forward(&ta.dec_ada_risk, r_sb, &mut s.risk_dec_sb);
+                linear_forward(&ta.dec_ada_risk, r_bb, &mut s.risk_dec_bb);
+            }
             layer_norm_into(&self.g_in_norm, &s.g_buf1, &mut s.g_state);
             silu_inplace(&mut s.g_state);
             layer_norm_into(&self.g_block.norm1, &s.g_state, &mut s.g_buf1);
@@ -914,7 +1098,7 @@ impl PreflopFlopAvgNet {
             silu_inplace(&mut s.ctx_silu);
             linear_forward(&self.g_to_c, &s.ctx_silu, &mut s.g_emb);
 
-            // 2. Round 1 AdaLN per-class encoder (SB seat=0, BB seat=1)
+            // 2. Round 1 AdaLN per-class encoder (SB seat=0 [IP], BB seat=1 [OOP])
             linear_forward(&self.c1_block.ada, &s.ctx_silu, &mut s.ada_mod);
             for side in 0..2usize {
                 let feats = if side == 0 { &f_sb } else { &f_bb };
@@ -945,9 +1129,15 @@ impl PreflopFlopAvgNet {
                     silu_batch16(&mut s.state);
 
                     layer_norm_batch16(&self.c1_block.norm1, &s.state, &mut s.buf1);
+                    let r_c1: Option<&[f32]> = if active_v3.is_some() {
+                        Some(if side == 0 { &s.risk_c1_sb } else { &s.risk_c1_bb })
+                    } else {
+                        None
+                    };
                     for d in 0..ch {
-                        let sc = 1.0 + s.ada_mod[ch + d];
-                        let sh = s.ada_mod[d];
+                        let (d_sh, d_sc) = r_c1.map_or((0.0, 0.0), |rc| (rc[d], rc[ch + d]));
+                        let sc = 1.0 + s.ada_mod[ch + d] + d_sc;
+                        let sh = s.ada_mod[d] + d_sh;
                         for b in 0..B {
                             s.buf1[d][b] = s.buf1[d][b] * sc + sh;
                         }
@@ -958,7 +1148,8 @@ impl PreflopFlopAvgNet {
                     linear_batch16(&self.c1_block.fc2, &s.buf1, &mut s.buf2);
                     let out_emb = if side == 0 { &mut s.c_sb } else { &mut s.c_bb };
                     for d in 0..ch {
-                        let gt = 1.0 + s.ada_mod[2 * ch + d];
+                        let d_gt = r_c1.map_or(0.0, |rc| rc[2 * ch + d]);
+                        let gt = 1.0 + s.ada_mod[2 * ch + d] + d_gt;
                         for b in 0..count {
                             out_emb[(start + b) * ch + d] = s.state[d][b] + gt * s.buf2[d][b];
                         }
@@ -1165,11 +1356,22 @@ impl PreflopFlopAvgNet {
                         s.state2[ch][lane] = (m * nb as f32).ln_1p() / 3.0;
                     }
                     linear_batch16(&self.dom.bin_in_proj, &s.state2[..ch + 2], &mut s.buf1);
+                    let r_dom: Option<&[f32]> = if active_v3.is_some() {
+                        Some(if side == 0 { &s.risk_dom_sb } else { &s.risk_dom_bb })
+                    } else {
+                        None
+                    };
                     for lane in 0..count {
                         let ti = tok_base + bs + lane;
                         let pos_r = &self.dom.bin_pos[ti * ch..(ti + 1) * ch];
-                        for d in 0..ch {
-                            s.tokens[ti * ch + d] = s.buf1[d][lane] + pos_r[d];
+                        if let Some(rd) = r_dom {
+                            for d in 0..ch {
+                                s.tokens[ti * ch + d] = s.buf1[d][lane] + rd[d] + pos_r[d];
+                            }
+                        } else {
+                            for d in 0..ch {
+                                s.tokens[ti * ch + d] = s.buf1[d][lane] + pos_r[d];
+                            }
                         }
                     }
                     bs += count;
@@ -1366,19 +1568,28 @@ impl PreflopFlopAvgNet {
             }
             let mut t_sb = [0.0f32; NUM_CLASSES_169];
             let mut t_bb = [0.0f32; NUM_CLASSES_169];
+            let (nz_sb, nz_bb) = if let Some((_, ta, ref r_sb, ref r_bb)) = active_v3 {
+                let mut o1 = [0.0f32; 1];
+                let mut o2 = [0.0f32; 1];
+                linear_forward(&ta.nzs_transfer_sb, r_sb, &mut o1);
+                linear_forward(&ta.nzs_transfer_bb, r_bb, &mut o2);
+                (o1[0], o2[0])
+            } else {
+                (0.0, 0.0)
+            };
             for c in 0..NUM_CLASSES_169 {
                 let ps = eq_to_bin_pos(eq_sb[c]);
                 let b0 = ps.floor().clamp(0.0, max_b) as usize;
                 let fs = (ps - b0 as f32).clamp(0.0, 1.0);
-                t_sb[c] = t_bin_sb[b0] * (1.0 - fs) + t_bin_sb[b0 + 1] * fs;
+                t_sb[c] = t_bin_sb[b0] * (1.0 - fs) + t_bin_sb[b0 + 1] * fs + nz_sb;
 
                 let pb = eq_to_bin_pos(eq_bb[c]);
                 let b0 = pb.floor().clamp(0.0, max_b) as usize;
                 let fb = (pb - b0 as f32).clamp(0.0, 1.0);
-                t_bb[c] = t_bin_bb[b0] * (1.0 - fb) + t_bin_bb[b0 + 1] * fb;
+                t_bb[c] = t_bin_bb[b0] * (1.0 - fb) + t_bin_bb[b0 + 1] * fb + nz_bb;
             }
 
-            // 6. Round 2 AdaLN Decoder + EQR (v1) / 6-Basis SmoothSPR (v2) Output Head
+            // 6. Round 2 AdaLN Decoder + EQR / SmoothSPR + Optional PDRPFVN3-ICM Warp & PKO Head
             linear_forward(&self.dec_block.ada, &s.ctx_silu, &mut s.ada_mod);
 
             for side in 0..2usize {
@@ -1386,6 +1597,26 @@ impl PreflopFlopAvgNet {
                     (&eq_sb, &t_sb, &mut pred_sb)
                 } else {
                     (&eq_bb, &t_bb, &mut pred_bb)
+                };
+                let r_dec: Option<&[f32]> = if active_v3.is_some() {
+                    Some(if side == 0 { &s.risk_dec_sb } else { &s.risk_dec_bb })
+                } else {
+                    None
+                };
+                let (ac_side, dko_side, s_ko) = if let Some((hc, ta, _, _)) = &active_v3 {
+                    let is_oop = side == 1;
+                    let c_ko = if ta.c_ko_raw > 20.0 {
+                        ta.c_ko_raw
+                    } else {
+                        ta.c_ko_raw.exp().ln_1p()
+                    } + 0.1;
+                    (
+                        hc.alpha_ceil(is_oop) as f32,
+                        hc.delta_ko_raw(is_oop) as f32,
+                        spr / (spr + c_ko),
+                    )
+                } else {
+                    (1.0, 0.0, 0.0)
                 };
                 let mut start = 0usize;
                 while start < NUM_CLASSES_169 {
@@ -1407,8 +1638,9 @@ impl PreflopFlopAvgNet {
                     }
                     layer_norm_batch16(&self.dec_block.norm1, &s.state, &mut s.buf1);
                     for d in 0..ch {
-                        let sc = 1.0 + s.ada_mod[ch + d];
-                        let sh = s.ada_mod[d];
+                        let (d_sh, d_sc) = r_dec.map_or((0.0, 0.0), |rd| (rd[d], rd[ch + d]));
+                        let sc = 1.0 + s.ada_mod[ch + d] + d_sc;
+                        let sh = s.ada_mod[d] + d_sh;
                         for b in 0..B {
                             s.buf1[d][b] = s.buf1[d][b] * sc + sh;
                         }
@@ -1418,12 +1650,30 @@ impl PreflopFlopAvgNet {
                     layer_norm_batch16(&self.dec_block.norm2, &s.buf2, &mut s.buf1);
                     linear_batch16(&self.dec_block.fc2, &s.buf1, &mut s.buf2);
                     for d in 0..ch {
-                        let gt = 1.0 + s.ada_mod[2 * ch + d];
+                        let d_gt = r_dec.map_or(0.0, |rd| rd[2 * ch + d]);
+                        let gt = 1.0 + s.ada_mod[2 * ch + d] + d_gt;
                         for b in 0..B {
                             s.state[d][b] += gt * s.buf2[d][b];
                         }
                     }
                     layer_norm_batch16(&self.out_norm, &s.state, &mut s.buf1);
+                    let mut ko_p = [0.0f32; B];
+                    if dko_side > 0.0 {
+                        if let Some((_, ta, _, _)) = &active_v3 {
+                            let wk = &ta.ko_head.weight[..ch];
+                            let mut zk = [ta.ko_head.bias[0]; B];
+                            for j in 0..ch {
+                                let wj = wk[j];
+                                let xj = &s.buf1[j];
+                                for b in 0..B {
+                                    zk[b] += wj * xj[b];
+                                }
+                            }
+                            for b in 0..count {
+                                ko_p[b] = 1.0 / (1.0 + (-zk[b]).exp());
+                            }
+                        }
+                    }
                     if is_v2 {
                         let mut acc = [0.0f32; B];
                         for m in 0..6usize {
@@ -1444,7 +1694,18 @@ impl PreflopFlopAvgNet {
                         }
                         for b in 0..count {
                             let c = start + b;
-                            out_pred[c] = eq_side[c] + acc[b] + spr_gate * t_side[c];
+                            let x = eq_side[c] + acc[b] + spr_gate * t_side[c];
+                            if active_v3.is_some() {
+                                let z = 20.0 * (x - 1.0);
+                                let sp = if z > 20.0 { z } else { z.exp().ln_1p() } * 0.05;
+                                let mut v = x + (ac_side - 1.0) * sp;
+                                if dko_side > 0.0 {
+                                    v += dko_side * eq_side[c] * ko_p[b] * s_ko;
+                                }
+                                out_pred[c] = v;
+                            } else {
+                                out_pred[c] = x;
+                            }
                         }
                     } else {
                         let w0 = &self.out_proj.weight[0..ch];
@@ -1474,6 +1735,42 @@ impl PreflopFlopAvgNet {
         });
 
         (pred_sb, pred_bb, m_bb, m_sb, total_mass)
+    }
+
+    /// Evaluate exact `conv(Gamma)`-projected conditional normalized utilities `(cond_sb [IP], cond_bb [OOP])`
+    /// under any unified `HuUtilityCurve` (`PDRPFVN3-ICM`).
+    ///
+    /// - When `curve.is_chipev`: reduces identically to `evaluate_cond_ev_both`!
+    /// - Strictly independently affine-invariant AND guarantees `(E[u_OOP], E[u_IP]) in conv(Gamma)`
+    ///   so `mtt_preflop.rs` conserves global prize pool to `< 1e-12`!
+    pub fn evaluate_cond_ev_both_with_hu_curve(
+        &self,
+        pot: u32,
+        eff_stack: u32,
+        can_donk: bool,
+        sb_reach: &[f32; NUM_CLASSES_169],
+        bb_reach: &[f32; NUM_CLASSES_169],
+        curve: &HuUtilityCurve,
+    ) -> ([f32; NUM_CLASSES_169], [f32; NUM_CLASSES_169]) {
+        if curve.is_chipev || self.icm_v3.is_none() {
+            return self.evaluate_cond_ev_both(pot, eff_stack, can_donk, sb_reach, bb_reach);
+        }
+        let (sb_norm, _) = normalize_reach_169(sb_reach);
+        let (bb_norm, _) = normalize_reach_169(bb_reach);
+        let (mut pred_sb, mut pred_bb, m_bb, m_sb, total_mass) =
+            self.forward_raw_cond_ev_ex(pot, eff_stack, can_donk, &sb_norm, &bb_norm, Some(curve));
+        if total_mass <= 1e-12 {
+            return (pred_sb, pred_bb);
+        }
+        let mut w_sb = [0.0f32; NUM_CLASSES_169];
+        let mut w_bb = [0.0f32; NUM_CLASSES_169];
+        for c in 0..NUM_CLASSES_169 {
+            w_sb[c] = sb_norm[c] * m_bb[c];
+            w_bb[c] = bb_norm[c] * m_sb[c];
+        }
+        // OOP = BB, IP = SB!
+        curve.project_combos_to_conv_gamma(&mut pred_bb, &mut pred_sb, &w_bb, &w_sb, total_mass);
+        (pred_sb, pred_bb)
     }
 
     /// Evaluate exact box-constrained zero-sum conditional pot-fraction EVs `(cond_sb, cond_bb)`

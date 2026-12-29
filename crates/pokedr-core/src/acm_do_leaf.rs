@@ -36,7 +36,7 @@ use crate::acm_do_turn::{
 };
 use crate::cards::Board;
 use crate::cfr_config::{RealCfrAverageStrategy, RealCfrConfig, RealCfrVariant};
-use crate::icm::{IcmConfig, LeafUtilityCurve};
+use crate::icm::{HuUtilityCurve, IcmConfig, LeafUtilityCurve};
 use crate::node_cfr::{FlopAllInMatrix, LeafEvalContext, LeafValueEvaluator, NodeLocalCfrSolver, RakeConfig};
 use crate::range::{ComboWeight, RangeSpec};
 use crate::tree::{
@@ -476,9 +476,19 @@ impl LeafProbeContext {
             ip_reach,
         };
         if let Some(ref icm) = self.icm {
-            let curve = LeafUtilityCurve::from_icm_at_commit(icm, pot, oop_c, ip_c);
+            if self.leaf_eval.supports_hu_utility_curve() {
+                let hc = HuUtilityCurve::from_icm_at_commit(icm, pot, oop_c, ip_c);
+                self.leaf_eval
+                    .evaluate_leaf_both_with_hu_curve(&lctx, &hc, out_oop, out_ip)?;
+            } else {
+                let curve = LeafUtilityCurve::from_icm_at_commit(icm, pot, oop_c, ip_c);
+                self.leaf_eval
+                    .evaluate_leaf_both_with_curve(&lctx, &curve, out_oop, out_ip)?;
+            }
+        } else if self.rake.is_raked() && self.leaf_eval.supports_hu_utility_curve() {
+            let hc = HuUtilityCurve::from_rake(self.rake, pot, rem_stack, rem_stack, oop_c, ip_c);
             self.leaf_eval
-                .evaluate_leaf_both_with_curve(&lctx, &curve, out_oop, out_ip)?;
+                .evaluate_leaf_both_with_hu_curve(&lctx, &hc, out_oop, out_ip)?;
         } else if self.rake.is_raked() && self.leaf_eval.supports_utility_curve() {
             let curve = LeafUtilityCurve::from_rake(self.rake, pot, rem_stack, rem_stack, oop_c, ip_c);
             self.leaf_eval

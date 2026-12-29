@@ -3531,7 +3531,7 @@ pub fn run_generate_tourney_dataset(
         log_interval,
     )?;
     println!(
-        "Done! attempted={} kept={} exact 49x48 tourney trees in {:.1}s -> samples={} (mean_nc={:.4}p) regimes=[ce={}, icm={}, fgs={}, sat={}, rake={}] -> {}, {}",
+        "Done! attempted={} kept={} exact 49x48 tourney trees in {:.1}s -> samples={} (mean_nc={:.4}p) regimes=[ce={}, icm={}, fgs={}, sat={}, rake={}, pko={}] -> {}, {} (+ .pdrtc2)",
         stats.trees_attempted,
         stats.trees_kept,
         stats.elapsed_s,
@@ -3542,6 +3542,7 @@ pub fn run_generate_tourney_dataset(
         stats.regime_counts[2],
         stats.regime_counts[3],
         stats.regime_counts[4],
+        stats.regime_counts[5],
         out.display(),
         curve_path.display(),
     );

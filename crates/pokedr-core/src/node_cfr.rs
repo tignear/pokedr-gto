@@ -1,5 +1,5 @@
 use crate::cards::{Board, Card};
-use crate::icm::{IcmConfig, LeafUtilityCurve};
+use crate::icm::{HuUtilityCurve, IcmConfig, LeafUtilityCurve};
 use crate::isomorphism::{all_suit_permutations, private_combo_permutation_indices};
 use crate::range::{ComboWeight, RangeSpec};
 use crate::terminal_cfv::{
@@ -176,6 +176,44 @@ pub trait LeafValueEvaluator: Send + Sync + std::fmt::Debug {
         &self,
         ctx: &LeafEvalContext<'_>,
         _curve: &LeafUtilityCurve,
+        out_oop: &mut [f32],
+        out_ip: &mut [f32],
+    ) -> Result<(), String> {
+        self.evaluate_leaf_both(ctx, out_oop, out_ip)
+    }
+
+    /// Whether this evaluator supports unified `HuUtilityCurve` conditioning (`PDRVN016-ICM`,
+    /// strictly independently affine-invariant with Curve-Native GameHead + PKO step + `conv(Gamma)`).
+    fn supports_hu_utility_curve(&self) -> bool {
+        false
+    }
+
+    /// Evaluate a single player's counterfactual values under an explicit `HuUtilityCurve`.
+    fn evaluate_leaf_with_hu_curve(
+        &self,
+        ctx: &LeafEvalContext<'_>,
+        curve: &HuUtilityCurve,
+        out: &mut [f32],
+    ) -> Result<(), String> {
+        if curve.is_chipev {
+            return self.evaluate_leaf(ctx, out);
+        }
+        let mut oop_tmp = vec![0.0f32; ctx.oop_combos.len()];
+        let mut ip_tmp = vec![0.0f32; ctx.ip_combos.len()];
+        self.evaluate_leaf_both_with_hu_curve(ctx, curve, &mut oop_tmp, &mut ip_tmp)?;
+        match ctx.update_player {
+            Player::Oop => out.copy_from_slice(&oop_tmp),
+            Player::Ip => out.copy_from_slice(&ip_tmp),
+        }
+        Ok(())
+    }
+
+    /// Evaluate both OOP and IP counterfactual values simultaneously under an explicit
+    /// `HuUtilityCurve`, returning values directly in the solver's native utility scale.
+    fn evaluate_leaf_both_with_hu_curve(
+        &self,
+        ctx: &LeafEvalContext<'_>,
+        _curve: &HuUtilityCurve,
         out_oop: &mut [f32],
         out_ip: &mut [f32],
     ) -> Result<(), String> {
@@ -777,6 +815,8 @@ pub struct NodeLocalCfrSolver {
     /// Precomputed per-node `LeafUtilityCurve` for curve-capable evaluators (`PDRVN015-Tourney`),
     /// eliminating per-iteration `O(N 2^N)` ICM DP overhead inside CFR!
     leaf_utility_curves: Vec<Option<LeafUtilityCurve>>,
+    /// Precomputed per-node `HuUtilityCurve` for unified `PDRVN016-ICM` evaluators!
+    leaf_hu_curves: Vec<Option<HuUtilityCurve>>,
     /// Precomputed per-node ICM fold/showdown payoffs (`O(1)` lookup inside CFR instead of
     /// recomputing `O(N 2^N)` Malmuth-Harville DP on every terminal on every iteration!).
     icm_fold_cache: Vec<(f32, f32)>,
@@ -1199,6 +1239,7 @@ impl NodeLocalCfrSolver {
             rake: RakeConfig::NONE,
             icm: None,
             leaf_utility_curves: Vec::new(),
+            leaf_hu_curves: Vec::new(),
             icm_fold_cache: Vec::new(),
             icm_showdown_cache: Vec::new(),
         };
@@ -1308,15 +1349,21 @@ impl NodeLocalCfrSolver {
             self.icm_showdown_cache.clear();
         }
 
+        let supports_hu = self
+            .leaf_evaluator
+            .as_ref()
+            .is_some_and(|e| e.supports_hu_utility_curve());
         let supports = self
             .leaf_evaluator
             .as_ref()
-            .is_some_and(|e| e.supports_utility_curve());
+            .is_some_and(|e| e.supports_utility_curve() || e.supports_hu_utility_curve());
         if !supports || (self.icm.is_none() && !self.rake.is_raked()) {
             self.leaf_utility_curves.clear();
+            self.leaf_hu_curves.clear();
             return;
         }
-        let mut curves = vec![None; n];
+        let mut curves = if supports_hu { Vec::new() } else { vec![None; n] };
+        let mut hu_curves = if supports_hu { vec![None; n] } else { Vec::new() };
         for (nid, cell) in self.nodes.iter().enumerate() {
             let node = cell.get();
             if matches!(
@@ -1326,27 +1373,49 @@ impl NodeLocalCfrSolver {
                     ..
                 }
             ) {
-                let c = if let Some(ref icm) = self.icm {
-                    LeafUtilityCurve::from_icm_at_commit(
-                        icm,
-                        node.pot,
-                        node.oop_total_commit,
-                        node.ip_total_commit,
-                    )
+                if supports_hu {
+                    let hc = if let Some(ref icm) = self.icm {
+                        HuUtilityCurve::from_icm_at_commit(
+                            icm,
+                            node.pot,
+                            node.oop_total_commit,
+                            node.ip_total_commit,
+                        )
+                    } else {
+                        HuUtilityCurve::from_rake(
+                            self.rake,
+                            node.pot,
+                            node.oop_stack,
+                            node.ip_stack,
+                            node.oop_total_commit,
+                            node.ip_total_commit,
+                        )
+                    };
+                    hu_curves[nid] = Some(hc);
                 } else {
-                    LeafUtilityCurve::from_rake(
-                        self.rake,
-                        node.pot,
-                        node.oop_stack,
-                        node.ip_stack,
-                        node.oop_total_commit,
-                        node.ip_total_commit,
-                    )
-                };
-                curves[nid] = Some(c);
+                    let c = if let Some(ref icm) = self.icm {
+                        LeafUtilityCurve::from_icm_at_commit(
+                            icm,
+                            node.pot,
+                            node.oop_total_commit,
+                            node.ip_total_commit,
+                        )
+                    } else {
+                        LeafUtilityCurve::from_rake(
+                            self.rake,
+                            node.pot,
+                            node.oop_stack,
+                            node.ip_stack,
+                            node.oop_total_commit,
+                            node.ip_total_commit,
+                        )
+                    };
+                    curves[nid] = Some(c);
+                }
             }
         }
         self.leaf_utility_curves = curves;
+        self.leaf_hu_curves = hu_curves;
     }
 
     /// Attach an exact Malmuth-Harville tournament ICM payoff model to this subgame solver.
@@ -3052,7 +3121,13 @@ impl NodeLocalCfrSolver {
                                         oop_reach: &oop_reaches[nid],
                                         ip_reach: &ip_reaches[nid],
                                     };
-                                    if let Some(curve) =
+                                    if let Some(hc) =
+                                        self.leaf_hu_curves.get(nid).and_then(|c| c.as_ref())
+                                    {
+                                        evaluator.evaluate_leaf_both_with_hu_curve(
+                                            &ctx, hc, out_oop, out_ip,
+                                        )?;
+                                    } else if let Some(curve) =
                                         self.leaf_utility_curves.get(nid).and_then(|c| c.as_ref())
                                     {
                                         evaluator.evaluate_leaf_both_with_curve(
@@ -3126,7 +3201,13 @@ impl NodeLocalCfrSolver {
                                 oop_reach: &oop_reaches[nid],
                                 ip_reach: &ip_reaches[nid],
                             };
-                            if let Some(curve) =
+                            if let Some(hc) =
+                                self.leaf_hu_curves.get(nid).and_then(|c| c.as_ref())
+                            {
+                                evaluator.evaluate_leaf_both_with_hu_curve(
+                                    &ctx, hc, out_oop, out_ip,
+                                )?;
+                            } else if let Some(curve) =
                                 self.leaf_utility_curves.get(nid).and_then(|c| c.as_ref())
                             {
                                 evaluator.evaluate_leaf_both_with_curve(
@@ -6405,7 +6486,13 @@ impl NodeLocalCfrSolver {
                         oop_reach,
                         ip_reach,
                     };
-                    if let Some(curve) = self
+                    if let Some(hc) = self
+                        .leaf_hu_curves
+                        .get(node_index)
+                        .and_then(|c| c.as_ref())
+                    {
+                        evaluator.evaluate_leaf_with_hu_curve(&ctx, hc, out)?;
+                    } else if let Some(curve) = self
                         .leaf_utility_curves
                         .get(node_index)
                         .and_then(|c| c.as_ref())
