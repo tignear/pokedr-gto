@@ -1655,7 +1655,10 @@ pub(crate) fn make_aggressive_action(node: RiverProbeNodeState, amt: u32) -> Opt
     let stack = node.actor_stack();
     let max_to = ac + stack;
     if node.to_call() == 0 {
-        let b = amt.clamp(node.min_bet, stack);
+        if stack == 0 {
+            return None;
+        }
+        let b = amt.clamp(node.min_bet.min(stack), stack);
         if b >= stack {
             Some(ActionKind::AllIn { to: max_to })
         } else {

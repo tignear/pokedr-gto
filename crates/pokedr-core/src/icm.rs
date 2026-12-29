@@ -1275,7 +1275,7 @@ impl HuUtilityCurve {
         if self.is_chipev || self.spr <= 1e-6 || f_raw <= 1e-6 {
             return 0.0;
         }
-        let f = f_raw.clamp(1e-4, self.spr);
+        let f = f_raw.clamp(1e-4_f64.min(self.spr), self.spr);
         let loss_per_chip = (-self.u_tilde(is_oop, -f)).max(1e-12) / f;
         let gain_per_chip = self.u_tilde(is_oop, 1.0 + f).max(1e-12) / (1.0 + f);
         let bf = (loss_per_chip / gain_per_chip).clamp(1e-4, 1e4);
@@ -1288,7 +1288,7 @@ impl HuUtilityCurve {
         if self.is_chipev || self.spr <= 1e-6 || f_raw <= 1e-6 {
             return 0.0;
         }
-        let f = f_raw.clamp(1e-4, self.spr);
+        let f = f_raw.clamp(1e-4_f64.min(self.spr), self.spr);
         let u_win = self.u_tilde(is_oop, 1.0 + f);
         let u_lose = self.u_tilde(is_oop, -f);
         let denom = (u_win - u_lose).max(1e-12);
@@ -1302,7 +1302,7 @@ impl HuUtilityCurve {
         if self.is_chipev || self.spr <= 1e-6 || f_raw <= 1e-6 {
             return 0.0;
         }
-        let f = f_raw.clamp(1e-4, self.spr);
+        let f = f_raw.clamp(1e-4_f64.min(self.spr), self.spr);
         let slope = (self.u_tilde(is_oop, 1.0 + f) - 1.0) / f;
         (slope - 1.0).asinh()
     }
@@ -1313,7 +1313,7 @@ impl HuUtilityCurve {
         if self.is_chipev || self.spr <= 1e-6 || f_raw <= 1e-6 {
             return 0.0;
         }
-        let f = f_raw.clamp(1e-4, self.spr);
+        let f = f_raw.clamp(1e-4_f64.min(self.spr), self.spr);
         let mid = 0.5 * (self.u_tilde(is_oop, 1.0 + f) + self.u_tilde(is_oop, -f));
         let u_half = self.u_tilde(is_oop, 0.5);
         (mid - u_half) / (0.5 + f)

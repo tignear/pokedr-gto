@@ -402,7 +402,9 @@ impl TurnExactProbeContext {
         let b = if (rem_stack as f32) <= (pot_r as f32) * 1.25 {
             rem_stack
         } else {
-            ((pot_r as f32) * 0.75).round().clamp(min_bet as f32, rem_stack as f32) as u32
+            ((pot_r as f32) * 0.75)
+                .round()
+                .clamp(min_bet.min(rem_stack) as f32, rem_stack as f32) as u32
         };
         let n_o = self.n_oop;
         let n_i = self.n_ip;

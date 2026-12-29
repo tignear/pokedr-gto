@@ -530,7 +530,7 @@ pub fn encode_critic_v2_candidate_features(
             c[33] = (reaches_ai * curve.delta_bust(h_oop)) as f32;
         }
         if let Some(fr) = r1_opt {
-            let fr_c = fr.clamp(0.10, s_f64);
+            let fr_c = fr.clamp(0.10_f64.min(s_f64), s_f64);
             c[34] = curve.ell_bf_call(h_oop, fr_c) as f32;
             c[35] = curve.ell_bf_call(v_oop, fr_c) as f32;
             c[36] = curve.calling_risk_premium(v_oop, fr_c) as f32;
@@ -3402,6 +3402,56 @@ mod tests {
                     );
                 }
                 _ => panic!("mismatched variant on roundtrip"),
+            }
+        }
+    }
+
+    #[test]
+    fn pdrcr002_icm_ultra_low_spr_no_panic() {
+        let net = dummy_v31_critic();
+        let oop_s = "AA,KK,QQ,JJ,TT,99,AKs,AQs,AJs,KQs,AKo";
+        let ip_s = "AA,KK,QQ,JJ,TT,99,AKs,AQs,KQs,AKo,AQo";
+        for (board_s, street) in [("Ks9s3s", Street::Flop), ("9s7d4c6h", Street::Turn)] {
+            let board = Board::from_str(board_s).unwrap();
+            let oop = RangeSpec::from_str(oop_s).unwrap().without_board_conflicts(&board);
+            let ip = RangeSpec::from_str(ip_s).unwrap().without_board_conflicts(&board);
+            // Hyper-Turbo SNG ultra-low SPR cases: 100/1500 = 0.0667 (< 0.10!) and 1/1500 = 0.00067
+            for eff in [100u32, 1u32] {
+                let icm = IcmConfig::new(
+                    1500,
+                    eff,
+                    eff,
+                    vec![1000.0],
+                    vec![0.65, 0.35],
+                )
+                .unwrap();
+                let st = PublicState {
+                    street,
+                    board: board.clone(),
+                    pot: 1500,
+                    oop_stack: eff,
+                    ip_stack: eff,
+                    oop_street_commit: 0,
+                    ip_street_commit: 0,
+                    last_raise_size: 0,
+                    raises_this_street: 0,
+                    checks_this_street: 0,
+                    can_donk: true,
+                    player: Player::Oop,
+                };
+                for hero in [Player::Oop, Player::Ip] {
+                    if street == Street::Flop {
+                        let plan = net
+                            .propose_flop_plan(&st, &oop, &ip, hero, Some(&icm), RakeConfig::NONE, 2)
+                            .expect("ultra-low SPR flop plan must not panic or err");
+                        assert!(!plan.name.is_empty());
+                    } else {
+                        let plan = net
+                            .propose_turn_plan(&st, &oop, &ip, hero, Some(&icm), RakeConfig::NONE, 2)
+                            .expect("ultra-low SPR turn plan must not panic or err");
+                        assert!(!plan.name.is_empty());
+                    }
+                }
             }
         }
     }

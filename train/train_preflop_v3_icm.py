@@ -142,6 +142,7 @@ def main() -> int:
     parser.add_argument("--backbone-lr", type=float, default=1.2e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--val-frac", type=float, default=0.10)
+    parser.add_argument("--max-umax", type=float, default=300.0)
     parser.add_argument("--ema-decay", type=float, default=0.990)
     parser.add_argument("--seed", type=int, default=20261603)
     args = parser.parse_args()
@@ -155,6 +156,28 @@ def main() -> int:
     _, icm_all = load_pdrpfds2(args.icm_pfds, device)
     tc_all = load_pdrtc2_flat(args.icm_curve2, device)
     assert icm_all[0].shape[0] == tc_all[0].shape[0], "ICM pfds vs pdrtc2 count mismatch"
+
+    # Filter degenerate d_eff ~ 1e-6 big-vs-big satellite-lock leaves (u_max ~ 1e5..1e6)
+    # and shuffle deterministically so train/val evenly spans all shards & regimes!
+    um_max = torch.maximum(tc_all[2][:, 4], tc_all[2][:, 5])
+    dko_max = torch.maximum(tc_all[2][:, 2], tc_all[2][:, 3])
+    y_ok = (
+        torch.isfinite(icm_all[5]).all(dim=1)
+        & torch.isfinite(icm_all[6]).all(dim=1)
+        & (icm_all[5].abs().amax(dim=1) <= args.max_umax)
+        & (icm_all[6].abs().amax(dim=1) <= args.max_umax)
+    )
+    keep = (um_max <= args.max_umax) & (dko_max <= args.max_umax) & y_ok
+    n_drop = int((~keep).sum().item())
+    if n_drop > 0:
+        print(f"Filtered {n_drop}/{icm_all[0].shape[0]} extreme d_eff~0 outlier samples (u_max > {args.max_umax})", flush=True)
+        icm_all = tuple(t[keep] for t in icm_all)
+        tc_all = tuple(t[keep] for t in tc_all)
+
+    g_perm = torch.Generator(device=device).manual_seed(args.seed + 77)
+    p_icm = torch.randperm(icm_all[0].shape[0], generator=g_perm, device=device)
+    icm_all = tuple(t.index_select(0, p_icm) for t in icm_all)
+    tc_all = tuple(t.index_select(0, p_icm) for t in tc_all)
 
     def split_tuple(tup, vf):
         n = tup[0].shape[0]
