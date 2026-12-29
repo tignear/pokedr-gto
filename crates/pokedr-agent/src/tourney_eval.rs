@@ -84,7 +84,9 @@ fn summarize_paired_deltas(vals: &[f64]) -> (f64, f64, f64, f64) {
     let se = (var / n).sqrt();
     let ci95 = 1.959964 * se;
     let z = if se > 1e-12 { mean / se } else { 0.0 };
-    (mean, ci95, z, normal_one_sided_p(z))
+    // Two-sided p-value (aligned with Section 2.2 & System Card conventions!)
+    let p_two_sided = (2.0 * normal_one_sided_p(z.abs())).min(1.0);
+    (mean, ci95, z, p_two_sided)
 }
 
 /// ============================================================================
@@ -665,6 +667,8 @@ pub fn run_layer2b_exact_icm_nlockbr(
 fn make_tourney_agent_config(
     v15_eval: Arc<dyn LeafValueEvaluator>,
     pvn: Arc<PreflopFlopAvgNet>,
+    flop_prior: Option<Arc<crate::sizing_prior::AcmSizingPriorNet>>,
+    turn_prior: Option<Arc<crate::sizing_prior::AcmSizingPriorNet>>,
     sb_stack: u32,
     bb_stack: u32,
     bb_ante: u32,
@@ -689,6 +693,16 @@ fn make_tourney_agent_config(
     cfg.icm = Some(TournamentIcmSpec::new(other_stacks, payouts).with_fgs_depth(1));
     cfg.enable_tournament_sizing = true;
     cfg.enable_online_size_pruning = false;
+    if let Some(fp) = flop_prior {
+        cfg.enable_flop_game_plan = true;
+        cfg.flop_sizing_prior_net = Some(fp);
+        cfg.sizing_prior_fallback_non_chipev = false;
+    }
+    if let Some(tp) = turn_prior {
+        cfg.enable_turn_game_plan = true;
+        cfg.turn_sizing_prior_net = Some(tp);
+        cfg.sizing_prior_fallback_non_chipev = false;
+    }
     cfg
 }
 
@@ -816,11 +830,25 @@ pub fn run_layer4a_duplicate_ev_arena(
     v15_path: &Path,
     v14_path: &Path,
     pfvn_path: &Path,
+    flop_prior_path: Option<&Path>,
+    turn_prior_path: Option<&Path>,
     pairs_per_spot: usize,
     seed: u64,
 ) -> Result<(), String> {
+    let flop_prior = match flop_prior_path {
+        Some(p) => Some(Arc::new(crate::sizing_prior::AcmSizingPriorNet::load_file(p)?)),
+        None => None,
+    };
+    let turn_prior = match turn_prior_path {
+        Some(p) => Some(Arc::new(crate::sizing_prior::AcmSizingPriorNet::load_file(p)?)),
+        None => None,
+    };
     println!("\n================================================================================");
-    println!("LAYER 4A: Single-Hand Duplicate $EV Arena (TourneyAgent vs ChipEV Agent)");
+    println!(
+        "LAYER 4A: Single-Hand Duplicate $EV Arena (TourneyAgent vs ChipEV Agent | FlopCritic={} TurnCritic={})",
+        flop_prior.is_some(),
+        turn_prior.is_some()
+    );
     println!("================================================================================");
     let v15_eval: Arc<dyn LeafValueEvaluator> =
         Arc::new(ValueNetLeafEvaluator::load_file(v15_path)?);
@@ -884,6 +912,8 @@ pub fn run_layer4a_duplicate_ev_arena(
         let t_cfg = make_tourney_agent_config(
             Arc::clone(&v15_eval),
             Arc::clone(&pvn),
+            flop_prior.clone(),
+            turn_prior.clone(),
             sp.sb_stack,
             sp.bb_stack,
             sp.bb_ante,
@@ -963,11 +993,25 @@ pub fn run_layer4b_3max_hyper_sng_arena(
     v15_path: &Path,
     v14_path: &Path,
     pfvn_path: &Path,
+    flop_prior_path: Option<&Path>,
+    turn_prior_path: Option<&Path>,
     num_triplets: usize,
     seed: u64,
 ) -> Result<(), String> {
+    let flop_prior = match flop_prior_path {
+        Some(p) => Some(Arc::new(crate::sizing_prior::AcmSizingPriorNet::load_file(p)?)),
+        None => None,
+    };
+    let turn_prior = match turn_prior_path {
+        Some(p) => Some(Arc::new(crate::sizing_prior::AcmSizingPriorNet::load_file(p)?)),
+        None => None,
+    };
     println!("\n================================================================================");
-    println!("LAYER 4B: Seat-Permuted 3-Max Hyper-Turbo SNG Arena (1 Tourney vs 2 ChipEV)");
+    println!(
+        "LAYER 4B: Seat-Permuted 3-Max Hyper-Turbo SNG Arena (FlopCritic={} TurnCritic={})",
+        flop_prior.is_some(),
+        turn_prior.is_some()
+    );
     println!("================================================================================");
     let t0 = Instant::now();
     let v15_eval: Arc<dyn LeafValueEvaluator> =
@@ -1059,6 +1103,8 @@ pub fn run_layer4b_3max_hyper_sng_arena(
                         make_tourney_agent_config(
                             Arc::clone(&v15_eval),
                             Arc::clone(&pvn),
+                            flop_prior.clone(),
+                            turn_prior.clone(),
                             1500,
                             1500,
                             50,
@@ -1700,11 +1746,25 @@ pub fn run_layer5_icm_lbr_audit(
     v15_path: &Path,
     v14_path: &Path,
     pfvn_path: &Path,
+    flop_prior_path: Option<&Path>,
+    turn_prior_path: Option<&Path>,
     hands_per_seat: usize,
     seed: u64,
 ) -> Result<(), String> {
+    let flop_prior = match flop_prior_path {
+        Some(p) => Some(Arc::new(crate::sizing_prior::AcmSizingPriorNet::load_file(p)?)),
+        None => None,
+    };
+    let turn_prior = match turn_prior_path {
+        Some(p) => Some(Arc::new(crate::sizing_prior::AcmSizingPriorNet::load_file(p)?)),
+        None => None,
+    };
     println!("\n================================================================================");
-    println!("LAYER 5: Zero-Leak ICM Local Best Response (ICM-LBR) Audit (Tourney vs ChipEV)");
+    println!(
+        "LAYER 5: Zero-Leak ICM Local Best Response (ICM-LBR) Audit (FlopCritic={} TurnCritic={})",
+        flop_prior.is_some(),
+        turn_prior.is_some()
+    );
     println!("================================================================================");
     let t0 = Instant::now();
     let v15_eval: Arc<dyn LeafValueEvaluator> =
@@ -1921,6 +1981,8 @@ pub fn run_layer5_icm_lbr_audit(
     let t_cfg = make_tourney_agent_config(
         Arc::clone(&v15_eval),
         Arc::clone(&pvn),
+        flop_prior,
+        turn_prior,
         sb_stack,
         bb_stack,
         bb_ante,

@@ -186,6 +186,7 @@ def main() -> int:
     parser.add_argument("--backbone-lr", type=float, default=1.2e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--huber-delta", type=float, default=0.05)
+    parser.add_argument("--range-mean-weight", type=float, default=0.50)
     parser.add_argument("--sobolev-weight", type=float, default=0.25)
     parser.add_argument("--r-own-mask-prob", type=float, default=0.08)
     parser.add_argument("--no-suit-aug", action="store_true")
@@ -464,6 +465,21 @@ def main() -> int:
                     po_t, pi_t, or_t, ir_t, oy_t, iy_t, mip_t, moop_t, pm_t, torch.ones_like(sw_t),
                     zero_sum_weight=0.0, huber_delta=args.huber_delta,
                 )
+                # Hardening H2: explicit interior range-mean Huber supervision on (E[V_O], E[V_I])
+                # so the adapter receives direct global tournament-equity / bystander-tax / PKO-step
+                # gradients even strictly inside the 2D `conv(Gamma)` hull where projection is a no-op!
+                if args.range_mean_weight > 0.0:
+                    inv_pm_t = 1.0 / pm_t.clamp_min(1e-8)
+                    pred_mo = (po_t.float() * wo_t.float()).sum(dim=1) * inv_pm_t
+                    targ_mo = (oy_t.float() * wo_t.float()).sum(dim=1) * inv_pm_t
+                    pred_mi = (pi_t.float() * wi_t.float()).sum(dim=1) * inv_pm_t
+                    targ_mi = (iy_t.float() * wi_t.float()).sum(dim=1) * inv_pm_t
+                    rm_loss = 0.5 * (
+                        F.huber_loss(pred_mo, targ_mo, delta=args.huber_delta)
+                        + F.huber_loss(pred_mi, targ_mi, delta=args.huber_delta)
+                    )
+                else:
+                    rm_loss = torch.zeros((), device=device)
 
                 # ChipEV replay with exact Sobolev derivative through shared backbone
                 po_c_raw, pi_c_raw, dpo_c, dpi_c, spr_c = model._forward_core(
@@ -482,7 +498,12 @@ def main() -> int:
                 else:
                     sob_loss = torch.zeros((), device=device)
 
-                loss = 0.72 * loss_t + 0.28 * loss_c + args.sobolev_weight * sob_loss
+                loss = (
+                    0.72 * loss_t
+                    + args.range_mean_weight * rm_loss
+                    + 0.28 * loss_c
+                    + args.sobolev_weight * sob_loss
+                )
 
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)

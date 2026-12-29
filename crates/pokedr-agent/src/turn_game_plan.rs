@@ -76,9 +76,10 @@ impl Default for TurnGamePlanConfig {
             scout_target_combos: 28,
             scout_iterations: 20,
             kappa_leaf: 0.00025,
-            // A2 fix: default live Turn max_raises = 1 (matching benchmark/oracle & preventing
-            // 3x-6x exact 48-River tree blowup under live wall-clock budgets!).
-            max_raises: 1,
+            // Hardening H1: unlock Turn 3-betting (`max_raises = 2`) in Pass-2 live trees while
+            // keeping scouting fast (`scout_max_raises = cfg.max_raises.min(1)`), eliminating the
+            // Turn small-raise -> no-3bet structural exploit!
+            max_raises: 2,
         }
     }
 }
@@ -771,8 +772,9 @@ fn canonicalize_raise_list(mut raises: Vec<RaiseSizeSpec>, spr: f32) -> Vec<Rais
 
 #[inline]
 fn has_small_turn_bet(bets: &[BetSizeSpec]) -> bool {
+    // Hardening H1: extend +V counter-raise deterrence to <= 0.50P Turn bets.
     bets.iter()
-        .any(|b| matches!(*b, BetSizeSpec::PotFraction(f) if f <= 0.35))
+        .any(|b| matches!(*b, BetSizeSpec::PotFraction(f) if f <= 0.50))
 }
 
 fn base_turn_scout_template(spr: f32, min_bet: u32) -> TreeTemplate {

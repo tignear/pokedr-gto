@@ -491,8 +491,10 @@ enum Command {
         v14_vnet: PathBuf,
         #[arg(long, help = "Optional legacy PDRVN015 Flop-End ValueNet (.pdrvn) to compare alongside PDRVN016 in Layer 6")]
         compare_v15: Option<PathBuf>,
-        #[arg(long, help = "Optional PDRCR002-ICM Flop Sizing Critic (.pdrcr2) for Layer 6 G7 OOD Continuous Sizing")]
+        #[arg(long, help = "Optional PDRCR002-ICM Flop Sizing Critic (.pdrcr2) for Layers 4A/4B/5 and Layer 6 G7")]
         sizing_prior: Option<PathBuf>,
+        #[arg(long, help = "Optional PDRCR002-ICM Turn Sizing Critic (.pdrcr2) for Layers 4A/4B/5")]
+        turn_sizing_prior: Option<PathBuf>,
         #[arg(long, help = "PDRPFVN2/3 (.pdrpfvn) preflop value net")]
         preflop_vnet: PathBuf,
         #[arg(long, default_value = "all", help = "Comma-separated layers: 2a,2b,4a,4b,5,6 or 'all'")]
@@ -624,6 +626,8 @@ enum Command {
         flop_root_vnet: PathBuf,
         #[arg(long, help = "Optional PreflopBlueprint (.pdrpf) to sample live preflop tree ranges")]
         preflop_bp: Option<PathBuf>,
+        #[arg(long, help = "Optional PreflopFlopAvgNet (.pdrpfvn) to harvest real 3..9-max MTT preflop equilibrium leaves for --icm-regimes Gen-2 distillation")]
+        mtt_seed_pfvn: Option<PathBuf>,
         #[arg(long, default_value_t = 1000)]
         samples: usize,
         #[arg(long, default_value_t = 42)]
@@ -1384,6 +1388,7 @@ fn main() -> Result<(), String> {
             v14_vnet,
             compare_v15,
             sizing_prior,
+            turn_sizing_prior,
             preflop_vnet,
             layers,
             oracle_iters,
@@ -1398,6 +1403,7 @@ fn main() -> Result<(), String> {
                 v14_vnet,
                 compare_v15,
                 sizing_prior,
+                turn_sizing_prior,
                 preflop_vnet,
                 layers,
                 oracle_iters,
@@ -1529,6 +1535,7 @@ fn main() -> Result<(), String> {
         Command::GenPreflopAvgDataset {
             flop_root_vnet,
             preflop_bp,
+            mtt_seed_pfvn,
             samples,
             seed,
             icm_regimes,
@@ -1538,6 +1545,7 @@ fn main() -> Result<(), String> {
             agent_cli::run_gen_preflop_avg_dataset(
                 flop_root_vnet,
                 preflop_bp,
+                mtt_seed_pfvn,
                 samples,
                 seed,
                 icm_regimes,

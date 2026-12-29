@@ -1207,8 +1207,10 @@ fn canonicalize_raise_list(mut raises: Vec<RaiseSizeSpec>, spr: f32) -> Vec<Rais
 
 #[inline]
 fn has_small_bet(bets: &[BetSizeSpec]) -> bool {
+    // Hardening H1: cover small & medium bets up to 0.50P so Villain's +V counter-raise
+    // deterrence (`{1.50P, 2.50P, AI}`) guards the 0.36P-0.50P giant-XR blind spot too!
     bets.iter()
-        .any(|b| matches!(*b, BetSizeSpec::PotFraction(f) if f <= 0.35))
+        .any(|b| matches!(*b, BetSizeSpec::PotFraction(f) if f <= 0.50))
 }
 
 #[inline]

@@ -300,9 +300,11 @@ impl HunlAgent {
             .flop_sizing_prior_net
             .as_ref()
             .or(self.config.sizing_prior_net.as_ref());
-        let use_mode_c_prior = active_flop_prior.is_some()
-            && (!self.config.sizing_prior_fallback_non_chipev
-                || (self.config.icm.is_none() && !self.config.rake.is_raked()));
+        let use_mode_c_prior = active_flop_prior.is_some_and(|p| {
+            p.is_v2_icm_aware()
+                || !self.config.sizing_prior_fallback_non_chipev
+                || (self.config.icm.is_none() && !self.config.rake.is_raked())
+        });
         let plan = if use_mode_c_prior {
             active_flop_prior
                 .unwrap()
@@ -409,9 +411,11 @@ impl HunlAgent {
             .turn_sizing_prior_net
             .as_ref()
             .or(self.config.sizing_prior_net.as_ref());
-        let use_mode_c_prior = active_turn_prior.is_some()
-            && (!self.config.sizing_prior_fallback_non_chipev
-                || (self.config.icm.is_none() && !self.config.rake.is_raked()));
+        let use_mode_c_prior = active_turn_prior.is_some_and(|p| {
+            p.is_v2_icm_aware()
+                || !self.config.sizing_prior_fallback_non_chipev
+                || (self.config.icm.is_none() && !self.config.rake.is_raked())
+        });
         let plan = if use_mode_c_prior {
             active_turn_prior
                 .unwrap()

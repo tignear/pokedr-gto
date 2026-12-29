@@ -282,7 +282,12 @@ pub fn build_agent_config(
             }
         }
     }
-    if let Some(path) = safe_turn_vnet {
+    let safe_turn_env_path = std::env::var("POKEDR_SAFE_TURN_VNET")
+        .ok()
+        .filter(|s| !s.is_empty() && s != "none")
+        .map(PathBuf::from);
+    let effective_safe_turn = safe_turn_vnet.or(safe_turn_env_path.as_ref());
+    if let Some(path) = effective_safe_turn {
         let (eval, street_tag) = load_leaf_evaluator_with_tag(path)?;
         if street_tag != 4 {
             return Err(format!(
@@ -291,7 +296,15 @@ pub fn build_agent_config(
             ));
         }
         cfg.turn_root_safe_evaluator = Some(eval);
+        cfg.safe_resolving_margin = 0.015;
         cfg.enable_safe_resolving = true;
+    }
+    if let Ok(s) = std::env::var("POKEDR_TURN_MAX_RAISES") {
+        if let Ok(v) = s.parse::<u8>() {
+            if (1..=3).contains(&v) {
+                cfg.turn_game_plan_config.max_raises = v;
+            }
+        }
     }
     if let Some(path) = safe_river_vnet {
         let (eval, street_tag) = load_leaf_evaluator_with_tag(path)?;
@@ -3369,6 +3382,7 @@ pub fn run_solve_preflop_gto(
 pub fn run_gen_preflop_avg_dataset(
     flop_root_vnet: PathBuf,
     preflop_bp: Option<PathBuf>,
+    mtt_seed_pfvn: Option<PathBuf>,
     samples: usize,
     seed: u64,
     icm_regimes: bool,
@@ -3389,15 +3403,21 @@ pub fn run_gen_preflop_avg_dataset(
         None => None,
     };
     if icm_regimes {
+        let seed_pvn = match mtt_seed_pfvn {
+            Some(ref p) => Some(pokedr_agent::PreflopFlopAvgNet::load_file(p)?),
+            None => None,
+        };
         println!(
-            "=== Generating Exact 1,755-Flop-Integrated 6-Regime ICM Preflop Dataset (PDRPFDS2 + .pdrtc2) ===\n  flop_root_vnet={} samples={samples} seed={seed} bp={} out={}",
+            "=== Generating Exact 1,755-Flop-Integrated 6-Regime ICM Preflop Dataset (PDRPFDS2 + .pdrtc2) ===\n  flop_root_vnet={} samples={samples} seed={seed} bp={} mtt_seed_pfvn={} out={}",
             flop_root_vnet.display(),
             bp.is_some(),
+            seed_pvn.is_some(),
             out_path.display()
         );
         return pokedr_agent::generate_preflop_icm_dataset(
             eval,
             bp.as_ref(),
+            seed_pvn.as_ref(),
             samples,
             seed,
             &out_path,
@@ -3597,6 +3617,7 @@ pub fn run_eval_tourney(
     v14_vnet: PathBuf,
     compare_v15: Option<PathBuf>,
     sizing_prior: Option<PathBuf>,
+    turn_sizing_prior: Option<PathBuf>,
     preflop_vnet: PathBuf,
     layers: String,
     oracle_iters: u32,
@@ -3633,6 +3654,8 @@ pub fn run_eval_tourney(
             &v15_vnet,
             &v14_vnet,
             &preflop_vnet,
+            sizing_prior.as_deref(),
+            turn_sizing_prior.as_deref(),
             pairs,
             seed,
         )?;
@@ -3642,6 +3665,8 @@ pub fn run_eval_tourney(
             &v15_vnet,
             &v14_vnet,
             &preflop_vnet,
+            sizing_prior.as_deref(),
+            turn_sizing_prior.as_deref(),
             sng_triplets,
             seed + 1000,
         )?;
@@ -3651,6 +3676,8 @@ pub fn run_eval_tourney(
             &v15_vnet,
             &v14_vnet,
             &preflop_vnet,
+            sizing_prior.as_deref(),
+            turn_sizing_prior.as_deref(),
             lbr_hands,
             seed + 2000,
         )?;

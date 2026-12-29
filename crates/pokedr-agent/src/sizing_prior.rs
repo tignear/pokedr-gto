@@ -932,6 +932,15 @@ pub enum AcmSizingPriorNet {
     V31Critic(PlanCriticModel),
 }
 
+impl AcmSizingPriorNet {
+    /// Returns true if this model uses the unified `PDRCR002` pot-scale & independently
+    /// affine-utility-invariant feature encoder (safe across ChipEV, ICM, FGS, Sat, PKO, Rake).
+    #[inline]
+    pub fn is_v2_icm_aware(&self) -> bool {
+        matches!(self, Self::V31Critic(_))
+    }
+}
+
 fn read_u32_le<R: Read>(r: &mut R) -> Result<u32, String> {
     let mut b = [0u8; 4];
     r.read_exact(&mut b).map_err(|e| format!("read u32: {e}"))?;

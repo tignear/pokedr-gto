@@ -2361,6 +2361,7 @@ pub fn generate_preflop_flop_avg_dataset(
 pub fn generate_preflop_icm_dataset(
     flop_root_eval: Arc<dyn LeafValueEvaluator>,
     blueprint: Option<&PreflopBlueprint>,
+    mtt_seed_pfvn: Option<&PreflopFlopAvgNet>,
     num_samples: usize,
     seed: u64,
     out_path: &Path,
@@ -2376,6 +2377,99 @@ pub fn generate_preflop_icm_dataset(
     let eq_table = compute_preflop_equity_table(20_000, 2026_1226);
     let cache = FlopVnetTerminalCache::new();
     let all_1755: Vec<usize> = (0..cache.flops.len()).collect();
+
+    // Hardening H3: Harvest real equilibrium HU Flop leaves directly from 20 diverse 3..8-max
+    // MTT preflop spots (3-max Bubble, 4-max Sat, 6-Left/5-Seat Sat, 6-Max FT Asymmetric MH-ICM
+    // & FGS-1, 6-Max ChipEV, 8-Max Sat & FT) so PDRPFVN3-ICM Gen-2 trains on true MTT preflop
+    // distributions instead of 200BB HUNL + synthetic ranges!
+    struct HarvestedMttLeaf {
+        pot: u32,
+        oop_stack: u32,
+        ip_stack: u32,
+        can_donk: bool,
+        oop_range: [f32; NUM_CLASSES_169],
+        ip_range: [f32; NUM_CLASSES_169],
+        other_stacks: Vec<f64>,
+        payouts: Vec<f64>,
+        fgs_depth: u8,
+        sb: f64,
+        bb: f64,
+        ante: f64,
+        bb_ante: f64,
+        regime_tag: u32,
+    }
+    let harvested_leaves: Vec<HarvestedMttLeaf> = if let Some(seed_pvn) = mtt_seed_pfvn {
+        use crate::mtt_preflop::{MttPreflopSpot, solve_mtt_preflop};
+        let specs: Vec<(u32, MttPreflopSpot)> = vec![
+            // 3-max Bubble (canonical HRC reference + asymmetric + FGS-1!)
+            (1, MttPreflopSpot::new(vec![5000, 3000, 2000], 50, 100, 0, 100, vec![0.65, 0.35])),
+            (2, MttPreflopSpot::new(vec![5000, 3000, 2000], 50, 100, 0, 100, vec![0.65, 0.35]).with_fgs_depth(1)),
+            (1, MttPreflopSpot::new(vec![6500, 2500, 1000], 50, 100, 0, 100, vec![0.65, 0.35])),
+            (1, MttPreflopSpot::new(vec![4000, 3500, 1500], 50, 100, 0, 100, vec![0.65, 0.35])),
+            (1, MttPreflopSpot::new(vec![2500, 2500, 2500], 50, 100, 0, 100, vec![0.65, 0.35])),
+            (2, MttPreflopSpot::new(vec![3500, 2000, 1200], 50, 100, 0, 100, vec![0.65, 0.35]).with_fgs_depth(1)),
+            // 4-max Satellite & Bubble
+            (3, MttPreflopSpot::new(vec![9000, 1200, 1000, 800], 50, 100, 0, 100, vec![1.0, 1.0, 1.0])),
+            (3, MttPreflopSpot::new(vec![4500, 1600, 1400, 1000], 50, 100, 0, 100, vec![1.0, 1.0, 1.0])),
+            (3, MttPreflopSpot::new(vec![2500, 2500, 2200, 1200], 50, 100, 0, 100, vec![1.0, 1.0, 1.0])),
+            (2, MttPreflopSpot::new(vec![4000, 3000, 2000, 1000], 50, 100, 0, 100, vec![0.50, 0.30, 0.20]).with_fgs_depth(1)),
+            // 6-max Extreme Satellite (incl. 6-Left/5-Seat canonical!)
+            (3, MttPreflopSpot::new(vec![6500, 4000, 2600, 2200, 1800, 900], 50, 100, 0, 100, vec![1.0; 5])),
+            (3, MttPreflopSpot::new(vec![5000, 3500, 2800, 2000, 1600, 800], 50, 100, 0, 100, vec![1.0; 5])),
+            (3, MttPreflopSpot::new(vec![4500, 3000, 2400, 1800, 1400, 1000], 50, 100, 0, 100, vec![1.0; 4])),
+            // 6-max FT & Asymmetric Bubble (MH-ICM & FGS-1!)
+            (1, MttPreflopSpot::new(vec![6000, 4500, 3000, 2200, 1500, 800], 50, 100, 0, 100, vec![50.0, 30.0, 20.0])),
+            (2, MttPreflopSpot::new(vec![6000, 4500, 3000, 2200, 1500, 800], 50, 100, 0, 100, vec![50.0, 30.0, 20.0]).with_fgs_depth(1)),
+            (1, MttPreflopSpot::new(vec![5000, 3500, 2500, 1800, 1400, 1000], 50, 100, 0, 100, vec![0.42, 0.26, 0.19, 0.13])),
+            (2, MttPreflopSpot::new(vec![2500, 2000, 1600, 1300, 1000, 600], 50, 100, 0, 100, vec![50.0, 30.0, 20.0]).with_fgs_depth(1)),
+            // 6-max ChipEV & Deep FT
+            (0, MttPreflopSpot::new(vec![3000; 6], 50, 100, 0, 100, vec![1.0])),
+            (1, MttPreflopSpot::new(vec![6000, 4500, 3500, 2500, 2000, 1500], 50, 100, 0, 100, vec![0.38, 0.24, 0.17, 0.12, 0.09])),
+            // 8-max Satellite & Deep FT
+            (3, MttPreflopSpot::new(vec![5500, 4200, 3200, 2400, 1900, 1500, 1100, 800], 50, 100, 0, 100, vec![1.0; 6])),
+            (1, MttPreflopSpot::new(vec![5800, 4600, 3400, 2900, 1850, 1100, 900, 650], 50, 100, 0, 100, vec![35.0, 21.0, 14.0, 10.0, 7.5, 5.5, 4.0, 3.0])),
+        ];
+        let mut out_leaves = Vec::new();
+        for (rtag, sp) in &specs {
+            if let Ok(sol) = solve_mtt_preflop(sp.clone(), seed_pvn, None, 110) {
+                let (_, live) = sp.posted_commits_and_live();
+                for lf in sol.flop_leaves {
+                    if lf.reach_prob >= 0.001 && lf.pot > 0 && lf.oop_stack.min(lf.ip_stack) >= 150 {
+                        let others: Vec<f64> = (0..sp.num_players())
+                            .filter(|&s| s != lf.oop_seat && s != lf.ip_seat)
+                            .map(|s| live[s] as f64)
+                            .filter(|&x| x > 0.0)
+                            .collect();
+                        out_leaves.push(HarvestedMttLeaf {
+                            pot: lf.pot,
+                            oop_stack: lf.oop_stack,
+                            ip_stack: lf.ip_stack,
+                            can_donk: lf.can_donk,
+                            oop_range: lf.oop_range_169,
+                            ip_range: lf.ip_range_169,
+                            other_stacks: others,
+                            payouts: sp.payouts.clone(),
+                            fgs_depth: sp.fgs_depth,
+                            sb: sp.small_blind as f64,
+                            bb: sp.big_blind as f64,
+                            ante: sp.ante as f64,
+                            bb_ante: sp.bb_ante as f64,
+                            regime_tag: *rtag,
+                        });
+                    }
+                }
+            }
+        }
+        println!(
+            "  Harvested {} real 3..8-max MTT preflop equilibrium HU leaves across {} spots in {:.1}s",
+            out_leaves.len(),
+            specs.len(),
+            started.elapsed().as_secs_f64()
+        );
+        out_leaves
+    } else {
+        Vec::new()
+    };
 
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -2411,35 +2505,95 @@ pub fn generate_preflop_icm_dataset(
 
     while written < num_samples {
         let regime = rng.next_f32();
-        let (pot, eff, can_donk_pf, mut sb_raw, mut bb_raw) = if regime < 0.30 {
-            sample_preflop_tree_spot(&mut rng, blueprint)
-        } else if regime < 0.65 {
-            let (p, e) = sample_mtt_spr(&mut rng, written);
-            let cd = (rng.next_u64() & 1) == 1;
-            let s1 = rng.next_u64() as u32 % 3;
-            let s2 = rng.next_u64() as u32 % 3;
-            (
-                p,
-                e,
-                cd,
-                sample_synthetic_poker_range(&mut rng, s1),
-                sample_synthetic_poker_range(&mut rng, s2),
-            )
-        } else {
-            let (p, e) = sample_mtt_spr(&mut rng, written);
-            let cd = (rng.next_u64() & 1) == 1;
-            let s1 = rng.next_u64() as u32 % 4;
-            let s2 = rng.next_u64() as u32 % 4;
-            let mut r1 = sample_synthetic_poker_range(&mut rng, s1);
-            let mut r2 = sample_synthetic_poker_range(&mut rng, s2);
-            let prems = [12usize, 11, 10, 9, 90, 168];
-            let scale = if rng.next_f32() < 0.50 { 0.0 } else { 0.02 };
-            if rng.next_f32() < 0.5 {
-                for &pc in &prems { r1[pc] *= scale; }
-            } else {
-                for &pc in &prems { r2[pc] *= scale; }
+        let pot_eval = 1000u32;
+        let use_harvested = !harvested_leaves.is_empty() && regime < 0.62;
+        let (eff_eval, can_donk_pf, mut sb_raw, mut bb_raw, harvested_curve_opt) = if use_harvested {
+            let lf = &harvested_leaves[(rng.next_u64() as usize) % harvested_leaves.len()];
+            let scale = pot_eval as f64 / lf.pot.max(1) as f64;
+            let oop_s = ((lf.oop_stack as f64 * scale).round() as u32).clamp(50, 50_000);
+            let ip_s = ((lf.ip_stack as f64 * scale).round() as u32).clamp(50, 50_000);
+            let eff_s = oop_s.min(ip_s);
+            let mut sb_r = lf.ip_range;
+            let mut bb_r = lf.oop_range;
+            // 70% tight neighborhood around real MTT equilibrium, 30% broader off-equilibrium perturbation
+            let broad = rng.next_f32() < 0.30;
+            for c in 0..NUM_CLASSES_169 {
+                let m_i = if broad { 0.50 + 1.00 * rng.next_f32() } else { 0.88 + 0.24 * rng.next_f32() };
+                let m_o = if broad { 0.50 + 1.00 * rng.next_f32() } else { 0.88 + 0.24 * rng.next_f32() };
+                sb_r[c] = (sb_r[c] * m_i).max(0.0);
+                bb_r[c] = (bb_r[c] * m_o).max(0.0);
             }
-            (p, e, cd, r1, r2)
+            let scaled_others: Vec<f64> = lf
+                .other_stacks
+                .iter()
+                .map(|&x| (x * scale).max(50.0))
+                .collect();
+            let (reg_tag, hc) = if lf.regime_tag == 0 || scaled_others.is_empty() || lf.payouts.len() <= 1 {
+                (0u32, pokedr_core::HuUtilityCurve::chipev(pot_eval, eff_s, 0, 0))
+            } else {
+                let add_pko = rng.next_f32() < 0.20;
+                let spec = crate::subgame::TournamentIcmSpec::new(scaled_others.clone(), lf.payouts.clone())
+                    .with_fgs_depth(if add_pko { 0 } else { lf.fgs_depth })
+                    .with_blinds(lf.sb * scale, lf.bb * scale, lf.ante * scale, lf.bb_ante * scale);
+                let mut icm = spec
+                    .build_icm_config(pot_eval, oop_s, ip_s)
+                    .unwrap_or_else(|_| {
+                        pokedr_core::IcmConfig::new(pot_eval, oop_s, ip_s, scaled_others, lf.payouts.clone())
+                            .expect("valid harvested ICM")
+                    });
+                let rt = if add_pko {
+                    let pool_sum: f64 = lf.payouts.iter().sum();
+                    let n_p = (2 + lf.other_stacks.len()) as f64;
+                    let avg_sh = pool_sum / n_p.max(2.0);
+                    let bo = avg_sh * (0.15 + 1.35 * rng.next_f32() as f64);
+                    let bi = avg_sh * (0.15 + 1.35 * rng.next_f32() as f64);
+                    if let Ok(pko_icm) = icm.clone().with_pko_bounties(pot_eval, bo, bi) {
+                        icm = pko_icm;
+                        5u32
+                    } else {
+                        lf.regime_tag
+                    }
+                } else {
+                    lf.regime_tag
+                };
+                (rt, pokedr_core::HuUtilityCurve::from_icm(&icm, pot_eval, oop_s, ip_s))
+            };
+            (eff_s, lf.can_donk, sb_r, bb_r, Some((reg_tag, oop_s, ip_s, hc)))
+        } else {
+            let (pot, eff, can_donk_pf, sb_r, bb_r) = if regime < 0.80 {
+                sample_preflop_tree_spot(&mut rng, blueprint)
+            } else if regime < 0.90 {
+                let (p, e) = sample_mtt_spr(&mut rng, written);
+                let cd = (rng.next_u64() & 1) == 1;
+                let s1 = rng.next_u64() as u32 % 3;
+                let s2 = rng.next_u64() as u32 % 3;
+                (
+                    p,
+                    e,
+                    cd,
+                    sample_synthetic_poker_range(&mut rng, s1),
+                    sample_synthetic_poker_range(&mut rng, s2),
+                )
+            } else {
+                let (p, e) = sample_mtt_spr(&mut rng, written);
+                let cd = (rng.next_u64() & 1) == 1;
+                let s1 = rng.next_u64() as u32 % 4;
+                let s2 = rng.next_u64() as u32 % 4;
+                let mut r1 = sample_synthetic_poker_range(&mut rng, s1);
+                let mut r2 = sample_synthetic_poker_range(&mut rng, s2);
+                let prems = [12usize, 11, 10, 9, 90, 168];
+                let scale = if rng.next_f32() < 0.50 { 0.0 } else { 0.02 };
+                if rng.next_f32() < 0.5 {
+                    for &pc in &prems { r1[pc] *= scale; }
+                } else {
+                    for &pc in &prems { r2[pc] *= scale; }
+                }
+                (p, e, cd, r1, r2)
+            };
+            let eff_s = ((eff as f64 / pot.max(1) as f64) * pot_eval as f64)
+                .round()
+                .clamp(50.0, 50_000.0) as u32;
+            (eff_s, can_donk_pf, sb_r, bb_r, None)
         };
         if sb_raw.iter().copied().sum::<f32>() <= 1e-8 { sb_raw.fill(1.0); }
         if bb_raw.iter().copied().sum::<f32>() <= 1e-8 { bb_raw.fill(1.0); }
@@ -2452,12 +2606,10 @@ pub fn generate_preflop_icm_dataset(
             continue;
         }
 
-        let pot_eval = 1000u32;
-        let eff_eval = ((eff as f64 / pot.max(1) as f64) * pot_eval as f64)
-            .round()
-            .clamp(50.0, 50_000.0) as u32;
-        let (reg_tag, oop_s, ip_s, hc) =
-            crate::tourney_dataset::sample_hu_curve_regime(rng.next_u64(), pot_eval, eff_eval);
+        let (reg_tag, oop_s, ip_s, hc) = match harvested_curve_opt {
+            Some(v) => v,
+            None => crate::tourney_dataset::sample_hu_curve_regime(rng.next_u64(), pot_eval, eff_eval),
+        };
 
         let (sb_cfv, bb_cfv) = cache.eval_flop_terminal_both_with_hu_curve(
             flop_root_eval.as_ref(),
