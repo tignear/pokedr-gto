@@ -1974,9 +1974,9 @@ pub fn run_layer6_ood_icm_falsification_gates(
     // --- G1: Exact Independent Affine Invariance on VNet, PFVNet, and Critic ---
     {
         let board = Board::from_str("Qs9h4d")?;
-        let oop = RangeSpec::from_str("AA-77,AKs-A9s,KQs-KTs,QJs-Q9s,JTs,T9s,98s,AKo-AJo,KQo")?
+        let oop = RangeSpec::from_str("77+,A9s+,KTs+,Q9s+,JTs,T9s,98s,AJo+,KQo")?
             .without_board_conflicts(&board);
-        let ip = RangeSpec::from_str("AA-66,AKs-A2s,KQs-K9s,QJs-Q9s,JTs-J9s,T9s,98s,87s,AKo-ATo,KQo-KJo")?
+        let ip = RangeSpec::from_str("66+,A2s+,K9s+,Q9s+,J9s+,T9s,98s,87s,ATo+,KJo+")?
             .without_board_conflicts(&board);
         let icm_base = IcmConfig::new(
             1000,
@@ -2178,8 +2178,8 @@ pub fn run_layer6_ood_icm_falsification_gates(
             gate: "G2_ChipEV",
             name: "ChipEV_Dry_As7d2c",
             board: "As7d2c",
-            oop_range: "AA-55,AKs-A7s,KQs-K9s,QJs-QTs,JTs,T9s,98s,AKo-ATo,KQo-KJo",
-            ip_range: "AA-44,AKs-A2s,KQs-K7s,QJs-Q9s,JTs-J9s,T9s,98s,87s,AKo-A9o,KQo-KTo,QJo",
+            oop_range: "55+,A7s+,K9s+,QTs+,JTs,T9s,98s,ATo+,KJo+",
+            ip_range: "44+,A2s+,K7s+,Q9s+,J9s+,T9s,98s,87s,A9o+,KTo+,QJo",
             pot: 1000,
             oop_stack: 4500,
             ip_stack: 4500,
@@ -2190,8 +2190,8 @@ pub fn run_layer6_ood_icm_falsification_gates(
             gate: "G3_OOD_Sat10",
             name: "Unseen_10Left_8Seat_Sat",
             board: "Kd8h3c",
-            oop_range: "AA-44,AKs-A2s,KQs-K6s,QJs-Q8s,JTs-J8s,T9s-T8s,98s,87s,76s,AKo-A7o,KQo-K9o,QJo-QTo",
-            ip_range: "AA-66,AKs-A8s,KQs-K9s,QJs-Q9s,JTs,T9s,98s,AKo-ATo,KQo-KJo",
+            oop_range: "44+,A2s+,K6s+,Q8s+,J8s+,T8s+,98s,87s,76s,A7o+,K9o+,QTo+",
+            ip_range: "66+,A8s+,K9s+,Q9s+,JTs,T9s,98s,ATo+,KJo+",
             pot: 600,
             oop_stack: 3600,
             ip_stack: 1400,
@@ -2202,8 +2202,8 @@ pub fn run_layer6_ood_icm_falsification_gates(
             gate: "G4_OOD_9mFGS2",
             name: "Unseen_9Max_WSOP_FT_FGS2",
             board: "Jh9s5d",
-            oop_range: "AA-55,AKs-A5s,KQs-K8s,QJs-Q9s,JTs-J9s,T9s,98s,87s,AKo-A9o,KQo-KTo",
-            ip_range: "AA-66,AKs-A7s,KQs-K9s,QJs-QTs,JTs,T9s,98s,AKo-ATo,KQo-KJo",
+            oop_range: "55+,A5s+,K8s+,Q9s+,J9s+,T9s,98s,87s,A9o+,KTo+",
+            ip_range: "66+,A7s+,K9s+,QTs+,JTs,T9s,98s,ATo+,KJo+",
             pot: 700,
             oop_stack: 2400,
             ip_stack: 1600,
@@ -2214,8 +2214,8 @@ pub fn run_layer6_ood_icm_falsification_gates(
             gate: "G5_OOD_PKO",
             name: "Unseen_MysteryBounty_25%",
             board: "Ts7h4s",
-            oop_range: "AA-33,AKs-A2s,KQs-K5s,QJs-Q7s,JTs-J8s,T9s-T8s,98s,87s,76s,65s,AKo-A5o,KQo-K9o,QJo-QTo",
-            ip_range: "AA-55,AKs-A6s,KQs-K8s,QJs-Q9s,JTs-J9s,T9s,98s,87s,AKo-A9o,KQo-KTo",
+            oop_range: "33+,A2s+,K5s+,Q7s+,J8s+,T8s+,98s,87s,76s,65s,A5o+,K9o+,QTo+",
+            ip_range: "55+,A6s+,K8s+,Q9s+,J9s+,T9s,98s,87s,A9o+,KTo+",
             pot: 800,
             oop_stack: 5400,
             ip_stack: 1800,
