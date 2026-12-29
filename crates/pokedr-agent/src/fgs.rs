@@ -101,26 +101,113 @@ pub fn fgs_equities(
         rot_stacks.push(stacks[idx]);
     }
 
-    // TDA forced blind & ante posting in rotated next hand, strictly separating live blinds
-    // (`live_posted`) from dead antes (`dead_posted`) so dead BB antes are NEVER treated as live
-    // bets that must be called or returned as uncalled excess!
+    // TDA forced blind & ante posting in rotated next hand, strictly separating:
+    // - `live_posted` (SB/BB live bets),
+    // - `indiv_ante_posted` (per-player table antes), and
+    // - `communal_bb_ante` (single-poster dead Big Blind Ante).
     let new_sb = m - 2;
     let new_bb = m - 1;
     let mut live_posted = vec![0.0f64; m];
-    let mut dead_posted = vec![0.0f64; m];
+    let mut indiv_ante_posted = vec![0.0f64; m];
     live_posted[new_sb] = sb.min(rot_stacks[new_sb]);
     live_posted[new_bb] = bb.min(rot_stacks[new_bb]);
     for i in 0..m {
         let rem = (rot_stacks[i] - live_posted[i]).max(0.0);
-        dead_posted[i] += ante.min(rem);
+        indiv_ante_posted[i] = ante.min(rem);
     }
-    let bb_rem = (rot_stacks[new_bb] - live_posted[new_bb] - dead_posted[new_bb]).max(0.0);
-    dead_posted[new_bb] += bb_ante.min(bb_rem);
+    let bb_rem = (rot_stacks[new_bb] - live_posted[new_bb] - indiv_ante_posted[new_bb]).max(0.0);
+    let communal_bb_ante = bb_ante.min(bb_rem);
 
     let rem_stacks: Vec<f64> = (0..m)
-        .map(|i| (rot_stacks[i] - live_posted[i] - dead_posted[i]).max(0.0))
+        .map(|i| {
+            let bba_i = if i == new_bb { communal_bb_ante } else { 0.0 };
+            (rot_stacks[i] - live_posted[i] - indiv_ante_posted[i] - bba_i).max(0.0)
+        })
         .collect();
-    let total_posted_pot: f64 = live_posted.iter().sum::<f64>() + dead_posted.iter().sum::<f64>();
+    let total_posted_pot: f64 = live_posted.iter().sum::<f64>()
+        + indiv_ante_posted.iter().sum::<f64>()
+        + communal_bb_ante;
+
+    // Exact multi-way side-pot helper over rotated seats for any strict hand ranking `rank_order`
+    // (best hand first), separating communal BBA, layered individual antes, and live side pots!
+    let settle_fgs_showdown =
+        |rem_after: &[f64], live_bets: &[f64], rank_order: &[usize]| -> Vec<f64> {
+            let mut fs = rem_after.to_vec();
+            if rank_order.is_empty() {
+                return fs;
+            }
+            let mut rank_of = vec![usize::MAX; m];
+            for (r, &seat) in rank_order.iter().enumerate() {
+                rank_of[seat] = r;
+            }
+            // 1. Communal BB ante belongs to overall best non-folded contender.
+            fs[rank_order[0]] += communal_bb_ante;
+            // 2. Per-player individual antes (layered).
+            let mut d_lvls: Vec<f64> = indiv_ante_posted
+                .iter()
+                .copied()
+                .filter(|&x| x > 1e-12)
+                .collect();
+            d_lvls.sort_by(|a, b| a.total_cmp(b));
+            d_lvls.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
+            let mut d_prev = 0.0f64;
+            for dlvl in d_lvls {
+                let delta = (dlvl - d_prev).max(0.0);
+                if delta <= 1e-12 {
+                    continue;
+                }
+                let mut d_layer = 0.0f64;
+                let mut best_seat: Option<usize> = None;
+                let mut best_r = usize::MAX;
+                for i in 0..m {
+                    if indiv_ante_posted[i] + 1e-12 >= dlvl {
+                        d_layer += delta;
+                        if rank_of[i] < best_r {
+                            best_r = rank_of[i];
+                            best_seat = Some(i);
+                        }
+                    }
+                }
+                fs[best_seat.unwrap_or(rank_order[0])] += d_layer;
+                d_prev = dlvl;
+            }
+            // 3. Live betting side pots (with exact uncalled-excess return for sole contributor).
+            let mut lvls: Vec<f64> = live_bets.iter().copied().filter(|&x| x > 1e-12).collect();
+            lvls.sort_by(|a, b| a.total_cmp(b));
+            lvls.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
+            let mut prev = 0.0f64;
+            for lvl in lvls {
+                let delta = (lvl - prev).max(0.0);
+                if delta <= 1e-12 {
+                    continue;
+                }
+                let mut layer = 0.0f64;
+                let mut best_seat: Option<usize> = None;
+                let mut best_r = usize::MAX;
+                let mut n_contrib = 0usize;
+                let mut sole_contrib = 0usize;
+                for i in 0..m {
+                    if live_bets[i] + 1e-12 >= lvl {
+                        layer += delta;
+                        n_contrib += 1;
+                        sole_contrib = i;
+                        if rank_of[i] < best_r {
+                            best_r = rank_of[i];
+                            best_seat = Some(i);
+                        }
+                    }
+                }
+                if let Some(w) = best_seat {
+                    fs[w] += layer;
+                } else if n_contrib == 1 {
+                    fs[sole_contrib] += layer;
+                } else {
+                    fs[rank_order[0]] += layer;
+                }
+                prev = lvl;
+            }
+            fs
+        };
 
     let mut acc = vec![0.0f64; m];
     let next_depth = depth - 1;
@@ -148,58 +235,69 @@ pub fn fgs_equities(
     };
 
     // Case A: New BB is forced all-in by blinds+ante (`rem_stacks[new_bb] <= 1e-9`).
-    // Resolve exact 50/50 random-hand all-in clash against the covering SB (or highest stack).
-    // Caller matches ONLY `live_posted[new_bb]` (never `dead_posted[new_bb]`!); dead antes stay
-    // strictly inside the contested main pot.
+    // - If New SB is ALSO forced all-in (`m >= 3 && rem_stacks[new_sb] <= 1e-9`): resolve an exact
+    //   3-way random-hand showdown among `{caller, new_sb, new_bb}` across all 6 strict orderings
+    //   (preserving SB's exact 1/3 main-pot win share & side-pot conservation!).
+    // - Otherwise: resolve exact 50/50 random-hand showdown against covering `caller`, matching
+    //   ONLY `live_posted` (never dead antes!).
     if rem_stacks[new_bb] <= 1e-9 {
-        let caller = if rem_stacks[new_sb] > 0.0 {
-            new_sb
-        } else {
-            (0..new_bb)
+        if m >= 3 && rem_stacks[new_sb] <= 1e-9 {
+            let caller = (0..new_sb)
                 .max_by(|&a, &b| {
                     rot_stacks[a]
                         .partial_cmp(&rot_stacks[b])
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
-                .unwrap_or(new_sb)
-        };
-        let extra = (live_posted[new_bb] - live_posted[caller])
-            .max(0.0)
-            .min(rem_stacks[caller]);
-        let caller_live = live_posted[caller] + extra;
-        let bb_live = live_posted[new_bb];
-        let matched_live = caller_live.min(bb_live);
-        let bb_uncalled_live = (bb_live - matched_live).max(0.0);
-        let caller_uncalled_live = (caller_live - matched_live).max(0.0);
-        let contested_pot = (total_posted_pot + extra - bb_uncalled_live - caller_uncalled_live).max(0.0);
+                .unwrap_or(0);
+            let target_live = live_posted[new_bb].max(live_posted[new_sb]);
+            let extra = (target_live - live_posted[caller])
+                .max(0.0)
+                .min(rem_stacks[caller]);
+            let mut live_vec = live_posted.clone();
+            live_vec[caller] += extra;
+            let mut rem_vec = rem_stacks.clone();
+            rem_vec[caller] = (rem_vec[caller] - extra).max(0.0);
+            let perms = [
+                [caller, new_sb, new_bb],
+                [caller, new_bb, new_sb],
+                [new_sb, caller, new_bb],
+                [new_sb, new_bb, caller],
+                [new_bb, caller, new_sb],
+                [new_bb, new_sb, caller],
+            ];
+            for perm in &perms {
+                let next_s = settle_fgs_showdown(&rem_vec, &live_vec, perm);
+                add_branch(1.0 / 6.0, &next_s)?;
+            }
+        } else {
+            let caller = if rem_stacks[new_sb] > 0.0 {
+                new_sb
+            } else {
+                (0..new_bb)
+                    .max_by(|&a, &b| {
+                        rot_stacks[a]
+                            .partial_cmp(&rot_stacks[b])
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .unwrap_or(new_sb)
+            };
+            let extra = (live_posted[new_bb] - live_posted[caller])
+                .max(0.0)
+                .min(rem_stacks[caller]);
+            let mut live_vec = live_posted.clone();
+            live_vec[caller] += extra;
+            let mut rem_vec = rem_stacks.clone();
+            rem_vec[caller] = (rem_vec[caller] - extra).max(0.0);
 
-        let mut s_bb_win = rem_stacks.clone();
-        s_bb_win[caller] = (s_bb_win[caller] - extra).max(0.0) + caller_uncalled_live;
-        s_bb_win[new_bb] += contested_pot + bb_uncalled_live;
-
-        let mut s_caller_win = rem_stacks.clone();
-        s_caller_win[caller] = (s_caller_win[caller] - extra).max(0.0) + contested_pot + caller_uncalled_live;
-        s_caller_win[new_bb] += bb_uncalled_live;
-
-        add_branch(0.5, &s_bb_win)?;
-        add_branch(0.5, &s_caller_win)?;
+            let s_bb_win = settle_fgs_showdown(&rem_vec, &live_vec, &[new_bb, caller]);
+            let s_caller_win = settle_fgs_showdown(&rem_vec, &live_vec, &[caller, new_bb]);
+            add_branch(0.5, &s_bb_win)?;
+            add_branch(0.5, &s_caller_win)?;
+        }
     } else if rem_stacks[new_sb] <= 1e-9 {
         // Case B: New SB is forced all-in by `sb + ante` -> New BB already covers and calls.
-        // Only BB's unmatched LIVE blind excess `(live_posted[bb] - live_posted[sb])` is uncalled;
-        // BB's dead ante (`dead_posted[bb]`) belongs strictly to the main pot contested by SB!
-        let sb_live = live_posted[new_sb];
-        let bb_live = live_posted[new_bb];
-        let matched_live = sb_live.min(bb_live);
-        let bb_uncalled_live = (bb_live - matched_live).max(0.0);
-        let main_pot = (total_posted_pot - bb_uncalled_live).max(0.0);
-
-        let mut s_sb_win = rem_stacks.clone();
-        s_sb_win[new_sb] += main_pot;
-        s_sb_win[new_bb] += bb_uncalled_live;
-
-        let mut s_bb_win = rem_stacks.clone();
-        s_bb_win[new_bb] += total_posted_pot;
-
+        let s_sb_win = settle_fgs_showdown(&rem_stacks, &live_posted, &[new_sb, new_bb]);
+        let s_bb_win = settle_fgs_showdown(&rem_stacks, &live_posted, &[new_bb, new_sb]);
         add_branch(0.5, &s_sb_win)?;
         add_branch(0.5, &s_bb_win)?;
     } else {
@@ -246,21 +344,31 @@ pub fn fgs_equities(
             s_steal[k] += total_posted_pot;
             add_branch(steal_w, &s_steal)?;
 
-            // Clash size: short stack (<= 10 BB) plays push/fold all-in; deeper stacks play ~3.0 BB pot.
-            let eff_rem = rem_stacks[k].min(rem_stacks[new_bb]);
+            // Clash size: match TOTAL LIVE commitment (accounting for unequal posted blinds
+            // `live_posted[k]` vs `live_posted[new_bb]`, e.g. `[1000, 200]` -> BB 150 live matched
+            // by SB adding 100, giving BB win 350 and SB rem 850, NOT 300/900!).
+            let max_live_k = live_posted[k] + rem_stacks[k];
+            let max_live_bb = live_posted[new_bb] + rem_stacks[new_bb];
+            let eff_max_live = max_live_k.min(max_live_bb);
             let eff_total = rot_stacks[k].min(rot_stacks[new_bb]);
-            let clash_extra = if eff_total <= 10.0 * bb {
-                eff_rem
+            let target_live = if eff_total <= 10.0 * bb {
+                eff_max_live
             } else {
-                (2.5 * bb).min(eff_rem)
+                (3.5 * bb)
+                    .min(eff_max_live)
+                    .max(live_posted[k].max(live_posted[new_bb]).min(eff_max_live))
             };
-            let mut s_k_win = rem_stacks.clone();
-            s_k_win[new_bb] = (s_k_win[new_bb] - clash_extra).max(0.0);
-            s_k_win[k] += total_posted_pot + clash_extra;
+            let add_k = (target_live - live_posted[k]).max(0.0).min(rem_stacks[k]);
+            let add_bb = (target_live - live_posted[new_bb]).max(0.0).min(rem_stacks[new_bb]);
+            let mut live_vec = live_posted.clone();
+            live_vec[k] += add_k;
+            live_vec[new_bb] += add_bb;
+            let mut rem_vec = rem_stacks.clone();
+            rem_vec[k] = (rem_vec[k] - add_k).max(0.0);
+            rem_vec[new_bb] = (rem_vec[new_bb] - add_bb).max(0.0);
 
-            let mut s_bb_win = rem_stacks.clone();
-            s_bb_win[k] = (s_bb_win[k] - clash_extra).max(0.0);
-            s_bb_win[new_bb] += total_posted_pot + clash_extra;
+            let s_k_win = settle_fgs_showdown(&rem_vec, &live_vec, &[k, new_bb]);
+            let s_bb_win = settle_fgs_showdown(&rem_vec, &live_vec, &[new_bb, k]);
 
             add_branch(clash_w * 0.5, &s_k_win)?;
             add_branch(clash_w * 0.5, &s_bb_win)?;
@@ -502,5 +610,34 @@ mod tests {
         assert!((eq_tie[0] - 0.65).abs() < 1e-12);
         assert!((eq_tie[1] - 0.175).abs() < 1e-12);
         assert!((eq_tie[2] - 0.175).abs() < 1e-12);
+
+        // 5. Astra Round-4 P1-1a: Both blinds forced all-in (`[1000, 50, 150]` in rotated order,
+        //    i.e. input `[150, 1000, 50]` with 50/100 BBA 50 -> rotates to `[1000, 50, 150]`).
+        //    SB MUST have strictly positive equity (wins 200-chip main pot 1/3 of the time!),
+        //    NOT zero!
+        let eq_both_ai = fgs_equities(&[150.0, 1000.0, 50.0], &[0.65, 0.35], 50.0, 100.0, 0.0, 50.0, 1).unwrap();
+        // Original seat 2 (stack 50) rotates to new_sb; wins 200 main pot in 2/6 branches -> equity > 0.05!
+        assert!(
+            eq_both_ai[2] > 0.05,
+            "Forced all-in SB in [1000,50,150] must win main pot 1/3 of the time (eq > 0.05), got {eq_both_ai:?}"
+        );
+        assert!((eq_both_ai.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+
+        // 6. Astra Round-4 P1-1b: Case C short-stack HU clash (`[200, 1000]` rotates to `[1000, 200]`,
+        //    50/100 BBA 50): SB has 50 live + 950 rem, BB has 100 live + 50 dead + 50 rem.
+        //    Matching BB's 150 live gives BB win 350 / SB 850 (NOT 300/900)!
+        //    Verify exact weighted analytical expectation:
+        //      walk (0.70): [950, 250] -> BB share 250/1200
+        //      steal (0.30*0.58=0.174): [1150, 50] -> BB share 50/1200
+        //      clash SB win (0.30*0.42*0.5=0.063): [1200, 0] -> BB share 0
+        //      clash BB win (0.063): [850, 350] -> BB share 350/1200
+        //    Expected BB (orig seat 0) = (0.70*250 + 0.174*50 + 0.063*350)/1200 = 205.75/1200!
+        let eq_case_c = fgs_equities(&[200.0, 1000.0], &[1.0], 50.0, 100.0, 0.0, 50.0, 1).unwrap();
+        let exp_bb_c = (0.70 * 250.0 + 0.174 * 50.0 + 0.063 * 350.0) / 1200.0;
+        assert!(
+            (eq_case_c[0] - exp_bb_c).abs() < 1e-12,
+            "Case C [1000,200] must match total live 150 -> BB win 350 (exp={exp_bb_c:.8}, got={:.8})",
+            eq_case_c[0]
+        );
     }
 }

@@ -254,12 +254,15 @@ impl MttPreflopSpot {
         )
     }
 
-    /// Forced blinds + antes in TDA posting order (tracks live street bet separately from dead ante).
-    /// Returns `(total_commits, live_street_bets)`.
-    pub fn posted_commits_and_live(&self) -> (Vec<u32>, Vec<u32>) {
+    /// Forced blinds + antes in TDA posting order, strictly separating live bets, individual
+    /// per-player antes, and communal dead antes (BBA / SB ante / dead pot).
+    /// Returns `(total_commits, live_street_bets, individual_antes, communal_dead_commits)`.
+    pub fn posted_commits_split(&self) -> (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>) {
         let n = self.stacks.len();
         let mut total = vec![0u32; n];
         let mut live = vec![0u32; n];
+        let mut indiv_antes = vec![0u32; n];
+        let mut communal_dead = vec![0u32; n];
         let sb = self.sb_seat();
         let bb = self.bb_seat();
         let sb_post = self.small_blind.min(self.stacks[sb]);
@@ -269,16 +272,31 @@ impl MttPreflopSpot {
         total[bb] = bb_post;
         live[bb] = bb_post;
         let sb_rem = self.stacks[sb].saturating_sub(total[sb]);
-        total[sb] += self.sb_ante.min(sb_rem);
+        let sba = self.sb_ante.min(sb_rem);
+        total[sb] += sba;
+        communal_dead[sb] += sba;
         for i in self.initial_folded_seats..n {
             let rem = self.stacks[i].saturating_sub(total[i]);
-            total[i] += self.ante.min(rem);
+            let ia = self.ante.min(rem);
+            total[i] += ia;
+            indiv_antes[i] += ia;
         }
         let bb_rem = self.stacks[bb].saturating_sub(total[bb]);
-        total[bb] += self.bb_ante.min(bb_rem);
+        let bba = self.bb_ante.min(bb_rem);
+        total[bb] += bba;
+        communal_dead[bb] += bba;
         if self.initial_folded_seats > 0 && self.dead_pot > 0 {
-            total[0] = total[0].saturating_add(self.dead_pot.min(self.stacks[0]));
+            let dp = self.dead_pot.min(self.stacks[0].saturating_sub(total[0]));
+            total[0] = total[0].saturating_add(dp);
+            communal_dead[0] = communal_dead[0].saturating_add(dp);
         }
+        (total, live, indiv_antes, communal_dead)
+    }
+
+    /// Forced blinds + antes in TDA posting order (tracks live street bet separately from dead ante).
+    /// Returns `(total_commits, live_street_bets)`.
+    pub fn posted_commits_and_live(&self) -> (Vec<u32>, Vec<u32>) {
+        let (total, live, _, _) = self.posted_commits_split();
         (total, live)
     }
 }
@@ -385,6 +403,247 @@ fn allocate_hu_leaf_bystander_utilities(
     u_by
 }
 
+/// Independent, non-tautological Gate G6 audit of every reached `HuFlop` leaf in an
+/// `MttPreflopSolution` backed by `PDRPFVN3-ICM` (`supports_hu_utility_curve() == true`).
+///
+/// Independently reconstructs each leaf's `HuUtilityCurve` and 4 extreme terminal vectors from
+/// `lf.base_rem_stacks`, re-evaluates `pvn` in `f64`-weighted means, and certifies:
+/// 1. `(mo, mi)` lies strictly inside `conv(Gamma)` (`hull_err < 1e-5`);
+/// 2. Direct CFR-exported leaf conservation (`|lf.leaf_mean_uo + lf.leaf_mean_ui + sum_s u_by[s] - pool| < 1e-12 * pool`);
+/// 3. Non-negativity (`u_by[s] >= -1e-12`) and active-seat bystander zero (`u_by[oop] == u_by[ip] == 0`);
+/// 4. **Per-seat independent bystander parity**: every seat `s` matches independently reconstructed
+///    `expected_by[s]` to `< 1e-10 * pool` (catching swapped or misassigned bystander utilities!);
+/// 5. **Independent re-evaluation parity**: `f32`-range re-evaluated `(uo_sol, ui_sol)` matches
+///    directly observed `f64` CFR `(lf.leaf_mean_uo, lf.leaf_mean_ui)` to `< 1e-4 * pool`.
+///
+/// Returns `Ok((max_hull_err, max_cons_err, max_seat_err))` or `Err(diagnostic)` on ANY violation.
+pub fn audit_mtt_leaf_g6_backup(
+    spot: &MttPreflopSpot,
+    pvn: &PreflopFlopAvgNet,
+    sol: &MttPreflopSolution,
+) -> Result<(f64, f64, f64), String> {
+    if !pvn.supports_hu_utility_curve() {
+        return Err("audit_mtt_leaf_g6_backup requires PDRPFVN3-ICM (supports_hu_utility_curve() == true)".to_string());
+    }
+    let n = spot.num_players();
+    let pool: f64 = spot.payouts.iter().take(n).sum();
+    let pool_scale = pool.abs().max(1.0);
+    let mut max_hull_err = 0.0f64;
+    let mut max_cons_err = 0.0f64;
+    let mut max_seat_err = 0.0f64;
+    let mut audited = 0usize;
+
+    for lf in &sol.flop_leaves {
+        if lf.reach_prob <= 1e-12 {
+            continue;
+        }
+        if lf.base_rem_stacks.len() != n || lf.leaf_bystander_u.len() != n {
+            return Err(format!(
+                "G6 leaf {} shape mismatch: base_rem={} bystander_u={} expected n={n}",
+                lf.key,
+                lf.base_rem_stacks.len(),
+                lf.leaf_bystander_u.len()
+            ));
+        }
+        let base_rem = &lf.base_rem_stacks;
+        let hc = if spot.fgs_depth == 0 {
+            HuUtilityCurve::from_utility_fn(lf.pot, lf.oop_stack, lf.ip_stack, |so, si| {
+                let mut st_s = base_rem.clone();
+                st_s[lf.oop_seat] = so.max(0.0);
+                st_s[lf.ip_seat] = si.max(0.0);
+                let eq = spot.eval_equities(&st_s).expect("validated spot equities");
+                (eq[lf.oop_seat], eq[lf.ip_seat])
+            })
+        } else {
+            let p_f = lf.pot.max(1) as f64;
+            let s_f = lf.eff_stack as f64 / p_f;
+            let n_coarse = 17usize;
+            let mut coarse = Vec::with_capacity(n_coarse);
+            for k in 0..n_coarse {
+                let xi = -s_f + (k as f64 / (n_coarse - 1) as f64) * (1.0 + 2.0 * s_f);
+                let so = (lf.oop_stack as f64 + xi * p_f).max(0.0);
+                let si = (lf.ip_stack as f64 + (1.0 - xi) * p_f).max(0.0);
+                let mut st_s = base_rem.clone();
+                st_s[lf.oop_seat] = so;
+                st_s[lf.ip_seat] = si;
+                let eq = spot.eval_equities(&st_s)?;
+                coarse.push((so, eq[lf.oop_seat], eq[lf.ip_seat]));
+            }
+            HuUtilityCurve::from_utility_fn(lf.pot, lf.oop_stack, lf.ip_stack, |so, _si| {
+                if so <= coarse[0].0 {
+                    return (coarse[0].1, coarse[0].2);
+                }
+                let last = coarse.len() - 1;
+                if so >= coarse[last].0 {
+                    return (coarse[last].1, coarse[last].2);
+                }
+                let idx = coarse.partition_point(|c| c.0 <= so).saturating_sub(1).min(last - 1);
+                let (x0, o0, i0) = coarse[idx];
+                let (x1, o1, i1) = coarse[idx + 1];
+                let t = ((so - x0) / (x1 - x0).max(1e-12)).clamp(0.0, 1.0);
+                (o0 + t * (o1 - o0), i0 + t * (i1 - i0))
+            })
+        };
+
+        let (u_ip_n, u_oop_n) = pvn.evaluate_cond_ev_both_with_hu_curve(
+            lf.pot,
+            lf.eff_stack,
+            lf.can_donk,
+            &lf.ip_range_169,
+            &lf.oop_range_169,
+            &hc,
+        );
+        let (sb_norm, _) = crate::preflop_vnet::normalize_reach_169(&lf.ip_range_169);
+        let (bb_norm, _) = crate::preflop_vnet::normalize_reach_169(&lf.oop_range_169);
+        let (_, _, m_bb, m_sb, tm) = crate::preflop_vnet::compute_preflop_exact_eq_and_mass(
+            &pvn.equity_169x169,
+            &sb_norm,
+            &bb_norm,
+        );
+        if tm <= 1e-9 {
+            continue;
+        }
+        let mut mo_num = 0.0f64;
+        let mut mo_den = 0.0f64;
+        let mut mi_num = 0.0f64;
+        let mut mi_den = 0.0f64;
+        for c in 0..NUM_CLASSES_169 {
+            let wo = (bb_norm[c] as f64) * (m_sb[c] as f64);
+            let wi = (sb_norm[c] as f64) * (m_bb[c] as f64);
+            mo_num += wo * (u_oop_n[c] as f64);
+            mo_den += wo;
+            mi_num += wi * (u_ip_n[c] as f64);
+            mi_den += wi;
+        }
+        let mo = mo_num / mo_den.max(1e-18);
+        let mi = mi_num / mi_den.max(1e-18);
+
+        // 1. Hull feasibility check (< 1e-5)
+        let (po, pi) = hc.project_range_means_to_hull(mo, mi);
+        let hull_err = ((mo - po).powi(2) + (mi - pi).powi(2)).sqrt();
+        max_hull_err = max_hull_err.max(hull_err);
+        if hull_err >= 1e-5 {
+            return Err(format!("G6 leaf {} exited conv(Gamma): hull_err={hull_err:.3e}", lf.key));
+        }
+
+        // 2. Direct CFR-exported leaf conservation (< 1e-12 * pool) & non-negativity
+        if lf.leaf_bystander_u.iter().any(|&u| !u.is_finite() || u < -1e-12) {
+            return Err(format!(
+                "G6 leaf {} negative/non-finite bystander utility: {:?}",
+                lf.key, lf.leaf_bystander_u
+            ));
+        }
+        if lf.leaf_bystander_u[lf.oop_seat].abs() >= 1e-12
+            || lf.leaf_bystander_u[lf.ip_seat].abs() >= 1e-12
+        {
+            return Err(format!(
+                "G6 leaf {} non-zero bystander entry on active seats (oop={} ip={}): {:?}",
+                lf.key, lf.oop_seat, lf.ip_seat, lf.leaf_bystander_u
+            ));
+        }
+        let by_sum: f64 = lf.leaf_bystander_u.iter().sum();
+        let cons_err = (lf.leaf_mean_uo + lf.leaf_mean_ui + by_sum - pool).abs();
+        max_cons_err = max_cons_err.max(cons_err);
+        if cons_err >= 1e-12 * pool_scale {
+            return Err(format!(
+                "G6 leaf {} conservation error {cons_err:.3e} >= 1e-12*pool (uo={:.6} ui={:.6} by_sum={:.6} pool={:.6})",
+                lf.key, lf.leaf_mean_uo, lf.leaf_mean_ui, by_sum, pool
+            ));
+        }
+
+        // 3. Independent re-evaluation parity on active-seat means (calibrated to f32-stored range precision)
+        let uo_sol = hc.u_fold_oop + hc.d_eff_oop * mo;
+        let ui_sol = hc.u_fold_ip + hc.d_eff_ip * mi;
+        let reeval_err = (uo_sol - lf.leaf_mean_uo).abs().max((ui_sol - lf.leaf_mean_ui).abs());
+        if reeval_err >= 1e-4 * pool_scale {
+            return Err(format!(
+                "G6 leaf {} active-seat re-eval mismatch {reeval_err:.3e} (uo_sol={uo_sol:.6} vs {:.6}, ui_sol={ui_sol:.6} vs {:.6})",
+                lf.key, lf.leaf_mean_uo, lf.leaf_mean_ui
+            ));
+        }
+
+        // 4. Independent per-seat bystander reconstruction (catches swapped or misassigned bystanders!)
+        if n > 2 {
+            let mut s_ow = base_rem.clone();
+            s_ow[lf.oop_seat] += lf.pot as f64;
+            let mut s_iw = base_rem.clone();
+            s_iw[lf.ip_seat] += lf.pot as f64;
+            let risk_extra = lf.eff_stack as f64;
+            let mut s_owe = s_ow.clone();
+            s_owe[lf.oop_seat] += risk_extra;
+            s_owe[lf.ip_seat] = (s_owe[lf.ip_seat] - risk_extra).max(0.0);
+            let mut s_iwe = s_iw.clone();
+            s_iwe[lf.ip_seat] += risk_extra;
+            s_iwe[lf.oop_seat] = (s_iwe[lf.oop_seat] - risk_extra).max(0.0);
+
+            let u_ow = spot.eval_terminal_equities(&s_ow)?;
+            let u_iw = spot.eval_terminal_equities(&s_iw)?;
+            let u_owe = spot.eval_terminal_equities(&s_owe)?;
+            let u_iwe = spot.eval_terminal_equities(&s_iwe)?;
+
+            let b_total = (pool - lf.leaf_mean_uo - lf.leaf_mean_ui).max(0.0);
+            let e_bar = ((lf.leaf_mean_uo - hc.u_fold_oop) / hc.d_eff_oop.max(1e-12)).clamp(0.0, 1.0);
+            let mut b_base = vec![0.0f64; n];
+            let mut b_delta = vec![0.0f64; n];
+            let mut sum_base = 0.0f64;
+            let mut sum_delta = 0.0f64;
+            for s in 0..n {
+                if s == lf.oop_seat || s == lf.ip_seat {
+                    continue;
+                }
+                let ub = e_bar * u_ow[s] + (1.0 - e_bar) * u_iw[s];
+                let uc = 0.5 * (u_owe[s] + u_iwe[s]);
+                b_base[s] = ub;
+                b_delta[s] = (uc - ub).max(0.0);
+                sum_base += ub;
+                sum_delta += b_delta[s];
+            }
+            let mut exp_by = vec![0.0f64; n];
+            if sum_delta > 1e-12 {
+                let lam = ((b_total - sum_base) / sum_delta).clamp(0.0, 2.0);
+                let mut cur = 0.0f64;
+                for s in 0..n {
+                    if s != lf.oop_seat && s != lf.ip_seat {
+                        exp_by[s] = (b_base[s] + lam * b_delta[s]).max(0.0);
+                        cur += exp_by[s];
+                    }
+                }
+                if cur > 1e-15 {
+                    let sc = b_total / cur;
+                    for s in 0..n {
+                        if s != lf.oop_seat && s != lf.ip_seat {
+                            exp_by[s] *= sc;
+                        }
+                    }
+                }
+            } else if sum_base > 1e-15 {
+                let sc = b_total / sum_base;
+                for s in 0..n {
+                    if s != lf.oop_seat && s != lf.ip_seat {
+                        exp_by[s] = b_base[s] * sc;
+                    }
+                }
+            }
+            for s in 0..n {
+                let err_s = (lf.leaf_bystander_u[s] - exp_by[s]).abs();
+                max_seat_err = max_seat_err.max(err_s);
+                if err_s >= 1e-10 * pool_scale {
+                    return Err(format!(
+                        "G6 leaf {} seat {s} bystander utility mismatch: got={:.8} expected={:.8} (err={err_s:.3e})",
+                        lf.key, lf.leaf_bystander_u[s], exp_by[s]
+                    ));
+                }
+            }
+        }
+        audited += 1;
+    }
+
+    if audited == 0 {
+        return Err("G6 audit found 0 reached HU flop leaves to verify".to_string());
+    }
+    Ok((max_hull_err, max_cons_err, max_seat_err))
+}
+
 #[derive(Debug, Clone)]
 enum MttNodeKind {
     Decision {
@@ -438,7 +697,8 @@ struct BuildState {
 fn precompute_3way_mtt_outcomes(
     spot: &MttPreflopSpot,
     live_commits: &[u32],
-    dead_commits: &[u32],
+    indiv_antes: &[u32],
+    communal_dead: &[u32],
     p0: usize,
     p1: usize,
     p2: usize,
@@ -460,10 +720,11 @@ fn precompute_3way_mtt_outcomes(
     ];
     let mut out = Vec::with_capacity(13);
     for ord in orders {
-        let fs = crate::icm_preflop::settle_side_pots_with_dead_antes(
+        let fs = crate::icm_preflop::settle_side_pots_exact(
             &spot.stacks,
             live_commits,
-            dead_commits,
+            indiv_antes,
+            communal_dead,
             ord,
         );
         out.push(spot.eval_terminal_equities(&fs)?);
@@ -492,15 +753,14 @@ fn build_mtt_tree(
     let live_seats: Vec<usize> = (0..n).filter(|&p| (st.folded & (1u16 << p)) == 0).collect();
 
     // Terminal 1: Sole survivor wins uncontested pot!
-    let dead_commits: Vec<u32> = (0..n)
-        .map(|p| st.total_commits[p].saturating_sub(st.live_bets[p]))
-        .collect();
+    let (_, _, indiv_antes, communal_dead) = spot.posted_commits_split();
     if live_seats.len() <= 1 {
         let winner = live_seats.first().copied().unwrap_or(spot.bb_seat());
-        let fs = crate::icm_preflop::settle_side_pots_with_dead_antes(
+        let fs = crate::icm_preflop::settle_side_pots_exact(
             &spot.stacks,
             &st.live_bets,
-            &dead_commits,
+            &indiv_antes,
+            &communal_dead,
             &[&[winner]],
         );
         let u = spot.eval_terminal_equities(&fs)?;
@@ -534,24 +794,33 @@ fn build_mtt_tree(
     if closed {
         // Any all-in contender -> exact showdown (2-way or 3-way)!
         if active_allin_count > 0 || live_seats.len() >= 3 {
+            if live_seats.len() > 3 {
+                return Err(format!(
+                    "mtt_preflop internal invariant violated: {}-way showdown at key={key:?} (max 3 contenders)",
+                    live_seats.len()
+                ));
+            }
             if live_seats.len() == 2 {
                 let (p0, p1) = (live_seats[0], live_seats[1]);
-                let fs0 = crate::icm_preflop::settle_side_pots_with_dead_antes(
+                let fs0 = crate::icm_preflop::settle_side_pots_exact(
                     &spot.stacks,
                     &st.live_bets,
-                    &dead_commits,
+                    &indiv_antes,
+                    &communal_dead,
                     &[&[p0], &[p1]],
                 );
-                let fs1 = crate::icm_preflop::settle_side_pots_with_dead_antes(
+                let fs1 = crate::icm_preflop::settle_side_pots_exact(
                     &spot.stacks,
                     &st.live_bets,
-                    &dead_commits,
+                    &indiv_antes,
+                    &communal_dead,
                     &[&[p1], &[p0]],
                 );
-                let fst = crate::icm_preflop::settle_side_pots_with_dead_antes(
+                let fst = crate::icm_preflop::settle_side_pots_exact(
                     &spot.stacks,
                     &st.live_bets,
-                    &dead_commits,
+                    &indiv_antes,
+                    &communal_dead,
                     &[&[p0, p1]],
                 );
                 let u0 = spot.eval_terminal_equities(&fs0)?;
@@ -576,7 +845,8 @@ fn build_mtt_tree(
                 let u_outcomes = precompute_3way_mtt_outcomes(
                     spot,
                     &st.live_bets,
-                    &dead_commits,
+                    &indiv_antes,
+                    &communal_dead,
                     p0,
                     p1,
                     p2,
@@ -760,18 +1030,44 @@ fn build_mtt_tree(
 
     let mut actions: Vec<MttPreflopAction> = Vec::with_capacity(4);
     let max_contenders = spot.max_allin_players.clamp(2, 3);
+    // Exact count of OTHER live seats already committed to the current pot (`allin`, `last_raiser`,
+    // or already called the current `highest_live_bet`). Guarantees:
+    //  - Never allows a 4th contender to enter a showdown (fixes Astra R4 P0-2!), AND
+    //  - Always allows a short-stack all-in call (`rem <= to_call`) whenever `other_committed < max_contenders`
+    //    (even when `caller_count > 0`, fixing Astra R4 P0-1 `[2000,2300,200]` `O200-C` BB!).
+    let other_committed = live_seats
+        .iter()
+        .filter(|&&p| {
+            p != seat
+                && ((st.allin & (1u16 << p)) != 0
+                    || (st.num_raises > 0
+                        && (st.last_raiser == Some(p)
+                            || (st.acted_since_raise & (1u16 << p)) != 0)))
+        })
+        .count();
 
-    if st.num_raises == 0 {
+    if can_act_count == 1 && to_call > 0 {
+        // Every other live seat is ALREADY all-in: only Fold or Call/AllIn-Call is legal!
+        actions.push(MttPreflopAction::Fold);
+        if other_committed < max_contenders {
+            if rem <= to_call {
+                actions.push(MttPreflopAction::AllIn(max_live_to));
+            } else {
+                actions.push(MttPreflopAction::Call);
+            }
+        }
+    } else if st.num_raises == 0 {
         // Unopened pot (or SB limped into BB option).
         if to_call > 0 {
             actions.push(MttPreflopAction::Fold);
             if rem <= to_call {
-                // Short stack facing BB (e.g. HU [100, 4400], SB has 50 rem facing 100 BB):
-                // calling puts seat all-in for `max_live_to`! Never leave Fold as sole action!
-                actions.push(MttPreflopAction::AllIn(max_live_to));
+                if other_committed < max_contenders {
+                    actions.push(MttPreflopAction::AllIn(max_live_to));
+                }
             } else if seat == spot.sb_seat()
                 && spot.allow_sb_limp
                 && st.caller_count == 0
+                && other_committed < max_contenders
             {
                 actions.push(MttPreflopAction::Call);
             }
@@ -787,7 +1083,10 @@ fn build_mtt_tree(
             spot.open_size_bb
         };
         let open_to = ((open_mult * bb as f32).round() as u32).max(st.highest_live_bet + bb);
-        if open_to < max_live_to && open_to < (eff_live as f32 * 0.60) as u32 {
+        if active_allin_count + 1 < max_contenders
+            && open_to < max_live_to
+            && open_to < (eff_live as f32 * 0.60) as u32
+        {
             actions.push(MttPreflopAction::Open(open_to));
         }
         // Direct open-shove when short-stacked (<= 18 BB effective or open commits stack),
@@ -803,10 +1102,11 @@ fn build_mtt_tree(
             && live_seats.len() > spot.payouts.len()
             && max_live_to > min_opp_live
             && eff_live <= 30 * bb;
-        if eff_live <= 18 * bb || is_icm_bubble_cover || open_to >= (eff_live as f32 * 0.60) as u32 {
-            if max_live_to > st.highest_live_bet {
-                actions.push(MttPreflopAction::AllIn(max_live_to));
-            }
+        if (eff_live <= 18 * bb || is_icm_bubble_cover || open_to >= (eff_live as f32 * 0.60) as u32)
+            && max_live_to > st.highest_live_bet
+            && active_allin_count < max_contenders
+        {
+            actions.push(MttPreflopAction::AllIn(max_live_to));
         }
     } else if st.num_raises == 1 {
         // Facing a single open-raise (possibly with 1 flat caller already -> squeeze spot!).
@@ -818,8 +1118,8 @@ fn build_mtt_tree(
             .unwrap_or(false);
 
         if is_facing_allin {
-            // Facing open-shove: can only call all-in (or call if covering) up to max_allin_players
-            if active_allin_count < max_contenders {
+            // Facing open-shove: can only call all-in (or call if covering) up to `max_contenders`
+            if other_committed < max_contenders {
                 if rem <= to_call {
                     actions.push(MttPreflopAction::AllIn(max_live_to));
                 } else {
@@ -827,15 +1127,15 @@ fn build_mtt_tree(
                 }
             }
         } else {
-            // Non-all-in open: flat call ONLY if no prior caller (keeps non-all-in Flop strictly HU!)
-            if st.caller_count == 0 {
-                if rem <= to_call {
-                    if active_allin_count + 1 < max_contenders {
-                        actions.push(MttPreflopAction::AllIn(max_live_to));
-                    }
-                } else {
-                    actions.push(MttPreflopAction::Call);
+            // Short-stack all-in call (`rem <= to_call`) is ALWAYS legal up to `max_contenders`
+            // (even when `caller_count > 0`, routing cleanly to `AllIn3` showdown!).
+            // Non-all-in flat call requires `caller_count == 0` to keep non-all-in Flops strictly HU!
+            if rem <= to_call {
+                if other_committed < max_contenders {
+                    actions.push(MttPreflopAction::AllIn(max_live_to));
                 }
+            } else if st.caller_count == 0 && other_committed < max_contenders {
+                actions.push(MttPreflopAction::Call);
             }
             // 3-Bet / Squeeze
             let is_ip = st
@@ -853,7 +1153,10 @@ fn build_mtt_tree(
             let squeeze_bonus = if st.caller_count > 0 { st.highest_live_bet } else { 0 };
             let three_bet_to = ((st.highest_live_bet as f32 * mult).round() as u32 + squeeze_bonus)
                 .max(st.highest_live_bet + bb);
-            if three_bet_to < max_live_to && three_bet_to < (eff_live as f32 * 0.58) as u32 {
+            if active_allin_count + 1 < max_contenders
+                && three_bet_to < max_live_to
+                && three_bet_to < (eff_live as f32 * 0.58) as u32
+            {
                 actions.push(MttPreflopAction::ThreeBet(three_bet_to));
             }
             // 3-Bet All-In jam (<= 35 BB effective or 3-bet commits stack)
@@ -873,7 +1176,7 @@ fn build_mtt_tree(
             .unwrap_or(false);
 
         if is_facing_allin {
-            if active_allin_count < max_contenders {
+            if other_committed < max_contenders {
                 if rem <= to_call {
                     actions.push(MttPreflopAction::AllIn(max_live_to));
                 } else {
@@ -881,23 +1184,25 @@ fn build_mtt_tree(
                 }
             }
         } else {
-            // Flat-call 3-bet ONLY if HU (`caller_count == 0` and only 1 other live seat or closing)
+            // Flat-call 3-bet: short-stack all-in call allowed whenever `other_committed < max_contenders`;
+            // non-all-in flat call strictly HU closing (`!other_unacted && caller_count == 0`).
             let other_unacted = live_seats.iter().any(|&p| {
                 p != seat
                     && (st.allin & (1u16 << p)) == 0
                     && (st.acted_since_raise & (1u16 << p)) == 0
             });
-            if !other_unacted && st.caller_count == 0 {
-                if rem <= to_call {
+            if rem <= to_call {
+                if other_committed < max_contenders {
                     actions.push(MttPreflopAction::AllIn(max_live_to));
-                } else {
-                    actions.push(MttPreflopAction::Call);
                 }
+            } else if !other_unacted && st.caller_count == 0 && other_committed < max_contenders {
+                actions.push(MttPreflopAction::Call);
             }
             // 4-Bet (deep enough: >= 45 BB effective)
             let four_bet_to = ((st.highest_live_bet as f32 * spot.four_bet_mult).round() as u32)
                 .max(st.highest_live_bet + bb);
-            if eff_live >= 45 * bb
+            if active_allin_count + 1 < max_contenders
+                && eff_live >= 45 * bb
                 && four_bet_to < max_live_to
                 && four_bet_to < (eff_live as f32 * 0.55) as u32
             {
@@ -908,7 +1213,7 @@ fn build_mtt_tree(
             }
         }
     } else {
-        // Facing 4-Bet+ / All-In: Fold / Call (if HU closing) / All-In
+        // Facing 4-Bet+ / All-In: Fold / Call (if HU closing or short all-in) / All-In
         actions.push(MttPreflopAction::Fold);
         let is_facing_allin = st
             .last_raiser
@@ -920,7 +1225,7 @@ fn build_mtt_tree(
                 && (st.acted_since_raise & (1u16 << p)) == 0
         });
         if is_facing_allin {
-            if active_allin_count < max_contenders {
+            if other_committed < max_contenders {
                 if rem <= to_call {
                     actions.push(MttPreflopAction::AllIn(max_live_to));
                 } else {
@@ -928,12 +1233,12 @@ fn build_mtt_tree(
                 }
             }
         } else {
-            if !other_unacted && st.caller_count == 0 {
-                if rem <= to_call {
+            if rem <= to_call {
+                if other_committed < max_contenders {
                     actions.push(MttPreflopAction::AllIn(max_live_to));
-                } else {
-                    actions.push(MttPreflopAction::Call);
                 }
+            } else if !other_unacted && st.caller_count == 0 && other_committed < max_contenders {
+                actions.push(MttPreflopAction::Call);
             }
             if max_live_to > st.highest_live_bet && active_allin_count < max_contenders {
                 actions.push(MttPreflopAction::AllIn(max_live_to));
@@ -1935,6 +2240,7 @@ pub fn solve_mtt_preflop(
             allin_init |= 1u16 << p;
         }
     }
+    let highest_live_init = live_bets.iter().copied().max().unwrap_or(0);
     let root_st = BuildState {
         next_seat: spot.initial_folded_seats.min(n.saturating_sub(1)),
         total_commits,
@@ -1942,7 +2248,7 @@ pub fn solve_mtt_preflop(
         folded: folded_init,
         allin: allin_init,
         acted_since_raise: 0,
-        highest_live_bet: spot.big_blind,
+        highest_live_bet: highest_live_init,
         num_raises: 0,
         last_raiser: None,
         caller_count: 0,
@@ -2534,56 +2840,19 @@ mod tests {
             let sol_v3 = solve_mtt_preflop(spot.clone(), &v3_nz, Some(&eq_tbl), 16).unwrap();
             let ev_sum_v2: f64 = sol_v2.eq_ev.iter().sum();
             let ev_sum_v3: f64 = sol_v3.eq_ev.iter().sum();
-            // Direct per-leaf HuUtilityCurve + conv(Gamma) conservation check on every reached HU Flop leaf:
-            let mut max_leaf_err = 0.0f64;
-            for lf in &sol_v3.flop_leaves {
-                let base_rem = lf.base_rem_stacks.clone();
-                let hc = HuUtilityCurve::from_utility_fn(lf.pot, lf.oop_stack, lf.ip_stack, |so, si| {
-                    let mut st_s = base_rem.clone();
-                    st_s[lf.oop_seat] = so.max(0.0);
-                    st_s[lf.ip_seat] = si.max(0.0);
-                    let eq = spot.eval_equities(&st_s).unwrap();
-                    (eq[lf.oop_seat], eq[lf.ip_seat])
-                });
-                let (u_ip_n, u_oop_n) = v3_nz.evaluate_cond_ev_both_with_hu_curve(
-                    lf.pot, lf.eff_stack, lf.can_donk, &lf.ip_range_169, &lf.oop_range_169, &hc,
-                );
-                let (sb_norm, _) = crate::preflop_vnet::normalize_reach_169(&lf.ip_range_169);
-                let (bb_norm, _) = crate::preflop_vnet::normalize_reach_169(&lf.oop_range_169);
-                let (_, _, m_bb, m_sb, tm) = crate::preflop_vnet::compute_preflop_exact_eq_and_mass(
-                    &v3_nz.equity_169x169, &sb_norm, &bb_norm,
-                );
-                if tm > 1e-9 {
-                    let mut mo = 0.0f64;
-                    let mut mi = 0.0f64;
-                    for c in 0..NUM_CLASSES_169 {
-                        mo += (bb_norm[c] * m_sb[c] / tm) as f64 * (u_oop_n[c] as f64);
-                        mi += (sb_norm[c] * m_bb[c] / tm) as f64 * (u_ip_n[c] as f64);
-                    }
-                    // (mo, mi) MUST lie inside conv(Gamma) to < 1e-5!
-                    let (po, pi) = hc.project_range_means_to_hull(mo, mi);
-                    let hull_err = ((mo - po).powi(2) + (mi - pi).powi(2)).sqrt();
-                    assert!(hull_err < 1e-5, "{name} leaf {} left conv(Gamma): {hull_err:.2e}", lf.key);
-                    // Non-tautological check: verify actual CFR-exported per-seat bystander allocation!
-                    assert!(
-                        lf.leaf_bystander_u.iter().all(|&u| u >= -1e-12),
-                        "{name} leaf {} negative bystander utility!",
-                        lf.key
-                    );
-                    let by_sum: f64 = lf.leaf_bystander_u.iter().sum();
-                    max_leaf_err =
-                        max_leaf_err.max((lf.leaf_mean_uo + lf.leaf_mean_ui + by_sum - pool).abs());
-                }
-            }
+            // Full independent Gate G6 per-leaf & per-seat CFR backup audit (shared with production CLI):
+            let (max_hull_err, max_leaf_err, max_seat_err) =
+                audit_mtt_leaf_g6_backup(&spot, &v3_nz, &sol_v3)
+                    .unwrap_or_else(|e| panic!("G6 audit failed on {name}: {e}"));
             println!(
-                "G6 {name}: max_leaf_err={max_leaf_err:.2e} | v2_sum_err={:.2e} v3_sum_err={:.2e} v3_exp={:.4}%",
+                "G6 {name}: max_hull_err={max_hull_err:.2e} max_leaf_err={max_leaf_err:.2e} max_seat_err={max_seat_err:.2e} | v2_sum_err={:.2e} v3_sum_err={:.2e} v3_exp={:.4}%",
                 (ev_sum_v2 - pool).abs(),
                 (ev_sum_v3 - pool).abs(),
                 sol_v3.total_exploitability_pct
             );
             assert!(
-                max_leaf_err < 1e-12,
-                "G6 per-leaf prize-pool conservation violated on {name}: {max_leaf_err:.2e}"
+                max_leaf_err < 1e-12 * pool.max(1.0) && max_seat_err < 1e-10 * pool.max(1.0),
+                "G6 per-leaf/per-seat audit violated on {name}: leaf={max_leaf_err:.2e} seat={max_seat_err:.2e}"
             );
             assert!(
                 (ev_sum_v3 - pool).abs() < 5e-3 * pool,
@@ -2592,6 +2861,36 @@ mod tests {
             assert!(
                 sol_v3.flop_leaves.iter().any(|lf| lf.oop_stack != lf.ip_stack),
                 "Expected true unclamped asymmetric `(oop_stack, ip_stack)` on {name} HU flop leaves!"
+            );
+
+            // Astra Round-4 P1-4 mutation test: swapping two unequal bystander seats MUST be
+            // caught and rejected by `audit_mtt_leaf_g6_backup` (even though sum & nonnegativity hold!).
+            let mut mutated = sol_v3.clone();
+            let mut swapped = false;
+            for lf in &mut mutated.flop_leaves {
+                if lf.reach_prob <= 1e-12 {
+                    continue;
+                }
+                let by_seats: Vec<usize> = (0..spot.num_players())
+                    .filter(|&s| s != lf.oop_seat && s != lf.ip_seat)
+                    .collect();
+                if let Some((&s1, &s2)) = by_seats.iter().find_map(|a| {
+                    by_seats
+                        .iter()
+                        .find(|&&b| (lf.leaf_bystander_u[*a] - lf.leaf_bystander_u[b]).abs() > 1e-3)
+                        .map(|b| (a, b))
+                }) {
+                    lf.leaf_bystander_u.swap(s1, s2);
+                    swapped = true;
+                    break;
+                }
+            }
+            assert!(swapped, "expected at least one leaf with unequal bystanders on {name}");
+            let mut_err = audit_mtt_leaf_g6_backup(&spot, &v3_nz, &mutated)
+                .expect_err("G6 audit MUST reject swapped unequal bystander utilities!");
+            assert!(
+                mut_err.contains("bystander utility mismatch"),
+                "unexpected mutation error on {name}: {mut_err}"
             );
         }
     }
@@ -2697,5 +2996,68 @@ mod tests {
             "HU-with-bystanders default FGS order mismatch: built=({uo_h:.6},{ui_h:.6}) vs ref=({:.6},{:.6})",
             eq_hu_ref[2], eq_hu_ref[1]
         );
+    }
+
+    #[test]
+    fn short_stack_bb_allin_call_highest_sync_and_no_4way_showdown_drop() {
+        // Astra Round-4 P0-1 & P0-2 regressions:
+        let eq_tbl = compute_preflop_equity_table(200, 2026_1231);
+        let base_v2 = PreflopFlopAvgNet::neutral_test_model(&eq_tbl);
+
+        // 1. P0-1a: `[2000, 2300, 200]`, 50/100 BBA 50, `open_size_bb = 2.0`:
+        //    After `O200-C`, BB has 50 remaining facing 100 to call (`caller_count == 1`).
+        //    BB MUST have legal `[Fold, AllIn(150)]` — NEVER forced Fold-only!
+        let mut sp_bb = MttPreflopSpot::new(vec![2000, 2300, 200], 50, 100, 0, 50, vec![0.65, 0.35]);
+        sp_bb.open_size_bb = 2.0;
+        let sol_bb = solve_mtt_preflop(sp_bb, &base_v2, Some(&eq_tbl), 6).unwrap();
+        let dec_bb = sol_bb
+            .decision("O200-C")
+            .expect("expected O200-C decision for short-stack BB");
+        assert_eq!(dec_bb.seat, 2);
+        assert!(
+            dec_bb.actions.contains(&MttPreflopAction::Fold),
+            "O200-C BB must include Fold: {:?}",
+            dec_bb.actions
+        );
+        assert!(
+            dec_bb
+                .actions
+                .iter()
+                .any(|a| matches!(a, MttPreflopAction::AllIn(150))),
+            "O200-C short-stack BB MUST include AllIn(150), got {:?}",
+            dec_bb.actions
+        );
+
+        // 2. P0-1b: `[2000, 2450, 50]`, 50/100 BBA 50:
+        //    BB posts 50 live (all-in, 0 BBA remaining), SB posts 50 live -> `highest_live_bet == 50`!
+        //    When BTN folds (`F`), SB has `to_call == 0` and BB is already all-in, so the hand
+        //    closes directly into `AllIn2` with NO SB decision node at key `"F"`!
+        let sp_ante_only = MttPreflopSpot::new(vec![2000, 2450, 50], 50, 100, 0, 50, vec![0.65, 0.35]);
+        let sol_ao = solve_mtt_preflop(sp_ante_only, &base_v2, Some(&eq_tbl), 6).unwrap();
+        assert!(
+            sol_ao.decision("F").is_none(),
+            "after BTN folds on [2000,2450,50] (highest_live_bet=50), SB must NOT get a fold decision!"
+        );
+
+        // 3. P0-2: `[2500, 2500, 2200, 1200]`, 50/100 BBA 100 (actual harvesting spot!):
+        //    Tree construction MUST succeed with ZERO 4-way showdowns (every showdown <= 3
+        //    contenders, hard invariant never violated; 4th contender cannot call into a 3-way pot!).
+        let sp_4max = MttPreflopSpot::new(
+            vec![2500, 2500, 2200, 1200],
+            50,
+            100,
+            0,
+            100,
+            vec![1.0, 1.0, 1.0],
+        );
+        let sol_4max = solve_mtt_preflop(sp_4max.clone(), &base_v2, Some(&eq_tbl), 6)
+            .expect("4-max harvesting spot must build & solve without any 4-way showdown error!");
+        assert!(!sol_4max.decisions.is_empty());
+        // Verify explicitly on `open_size_bb = 2.0` too (`O200-C-A2200-A1100-C-...`):
+        let mut sp_4max_2x = sp_4max;
+        sp_4max_2x.open_size_bb = 2.0;
+        let sol_4max_2x = solve_mtt_preflop(sp_4max_2x, &base_v2, Some(&eq_tbl), 6)
+            .expect("4-max 2.0x open spot must strictly prevent 4-way showdowns!");
+        assert!(!sol_4max_2x.decisions.is_empty());
     }
 }

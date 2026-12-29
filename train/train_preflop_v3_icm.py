@@ -122,8 +122,11 @@ def load_pdrgrp_shard(path: Path) -> np.ndarray:
     if len(raw) < 20 or raw[:8] != PDRGRP01_MAGIC:
         raise ValueError(f"Bad .pdrgrp magic/header in {path}: {raw[:8]!r}")
     ver, count = struct.unpack_from("<IQ", raw, 8)
-    if ver != 1:
-        raise ValueError(f"Unsupported .pdrgrp version in {path}: {ver} (expected 1)")
+    if ver != 2:
+        raise ValueError(
+            f"Unsupported .pdrgrp version in {path}: {ver} (expected 2; legacy v1 files lacked MSB bit-63 masking "
+            "for harvested leaves and must be regenerated)"
+        )
     expected_bytes = 20 + int(count) * 8
     if len(raw) != expected_bytes:
         raise ValueError(f"Truncated/corrupt .pdrgrp {path}: len={len(raw)} != expected {expected_bytes}")

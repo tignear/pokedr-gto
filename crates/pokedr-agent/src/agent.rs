@@ -120,6 +120,9 @@ pub struct HunlAgent {
     /// `hero_hand`-independent) so zero-leak evaluators can extract the EXACT executed 1326 policy
     /// matrix without re-solving or wall-clock jitter.
     last_postflop_root: Option<(HunlState, SolvedSubgameRoot)>,
+    /// Whether the most recent `solve_position_anchored_with_deadline_and_mode` entered the
+    /// mid-street low-reach Safe Nested Re-Solving fallback path (used by parity tests).
+    last_query_used_fallback: bool,
     /// Cached belief state at the latest seen prefix within a hand.
     last_hand_key: Option<String>,
 }
@@ -223,6 +226,7 @@ impl HunlAgent {
             icm_preflop_cache: HashMap::new(),
             custom_preflop_ranges: None,
             last_postflop_root: None,
+            last_query_used_fallback: false,
             last_hand_key: None,
         }
     }
@@ -306,7 +310,13 @@ impl HunlAgent {
         self.solved_cache.clear();
         self.executed_hero_policy.clear();
         self.last_postflop_root = None;
+        self.last_query_used_fallback = false;
         self.last_hand_key = None;
+    }
+
+    /// Return whether the most recent postflop query entered the mid-street low-reach fallback.
+    pub fn last_query_used_fallback(&self) -> bool {
+        self.last_query_used_fallback
     }
 
     /// Return the exact public 1,326-combo purified policy matrix of the last postflop decision
@@ -819,6 +829,7 @@ impl HunlAgent {
     ) -> Result<(HunlState, Option<SolvedSubgameRoot>), String> {
         let hero_seat = hero_opt.map(|(s, _)| s);
         let hero_hand = hero_opt.map(|(_, h)| h);
+        self.last_query_used_fallback = false;
         let mut state = self.config.initial_hand_state();
         let mut belief = BeliefState::uniform();
         let parsed = parse_slumbot_action_string(action_str)?;
@@ -925,12 +936,23 @@ impl HunlAgent {
             //   and Villain closing the street with Call or Check (e.g. Hero bet `b2000` -> Villain called `c`,
             //   or Hero checked `k` -> Villain checked back `k`). The cached tree for `street_actions[..len-2]`
             //   saved Villain's exact 1-step-ahead response node in `closing_child_steps`!
-            // Together Case A + Case B eliminate ~100% of past-street Turn/Flop re-solves (0.0ms)!
-            let hero_suffix_cached = if !is_last_street
-                && !compute_exploitability
-                && !street_actions.is_empty()
-                && !self.street_tree_cache.contains_key(&cache_key)
-            {
+            // Astra Round-4 P1-6: When `is_probe == true` on a past street, ALSO check the live
+            // Hero namespace (`1`/`2`) READ-ONLY (exact key, Case A, and Case B) before falling back
+            // to a fresh replay so cross-street probes (e.g. `b220c/kk/kb270`) inherit the exact live
+            // Flop/Turn belief tree and `TurnRiverBridge` without mutating any live cache entry!
+            let lookup_past_street_tree = |purpose: u8| -> Option<SolvedStreetTree> {
+                let exact_key = StreetTreeCacheKey {
+                    board_cards: board_key.clone(),
+                    street_start_prefix: prefix.clone(),
+                    street_actions_str: street_actions_str.clone(),
+                    solve_purpose: purpose,
+                };
+                if let Some(hit) = self.street_tree_cache.get(&exact_key) {
+                    return Some(hit.clone());
+                }
+                if street_actions.is_empty() {
+                    return None;
+                }
                 let prev_len = street_actions.len() - 1;
                 let prev_str: String = street_actions[..prev_len]
                     .iter()
@@ -939,7 +961,7 @@ impl HunlAgent {
                 let mut prefix_before_last = prefix.clone();
                 prefix_before_last.push_str(&prev_str);
                 let last_act = street_actions[prev_len];
-                let case_a = if self.executed_hero_policy.contains_key(&(
+                if self.executed_hero_policy.contains_key(&(
                     board_key.clone(),
                     prefix_before_last,
                     last_act,
@@ -948,57 +970,72 @@ impl HunlAgent {
                         board_cards: board_key.clone(),
                         street_start_prefix: prefix.clone(),
                         street_actions_str: prev_str,
-                        solve_purpose,
+                        solve_purpose: purpose,
                     };
-                    self.street_tree_cache
+                    if let Some(hit) = self
+                        .street_tree_cache
                         .get(&prev_key)
                         .filter(|st| st.path_steps.len() >= street_actions.len())
-                        .cloned()
-                } else {
-                    None
-                };
-                case_a.or_else(|| {
-                    if street_actions.len() >= 2
-                        && matches!(last_act, HunlAction::Call | HunlAction::Check)
                     {
-                        let prev2_len = street_actions.len() - 2;
-                        let prev2_str: String = street_actions[..prev2_len]
-                            .iter()
-                            .map(|a| a.to_slumbot_incr())
-                            .collect();
-                        let mut prefix_before_hero = prefix.clone();
-                        prefix_before_hero.push_str(&prev2_str);
-                        let hero_act = street_actions[prev2_len];
-                        if self.executed_hero_policy.contains_key(&(
-                            board_key.clone(),
-                            prefix_before_hero,
-                            hero_act,
-                        )) {
-                            let prev2_key = StreetTreeCacheKey {
-                                board_cards: board_key.clone(),
-                                street_start_prefix: prefix.clone(),
-                                street_actions_str: prev2_str,
-                                solve_purpose,
-                            };
-                            if let Some(prev_tree) = self.street_tree_cache.get(&prev2_key) {
-                                if prev_tree.path_steps.len() >= street_actions.len() - 1 {
-                                    if let Some((_, child_step)) = prev_tree
-                                        .closing_child_steps
-                                        .iter()
-                                        .find(|(a, cs)| *a == hero_act && cs.actions.contains(&last_act))
-                                    {
-                                        let mut extended = prev_tree.clone();
-                                        extended.path_steps.truncate(street_actions.len() - 1);
-                                        extended.path_steps.push(child_step.clone());
-                                        extended.closing_child_steps.clear();
-                                        return Some(extended);
-                                    }
+                        return Some(hit.clone());
+                    }
+                }
+                if street_actions.len() >= 2
+                    && matches!(last_act, HunlAction::Call | HunlAction::Check)
+                {
+                    let prev2_len = street_actions.len() - 2;
+                    let prev2_str: String = street_actions[..prev2_len]
+                        .iter()
+                        .map(|a| a.to_slumbot_incr())
+                        .collect();
+                    let mut prefix_before_hero = prefix.clone();
+                    prefix_before_hero.push_str(&prev2_str);
+                    let hero_act = street_actions[prev2_len];
+                    if self.executed_hero_policy.contains_key(&(
+                        board_key.clone(),
+                        prefix_before_hero,
+                        hero_act,
+                    )) {
+                        let prev2_key = StreetTreeCacheKey {
+                            board_cards: board_key.clone(),
+                            street_start_prefix: prefix.clone(),
+                            street_actions_str: prev2_str,
+                            solve_purpose: purpose,
+                        };
+                        if let Some(prev_tree) = self.street_tree_cache.get(&prev2_key) {
+                            if prev_tree.path_steps.len() >= street_actions.len() - 1 {
+                                if let Some((_, child_step)) = prev_tree
+                                    .closing_child_steps
+                                    .iter()
+                                    .find(|(a, cs)| *a == hero_act && cs.actions.contains(&last_act))
+                                {
+                                    let mut extended = prev_tree.clone();
+                                    extended.path_steps.truncate(street_actions.len() - 1);
+                                    extended.path_steps.push(child_step.clone());
+                                    extended.closing_child_steps.clear();
+                                    return Some(extended);
                                 }
                             }
                         }
                     }
+                }
+                None
+            };
+            let hero_suffix_cached = if !is_last_street
+                && !compute_exploitability
+                && !self.street_tree_cache.contains_key(&cache_key)
+            {
+                let live_purpose_opt = if is_probe {
+                    match hero_seat {
+                        Some(Seat::Sb) => Some(1u8),
+                        Some(Seat::Bb) => Some(2u8),
+                        None => None,
+                    }
+                } else {
                     None
-                })
+                };
+                lookup_past_street_tree(solve_purpose)
+                    .or_else(|| live_purpose_opt.and_then(lookup_past_street_tree))
             } else {
                 None
             };
@@ -1272,6 +1309,7 @@ impl HunlAgent {
                         compute_exploitability,
                         if compute_exploitability { None } else { fb_deadline },
                     )?;
+                    self.last_query_used_fallback = true;
                     return Ok((end_state, Some(fb)));
                 }
             }
@@ -1517,6 +1555,7 @@ impl HunlAgent {
     ) -> Result<(HunlState, BeliefState), String> {
         let hero_seat = hero_opt.map(|(s, _)| s);
         let hero_hand = hero_opt.map(|(_, h)| h);
+        self.last_query_used_fallback = false;
         let mut state = self.config.initial_hand_state();
         let mut belief = BeliefState::uniform();
         let parsed = parse_slumbot_action_string(action_str)?;
@@ -2332,6 +2371,12 @@ mod tests {
             .unwrap();
         let (acts_l, mat_l) = ag_live.last_executed_public_strategy_1326().unwrap();
         let _ = dec_l;
+        assert!(
+            ag_probe.last_query_used_fallback() && ag_live.last_query_used_fallback(),
+            "cold-cache Flop low-reach test must genuinely exercise mid-street fallback (probe={}, live={})",
+            ag_probe.last_query_used_fallback(),
+            ag_live.last_query_used_fallback()
+        );
         assert_eq!(acts_p, acts_l, "cold-cache Flop low-reach probe actions must match live execution!");
         let max_diff = mat_p
             .iter()
@@ -2341,6 +2386,158 @@ mod tests {
         assert!(
             max_diff < 1e-5,
             "cold-cache Flop low-reach probe policy must match live execution bit-for-bit, got max_diff={max_diff:.2e}"
+        );
+    }
+
+    #[test]
+    fn cross_street_turn_probe_reuses_live_flop_tree_without_mutating_live_caches() {
+        // Astra Round-4 P1-6 regression:
+        // Live BB checks Flop (`flop_iterations = 48`), SB checks back (`b220c/kk/`), live BB
+        // checks Turn (`b220c/kk/` -> `k`), then LBR probes BB's hypothetical Turn response to
+        // `b220c/kk/kb270` (`solve_purpose = 4`). The probe MUST inherit live BB's 48-iteration
+        // Flop tree (NOT re-solve Flop with `replay_iters = 24`!), leave live caches (`1/2`,
+        // game plans, `executed_hero_policy`) untouched, and match live BB execution bit-for-bit!
+        let mut cfg = SubgameConfig::for_mode(AgentMode::FastEval);
+        cfg.starting_stack = 5_000;
+        cfg.bb_starting_stack = Some(3_000);
+        cfg.bb_ante = 100;
+        cfg.flop_depth_limit = pokedr_core::DepthLimit::BeforeChance(pokedr_core::Street::Flop);
+        cfg.flop_leaf_evaluator = Some(std::sync::Arc::new(
+            crate::value_net::ValueNetLeafEvaluator::new_v2(
+                crate::value_net::EquitySetValueNetModel::neutral_test_model(3),
+            ),
+        ));
+        cfg.turn_depth_limit = pokedr_core::DepthLimit::None;
+        cfg.turn_leaf_evaluator = None;
+        cfg.flop_iterations = 48; // Strictly distinct from hardcoded `replay_iters = 24`!
+        cfg.turn_iterations = 24;
+        cfg.max_range_combos_flop = Some(40);
+        cfg.max_range_combos_turn = Some(40);
+        cfg.flop_budget_ms = 60_000;
+        cfg.turn_budget_ms = 60_000;
+        cfg.decision_budget_ms = 120_000;
+
+        let board4 = vec![
+            Card::from_str("As").unwrap(),
+            Card::from_str("Kd").unwrap(),
+            Card::from_str("7c").unwrap(),
+            Card::from_str("2h").unwrap(),
+        ];
+        let bkey_flop: Vec<u8> = board4[..3].iter().map(|c| c.index() as u8).collect();
+        let hand = (Card::from_str("Qs").unwrap(), Card::from_str("Qh").unwrap());
+
+        // --- Case 1: BB Defender (`b220c/` -> `k`, `b220c/kk/` -> `k`, probe `b220c/kk/kb270`) ---
+        let mut ag_bb = HunlAgent::with_config(cfg.clone(), 42);
+        let d_flop_bb = ag_bb
+            .act_slumbot(0, hand, &board4[..3], "b220c/", Some("xstreet_bb"))
+            .unwrap();
+        // Record exact live Flop Check in ledger (even if sampled action wasn't Check, force-verify Case B!)
+        let flop_live_root_key = StreetTreeCacheKey {
+            board_cards: bkey_flop.clone(),
+            street_start_prefix: "b220c/".to_string(),
+            street_actions_str: String::new(),
+            solve_purpose: 2,
+        };
+        assert_eq!(ag_bb.street_tree_cache[&flop_live_root_key].iterations, 48);
+        if d_flop_bb.action != HunlAction::Check {
+            let solved_f = ag_bb.last_postflop_root.as_ref().unwrap().1.clone();
+            ag_bb.record_executed_hero_policy(&board4[..3], "b220c/", HunlAction::Check, &solved_f);
+        }
+        // Snapshot live caches BEFORE probe (note: BB has NOT even acted on Turn yet, exercising Case B read-only!)
+        let live_keys_before: std::collections::HashSet<StreetTreeCacheKey> = ag_bb
+            .street_tree_cache
+            .keys()
+            .filter(|k| k.solve_purpose == 1 || k.solve_purpose == 2)
+            .cloned()
+            .collect();
+        let exec_before = ag_bb.executed_hero_policy.len();
+
+        let (p_acts, p_mat) = ag_bb
+            .query_public_strategy_1326_for_seat("b220c/kk/kb270", &board4, Seat::Bb)
+            .unwrap();
+        let live_keys_after: std::collections::HashSet<StreetTreeCacheKey> = ag_bb
+            .street_tree_cache
+            .keys()
+            .filter(|k| k.solve_purpose == 1 || k.solve_purpose == 2)
+            .cloned()
+            .collect();
+        assert_eq!(live_keys_before, live_keys_after, "cross-street BB probe mutated live cache!");
+        assert_eq!(exec_before, ag_bb.executed_hero_policy.len(), "probe mutated executed_hero_policy!");
+        let flop_probe_kk_key = StreetTreeCacheKey {
+            board_cards: bkey_flop.clone(),
+            street_start_prefix: "b220c/".to_string(),
+            street_actions_str: "kk".to_string(),
+            solve_purpose: 4,
+        };
+        assert_eq!(
+            ag_bb.street_tree_cache[&flop_probe_kk_key].iterations, 48,
+            "cross-street BB probe must inherit live 48-iter Flop tree (NOT 24-iter replay!)"
+        );
+
+        // Now execute live BB on `b220c/kk/kb270` -> MUST match probe policy bit-for-bit!
+        let _d_turn_bb = ag_bb
+            .act_slumbot(0, hand, &board4, "b220c/kk/kb270", Some("xstreet_bb"))
+            .unwrap();
+        let (l_acts, l_mat) = ag_bb.last_executed_public_strategy_1326().unwrap();
+        assert_eq!(p_acts, l_acts, "cross-street Turn probe vs live BB actions diverged!");
+        let max_diff_bb = p_mat
+            .iter()
+            .zip(l_mat.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff_bb < 1e-5,
+            "cross-street Turn probe vs live BB policy diverged: max_diff={max_diff_bb:.2e}"
+        );
+
+        // --- Case 2: SB Defender (`b220c/k` -> `k`, probe `b220c/kk/b270` via Case A read-only!) ---
+        let mut ag_sb = HunlAgent::with_config(cfg, 43);
+        let d_flop_sb = ag_sb
+            .act_slumbot(1, hand, &board4[..3], "b220c/k", Some("xstreet_sb"))
+            .unwrap();
+        if d_flop_sb.action != HunlAction::Check {
+            let solved_f = ag_sb.last_postflop_root.as_ref().unwrap().1.clone();
+            ag_sb.record_executed_hero_policy(&board4[..3], "b220c/k", HunlAction::Check, &solved_f);
+        }
+        let sb_live_before: std::collections::HashSet<StreetTreeCacheKey> = ag_sb
+            .street_tree_cache
+            .keys()
+            .filter(|k| k.solve_purpose == 1 || k.solve_purpose == 2)
+            .cloned()
+            .collect();
+        let (sp_acts, sp_mat) = ag_sb
+            .query_public_strategy_1326_for_seat("b220c/kk/b270", &board4, Seat::Sb)
+            .unwrap();
+        let sb_live_after: std::collections::HashSet<StreetTreeCacheKey> = ag_sb
+            .street_tree_cache
+            .keys()
+            .filter(|k| k.solve_purpose == 1 || k.solve_purpose == 2)
+            .cloned()
+            .collect();
+        assert_eq!(sb_live_before, sb_live_after, "cross-street SB probe mutated live cache!");
+        let flop_probe_sb_key = StreetTreeCacheKey {
+            board_cards: bkey_flop,
+            street_start_prefix: "b220c/".to_string(),
+            street_actions_str: "kk".to_string(),
+            solve_purpose: 3,
+        };
+        assert_eq!(
+            ag_sb.street_tree_cache[&flop_probe_sb_key].iterations, 48,
+            "cross-street SB probe must inherit live 48-iter Flop tree via Case A read-only!"
+        );
+        let _d_turn_sb = ag_sb
+            .act_slumbot(1, hand, &board4, "b220c/kk/b270", Some("xstreet_sb"))
+            .unwrap();
+        let (sl_acts, sl_mat) = ag_sb.last_executed_public_strategy_1326().unwrap();
+        assert_eq!(sp_acts, sl_acts, "cross-street Turn probe vs live SB actions diverged!");
+        let max_diff_sb = sp_mat
+            .iter()
+            .zip(sl_mat.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff_sb < 1e-5,
+            "cross-street Turn probe vs live SB policy diverged: max_diff={max_diff_sb:.2e}"
         );
     }
 

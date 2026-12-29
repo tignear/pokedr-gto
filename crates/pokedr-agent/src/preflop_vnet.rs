@@ -2402,26 +2402,6 @@ pub fn generate_preflop_icm_dataset(
         bb_ante: f64,
         regime_tag: u32,
     }
-    let hash_source_leaf = |spot_idx: usize, sp: &crate::mtt_preflop::MttPreflopSpot, leaf_key: &str| -> u64 {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        let mut mix = |bytes: &[u8]| {
-            for &b in bytes {
-                h ^= b as u64;
-                h = h.wrapping_mul(0x0100_0000_01b3);
-            }
-        };
-        mix(b"HARVEST");
-        mix(&(spot_idx as u64).to_le_bytes());
-        for &s in &sp.stacks { mix(&s.to_le_bytes()); }
-        for &p in &sp.payouts { mix(&p.to_bits().to_le_bytes()); }
-        mix(&sp.small_blind.to_le_bytes());
-        mix(&sp.big_blind.to_le_bytes());
-        mix(&sp.ante.to_le_bytes());
-        mix(&sp.bb_ante.to_le_bytes());
-        mix(&[sp.fgs_depth]);
-        mix(leaf_key.as_bytes());
-        h
-    };
     let harvested_leaves: Vec<HarvestedMttLeaf> = if let Some(seed_pvn) = mtt_seed_pfvn {
         use crate::mtt_preflop::{MttPreflopSpot, solve_mtt_preflop};
         let specs: Vec<(u32, MttPreflopSpot)> = vec![
@@ -2467,7 +2447,7 @@ pub fn generate_preflop_icm_dataset(
                             .filter(|&x| x > 0.0)
                             .collect();
                         out_leaves.push(HarvestedMttLeaf {
-                            source_group_id: hash_source_leaf(spot_idx, sp, &lf.key),
+                            source_group_id: harvested_source_group_id(spot_idx, sp, &lf.key),
                             pot: lf.pot,
                             oop_stack: lf.oop_stack,
                             ip_stack: lf.ip_stack,
@@ -2730,15 +2710,15 @@ pub fn generate_preflop_icm_dataset(
     w.flush().map_err(|e| format!("flush failed: {e}"))?;
     let tc2_path = out_path.with_extension("pdrtc2");
     crate::tourney_dataset::write_pdrtc2_file(&tc2_path, 30, &curve_records)?;
-    // Write source-provenance group IDs (`.pdrgrp`) so train/val splitting guarantees
-    // zero source-leaf intersection across all range & PKO mutations!
+    // Write `.pdrgrp` v2 source-provenance group IDs (MSB bit 63 strictly reserved:
+    // `0` = harvested global leaf ID across shards/mutations, `1` = synthetic row provenance).
     let grp_path = out_path.with_extension("pdrgrp");
     let grp_file = File::create(&grp_path)
         .map_err(|e| format!("failed to create {}: {e}", grp_path.display()))?;
     let mut gw = BufWriter::new(grp_file);
     gw.write_all(b"PDRGRP01")
         .map_err(|e| format!("write pdrgrp magic failed: {e}"))?;
-    gw.write_all(&1u32.to_le_bytes())
+    gw.write_all(&2u32.to_le_bytes())
         .map_err(|e| format!("write pdrgrp version failed: {e}"))?;
     gw.write_all(&(source_groups.len() as u64).to_le_bytes())
         .map_err(|e| format!("write pdrgrp count failed: {e}"))?;
@@ -2750,9 +2730,71 @@ pub fn generate_preflop_icm_dataset(
     Ok(())
 }
 
+/// Deterministic 63-bit global provenance group ID for a harvested MTT equilibrium leaf.
+/// MSB bit 63 is ALWAYS `0` (strictly reserving bit 63 = `1` for synthetic per-row IDs in `.pdrgrp` v2).
+pub(crate) fn harvested_source_group_id(
+    spot_idx: usize,
+    sp: &crate::mtt_preflop::MttPreflopSpot,
+    leaf_key: &str,
+) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    mix(b"HARVEST");
+    mix(&(spot_idx as u64).to_le_bytes());
+    for &s in &sp.stacks {
+        mix(&s.to_le_bytes());
+    }
+    for &p in &sp.payouts {
+        mix(&p.to_bits().to_le_bytes());
+    }
+    mix(&sp.small_blind.to_le_bytes());
+    mix(&sp.big_blind.to_le_bytes());
+    mix(&sp.ante.to_le_bytes());
+    mix(&sp.bb_ante.to_le_bytes());
+    mix(&[sp.fgs_depth]);
+    mix(leaf_key.as_bytes());
+    h & ((1u64 << 63) - 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pdrgrp_v2_reserves_msb_for_synthetic_and_clears_harvested_spot0() {
+        // Astra Round-4 P1-3 regression: raw 64-bit FNV-1a for spot #0 `[5000,3000,2000] O220-C-F`
+        // was `0xfb4a28f41cdf550e` (MSB=1!), causing Python to misclassify harvested leaves as
+        // per-shard synthetic records! `.pdrgrp` v2 MUST clear bit 63 on ALL harvested leaf IDs.
+        let sp0 = crate::mtt_preflop::MttPreflopSpot::new(
+            vec![5000, 3000, 2000],
+            50,
+            100,
+            0,
+            100,
+            vec![0.65, 0.35],
+        );
+        let gid0 = harvested_source_group_id(0, &sp0, "O220-C-F");
+        assert_eq!(
+            gid0 >> 63,
+            0,
+            "harvested source group ID must ALWAYS have MSB bit 63 == 0, got {gid0:#018x}"
+        );
+        assert_eq!(
+            gid0, 0x7b4a_28f4_1cdf_550e,
+            "deterministic 63-bit FNV-1a hash mismatch for spot #0 O220-C-F"
+        );
+        for spot_idx in 0..20usize {
+            for key in ["O220-C-F", "O220-F-C", "F-O220-C", "F-C-K", "O220-3B650-C"] {
+                let g = harvested_source_group_id(spot_idx, &sp0, key);
+                assert_eq!(g >> 63, 0, "MSB bit 63 leaked on spot={spot_idx} key={key}: {g:#018x}");
+            }
+        }
+    }
 
     #[test]
     fn preflop_vnet_roundtrip_and_exact_zero_sum_at_all_sprs() {

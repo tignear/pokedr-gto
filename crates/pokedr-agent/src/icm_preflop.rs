@@ -146,21 +146,38 @@ impl IcmPreflopSpot {
         }
     }
 
-    /// Forced preflop commits `(blinds + antes)` per seat under TDA posting order.
-    pub fn posted_commits(&self) -> Vec<u32> {
+    /// Forced preflop commits `(blinds + antes)` per seat under TDA posting order, strictly
+    /// separating `(total, live_bets, individual_antes, communal_dead_antes)`.
+    pub fn posted_commits_split(&self) -> (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>) {
         let n = self.stacks.len();
-        let mut posted = vec![0u32; n];
+        let mut total = vec![0u32; n];
+        let mut live = vec![0u32; n];
+        let mut indiv_antes = vec![0u32; n];
+        let mut communal_dead = vec![0u32; n];
         let sb = self.sb_seat();
         let bb = self.bb_seat();
-        posted[sb] = self.small_blind.min(self.stacks[sb]);
-        posted[bb] = self.big_blind.min(self.stacks[bb]);
+        let sb_post = self.small_blind.min(self.stacks[sb]);
+        let bb_post = self.big_blind.min(self.stacks[bb]);
+        total[sb] = sb_post;
+        live[sb] = sb_post;
+        total[bb] = bb_post;
+        live[bb] = bb_post;
         for i in 0..n {
-            let rem = self.stacks[i].saturating_sub(posted[i]);
-            posted[i] += self.ante.min(rem);
+            let rem = self.stacks[i].saturating_sub(total[i]);
+            let ia = self.ante.min(rem);
+            total[i] += ia;
+            indiv_antes[i] += ia;
         }
-        let bb_rem = self.stacks[bb].saturating_sub(posted[bb]);
-        posted[bb] += self.bb_ante.min(bb_rem);
-        posted
+        let bb_rem = self.stacks[bb].saturating_sub(total[bb]);
+        let bba = self.bb_ante.min(bb_rem);
+        total[bb] += bba;
+        communal_dead[bb] += bba;
+        (total, live, indiv_antes, communal_dead)
+    }
+
+    /// Forced preflop commits `(blinds + antes)` per seat under TDA posting order.
+    pub fn posted_commits(&self) -> Vec<u32> {
+        self.posted_commits_split().0
     }
 
     /// Starting Malmuth-Harville ICM prize equities before the hand is dealt.
@@ -207,23 +224,29 @@ impl IcmPreflopSpot {
 /// - `commits[p]`: total chips committed by player `p` (`init_stacks[p]` if all-in, `posted[p]` if folded).
 /// - `rank_groups`: live showdown contenders grouped from STRONGEST to WEAKEST; players inside
 ///   the same inner slice tied for that rank and split each eligible pot layer equally.
-/// Exact multi-way side-pot settlement separating **dead antes** (`dead_commits`, which go into
-/// the main pot and are NEVER returned as uncalled excess to a losing poster) from **live betting
-/// commitments** (`live_commits`, which build matched side pots and return true uncalled excess).
-pub fn settle_side_pots_with_dead_antes(
+/// Exact multi-way side-pot settlement separating:
+/// - `live_commits`: live betting commitments (build matched side pots; return true uncalled excess),
+/// - `individual_antes`: per-player table antes (layered ante pots so short-ante all-in players are
+///   eligible up to their posted ante layer), and
+/// - `communal_dead_commits`: communal dead money such as Big Blind Ante (`bb_ante`) or dead pot
+///   (belongs strictly to ALL non-folded showdown contenders `rank_groups[0]` — NEVER returned as
+///   uncalled excess to the poster, even when combined with per-player individual antes!).
+pub fn settle_side_pots_exact(
     init_stacks: &[u32],
     live_commits: &[u32],
-    dead_commits: &[u32],
+    individual_antes: &[u32],
+    communal_dead_commits: &[u32],
     rank_groups: &[&[usize]],
 ) -> Vec<f64> {
     let n = init_stacks.len();
     let mut final_stacks: Vec<f64> = (0..n)
         .map(|p| {
-            let tot = live_commits[p].saturating_add(dead_commits[p]);
+            let tot = live_commits[p]
+                .saturating_add(individual_antes[p])
+                .saturating_add(communal_dead_commits[p]);
             init_stacks[p].saturating_sub(tot) as f64
         })
         .collect();
-    let dead_pot: f64 = dead_commits.iter().map(|&c| c as f64).sum();
 
     let mut live_tier = vec![usize::MAX; n];
     for (tier, grp) in rank_groups.iter().enumerate() {
@@ -232,77 +255,63 @@ pub fn settle_side_pots_with_dead_antes(
         }
     }
 
+    // 1. Communal dead money (e.g., Big Blind Ante): belongs strictly to the best non-folded
+    //    showdown hand(s) `rank_groups[0]`, regardless of whether individual antes also exist!
+    let communal_dead_pot: f64 = communal_dead_commits.iter().map(|&c| c as f64).sum();
+    if communal_dead_pot > 0.0 && !rank_groups.is_empty() && !rank_groups[0].is_empty() {
+        let top = rank_groups[0];
+        let share = communal_dead_pot / top.len() as f64;
+        for &w in top {
+            final_stacks[w] += share;
+        }
+    }
+
+    // 2. Per-player individual antes: layered ante pots so an ante-only or short-ante all-in
+    //    player (`live_commits[p] == 0`) stays eligible for every ante layer up to their ante!
+    let mut d_levels: Vec<u32> = individual_antes.iter().copied().filter(|&c| c > 0).collect();
+    d_levels.sort_unstable();
+    d_levels.dedup();
+    let mut d_prev = 0u32;
+    for dlvl in d_levels {
+        let delta = dlvl - d_prev;
+        if delta == 0 {
+            continue;
+        }
+        let mut d_layer = 0.0f64;
+        let mut best_t = usize::MAX;
+        let mut elig = Vec::new();
+        for p in 0..n {
+            if individual_antes[p] >= dlvl {
+                d_layer += delta as f64;
+                if live_tier[p] != usize::MAX {
+                    elig.push(p);
+                    if live_tier[p] < best_t {
+                        best_t = live_tier[p];
+                    }
+                }
+            }
+        }
+        if !elig.is_empty() {
+            let winners: Vec<usize> =
+                elig.into_iter().filter(|&p| live_tier[p] == best_t).collect();
+            let share = d_layer / winners.len() as f64;
+            for w in winners {
+                final_stacks[w] += share;
+            }
+        } else if !rank_groups.is_empty() && !rank_groups[0].is_empty() {
+            let top = rank_groups[0];
+            let share = d_layer / top.len() as f64;
+            for &w in top {
+                final_stacks[w] += share;
+            }
+        }
+        d_prev = dlvl;
+    }
+
+    // 3. Live betting side pots (with exact uncalled-excess return when sole contributor).
     let mut levels: Vec<u32> = live_commits.iter().copied().filter(|&c| c > 0).collect();
     levels.sort_unstable();
     levels.dedup();
-
-    // Check if every non-folded showdown contender has positive live commitment.
-    // When an ante-only all-in player has `live_commits[p] == 0 && live_tier[p] != MAX`,
-    // dead antes MUST be settled first with that player eligible (never merged into a live
-    // tier that excludes `live_commits == 0`!).
-    let all_live_have_bet = !rank_groups.is_empty()
-        && rank_groups
-            .iter()
-            .flat_map(|g| g.iter())
-            .all(|&p| live_commits[p] > 0);
-    let mut dead_awarded = false;
-    if dead_pot > 0.0 && !all_live_have_bet {
-        let n_dead_posters = dead_commits.iter().filter(|&&c| c > 0).count();
-        if n_dead_posters == 1 {
-            // Single-poster dead ante (Big Blind Ante): dead money belongs to ALL non-folded players.
-            if !rank_groups.is_empty() && !rank_groups[0].is_empty() {
-                let top = rank_groups[0];
-                let share = dead_pot / top.len() as f64;
-                for &w in top {
-                    final_stacks[w] += share;
-                }
-            }
-        } else {
-            // Per-player ante: slice dead commitments into layered ante pots so an ante-only
-            // all-in player is eligible for every ante layer up to their posted ante!
-            let mut d_levels: Vec<u32> = dead_commits.iter().copied().filter(|&c| c > 0).collect();
-            d_levels.sort_unstable();
-            d_levels.dedup();
-            let mut d_prev = 0u32;
-            for dlvl in d_levels {
-                let delta = dlvl - d_prev;
-                if delta == 0 {
-                    continue;
-                }
-                let mut d_layer = 0.0f64;
-                let mut best_t = usize::MAX;
-                let mut elig = Vec::new();
-                for p in 0..n {
-                    if dead_commits[p] >= dlvl {
-                        d_layer += delta as f64;
-                        if live_tier[p] != usize::MAX {
-                            elig.push(p);
-                            if live_tier[p] < best_t {
-                                best_t = live_tier[p];
-                            }
-                        }
-                    }
-                }
-                if !elig.is_empty() {
-                    let winners: Vec<usize> =
-                        elig.into_iter().filter(|&p| live_tier[p] == best_t).collect();
-                    let share = d_layer / winners.len() as f64;
-                    for w in winners {
-                        final_stacks[w] += share;
-                    }
-                } else if !rank_groups.is_empty() && !rank_groups[0].is_empty() {
-                    let top = rank_groups[0];
-                    let share = d_layer / top.len() as f64;
-                    for &w in top {
-                        final_stacks[w] += share;
-                    }
-                }
-                d_prev = dlvl;
-            }
-        }
-        dead_awarded = true;
-    }
-
     let mut prev = 0u32;
     for lvl in levels {
         let delta = lvl - prev;
@@ -338,10 +347,6 @@ pub fn settle_side_pots_with_dead_antes(
                 }
             }
         } else {
-            if !dead_awarded && dead_pot > 0.0 {
-                layer_pot += dead_pot;
-                dead_awarded = true;
-            }
             let winners: Vec<usize> = eligible_live
                 .into_iter()
                 .filter(|&p| live_tier[p] == best_tier)
@@ -354,14 +359,27 @@ pub fn settle_side_pots_with_dead_antes(
         prev = lvl;
     }
 
-    if !dead_awarded && dead_pot > 0.0 && !rank_groups.is_empty() && !rank_groups[0].is_empty() {
-        let top = rank_groups[0];
-        let share = dead_pot / top.len() as f64;
-        for &w in top {
-            final_stacks[w] += share;
-        }
-    }
     final_stacks
+}
+
+/// Convenience wrapper when caller supplies a single combined `dead_commits` slice:
+/// - Single dead poster -> treated as communal dead ante (BBA).
+/// - Multiple dead posters -> treated as per-player individual antes.
+/// When BOTH individual antes and a communal BBA can coexist, call `settle_side_pots_exact`.
+pub fn settle_side_pots_with_dead_antes(
+    init_stacks: &[u32],
+    live_commits: &[u32],
+    dead_commits: &[u32],
+    rank_groups: &[&[usize]],
+) -> Vec<f64> {
+    let n = init_stacks.len();
+    let zeros = vec![0u32; n];
+    let n_dead_posters = dead_commits.iter().filter(|&&c| c > 0).count();
+    if n_dead_posters <= 1 {
+        settle_side_pots_exact(init_stacks, live_commits, &zeros, dead_commits, rank_groups)
+    } else {
+        settle_side_pots_exact(init_stacks, live_commits, dead_commits, &zeros, rank_groups)
+    }
 }
 
 pub fn settle_side_pots(
@@ -383,15 +401,19 @@ const NUM_3WAY_OUTCOMES: usize = 13;
 
 fn precompute_3way_icm_outcomes(
     spot: &IcmPreflopSpot,
-    posted: &[u32],
+    posted_live: &[u32],
+    indiv_antes: &[u32],
+    communal_dead: &[u32],
     p0: usize,
     p1: usize,
     p2: usize,
 ) -> Result<Vec<Vec<f64>>, String> {
-    let mut commits = posted.to_vec();
-    commits[p0] = spot.stacks[p0];
-    commits[p1] = spot.stacks[p1];
-    commits[p2] = spot.stacks[p2];
+    let mut live_commits = posted_live.to_vec();
+    for p in [p0, p1, p2] {
+        live_commits[p] = spot.stacks[p]
+            .saturating_sub(indiv_antes[p])
+            .saturating_sub(communal_dead[p]);
+    }
 
     let orderings: [Vec<Vec<usize>>; NUM_3WAY_OUTCOMES] = [
         vec![vec![p0], vec![p1], vec![p2]],
@@ -409,11 +431,27 @@ fn precompute_3way_icm_outcomes(
         vec![vec![p0, p1, p2]],
     ];
 
+    let start_f64: Vec<f64> = spot.stacks.iter().map(|&s| s as f64).collect();
     let mut out = Vec::with_capacity(NUM_3WAY_OUTCOMES);
     for ord in &orderings {
         let refs: Vec<&[usize]> = ord.iter().map(|v| v.as_slice()).collect();
-        let fs = settle_side_pots(&spot.stacks, &commits, &refs);
-        let eq = malmuth_harville_equities(&fs, &spot.payouts)?;
+        let fs = settle_side_pots_exact(
+            &spot.stacks,
+            &live_commits,
+            indiv_antes,
+            communal_dead,
+            &refs,
+        );
+        let eq = crate::fgs::terminal_tournament_equities(
+            &fs,
+            &start_f64,
+            &spot.payouts,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0,
+        )?;
         out.push(eq);
     }
     Ok(out)
@@ -826,22 +864,33 @@ fn build_icm_tree(
     nodes: &mut Vec<IcmTreeNode>,
     spot: &IcmPreflopSpot,
     posted: &[u32],
+    posted_live: &[u32],
+    indiv_antes: &[u32],
+    communal_dead: &[u32],
     seat: usize,
     allin_mask: u16,
     key: String,
 ) -> Result<usize, String> {
     let n = spot.num_players();
     let n_allin = allin_mask.count_ones() as usize;
+    let max_allin = spot.max_allin_players.clamp(2, 3);
 
     // Terminal when all seats acted OR max_allin_players reached OR BB is last to act with 0 shovers
     let bb = spot.bb_seat();
     let is_terminal = seat >= n
-        || n_allin >= spot.max_allin_players
+        || n_allin >= max_allin
         || (seat == bb && n_allin == 0);
 
     if is_terminal {
-        let mut live: Vec<usize> = (0..n).filter(|&p| (allin_mask & (1 << p)) != 0).collect();
+        let live: Vec<usize> = (0..n).filter(|&p| (allin_mask & (1 << p)) != 0).collect();
+        if live.len() > 3 {
+            return Err(format!(
+                "icm_preflop invariant violated: {}-way showdown at key={key:?}",
+                live.len()
+            ));
+        }
         // If BB forced all-in by blind/ante and wasn't already added, include BB when contested
+        let start_f64: Vec<f64> = spot.stacks.iter().map(|&s| s as f64).collect();
         if live.is_empty() {
             // Everyone folded to BB: BB wins all posted blinds + antes!
             let dead_total: u32 = posted.iter().sum();
@@ -849,7 +898,16 @@ fn build_icm_tree(
                 .map(|p| spot.stacks[p].saturating_sub(posted[p]) as f64)
                 .collect();
             fs[bb] += dead_total as f64;
-            let u = malmuth_harville_equities(&fs, &spot.payouts)?;
+            let u = crate::fgs::terminal_tournament_equities(
+                &fs,
+                &start_f64,
+                &spot.payouts,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0,
+            )?;
             let id = nodes.len();
             nodes.push(IcmTreeNode {
                 key,
@@ -860,12 +918,29 @@ fn build_icm_tree(
             return Ok(id);
         }
         if live.len() == 1 {
-            // Single shover wins uncontested blinds + antes!
+            // Single shover wins uncontested blinds + antes (separating communal dead & individual antes)!
             let winner = live[0];
-            let mut commits = posted.to_vec();
-            commits[winner] = spot.stacks[winner];
-            let fs = settle_side_pots(&spot.stacks, &commits, &[&[winner]]);
-            let u = malmuth_harville_equities(&fs, &spot.payouts)?;
+            let mut live_c = posted_live.to_vec();
+            live_c[winner] = spot.stacks[winner]
+                .saturating_sub(indiv_antes[winner])
+                .saturating_sub(communal_dead[winner]);
+            let fs = settle_side_pots_exact(
+                &spot.stacks,
+                &live_c,
+                indiv_antes,
+                communal_dead,
+                &[&[winner]],
+            );
+            let u = crate::fgs::terminal_tournament_equities(
+                &fs,
+                &start_f64,
+                &spot.payouts,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0,
+            )?;
             let id = nodes.len();
             nodes.push(IcmTreeNode {
                 key,
@@ -877,15 +952,63 @@ fn build_icm_tree(
         }
         if live.len() == 2 {
             let (p0, p1) = (live[0], live[1]);
-            let mut commits = posted.to_vec();
-            commits[p0] = spot.stacks[p0];
-            commits[p1] = spot.stacks[p1];
-            let fs0 = settle_side_pots(&spot.stacks, &commits, &[&[p0], &[p1]]);
-            let fs1 = settle_side_pots(&spot.stacks, &commits, &[&[p1], &[p0]]);
-            let fst = settle_side_pots(&spot.stacks, &commits, &[&[p0, p1]]);
-            let u0 = malmuth_harville_equities(&fs0, &spot.payouts)?;
-            let u1 = malmuth_harville_equities(&fs1, &spot.payouts)?;
-            let ut = malmuth_harville_equities(&fst, &spot.payouts)?;
+            let mut live_c = posted_live.to_vec();
+            for p in [p0, p1] {
+                live_c[p] = spot.stacks[p]
+                    .saturating_sub(indiv_antes[p])
+                    .saturating_sub(communal_dead[p]);
+            }
+            let fs0 = settle_side_pots_exact(
+                &spot.stacks,
+                &live_c,
+                indiv_antes,
+                communal_dead,
+                &[&[p0], &[p1]],
+            );
+            let fs1 = settle_side_pots_exact(
+                &spot.stacks,
+                &live_c,
+                indiv_antes,
+                communal_dead,
+                &[&[p1], &[p0]],
+            );
+            let fst = settle_side_pots_exact(
+                &spot.stacks,
+                &live_c,
+                indiv_antes,
+                communal_dead,
+                &[&[p0, p1]],
+            );
+            let u0 = crate::fgs::terminal_tournament_equities(
+                &fs0,
+                &start_f64,
+                &spot.payouts,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0,
+            )?;
+            let u1 = crate::fgs::terminal_tournament_equities(
+                &fs1,
+                &start_f64,
+                &spot.payouts,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0,
+            )?;
+            let ut = crate::fgs::terminal_tournament_equities(
+                &fst,
+                &start_f64,
+                &spot.payouts,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0,
+            )?;
             let id = nodes.len();
             nodes.push(IcmTreeNode {
                 key,
@@ -901,9 +1024,16 @@ fn build_icm_tree(
             });
             return Ok(id);
         }
-        live.truncate(3);
         let (p0, p1, p2) = (live[0], live[1], live[2]);
-        let u_outcomes = precompute_3way_icm_outcomes(spot, posted, p0, p1, p2)?;
+        let u_outcomes = precompute_3way_icm_outcomes(
+            spot,
+            posted_live,
+            indiv_antes,
+            communal_dead,
+            p0,
+            p1,
+            p2,
+        )?;
         let id = nodes.len();
         nodes.push(IcmTreeNode {
             key,
@@ -925,6 +1055,9 @@ fn build_icm_tree(
             nodes,
             spot,
             posted,
+            posted_live,
+            indiv_antes,
+            communal_dead,
             seat + 1,
             allin_mask | (1 << seat),
             format!("{key}*"),
@@ -946,6 +1079,9 @@ fn build_icm_tree(
         nodes,
         spot,
         posted,
+        posted_live,
+        indiv_antes,
+        communal_dead,
         seat + 1,
         allin_mask,
         format!("{key}F"),
@@ -954,6 +1090,9 @@ fn build_icm_tree(
         nodes,
         spot,
         posted,
+        posted_live,
+        indiv_antes,
+        communal_dead,
         seat + 1,
         allin_mask | (1 << seat),
         format!("{key}A"),
@@ -1300,13 +1439,23 @@ pub fn solve_icm_push_fold_with_table(
     spot.validate()?;
     let started = Instant::now();
     let n_players = spot.num_players();
-    let posted = spot.posted_commits();
+    let (posted, posted_live, indiv_antes, communal_dead) = spot.posted_commits_split();
     let starting_icm = spot.starting_icm_equities()?;
     let bubble_factors = spot.bubble_factor_matrix()?;
     let total_payout: f64 = spot.payouts.iter().sum();
 
     let mut nodes = Vec::new();
-    build_icm_tree(&mut nodes, spot, &posted, 0, 0, String::new())?;
+    build_icm_tree(
+        &mut nodes,
+        spot,
+        &posted,
+        &posted_live,
+        &indiv_antes,
+        &communal_dead,
+        0,
+        0,
+        String::new(),
+    )?;
     let n_nodes = nodes.len();
 
     let has_3way = nodes
@@ -1684,6 +1833,17 @@ mod tests {
             &[&[0], &[1], &[2]],
         );
         assert_eq!(fs_short_ante, vec![15.0, 600.0, 390.0]);
+        // Astra Round-4 P1-2: Combined individual ante (`10`) + communal BBA (`50`) with ante-only all-in:
+        // `[10, 500, 500]`, live `[0, 100, 100]`, indiv `[10, 10, 10]`, communal `[0, 0, 50]`, `0 > 1 > 2`
+        // -> player 0 wins 30 (indiv ante) + 50 (communal BBA) = 80, player 1 wins 200 live -> `[80, 590, 340]`!
+        let fs_combo_ante = settle_side_pots_exact(
+            &[10, 500, 500],
+            &[0, 100, 100],
+            &[10, 10, 10],
+            &[0, 0, 50],
+            &[&[0], &[1], &[2]],
+        );
+        assert_eq!(fs_combo_ante, vec![80.0, 590.0, 340.0]);
 
         // Bubble Factor of Medium stack (BB, seat 2) vs Big stack (BTN, seat 0) is ~2.89!
         assert!(
@@ -1692,28 +1852,48 @@ mod tests {
             sol_bub.bubble_factors[2][0]
         );
 
-        let btn_bub = sol_bub.nodes[sol_bub.node_index[""]].push_or_call_freq;
-        let btn_cev = sol_cev.nodes[sol_cev.node_index[""]].push_or_call_freq;
         let bb_call_bub = sol_bub.nodes[sol_bub.node_index["AF"]].push_or_call_freq;
         let bb_call_cev = sol_cev.nodes[sol_cev.node_index["AF"]].push_or_call_freq;
+        let bb_call_aa_bub = sol_bub.nodes[sol_bub.node_index["AA"]].push_or_call_freq;
 
         println!(
-            "3-max Bubble [25BB/3BB/15BB]: BF[BB][BTN]={:.2} | BTN push: bub={:.1}% vs cev={:.1}% | BB call vs BTN: bub={:.1}% vs cev={:.1}%",
+            "3-max Bubble [25BB/3BB/15BB]: BF[BB][BTN]={:.2} | BB call AF: bub={:.1}% vs cev={:.1}% | BB call AA(3way insurance): bub={:.1}%",
             sol_bub.bubble_factors[2][0],
-            btn_bub * 100.0,
-            btn_cev * 100.0,
             bb_call_bub * 100.0,
             bb_call_cev * 100.0,
+            bb_call_aa_bub * 100.0,
         );
 
-        // Classic ICM Bubble Physics: Big stack shoves wider, Medium stack folds almost everything!
-        assert!(
-            btn_bub > btn_cev + 0.05,
-            "Big stack must shove wider on bubble: bub={btn_bub:.3} vs cev={btn_cev:.3}"
-        );
+        // Classic 2-way ICM Bubble Physics + TRUE starting-stack simultaneous-elimination insurance:
+        // - When 3BB SB folds (`AF`), 15BB BB folds almost everything (<4% vs >14% ChipEV).
+        // - When 3BB SB calls (`AA`), BB is guaranteed 2nd place (`0.35`) if 25BB BTN wins the
+        //   3-way pot (`[4300,0,0] -> [0.65,0,0.35]`), so BB calls dramatically wider at `AA` than `AF`!
         assert!(
             bb_call_bub < 0.04 && bb_call_bub < bb_call_cev - 0.10,
-            "Medium stack must call dramatically tighter vs Big stack on bubble: bub={bb_call_bub:.3} vs cev={bb_call_cev:.3}"
+            "Medium stack must call dramatically tighter vs Big stack alone on bubble: bub={bb_call_bub:.3} vs cev={bb_call_cev:.3}"
+        );
+        assert!(
+            bb_call_aa_bub > bb_call_bub + 0.05,
+            "Starting-stack simultaneous-bust ranking must let 15BB BB call wider at AA (3BB SB all-in) than AF: AA={bb_call_aa_bub:.3} vs AF={bb_call_bub:.3}"
+        );
+
+        // Classic Big-Stack Bubble Abuse when 15BB medium stack is in SB and 3BB short is in BB:
+        // SB folds almost 100% (`A`), letting BTN shove strictly wider on bubble than ChipEV!
+        let spot_abuse_bub = IcmPreflopSpot::new(vec![2500, 1500, 300], 50, 100, 10, 0, vec![0.65, 0.35]);
+        let spot_abuse_cev = IcmPreflopSpot::new(vec![2500, 1500, 300], 50, 100, 10, 0, vec![1.0]);
+        let sol_ab_bub = solve_icm_push_fold_with_table(&spot_abuse_bub, 800, &eq, 11).unwrap();
+        let sol_ab_cev = solve_icm_push_fold_with_table(&spot_abuse_cev, 800, &eq, 11).unwrap();
+        let btn_ab_bub = sol_ab_bub.nodes[sol_ab_bub.node_index[""]].push_or_call_freq;
+        let btn_ab_cev = sol_ab_cev.nodes[sol_ab_cev.node_index[""]].push_or_call_freq;
+        let sb_call_bub = sol_ab_bub.nodes[sol_ab_bub.node_index["A"]].push_or_call_freq;
+        let sb_call_cev = sol_ab_cev.nodes[sol_ab_cev.node_index["A"]].push_or_call_freq;
+        assert!(
+            btn_ab_bub > btn_ab_cev + 0.04,
+            "Big stack must shove wider on [25BB/15BB/3BB] bubble: bub={btn_ab_bub:.3} vs cev={btn_ab_cev:.3}"
+        );
+        assert!(
+            sb_call_bub < 0.02 && sb_call_bub < sb_call_cev - 0.08,
+            "15BB SB must fold dramatically tighter on [25BB/15BB/3BB] bubble: bub={sb_call_bub:.3} vs cev={sb_call_cev:.3}"
         );
     }
 

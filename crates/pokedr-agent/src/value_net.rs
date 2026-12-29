@@ -9660,7 +9660,8 @@ fn fast_rsqrt_f32(x: f32) -> f32 {
 
 #[inline(always)]
 fn fast_exp_neg(v: f32) -> f32 {
-    // Fast branchless degree-5 Chebyshev minimax exp(-v) (`max rel err < 1.1e-7` on `[-80, 80]`).
+    // Fast branchless degree-5 Chebyshev minimax exp(-v) (polynomial err ~1.02e-7 on [0, 1];
+    // total f32 rel err < 5e-6 over [-80, 80], measured 2.48e-6 at v=60 from f32 range-reduction rounding).
     let x = (-v).clamp(-80.0, 80.0);
     let t = x * std::f32::consts::LOG2_E;
     let fi = t.floor();

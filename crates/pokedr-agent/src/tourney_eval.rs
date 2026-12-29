@@ -1478,7 +1478,7 @@ pub fn run_layer4b_3max_hyper_sng_arena(
                             .collect();
                         let mut key = String::new();
                         let mut cur = 0usize;
-                        let mut highest = bbp;
+                        let mut highest = live_commits.iter().copied().max().unwrap_or(0);
                         let mut acted = vec![false; n_live];
                         let mut last_raiser: Option<usize> = None;
                         // Track exact 169-class preflop reach per seat under each seat's real policy!
@@ -2159,17 +2159,27 @@ fn icm_lbr_action(
     let mut best_ev = f64::NEG_INFINITY;
 
     if to_call > 0.0 {
-        let ev_fold = eval_lbr_ev(lbr_rem, def_rem + pot);
+        // Route initial Fold AND Call through canonical `HunlState::apply_action` so
+        // short-stack call-for-less uncalled-chip refunds match live execution bit-for-bit
+        // (Astra Round-4 P1-5)!
+        let mut f_st = state.clone();
+        f_st.apply_action(HunlAction::Fold)?;
+        let ev_fold = eval_lbr_ev(
+            f_st.stack(lbr_seat) as f64,
+            f_st.stack(lbr_seat.other()) as f64 + f_st.pot as f64,
+        );
         if ev_fold > best_ev {
             best_ev = ev_fold;
             best_act = HunlAction::Fold;
         }
-        let call_c = to_call.min(lbr_rem);
-        let pot_c = pot + call_c;
-        let lbr_c = lbr_rem - call_c;
-        let ev_call = eq_win * eval_lbr_ev(lbr_c + pot_c, def_rem)
-            + eq_tie * eval_lbr_ev(lbr_c + 0.5 * pot_c, def_rem + 0.5 * pot_c)
-            + eq_lose * eval_lbr_ev(lbr_c, def_rem + pot_c);
+        let mut c_st = state.clone();
+        c_st.apply_action(HunlAction::Call)?;
+        let lbr_c = c_st.stack(lbr_seat) as f64;
+        let def_c = c_st.stack(lbr_seat.other()) as f64;
+        let pot_c = c_st.pot as f64;
+        let ev_call = eq_win * eval_lbr_ev(lbr_c + pot_c, def_c)
+            + eq_tie * eval_lbr_ev(lbr_c + 0.5 * pot_c, def_c + 0.5 * pot_c)
+            + eq_lose * eval_lbr_ev(lbr_c, def_c + pot_c);
         if ev_call > best_ev {
             best_ev = ev_call;
             best_act = HunlAction::Call;
@@ -3167,64 +3177,19 @@ pub fn run_layer6_ood_icm_falsification_gates(
             vec![35.0, 21.0, 14.0, 10.0, 7.5, 5.5, 3.5, 2.0, 1.5],
         ),
     ] {
-        let pool: f64 = payouts.iter().sum();
         let spot = MttPreflopSpot::new(stacks, 50, 100, 0, 100, payouts);
         let sol = solve_mtt_preflop(spot.clone(), pvn, None, 48)?;
-        let mut max_leaf_err = 0.0f64;
-        let mut max_hull_err = 0.0f64;
-        for lf in &sol.flop_leaves {
-            let base_rem = lf.base_rem_stacks.clone();
-            let hc = HuUtilityCurve::from_utility_fn(lf.pot, lf.oop_stack, lf.ip_stack, |so, si| {
-                let mut st_s = base_rem.clone();
-                st_s[lf.oop_seat] = so.max(0.0);
-                st_s[lf.ip_seat] = si.max(0.0);
-                let eq = spot.eval_equities(&st_s).unwrap();
-                (eq[lf.oop_seat], eq[lf.ip_seat])
-            });
-            let (u_ip_n, u_oop_n) = pvn.evaluate_cond_ev_both_with_hu_curve(
-                lf.pot,
-                lf.eff_stack,
-                lf.can_donk,
-                &lf.ip_range_169,
-                &lf.oop_range_169,
-                &hc,
-            );
-            let (sb_norm, _) = crate::preflop_vnet::normalize_reach_169(&lf.ip_range_169);
-            let (bb_norm, _) = crate::preflop_vnet::normalize_reach_169(&lf.oop_range_169);
-            let (_, _, m_bb, m_sb, tm) = crate::preflop_vnet::compute_preflop_exact_eq_and_mass(
-                &pvn.equity_169x169,
-                &sb_norm,
-                &bb_norm,
-            );
-            if tm > 1e-9 {
-                let mut mo = 0.0f64;
-                let mut mi = 0.0f64;
-                for c in 0..NUM_CLASSES_169 {
-                    mo += (bb_norm[c] * m_sb[c] / tm) as f64 * (u_oop_n[c] as f64);
-                    mi += (sb_norm[c] * m_bb[c] / tm) as f64 * (u_ip_n[c] as f64);
-                }
-                let (po, pi) = hc.project_range_means_to_hull(mo, mi);
-                max_hull_err = max_hull_err.max(((mo - po).powi(2) + (mi - pi).powi(2)).sqrt());
-                // Non-tautological check: verify actual CFR-exported per-seat bystander allocation!
-                let nonneg_ok = lf.leaf_bystander_u.iter().all(|&u| u >= -1e-12);
-                let by_sum: f64 = lf.leaf_bystander_u.iter().sum();
-                let uo_sol = hc.u_fold_oop + hc.d_eff_oop * mo;
-                let ui_sol = hc.u_fold_ip + hc.d_eff_ip * mi;
-                let cons_err = (uo_sol + ui_sol + by_sum - pool).abs()
-                    + (uo_sol - lf.leaf_mean_uo).abs()
-                    + (ui_sol - lf.leaf_mean_ui).abs()
-                    + if nonneg_ok { 0.0 } else { 1.0 };
-                max_leaf_err = max_leaf_err.max(cons_err);
-            }
-        }
+        let (max_hull_err, max_leaf_err, max_seat_err) =
+            crate::mtt_preflop::audit_mtt_leaf_g6_backup(&spot, pvn, &sol)
+                .map_err(|e| format!("G6 {name} audit failed: {e}"))?;
         println!(
-            "  {:<18} | leaves={:>3} | max_hull_err={:.2e} | max_leaf_cons_err={:.2e} | NashConv={:.4}% -> {}",
+            "  {:<18} | leaves={:>3} | max_hull_err={:.2e} | max_leaf_cons_err={:.2e} | max_seat_err={:.2e} | NashConv={:.4}% -> PASS",
             name,
             sol.flop_leaves.len(),
             max_hull_err,
             max_leaf_err,
+            max_seat_err,
             sol.total_exploitability_pct,
-            if max_leaf_err < 1e-12 && max_hull_err < 1e-5 { "PASS" } else { "FAIL" }
         );
     }
 
@@ -3867,5 +3832,88 @@ mod tests {
         assert_eq!(child_test.pot, 5900);
         assert_eq!(child_test.stack(Seat::Bb), 0);
         assert_eq!(child_test.stack(Seat::Sb), 2100);
+
+        // 4. Astra Round-4 P1-5 direct `icm_lbr_action` test on initial Call-for-less refund:
+        //    River after checked-through Turn (`As Kd Qh Js 2c`), pot=1620, SB=4240, BB=2140,
+        //    idle=2000, payouts=[0.65, 0.35]. BB bets 1620, SB raises to 3240 -> BB has 520 rem
+        //    facing 1620 to call (1100 uncalled excess!).
+        //    At 18% win / 0% tie: Fold = 9.2372%, Call(refunded 5900/2100) = 8.8203%,
+        //    old unrefunded Call(7000/1000) = 9.7825% -> MUST choose Fold (and Call at 22% win!).
+        let mut st_riv = st_ref.clone();
+        st_riv.apply_action(HunlAction::Check).unwrap();
+        st_riv.apply_action(HunlAction::Check).unwrap();
+        assert_eq!(st_riv.street, HandStreet::River);
+        st_riv
+            .set_board(vec![
+                Card::from_str("As").unwrap(),
+                Card::from_str("Kd").unwrap(),
+                Card::from_str("Qh").unwrap(),
+                Card::from_str("Js").unwrap(),
+                Card::from_str("2c").unwrap(),
+            ])
+            .unwrap();
+        st_riv.apply_action(HunlAction::BetTo(1620)).unwrap();
+        st_riv.apply_action(HunlAction::BetTo(3240)).unwrap();
+        assert_eq!(st_riv.to_act, Seat::Bb);
+        assert_eq!(st_riv.stack(Seat::Bb), 520);
+        assert_eq!(st_riv.stack(Seat::Sb), 1000);
+        assert_eq!(st_riv.pot, 6480);
+
+        let all_c = all_1326_combos();
+        let find_combo = |a: &str, b: &str| -> usize {
+            let ca = Card::from_str(a).unwrap();
+            let cb = Card::from_str(b).unwrap();
+            all_c
+                .iter()
+                .position(|&(x, y)| (x == ca && y == cb) || (x == cb && y == ca))
+                .expect("combo must exist")
+        };
+        // LBR holds 7c6c (A-K-Q-J-7); beats 5d4d (A-K-Q-J-5), loses to 8d3d (A-K-Q-J-8), 0% tie!
+        let lbr_riv_hand = (Card::from_str("7c").unwrap(), Card::from_str("6c").unwrap());
+        let idx_beat = find_combo("5d", "4d");
+        let idx_lose = find_combo("8d", "3d");
+        let mut dummy_def = |_a: HunlAction| -> Result<(Vec<HunlAction>, Vec<f32>), String> {
+            unreachable!("BB is short-stacked facing raise (lbr_rem < to_call), no raise probes legal")
+        };
+
+        let mut belief_18 = vec![0.0f32; NUM_PRIVATE_COMBOS];
+        belief_18[idx_beat] = 0.18;
+        belief_18[idx_lose] = 0.82;
+        let act_18 = icm_lbr_action(
+            &st_riv,
+            lbr_riv_hand,
+            &belief_18,
+            &mut dummy_def,
+            &[2000.0],
+            &[0.65, 0.35],
+            Seat::Bb,
+            &mut rng,
+        )
+        .unwrap();
+        assert_eq!(
+            act_18,
+            HunlAction::Fold,
+            "At 18% win prob with 1100 uncalled excess refund, BB MUST Fold (9.24% > 8.82%), got {act_18:?}"
+        );
+
+        let mut belief_22 = vec![0.0f32; NUM_PRIVATE_COMBOS];
+        belief_22[idx_beat] = 0.22;
+        belief_22[idx_lose] = 0.78;
+        let act_22 = icm_lbr_action(
+            &st_riv,
+            lbr_riv_hand,
+            &belief_22,
+            &mut dummy_def,
+            &[2000.0],
+            &[0.65, 0.35],
+            Seat::Bb,
+            &mut rng,
+        )
+        .unwrap();
+        assert_eq!(
+            act_22,
+            HunlAction::Call,
+            "At 22% win prob with 1100 uncalled excess refund, BB MUST Call (10.78% > 9.24%), got {act_22:?}"
+        );
     }
 }
