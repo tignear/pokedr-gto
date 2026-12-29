@@ -41,9 +41,12 @@ def load_pdrpfds2_with_counts(paths: list[Path], device: torch.device):
         if magic != PDRPFDS2_MAGIC:
             raise ValueError(f"Expected PDRPFDS2 in {p}, got {magic!r}")
         _, count = struct.unpack_from("<IQ", raw, 8)
+        eq_n = NUM_CLASSES * NUM_CLASSES
+        exp_bytes = 20 + eq_n * 4 + int(count) * rec_bytes
+        if len(raw) != exp_bytes:
+            raise ValueError(f"Truncated/corrupt .pdrpfds {p}: len={len(raw)} != expected {exp_bytes}")
         counts.append(int(count))
         off = 20
-        eq_n = NUM_CLASSES * NUM_CLASSES
         eq_arr = np.frombuffer(raw, dtype="<f4", count=eq_n, offset=off).copy()
         if eq_table is None:
             eq_table = eq_arr
@@ -77,7 +80,7 @@ def load_pdrpfds2_with_counts(paths: list[Path], device: torch.device):
     return eq_table, (cat(pots), cat(effs), cat(donks), cat(sbs), cat(bbs), cat(y_sbs), cat(y_bbs)), counts
 
 
-def load_pdrtc2_flat_with_counts(paths: list[Path], device: torch.device):
+def load_pdrtc2_flat_with_counts(paths: list[Path], device: torch.device, expected_street_tag: int = 30):
     ko, ki, sc, hull, reg = [], [], [], [], []
     counts: list[int] = []
     for p in paths:
@@ -85,7 +88,15 @@ def load_pdrtc2_flat_with_counts(paths: list[Path], device: torch.device):
             magic = f.read(8)
             if magic != PDRTC2_MAGIC:
                 raise ValueError(f"Bad .pdrtc2 magic in {p}: {magic!r}")
-            _, total = struct.unpack("<IQ", f.read(12))
+            tc_street, total = struct.unpack("<IQ", f.read(12))
+            if tc_street != expected_street_tag:
+                raise ValueError(
+                    f"Bad .pdrtc2 street_tag in {p}: got {tc_street}, expected {expected_street_tag}"
+                )
+        exp_bytes = 20 + int(total) * PDRTC2_DTYPE.itemsize
+        actual_bytes = p.stat().st_size
+        if actual_bytes != exp_bytes:
+            raise ValueError(f"Truncated/corrupt .pdrtc2 {p}: size={actual_bytes} != expected {exp_bytes}")
         counts.append(int(total))
         mm = np.memmap(p, dtype=PDRTC2_DTYPE, mode="r", offset=20, shape=(total,))
         ko.append(np.asarray(mm["kappa_oop"], dtype=np.float32))
@@ -118,24 +129,58 @@ def load_pdrtc2_flat_with_counts(paths: list[Path], device: torch.device):
     ), counts
 
 
-def validate_unique_shards(pf_paths: list[Path], grp_paths: list[Path] | None = None) -> None:
-    """Reject duplicate dataset paths OR identical shard file contents (prevents synthetic leakage!)."""
+def validate_unique_shards(
+    chipev_paths: list[Path],
+    icm_paths: list[Path],
+    icm_curve2_paths: list[Path],
+    grp_paths: list[Path] | None = None,
+) -> None:
+    """Reject duplicate paths, duplicate content across COMBINED ChipEV+ICM shards, or misbound sidecars (Astra R6 P1-7 & P1-8)."""
+    if len(icm_paths) != len(icm_curve2_paths):
+        raise ValueError(
+            f"Shard list length mismatch: {len(icm_paths)} --icm-pfds vs {len(icm_curve2_paths)} --icm-curve2"
+        )
     seen_paths: set[Path] = set()
     seen_digests: dict[str, Path] = {}
-    for pp in pf_paths:
+    for label, plist in (("--chipev-pfds", chipev_paths), ("--icm-pfds", icm_paths)):
+        for pp in plist:
+            rp = pp.resolve()
+            if rp in seen_paths:
+                raise ValueError(f"Duplicate {label} shard path rejected across combined shard list: {pp}")
+            seen_paths.add(rp)
+            digest = hashlib.sha256(pp.read_bytes()).hexdigest()
+            if digest in seen_digests:
+                raise ValueError(
+                    f"Duplicate {label} shard content rejected: {pp} matches {seen_digests[digest]} (sha256={digest[:16]})"
+                )
+            seen_digests[digest] = pp
+
+    seen_tc_paths: set[Path] = set()
+    seen_tc_digests: dict[str, Path] = {}
+    for pp, tp in zip(icm_paths, icm_curve2_paths):
         rp = pp.resolve()
-        if rp in seen_paths:
-            raise ValueError(f"Duplicate --icm-pfds shard path rejected: {pp}")
-        seen_paths.add(rp)
-        digest = hashlib.sha256(pp.read_bytes()).hexdigest()
-        if digest in seen_digests:
+        rt = tp.resolve()
+        if rt != rp.with_suffix(".pdrtc2"):
             raise ValueError(
-                f"Duplicate --icm-pfds shard content rejected: {pp} matches {seen_digests[digest]} (sha256={digest[:16]})"
+                f"Misbound --icm-curve2 sidecar rejected: {tp} is not canonical sibling {rp.with_suffix('.pdrtc2')} of {pp}"
             )
-        seen_digests[digest] = pp
+        if rt in seen_tc_paths:
+            raise ValueError(f"Duplicate --icm-curve2 sidecar path rejected: {tp}")
+        seen_tc_paths.add(rt)
+        dg = hashlib.sha256(tp.read_bytes()).hexdigest()
+        if dg in seen_tc_digests:
+            raise ValueError(
+                f"Duplicate --icm-curve2 sidecar content rejected: {tp} matches {seen_tc_digests[dg]} (sha256={dg[:16]})"
+            )
+        seen_tc_digests[dg] = tp
+
     if grp_paths is not None:
+        if len(grp_paths) != len(icm_paths):
+            raise ValueError(f".pdrgrp list length mismatch: {len(grp_paths)} vs {len(icm_paths)}")
         seen_grp_digests: dict[str, Path] = {}
-        for gp in grp_paths:
+        for pp, gp in zip(icm_paths, grp_paths):
+            if gp.resolve() != pp.resolve().with_suffix(".pdrgrp"):
+                raise ValueError(f"Misbound .pdrgrp sidecar rejected: {gp} vs {pp}")
             digest = hashlib.sha256(gp.read_bytes()).hexdigest()
             if digest in seen_grp_digests:
                 raise ValueError(
@@ -208,7 +253,7 @@ def main() -> int:
     np.random.seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    # Reject duplicate shard paths or duplicate shard file content BEFORE loading/splitting (Astra R5 P1-4)!
+    # Reject duplicate shard paths/contents across BOTH ChipEV & ICM AND misbound sidecars (Astra R6 P1-7 & P1-8)!
     grp_paths = [pp.with_suffix(".pdrgrp") for pp in args.icm_pfds]
     present_flags = [gp.exists() for gp in grp_paths]
     missing_paths = [str(gp) for gp, ok in zip(grp_paths, present_flags) if not ok]
@@ -217,11 +262,11 @@ def main() -> int:
             "Mixed provenance shards rejected (some .pdrgrp present, some missing): "
             f"missing={missing_paths}. Refusing to degrade provenance!"
         )
-    validate_unique_shards(args.icm_pfds, None if missing_paths else grp_paths)
+    validate_unique_shards(args.chipev_pfds, args.icm_pfds, args.icm_curve2, None if missing_paths else grp_paths)
 
-    _, ce_all, _ = load_pdrpfds2_with_counts(args.chipev_pfds, device)
+    _, ce_all, ce_counts = load_pdrpfds2_with_counts(args.chipev_pfds, device)
     _, icm_all, pf_counts = load_pdrpfds2_with_counts(args.icm_pfds, device)
-    tc_all, tc_counts = load_pdrtc2_flat_with_counts(args.icm_curve2, device)
+    tc_all, tc_counts = load_pdrtc2_flat_with_counts(args.icm_curve2, device, expected_street_tag=30)
     assert len(args.icm_pfds) == len(args.icm_curve2), (
         f"Shard list length mismatch: {len(args.icm_pfds)} .pdrpfds vs {len(args.icm_curve2)} .pdrtc2"
     )
@@ -357,13 +402,58 @@ def main() -> int:
         flush=True,
     )
 
-    def split_tuple(tup, vf):
-        n = tup[0].shape[0]
-        vn = max(1, int(n * vf))
-        tn = n - vn
-        return tuple(t[:tn] for t in tup), tuple(t[tn:] for t in tup)
-
-    ce_tr, ce_va = split_tuple(ce_all, args.val_frac)
+    # Provenance-disjoint grouped split for ChipEV replay as well (Astra R6 P1-7):
+    # uses `.pdrgrp` v2 when present on all ChipEV shards, else exact content digest grouping!
+    ce_grp_paths = [pp.with_suffix(".pdrgrp") for pp in args.chipev_pfds]
+    ce_grp_present = [gp.exists() for gp in ce_grp_paths]
+    if any(ce_grp_present) and not all(ce_grp_present):
+        raise ValueError("Mixed ChipEV .pdrgrp provenance shards rejected")
+    n_ce_all = ce_all[0].shape[0]
+    ce_groups: dict[object, list[int]] = {}
+    if all(ce_grp_present):
+        ce_gid_parts = []
+        for si, (gp, pc) in enumerate(zip(ce_grp_paths, ce_counts)):
+            arr = load_pdrgrp_shard(gp)
+            if arr.shape[0] != pc:
+                raise ValueError(f"ChipEV shard #{si} .pdrgrp count mismatch: {gp} ({arr.shape[0]}) vs {pc}")
+            ce_gid_parts.append(arr)
+        ce_gids = np.concatenate(ce_gid_parts, axis=0)
+        for i in range(n_ce_all):
+            gid = int(ce_gids[i])
+            ce_groups.setdefault((gid >> 63, gid), []).append(i)
+    else:
+        ce_pot_np = ce_all[0].cpu().numpy()
+        ce_eff_np = ce_all[1].cpu().numpy()
+        ce_donk_np = ce_all[2].cpu().numpy()
+        ce_sb_np = ce_all[3].cpu().numpy()
+        ce_bb_np = ce_all[4].cpu().numpy()
+        for i in range(n_ce_all):
+            h = hashlib.blake2b(digest_size=16)
+            h.update(struct.pack("<fff", float(ce_pot_np[i]), float(ce_eff_np[i]), float(ce_donk_np[i])))
+            h.update(ce_sb_np[i].tobytes())
+            h.update(ce_bb_np[i].tobytes())
+            ce_groups.setdefault(h.digest(), []).append(i)
+    if len(ce_groups) < 2:
+        raise ValueError(f"Need at least 2 distinct ChipEV groups for train/val split, got {len(ce_groups)}")
+    ce_gkeys = list(ce_groups.keys())
+    rng_split.shuffle(ce_gkeys)
+    ce_target_val = max(1, int(n_ce_all * args.val_frac))
+    ce_va_idx, ce_tr_idx = [], []
+    ce_va_gkeys, ce_tr_gkeys = set(), set()
+    for gk in ce_gkeys:
+        if len(ce_va_idx) < ce_target_val and len(ce_va_gkeys) + 1 < len(ce_gkeys):
+            ce_va_idx.extend(ce_groups[gk])
+            ce_va_gkeys.add(gk)
+        else:
+            ce_tr_idx.extend(ce_groups[gk])
+            ce_tr_gkeys.add(gk)
+    assert ce_tr_gkeys.isdisjoint(ce_va_gkeys), "ChipEV replay train/val provenance leakage!"
+    rng_split.shuffle(ce_tr_idx)
+    rng_split.shuffle(ce_va_idx)
+    ce_tr_idx_t = torch.tensor(ce_tr_idx, dtype=torch.long, device=device)
+    ce_va_idx_t = torch.tensor(ce_va_idx, dtype=torch.long, device=device)
+    ce_tr = tuple(t.index_select(0, ce_tr_idx_t) for t in ce_all)
+    ce_va = tuple(t.index_select(0, ce_va_idx_t) for t in ce_all)
     icm_tr = tuple(t.index_select(0, tr_idx_t) for t in icm_all)
     icm_va = tuple(t.index_select(0, val_idx_t) for t in icm_all)
     tc_tr = tuple(t.index_select(0, tr_idx_t) for t in tc_all)

@@ -3,6 +3,7 @@ use crate::preflop::{PreflopDecision, preflop_strategy_with_blueprint};
 use crate::preflop_solver::{
     NUM_CLASSES_169, SolvedPreflopOfftreeNode, class169_from_cards,
     replay_preflop_with_realtime_solver_for_root,
+    replay_preflop_with_realtime_solver_for_root_with_live_cache,
 };
 use crate::state::{HandOutcome, HandStreet, HunlAction, HunlState, Seat, parse_slumbot_action_string};
 use crate::subgame::{
@@ -917,30 +918,32 @@ impl HunlAgent {
                         .iter()
                         .map(|a| a.to_slumbot_incr())
                         .collect();
-                    let pf_cache = if is_probe {
+                    let trace = if is_probe {
                         if self.probe_preflop_offtree_cache.len() > 512 {
                             self.probe_preflop_offtree_cache.clear();
                         }
-                        if let Some(live_hit) = self.preflop_offtree_cache.get(&pf_str) {
-                            self.probe_preflop_offtree_cache
-                                .entry(pf_str.clone())
-                                .or_insert_with(|| live_hit.clone());
-                        }
-                        &mut self.probe_preflop_offtree_cache
+                        replay_preflop_with_realtime_solver_for_root_with_live_cache(
+                            self.config.initial_hand_state(),
+                            &pf_str,
+                            self.config.preflop_blueprint.as_deref(),
+                            pvn.as_ref(),
+                            Some(&self.preflop_offtree_cache),
+                            &mut self.probe_preflop_offtree_cache,
+                            hero_seat,
+                        )?
                     } else {
                         if self.preflop_offtree_cache.len() > 512 {
                             self.preflop_offtree_cache.clear();
                         }
-                        &mut self.preflop_offtree_cache
+                        replay_preflop_with_realtime_solver_for_root(
+                            self.config.initial_hand_state(),
+                            &pf_str,
+                            self.config.preflop_blueprint.as_deref(),
+                            pvn.as_ref(),
+                            &mut self.preflop_offtree_cache,
+                            hero_seat,
+                        )?
                     };
-                    let trace = replay_preflop_with_realtime_solver_for_root(
-                        self.config.initial_hand_state(),
-                        &pf_str,
-                        self.config.preflop_blueprint.as_deref(),
-                        pvn.as_ref(),
-                        pf_cache,
-                        hero_seat,
-                    )?;
                     belief = BeliefState::from_preflop_reaches_169(&trace.sb_reach, &trace.bb_reach);
                     for &act in street_actions {
                         prefix.push_str(&act.to_slumbot_incr());
@@ -1805,16 +1808,12 @@ impl HunlAgent {
                     if self.probe_preflop_offtree_cache.len() > 512 {
                         self.probe_preflop_offtree_cache.clear();
                     }
-                    if let Some(live_hit) = self.preflop_offtree_cache.get(preflop_prefix) {
-                        self.probe_preflop_offtree_cache
-                            .entry(preflop_prefix.to_string())
-                            .or_insert_with(|| live_hit.clone());
-                    }
-                    let trace = replay_preflop_with_realtime_solver_for_root(
+                    let trace = replay_preflop_with_realtime_solver_for_root_with_live_cache(
                         self.config.initial_hand_state(),
                         preflop_prefix,
                         self.config.preflop_blueprint.as_deref(),
                         pvn.as_ref(),
+                        Some(&self.preflop_offtree_cache),
                         &mut self.probe_preflop_offtree_cache,
                         hero_seat,
                     )?;
@@ -2704,7 +2703,7 @@ mod tests {
         cfg_pf_iso.starting_stack = 3_000;
         cfg_pf_iso.bb_starting_stack = Some(2_000);
         cfg_pf_iso.bb_ante = 100;
-        cfg_pf_iso.preflop_vnet = Some(pvn_p);
+        cfg_pf_iso.preflop_vnet = Some(pvn_p.clone());
         cfg_pf_iso.icm = Some(crate::subgame::TournamentIcmSpec::new(
             vec![5_000.0],
             vec![0.65, 0.35],
@@ -2724,6 +2723,25 @@ mod tests {
         assert!(
             ag_pf_iso.preflop_offtree_cache.is_empty(),
             "probe must NEVER mutate live preflop_offtree_cache!"
+        );
+        // Astra R6 P2-9: Live off-tree preflop cache entry MUST be read-through by probe using
+        // canonical cache keys (so probe_preflop_offtree_cache stays empty on live hit!).
+        let mut cfg_ot = SubgameConfig::for_mode(AgentMode::FastEval);
+        cfg_ot.starting_stack = 20_000;
+        cfg_ot.preflop_vnet = Some(pvn_p);
+        let mut ag_ot = HunlAgent::with_config(cfg_ot, 461);
+        let _ = ag_ot
+            .act_slumbot(0, hand, &[], "b275", Some("ot_readthrough"))
+            .unwrap();
+        let live_ot_before = ag_ot.preflop_offtree_cache.len();
+        assert!(live_ot_before >= 1, "expected live off-tree preflop solve to populate live cache");
+        let _ = ag_ot
+            .query_public_strategy_1326_for_seat("b275", &[], Seat::Bb)
+            .unwrap();
+        assert_eq!(ag_ot.preflop_offtree_cache.len(), live_ot_before);
+        assert!(
+            ag_ot.probe_preflop_offtree_cache.is_empty(),
+            "probe read-through must hit live canonical key instead of re-solving into probe cache!"
         );
 
         // --- Case 6 (Astra R5 P1-5 / Carbon P1-B Turn->River TurnRiverBridge stale-probe override): ---

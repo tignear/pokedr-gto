@@ -58,16 +58,20 @@ def load_weighted_shards_to_gpu(
     pot_weight_power: float = 0.0,
     include_can_donk: bool = False,
     include_draw_geom: bool = False,
+    shard_splits: list[tuple[np.ndarray, np.ndarray]] | None = None,
 ):
-    """Load shards with leak-free per-shard tail val split + per-sample training weights.
+    """Load shards with leak-free validation splits + per-sample training weights.
 
-    Tail splitting preserves consecutive board/tree order so Exact Full-Tree Flop trees never
-    straddle train and validation splits.
+    When `shard_splits` is supplied (`[(tr_idx, va_idx), ...]` per shard, e.g. whole-tree
+    `.pdrtgrp` partitions), applies those exact indices across all columns so sibling leaves from
+    the same solved tree NEVER straddle train and validation splits (Astra R6 P1-6).
     """
     if len(pdrds_paths) != len(pdreq_paths):
         raise ValueError("must provide equal number of --dataset and --equity paths")
     if len(shard_weights) not in (0, len(pdrds_paths)):
         raise ValueError("--sample-weights must be omitted or match --dataset count")
+    if shard_splits is not None and len(shard_splits) != len(pdrds_paths):
+        raise ValueError("shard_splits length must match pdrds_paths length")
     weights = shard_weights if shard_weights else [1.0] * len(pdrds_paths)
 
     t0 = time.monotonic()
@@ -86,6 +90,11 @@ def load_weighted_shards_to_gpu(
             if magic != PDRDS_MAGIC:
                 raise ValueError(f"bad .pdrds magic in {pdrds_path}: {magic!r}")
             st, total = struct.unpack("<IQ", f.read(12))
+        exp_ds_bytes = 20 + int(total) * RECORD_DTYPE.itemsize
+        if pdrds_path.stat().st_size != exp_ds_bytes:
+            raise ValueError(
+                f"truncated/corrupt .pdrds {pdrds_path}: size={pdrds_path.stat().st_size} != expected {exp_ds_bytes}"
+            )
 
         with pdreq_path.open("rb") as f:
             eq_magic = f.read(8)
@@ -96,6 +105,12 @@ def load_weighted_shards_to_gpu(
                 raise ValueError(
                     f"mismatch between {pdrds_path} ({st}, {total}) and {pdreq_path} ({eq_street}, {eq_total})"
                 )
+        n_eq_arrs = 8 if draw_st == 2 else (6 if draw_st else 2)
+        exp_eq_bytes = 24 + int(total) * n_eq_arrs * NUM_COMBOS * 4
+        if pdreq_path.stat().st_size != exp_eq_bytes:
+            raise ValueError(
+                f"truncated/corrupt .pdreq {pdreq_path}: size={pdreq_path.stat().st_size} != expected {exp_eq_bytes}"
+            )
 
         if street_tag is None:
             street_tag = st
@@ -137,11 +152,18 @@ def load_weighted_shards_to_gpu(
             meta_cols.append(can_donk_col)
         meta = np.stack(meta_cols, axis=1).astype(np.float32)
 
-        vf = exact_val_frac if (shard_idx > 0 and exact_val_frac > 0.0) else val_frac
-        vn = max(1, int(total * vf))
-        tn = total - vn
-        if tn < 1:
-            raise ValueError(f"shard {pdrds_path} too small (total={total}, val={vn})")
+        if shard_splits is not None:
+            tr_idx, va_idx = shard_splits[shard_idx]
+            tn = int(len(tr_idx))
+            vn = int(len(va_idx))
+        else:
+            vf = exact_val_frac if (shard_idx > 0 and exact_val_frac > 0.0) else val_frac
+            vn = max(1, int(total * vf))
+            tn = total - vn
+            if tn < 1:
+                raise ValueError(f"shard {pdrds_path} too small (total={total}, val={vn})")
+            tr_idx = np.arange(0, tn, dtype=np.int64)
+            va_idx = np.arange(tn, total, dtype=np.int64)
 
         w_arr = np.full((total,), float(sw), dtype=np.float32)
         if pot_weight_power > 0.0:
@@ -177,8 +199,10 @@ def load_weighted_shards_to_gpu(
             cols.extend([eq6_o_arr, eq6_i_arr, boards_u8])
         for ci, col in enumerate(cols):
             if col is not None:
-                tr_parts[ci].append(col[:tn])
-                va_parts[ci].append(col[tn:])
+                if len(tr_idx) > 0:
+                    tr_parts[ci].append(col[tr_idx])
+                if len(va_idx) > 0:
+                    va_parts[ci].append(col[va_idx])
         shard_val_slices.append((pdrds_path.name, va_cursor, va_cursor + vn))
         va_cursor += vn
         n_sob = int(np.isfinite(sob_arr).sum())

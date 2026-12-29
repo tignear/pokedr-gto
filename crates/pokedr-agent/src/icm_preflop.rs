@@ -477,14 +477,41 @@ pub(crate) fn precompute_3way_boards(num_boards: usize, seed: u64) -> Vec<Sorted
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
     };
+    let deck_ref = Card::deck();
+    let mut by_rs = [[deck_ref[0]; 4]; 13];
+    for c in deck_ref {
+        by_rs[c.rank.index()][c.suit.index()] = c;
+    }
     let mut boards = Vec::with_capacity(num_boards);
-    for _ in 0..num_boards {
-        let mut deck = Card::deck();
-        for i in 0..5 {
-            let j = i + (next_u64() as usize % (deck.len() - i));
-            deck.swap(i, j);
+    if num_boards >= 13 {
+        // Stratified 13-rank cyclic orbits: every rank appears identically across all orbits,
+        // slashing per-class board-survival variance while preserving exact board-joint conservation!
+        while boards.len() < num_boards {
+            let mut deck = Card::deck();
+            for i in 0..5 {
+                let j = i + (next_u64() as usize % (deck.len() - i));
+                deck.swap(i, j);
+            }
+            for dr in 0..13usize {
+                if boards.len() >= num_boards {
+                    break;
+                }
+                let shifted: Vec<Card> = deck[..5]
+                    .iter()
+                    .map(|c| by_rs[(c.rank.index() + dr) % 13][c.suit.index()])
+                    .collect();
+                boards.push(Board::new(shifted).unwrap());
+            }
         }
-        boards.push(Board::new(deck[..5].to_vec()).unwrap());
+    } else {
+        for _ in 0..num_boards {
+            let mut deck = Card::deck();
+            for i in 0..5 {
+                let j = i + (next_u64() as usize % (deck.len() - i));
+                deck.swap(i, j);
+            }
+            boards.push(Board::new(deck[..5].to_vec()).unwrap());
+        }
     }
     boards
         .into_par_iter()
@@ -720,18 +747,21 @@ fn disjoint_product_excluding(
     (w1p * w2p - card_ov + same_bonus).max(0.0)
 }
 
-/// Evaluate **EXACT card-removal-aware** 3-way showdown conditional ICM utilities per hand class
-/// (excluding ALL overlapping private cards among `(h0, h1, h2)` so impossible triples such as
-/// `AA vs AA vs AA` receive exact weight `0.0`!) for all `N` players.
+/// Evaluate **EXACT joint-distribution, card-removal-aware** 3-way showdown counterfactual ICM
+/// utilities for all `N` players directly from raw reach vectors `r0, r1, r2` (`[f64; 169]`):
+/// - Active `cfv_joint[k][c]` = `(1326 / w_c) * E_{b in boards}[ sum_{h_k in c, h_opps disj} r_opp1 * r_opp2 * U_{p_k} / (1081*990*903) ]`
+/// - Bystander `byst_joint[s]` = `E_{b in boards}[ sum_{h0,h1,h2 disj} r0 * r1 * r2 * U_s / (1081*990*903) ]`
 ///
-/// Uses merged utility-weighted `PairAccum47` accumulators (only 5 buffers reused across passes,
-/// branchless 48-lane SIMD loops, exact denominator from full-board sets) for `< 1e-12` exactness
-/// at high speed.
+/// Guarantees (Astra R6 P0-2 & P1-6):
+/// 1. Exact `1e-15` prize-pool conservation on ANY board sample (zero phantom prize money on `[10,60,110]`),
+/// 2. Exact 3-way joint probability `6 / (1225 * 1128)` for `KK vs AA vs AA` (never `(6/1225)^2`),
+/// 3. Exact `0.0` for impossible overlapping triples (`AA vs AA vs AA`),
+/// 4. Automatic zero-own-reach counterfactual preservation (`r0 == 0, r1 > 0, r2 > 0` keeps `cfv_joint[0]` live!).
 pub(crate) fn eval_3way_showdown_icm(
     boards: &[SortedShowdownBoard],
-    n0: &[f32; NUM_CLASSES_169],
-    n1: &[f32; NUM_CLASSES_169],
-    n2: &[f32; NUM_CLASSES_169],
+    r0: &[f64; NUM_CLASSES_169],
+    r1: &[f64; NUM_CLASSES_169],
+    r2: &[f64; NUM_CLASSES_169],
     u_outcomes: &[Vec<f64>], // [13][N]
     p0: usize,
     p1: usize,
@@ -741,7 +771,26 @@ pub(crate) fn eval_3way_showdown_icm(
     Vec<f64>,
 ) {
     let n_players = u_outcomes[0].len();
-    let need_bystanders = n_players > 3;
+    if boards.is_empty() {
+        return ([[0.0; NUM_CLASSES_169]; 3], vec![0.0; n_players]);
+    }
+    // Rescale each raw reach vector into `[0, 1]` to prevent underflow at tiny reaches while
+    // keeping exact algebraic linearity when multiplying back `(s1*s2, s0*s2, s0*s1, s0*s1*s2)`.
+    let rescale = |r: &[f64; NUM_CLASSES_169]| -> (f64, [f64; NUM_CLASSES_169]) {
+        let mx = r.iter().copied().fold(0.0f64, f64::max);
+        let mut q = [0.0f64; NUM_CLASSES_169];
+        if mx > 0.0 {
+            let inv = 1.0 / mx;
+            for c in 0..NUM_CLASSES_169 {
+                q[c] = (r[c] * inv).max(0.0);
+            }
+        }
+        (mx, q)
+    };
+    let (s0, n0) = rescale(r0);
+    let (s1, n1) = rescale(r1);
+    let (s2, n2) = rescale(r2);
+    let need_bystanders = n_players > 3 && s0 > 0.0 && s1 > 0.0 && s2 > 0.0;
     let mut u_p = [[0.0f64; NUM_3WAY_OUTCOMES]; 3];
     for o in 0..NUM_3WAY_OUTCOMES {
         u_p[0][o] = u_outcomes[o][p0];
@@ -751,14 +800,10 @@ pub(crate) fn eval_3way_showdown_icm(
 
     let eval_one_board = |b: &SortedShowdownBoard| -> (
         [[f64; NUM_CLASSES_169]; 3],
-        [[f64; NUM_CLASSES_169]; 3],
         [f64; NUM_3WAY_OUTCOMES],
-        f64,
     ) {
         let mut b_num = [[0.0f64; NUM_CLASSES_169]; 3];
-        let mut b_den = [[0.0f64; NUM_CLASSES_169]; 3];
         let mut b_ord = [0.0f64; NUM_3WAY_OUTCOMES];
-        let mut b_gden = 0.0f64;
 
         let nt = b.tier_starts.len() - 1;
         let mut l0 = SingleSet47::zero();
@@ -770,12 +815,6 @@ pub(crate) fn eval_3way_showdown_icm(
         let mut s12_card = [0.0f64; 48];
         let mut s02_card = [0.0f64; 48];
         let mut s01_card = [0.0f64; 48];
-        let mut all12_tot = 0.0f64;
-        let mut all12_card = [0.0f64; 48];
-        let mut all02_tot = 0.0f64;
-        let mut all02_card = [0.0f64; 48];
-        let mut all01_tot = 0.0f64;
-        let mut all01_card = [0.0f64; 48];
 
         // Only 5 `PairAccum47` buffers total (reused between Pass 1 and Pass 2!):
         // - `acc0a, acc0b, acc0c`: exact `(1>2, 2>1, 1==2)` for p0 (and bystanders when `need_bystanders`),
@@ -816,27 +855,18 @@ pub(crate) fn eval_3way_showdown_icm(
                     s12_tot += p;
                     s12_card[a] += p;
                     s12_card[c] += p;
-                    all12_tot += p;
-                    all12_card[a] += p;
-                    all12_card[c] += p;
                 }
                 if w0 > 0.0 && w2 > 0.0 {
                     let p = w0 * w2;
                     s02_tot += p;
                     s02_card[a] += p;
                     s02_card[c] += p;
-                    all02_tot += p;
-                    all02_card[a] += p;
-                    all02_card[c] += p;
                 }
                 if w0 > 0.0 && w1 > 0.0 {
                     let p = w0 * w1;
                     s01_tot += p;
                     s01_card[a] += p;
                     s01_card[c] += p;
-                    all01_tot += p;
-                    all01_card[a] += p;
-                    all01_card[c] += p;
                 }
             }
 
@@ -1012,26 +1042,6 @@ pub(crate) fn eval_3way_showdown_icm(
                 t1.clear_tier(&b.c1, &b.c2, start, end);
                 t2.clear_tier(&b.c1, &b.c2, start, end);
             }
-        }
-
-        // Exact full-board disjoint denominators ONCE per combo (while `l0, l1, l2 == all0, all1, all2`!)
-        let m_combos = b.classes.len();
-        for idx in 0..m_combos {
-            let cl = b.classes[idx] as usize;
-            let a = b.c1[idx] as usize;
-            let c = b.c2[idx] as usize;
-            let d0 = disjoint_product_excluding(&l1, &l2, a, c, Some((all12_tot, &all12_card)));
-            b_den[0][cl] += d0;
-            if need_bystanders {
-                let w0 = n0[cl] as f64;
-                if w0 > 0.0 {
-                    b_gden += w0 * d0;
-                }
-            }
-            b_den[1][cl] +=
-                disjoint_product_excluding(&l0, &l2, a, c, Some((all02_tot, &all02_card)));
-            b_den[2][cl] +=
-                disjoint_product_excluding(&l0, &l1, a, c, Some((all01_tot, &all01_card)));
         }
 
         // Reuse the SAME 5 `PairAccum47` buffers for Pass 2 (Backward `t = (0..nt).rev()`)!
@@ -1222,7 +1232,7 @@ pub(crate) fn eval_3way_showdown_icm(
                 t2.clear_tier(&b.c1, &b.c2, start, end);
             }
         }
-        (b_num, b_den, b_ord, b_gden)
+        (b_num, b_ord)
     };
 
     // Never spawn nested rayon tasks when already executing inside a rayon worker (e.g. `eval_mtt_terminals`)!
@@ -1233,40 +1243,45 @@ pub(crate) fn eval_3way_showdown_icm(
     };
 
     let mut acc_num = [[0.0f64; NUM_CLASSES_169]; 3];
-    let mut acc_den = [[0.0f64; NUM_CLASSES_169]; 3];
-    let mut global_ord_prob = [0.0f64; NUM_3WAY_OUTCOMES];
-    let mut global_den = 0.0f64;
-    for (bn, bd, bo, bg) in partials {
+    let mut global_ord = [0.0f64; NUM_3WAY_OUTCOMES];
+    for (bn, bo) in partials {
         for k in 0..3 {
             for c in 0..NUM_CLASSES_169 {
                 acc_num[k][c] += bn[k][c];
-                acc_den[k][c] += bd[k][c];
             }
         }
         for o in 0..NUM_3WAY_OUTCOMES {
-            global_ord_prob[o] += bo[o];
+            global_ord[o] += bo[o];
         }
-        global_den += bg;
     }
 
-    let mut u_cond = [[0.0f64; NUM_CLASSES_169]; 3];
+    const TOTAL_TRIPLES_PER_BOARD: f64 = 1081.0 * 990.0 * 903.0; // C(47,2) * C(45,2) * C(43,2)
+    let inv_total = 1.0 / (boards.len() as f64 * TOTAL_TRIPLES_PER_BOARD);
+    let scales = [s1 * s2, s0 * s2, s0 * s1];
+    let mut cfv_joint = [[0.0f64; NUM_CLASSES_169]; 3];
     for k in 0..3 {
+        let sk = scales[k] * inv_total;
+        if sk <= 0.0 {
+            continue;
+        }
         for c in 0..NUM_CLASSES_169 {
-            if acc_den[k][c] > 1e-12 {
-                u_cond[k][c] = acc_num[k][c] / acc_den[k][c];
-            }
+            cfv_joint[k][c] = (1326.0 / class169_combo_count(c) as f64) * acc_num[k][c] * sk;
         }
     }
-    let mut u_bystander = vec![0.0f64; n_players];
-    if global_den > 1e-12 {
+    let mut byst_joint = vec![0.0f64; n_players];
+    let s012 = s0 * s1 * s2 * inv_total;
+    if need_bystanders && s012 > 0.0 {
         for o in 0..NUM_3WAY_OUTCOMES {
-            let p = global_ord_prob[o] / global_den;
+            let p = global_ord[o] * s012;
+            if p <= 0.0 {
+                continue;
+            }
             for seat in 0..n_players {
-                u_bystander[seat] += p * u_outcomes[o][seat];
+                byst_joint[seat] += p * u_outcomes[o][seat];
             }
         }
     }
-    (u_cond, u_bystander)
+    (cfv_joint, byst_joint)
 }
 
 #[derive(Debug, Clone)]
@@ -1402,6 +1417,31 @@ fn build_icm_tree(
         );
     }
 
+    let allin_live_of = |p: usize| -> u32 {
+        spot.stacks[p]
+            .saturating_sub(indiv_antes[p])
+            .saturating_sub(communal_dead[p])
+    };
+    // Unacted seats at `q >= from_seat` whose already-posted live blind covers the highest
+    // all-in live wager (`posted_live[q] >= max_live`) CANNOT fold and are unavoidable contenders!
+    let unavoidable_matched_mask = |mask: u16, from_seat: usize| -> u16 {
+        if mask == 0 {
+            return 0;
+        }
+        let max_l = (0..n)
+            .filter(|&p| (mask & (1u16 << p)) != 0)
+            .map(&allin_live_of)
+            .max()
+            .unwrap_or(0);
+        let mut unav = 0u16;
+        for q in from_seat..n {
+            if (mask & (1u16 << q)) == 0 && posted_live[q] >= max_l {
+                unav |= 1u16 << q;
+            }
+        }
+        unav
+    };
+
     // If `seat` is the LAST remaining non-all-in player and has already posted live chips
     // covering every all-in contender (`to_call == 0`, e.g. `[2000,50,1500]` after BTN folds),
     // do NOT fabricate a bogus `[Fold, Push]` decision — close directly to showdown with `seat`!
@@ -1410,11 +1450,7 @@ fn build_icm_tree(
         .count();
     let max_allin_live = (0..n)
         .filter(|&p| (allin_mask & (1u16 << p)) != 0)
-        .map(|p| {
-            spot.stacks[p]
-                .saturating_sub(indiv_antes[p])
-                .saturating_sub(communal_dead[p])
-        })
+        .map(&allin_live_of)
         .max()
         .unwrap_or(0);
     if seat < n && rem_non_allin == 1 && n_allin > 0 && posted_live[seat] >= max_allin_live {
@@ -1439,10 +1475,13 @@ fn build_icm_tree(
         || (seat == bb && n_allin == 0);
 
     if is_terminal {
-        let live: Vec<usize> = (0..n).filter(|&p| (allin_mask & (1 << p)) != 0).collect();
-        if live.len() > 3 {
+        // Always include any remaining unacted seat whose posted live blind already covers the
+        // highest all-in wager (fixes Astra R6 P0-1 silent BB exclusion on `[80,90,95,2000,2000]`)!
+        let final_mask = allin_mask | unavoidable_matched_mask(allin_mask, seat);
+        let live: Vec<usize> = (0..n).filter(|&p| (final_mask & (1 << p)) != 0).collect();
+        if live.len() > max_allin {
             return Err(format!(
-                "icm_preflop invariant violated: {}-way showdown at key={key:?}",
+                "icm_preflop invariant violated: {}-way showdown (cap={max_allin}) at key={key:?}",
                 live.len()
             ));
         }
@@ -1605,6 +1644,26 @@ fn build_icm_tree(
         return Ok(id);
     }
 
+    // Astra R6 P0-1: Before admitting Push for `seat`, count the resulting all-in mask PLUS
+    // remaining unavoidable matched blinds (`posted_live[q] >= hyp_max_live`). If pushing would
+    // force `> max_allin` showdown contenders (e.g. `[80,90,50,2000]` or `[80,90,95,2000,2000]`),
+    // suppress Push and transition directly to Fold!
+    let hyp_mask = allin_mask | (1u16 << seat);
+    let hyp_unav = unavoidable_matched_mask(hyp_mask, seat + 1);
+    if (hyp_mask | hyp_unav).count_ones() as usize > max_allin {
+        return build_icm_tree(
+            nodes,
+            spot,
+            posted,
+            posted_live,
+            indiv_antes,
+            communal_dead,
+            seat + 1,
+            allin_mask,
+            format!("{key}F"),
+        );
+    }
+
     let id = nodes.len();
     nodes.push(IcmTreeNode {
         key: key.clone(),
@@ -1708,15 +1767,6 @@ fn eval_icm_terminals(
             }
             p
         };
-        let prod_excl_3 = |a: usize, b: usize, c: usize| -> f64 {
-            let mut p = 1.0f64;
-            for k in 0..n_players {
-                if k != a && k != b && k != c {
-                    p *= m_node[k];
-                }
-            }
-            p
-        };
         // Precompute `m_excl[j][a] = P_52(j reaches & disjoint | self has class a)` for any seat `j`
         // so ALL terminal types (`Deterministic`, `AllIn2`, `AllIn3`) satisfy the exact Law of Total
         // Probability (`sum_actions m_excl[j_act][a] == m_excl[j_parent][a]`) for every class `a`!
@@ -1778,12 +1828,11 @@ fn eval_icm_terminals(
             } => {
                 let p0 = *p0;
                 let p1 = *p1;
-                let other_prob = prod_excl_2(p0, p1);
-                // Zero-own-reach counterfactual preservation (Astra R5 P1-6):
-                // Only zero both players when BOTH active reaches (or an external bystander) vanish;
-                // if only ONE active seat has zero reach, still evaluate that seat's counterfactual
-                // deviation utility against the opponent's live range!
-                if other_prob <= 1e-18 || (m_node[p0] <= 1e-18 && m_node[p1] <= 1e-18) {
+                // Astra R6 P1-3: Global zero shortcut is ONLY valid when >= 2 distinct seats have
+                // zero reach! When only ONE seat has zero reach (active OR folded bystander, e.g.
+                // BTN folding with 0 mass in `[100,50,100]`), preserve that seat's counterfactual EV!
+                let n_zero_all = (0..n_players).filter(|&j| m_node[j] <= 1e-18).count();
+                if n_zero_all >= 2 {
                     for s in 0..n_players {
                         vals[nid][s].fill(0.0);
                     }
@@ -1795,12 +1844,36 @@ fn eval_icm_terminals(
                 let tb0 = u_tie[p0] - 0.5 * (u_p0_wins[p0] + u_p1_wins[p0]);
                 let du1 = u_p1_wins[p1] - u_p0_wins[p1];
                 let tb1 = u_tie[p1] - 0.5 * (u_p0_wins[p1] + u_p1_wins[p1]);
+                let ext_live_for_active = prod_excl_2(p0, p1) > 1e-18;
 
                 let mut joint_mass = 0.0f64;
                 let mut joint_p0_win = 0.0f64;
                 let mut joint_tie = 0.0f64;
 
-                if m_node[p1] > 1e-18 {
+                if m_node[p0] > 1e-18 && m_node[p1] > 1e-18 && n_players > 2 {
+                    for a in 0..NUM_CLASSES_169 {
+                        let ra = r0[a];
+                        if ra <= 0.0 {
+                            continue;
+                        }
+                        let row = a * NUM_CLASSES_169;
+                        for b in 0..NUM_CLASSES_169 {
+                            let rb = r1[b];
+                            if rb <= 0.0 {
+                                continue;
+                            }
+                            let pw = eq_table.pair_weight[row + b] as f64;
+                            let eq = eq_table.equity[row + b] as f64;
+                            let tp = eq_table.tie_prob_at(a, b) as f64;
+                            let jm = pw * ra * rb;
+                            joint_mass += jm;
+                            joint_p0_win += jm * (eq - 0.5 * tp);
+                            joint_tie += jm * tp;
+                        }
+                    }
+                }
+
+                if ext_live_for_active && m_node[p1] > 1e-18 {
                     for a in 0..NUM_CLASSES_169 {
                         let row = a * NUM_CLASSES_169;
                         let w_a = class169_combo_count(a) as f64;
@@ -1821,7 +1894,6 @@ fn eval_icm_terminals(
                             other_a *= mj * inv_1225_wa;
                         }
                         let mut sum_u0 = 0.0f64;
-                        let ra = r0[a];
                         for b in 0..NUM_CLASSES_169 {
                             let rb = r1[b];
                             if rb <= 0.0 {
@@ -1832,12 +1904,6 @@ fn eval_icm_terminals(
                             let tp = eq_table.tie_prob_at(a, b) as f64;
                             let u0 = u_p1_wins[p0] + eq * du0 + tp * tb0;
                             sum_u0 += pw * rb * u0;
-                            if ra > 0.0 {
-                                let jm = pw * ra * rb;
-                                joint_mass += jm;
-                                joint_p0_win += jm * (eq - 0.5 * tp);
-                                joint_tie += jm * tp;
-                            }
                         }
                         vals[nid][p0][a] = other_a * sum_u0 * inv_1225_wa;
                     }
@@ -1845,7 +1911,7 @@ fn eval_icm_terminals(
                     vals[nid][p0].fill(0.0);
                 }
 
-                if m_node[p0] > 1e-18 {
+                if ext_live_for_active && m_node[p0] > 1e-18 {
                     for b in 0..NUM_CLASSES_169 {
                         let row = b * NUM_CLASSES_169;
                         let w_b = class169_combo_count(b) as f64;
@@ -1883,9 +1949,9 @@ fn eval_icm_terminals(
                     vals[nid][p1].fill(0.0);
                 }
 
-                // Blocker-consistent bystander ICM utilities (`prod_{j != s} m_excl[j][a]`,
-                // matching `Deterministic` and `AllIn3` so Fold vs Call obeys the exact Law of Total
-                // Probability across all leaf types for every hand class `a`!).
+                // Blocker-consistent bystander ICM utilities (`prod_{j != s} m_excl[j][a]`),
+                // strictly excluding seat `s` itself so a unique zero-reach bystander retains its
+                // exact counterfactual Fold utility!
                 if joint_mass > 1e-18 && n_players > 2 {
                     let pw0 = joint_p0_win / joint_mass;
                     let pt = joint_tie / joint_mass;
@@ -1922,64 +1988,60 @@ fn eval_icm_terminals(
                 u_outcomes,
             } => {
                 let (p0, p1, p2) = (*p0, *p1, *p2);
-                let other_prob = prod_excl_3(p0, p1, p2);
-                let n_zero = (m_node[p0] <= 1e-18) as usize
-                    + (m_node[p1] <= 1e-18) as usize
-                    + (m_node[p2] <= 1e-18) as usize;
-                // Zero-own-reach counterfactual preservation (Astra R5 P1-6):
-                // When only ONE of the 3 active seats has zero reach, still evaluate that seat's
-                // counterfactual value against the other two live ranges!
-                if other_prob <= 1e-18 || n_zero >= 2 {
+                // Astra R6 P1-3: Only shortcut globally when >= 2 distinct seats have zero reach!
+                let n_zero_all = (0..n_players).filter(|&j| m_node[j] <= 1e-18).count();
+                if n_zero_all >= 2 {
                     for s in 0..n_players {
                         vals[nid][s].fill(0.0);
                     }
                     continue;
                 }
-                let norm_or_unif = |seat: usize| -> [f32; NUM_CLASSES_169] {
-                    let mut out = [1.0f32; NUM_CLASSES_169];
-                    if m_node[seat] > 1e-18 {
-                        for c in 0..NUM_CLASSES_169 {
-                            out[c] = (r_node[seat][c] / m_node[seat]) as f32;
-                        }
-                    }
-                    out
-                };
-                let n0 = norm_or_unif(p0);
-                let n1 = norm_or_unif(p1);
-                let n2 = norm_or_unif(p2);
-                let (u_cond, u_byst) =
-                    eval_3way_showdown_icm(boards_3way, &n0, &n1, &n2, u_outcomes, p0, p1, p2);
-                // Blocker-consistent reach weighting (`prod_{j != pk} m_excl[j][a]` for BOTH active
-                // contenders and bystanders — identical to `Deterministic` and `AllIn2` so Law of
-                // Total Probability holds to 1e-15 across all leaves while eliminating Ace-blocker
-                // prize-pool drift such as `[2000, 1900, 50, 100]`!).
-                let m_excl: Vec<[f64; NUM_CLASSES_169]> =
-                    (0..n_players).map(compute_m_excl).collect();
-                let active3 = [p0, p1, p2];
-                for (k, &pk) in active3.iter().enumerate() {
-                    for a in 0..NUM_CLASSES_169 {
-                        let mut reach_k = 1.0f64;
-                        for j in 0..n_players {
-                            if j != pk {
-                                reach_k *= m_excl[j][a];
+                // Astra R6 P0-2: Exact joint-distribution 3-way showdown evaluation directly from
+                // raw reach vectors `(r0, r1, r2)` — guarantees exact 1e-15 conservation on ANY
+                // board sample AND preserves zero-own-reach counterfactuals for active & bystanders!
+                let (cfv_joint, byst_joint) = eval_3way_showdown_icm(
+                    boards_3way,
+                    &r_node[p0],
+                    &r_node[p1],
+                    &r_node[p2],
+                    u_outcomes,
+                    p0,
+                    p1,
+                    p2,
+                );
+                if n_players == 3 {
+                    vals[nid][p0] = cfv_joint[0];
+                    vals[nid][p1] = cfv_joint[1];
+                    vals[nid][p2] = cfv_joint[2];
+                } else {
+                    let m_excl: Vec<[f64; NUM_CLASSES_169]> =
+                        (0..n_players).map(compute_m_excl).collect();
+                    let active3 = [p0, p1, p2];
+                    for (k, &pk) in active3.iter().enumerate() {
+                        for a in 0..NUM_CLASSES_169 {
+                            let mut ext_k = 1.0f64;
+                            for j in 0..n_players {
+                                if j != p0 && j != p1 && j != p2 {
+                                    ext_k *= m_excl[j][a];
+                                }
                             }
+                            vals[nid][pk][a] = ext_k * cfv_joint[k][a];
                         }
-                        vals[nid][pk][a] = reach_k * u_cond[k][a];
                     }
-                }
-                for s in 0..n_players {
-                    if s == p0 || s == p1 || s == p2 {
-                        continue;
-                    }
-                    let us = u_byst[s];
-                    for a in 0..NUM_CLASSES_169 {
-                        let mut reach_s = 1.0f64;
-                        for j in 0..n_players {
-                            if j != s {
-                                reach_s *= m_excl[j][a];
+                    for s in 0..n_players {
+                        if s == p0 || s == p1 || s == p2 {
+                            continue;
+                        }
+                        let us = byst_joint[s];
+                        for a in 0..NUM_CLASSES_169 {
+                            let mut ext_s = 1.0f64;
+                            for j in 0..n_players {
+                                if j != p0 && j != p1 && j != p2 && j != s {
+                                    ext_s *= m_excl[j][a];
+                                }
                             }
+                            vals[nid][s][a] = ext_s * us;
                         }
-                        vals[nid][s][a] = reach_s * us;
                     }
                 }
             }
@@ -2051,7 +2113,7 @@ pub fn solve_icm_push_fold_with_table(
         .iter()
         .any(|nd| matches!(nd.kind, IcmNodeKind::AllIn3 { .. }));
     let boards_3way = if has_3way {
-        precompute_3way_boards(64, seed.wrapping_add(0x55AA_1234))
+        precompute_3way_boards(52, seed.wrapping_add(0x55AA_1234))
     } else {
         Vec::new()
     };
@@ -2566,8 +2628,63 @@ mod tests {
         let sp_4f = IcmPreflopSpot::new(vec![10, 10, 10, 2000], 50, 100, 10, 0, vec![0.5, 0.3, 0.2]);
         assert!(solve_icm_push_fold_with_table(&sp_4f, 10, &eq, 7).is_err());
 
-        // 2. Astra R5 P1-6: Zero-own-reach counterfactual values MUST remain live in `AllIn2` & `AllIn3`!
+        // Astra R6 P0-1 Counterexamples:
+        // (a) `[80, 90, 50, 2000]` 50/100: CO push + forced SB + covering BB fills cap 3; BTN push
+        //     must be suppressed (NO 4-way invariant error!).
+        let sp_r6_a = IcmPreflopSpot::new(vec![80, 90, 50, 2000], 50, 100, 0, 0, vec![1.0]);
+        let sol_r6_a = solve_icm_push_fold_with_table(&sp_r6_a, 20, &eq, 11).unwrap();
+        assert!(
+            !sol_r6_a.node_index.contains_key("A"),
+            "[80,90,50,2000] after CO pushes, BTN must NOT get Push (would exceed cap 3 with SB+BB)"
+        );
+        // (b) `[80, 90, 95, 2000, 2000]` 50/100: After CO(80) and BTN(90) push, seat 2 (95) push
+        //     must be suppressed because BB(100) covers 95 (NO silent BB exclusion!).
+        let sp_r6_b = IcmPreflopSpot::new(vec![80, 90, 95, 2000, 2000], 50, 100, 0, 0, vec![1.0]);
+        let (b_tot, b_live, b_ia, b_cd) = sp_r6_b.posted_commits_split();
+        let mut b_nodes = Vec::new();
+        build_icm_tree(&mut b_nodes, &sp_r6_b, &b_tot, &b_live, &b_ia, &b_cd, 0, 0, String::new())
+            .unwrap();
+        for nd in &b_nodes {
+            if let IcmNodeKind::AllIn3 { p0, p1, p2, .. } = &nd.kind {
+                let max_l = [*p0, *p1, *p2]
+                    .iter()
+                    .map(|&p| sp_r6_b.stacks[p] - b_ia[p] - b_cd[p])
+                    .max()
+                    .unwrap();
+                if b_live[4] >= max_l {
+                    assert!(
+                        [*p0, *p1, *p2].contains(&4),
+                        "covering BB(4) silently excluded from AllIn3 at key={}: ({p0},{p1},{p2})",
+                        nd.key
+                    );
+                }
+            }
+        }
+        let _sol_r6_b = solve_icm_push_fold_with_table(&sp_r6_b, 10, &eq, 13).unwrap();
+
+        // Astra R6 P0-2 Counterexample: All-forced 3-way `[10, 60, 110]` ante 10 WTA [1.0]!
+        // Zero decisions, zero folded seats -> exact exchangeability conservation:
+        // sum_ev == 1.000000000000 and eq_ev == [10/180, 60/180, 110/180] to < 1e-12!
+        let sp_all3 = IcmPreflopSpot::new(vec![10, 60, 110], 50, 100, 10, 0, vec![1.0]);
+        let sol_all3 = solve_icm_push_fold_with_table(&sp_all3, 1, &eq, 17).unwrap();
+        let sum_all3: f64 = sol_all3.equilibrium_icm.iter().sum();
+        assert!(
+            (sum_all3 - 1.0).abs() < 1e-12,
+            "all-forced 3-way [10,60,110] violated exact conservation: sum={sum_all3}"
+        );
+        for (i, &exp_chips) in [10.0f64, 60.0, 110.0].iter().enumerate() {
+            let exp_eq = exp_chips / 180.0;
+            assert!(
+                (sol_all3.equilibrium_icm[i] - exp_eq).abs() < 1e-12,
+                "all-forced 3-way seat {i} expected {exp_eq:.12}, got {:.12}",
+                sol_all3.equilibrium_icm[i]
+            );
+        }
+
+        // 2. Astra R5 P1-6 & R6 P1-3: Zero-own-reach counterfactuals MUST remain live for BOTH
+        //    active seats AND folded bystanders (`[100,50,100]` BTN Fold EV == 100/250 = 0.4)!
         let aa_cls = (0..NUM_CLASSES_169).find(|&c| class169_label(c) == "AA").unwrap();
+        let kk_cls = (0..NUM_CLASSES_169).find(|&c| class169_label(c) == "KK").unwrap();
         let node_a2 = IcmTreeNode {
             key: "A2".to_string(),
             kind: IcmNodeKind::AllIn2 {
@@ -2590,6 +2707,37 @@ mod tests {
             vals_a2[0][1][aa_cls]
         );
         assert_eq!(vals_a2[0][0][aa_cls], 0.0, "opponent with zero reach yields 0.0 for p0");
+
+        // Astra R6 P1-3: Folded zero-reach bystander BTN in `[100, 50, 100]` (`AllIn2(SB, BB)`)!
+        let node_byst2 = IcmTreeNode {
+            key: "F**".to_string(),
+            kind: IcmNodeKind::AllIn2 {
+                p0: 1,
+                p1: 2,
+                u_p0_wins: vec![0.4, 0.4, 0.2],
+                u_p1_wins: vec![0.4, 0.0, 0.6],
+                u_tie: vec![0.4, 0.2, 0.4],
+            },
+            regrets: Vec::new(),
+            strat_sum: Vec::new(),
+        };
+        let reaches_b2 = vec![vec![
+            [0.0f64; NUM_CLASSES_169],
+            [1.0f64; NUM_CLASSES_169],
+            [1.0f64; NUM_CLASSES_169],
+        ]];
+        let masses_b2 = vec![vec![0.0, 1.0, 1.0]];
+        let mut vals_b2 = vec![vec![[0.0f64; NUM_CLASSES_169]; 3]];
+        eval_icm_terminals(&[node_byst2], &reaches_b2, &masses_b2, &eq, &[], &mut vals_b2);
+        for c in 0..NUM_CLASSES_169 {
+            assert!(
+                (vals_b2[0][0][c] - 0.4).abs() < 1e-12,
+                "zero-reach folded BTN in [100,50,100] must get exact 0.4 Fold EV for cls={c}, got {}",
+                vals_b2[0][0][c]
+            );
+            assert_eq!(vals_b2[0][1][c], 0.0);
+            assert_eq!(vals_b2[0][2][c], 0.0);
+        }
 
         use std::str::FromStr;
         let board_no_a = Board::from_str("Ks9d6c3h2s").unwrap();
@@ -2631,9 +2779,51 @@ mod tests {
         assert_eq!(vals_a3[0][0][aa_cls], 0.0);
         assert_eq!(vals_a3[0][1][aa_cls], 0.0);
 
-        // 3. Astra R5 P1-7: Exact 3-way card removal!
-        //    (a) `AA vs AA vs AA` on board with no aces: 0 mutually disjoint triples (NOT 216!)!
-        let mut only_aa = [0.0f32; NUM_CLASSES_169];
+        // Zero-own-reach folded bystander in 4-player `AllIn3`!
+        let u3_4p_const: Vec<Vec<f64>> = (0..NUM_3WAY_OUTCOMES)
+            .map(|_| vec![0.2, 0.2, 0.2, 0.4])
+            .collect();
+        let node_byst3 = IcmTreeNode {
+            key: "A3B".to_string(),
+            kind: IcmNodeKind::AllIn3 {
+                p0: 0,
+                p1: 1,
+                p2: 2,
+                u_outcomes: u3_4p_const,
+            },
+            regrets: Vec::new(),
+            strat_sum: Vec::new(),
+        };
+        let reaches_b3 = vec![vec![
+            [1.0f64; NUM_CLASSES_169],
+            [1.0f64; NUM_CLASSES_169],
+            [1.0f64; NUM_CLASSES_169],
+            [0.0f64; NUM_CLASSES_169],
+        ]];
+        let masses_b3 = vec![vec![1.0, 1.0, 1.0, 0.0]];
+        let mut vals_b3 = vec![vec![[0.0f64; NUM_CLASSES_169]; 4]];
+        eval_icm_terminals(
+            &[node_byst3],
+            &reaches_b3,
+            &masses_b3,
+            &eq,
+            std::slice::from_ref(&sb_board),
+            &mut vals_b3,
+        );
+        for c in 0..NUM_CLASSES_169 {
+            assert!(
+                (vals_b3[0][3][c] - 0.4).abs() < 1e-12,
+                "zero-reach folded bystander in AllIn3 must keep exact 0.4 EV for cls={c}, got {}",
+                vals_b3[0][3][c]
+            );
+            assert_eq!(vals_b3[0][0][c], 0.0);
+            assert_eq!(vals_b3[0][1][c], 0.0);
+            assert_eq!(vals_b3[0][2][c], 0.0);
+        }
+
+        // 3. Astra R5 P1-7 & R6 P0-2: Exact joint-distribution 3-way card removal!
+        //    (a) `AA vs AA vs AA` on board with no aces: 0 mutually disjoint triples!
+        let mut only_aa = [0.0f64; NUM_CLASSES_169];
         only_aa[aa_cls] = 1.0;
         let (u_aa, by_aa) = eval_3way_showdown_icm(
             std::slice::from_ref(&sb_board),
@@ -2650,16 +2840,42 @@ mod tests {
         assert_eq!(u_aa[2][aa_cls], 0.0);
         assert!(by_aa.iter().all(|&x| x == 0.0));
 
+        //    (a2) Astra R6 P0-2: `KK vs AA vs AA` on a board with no Aces or Kings:
+        //         Each of 6 KK combos sees 6 disjoint (AA, AA) pairs (36 triples on the board);
+        //         exact joint-board weight = (1326/6) * 36 / (1081*990*903) (expectation over all
+        //         5-card boards equals EXACTLY 6 / (1225 * 1128) != (6 / 1225)^2)!
+        let board_no_ak = Board::from_str("Qs9d6c3h2s").unwrap();
+        let sb_no_ak = build_sorted_showdown_board(&board_no_ak).unwrap();
+        let mut only_kk = [0.0f64; NUM_CLASSES_169];
+        only_kk[kk_cls] = 1.0;
+        let u_unit: Vec<Vec<f64>> = (0..NUM_3WAY_OUTCOMES).map(|_| vec![1.0, 1.0, 1.0]).collect();
+        let (u_kkaa, _) = eval_3way_showdown_icm(
+            std::slice::from_ref(&sb_no_ak),
+            &only_kk,
+            &only_aa,
+            &only_aa,
+            &u_unit,
+            0,
+            1,
+            2,
+        );
+        let exp_kkaa_single = (1326.0 / 6.0) * 36.0 / (1081.0 * 990.0 * 903.0);
+        assert!(
+            (u_kkaa[0][kk_cls] - exp_kkaa_single).abs() < 1e-15,
+            "KK vs AA vs AA joint weight mismatch: got {} vs exp {exp_kkaa_single}",
+            u_kkaa[0][kk_cls]
+        );
+
         //    (b) Exact < 1e-12 parity against exhaustive O(N^3) brute-force disjoint triple
-        //        enumeration on overlapping premium/broadway ranges!
-        let mut r0 = [0.0f32; NUM_CLASSES_169];
-        let mut r1 = [0.0f32; NUM_CLASSES_169];
-        let mut r2 = [0.0f32; NUM_CLASSES_169];
+        //        enumeration on overlapping premium/broadway ranges (both 4p & 3p merged)!
+        let mut r0 = [0.0f64; NUM_CLASSES_169];
+        let mut r1 = [0.0f64; NUM_CLASSES_169];
+        let mut r2 = [0.0f64; NUM_CLASSES_169];
         let cls_by_name = |name: &str| {
             (0..NUM_CLASSES_169).find(|&c| class169_label(c) == name).unwrap()
         };
         for (lbl, w0, w1, w2) in [
-            ("AA", 1.0f32, 0.7f32, 0.4f32),
+            ("AA", 1.0f64, 0.7f64, 0.4f64),
             ("KK", 0.5, 1.0, 0.6),
             ("QQ", 0.8, 0.3, 1.0),
             ("AKs", 0.9, 0.8, 0.5),
@@ -2692,7 +2908,6 @@ mod tests {
             1,
             2,
         );
-        // Also test the 3-player (`need_bystanders == false`) merged-accumulator fast path!
         let u3_3p: Vec<Vec<f64>> = u3_4p.iter().map(|v| v[..3].to_vec()).collect();
         let (u_fast_3p, _) = eval_3way_showdown_icm(
             std::slice::from_ref(&sb_board),
@@ -2705,102 +2920,136 @@ mod tests {
             2,
         );
 
-        // Brute-force exact O(N^3) over all active combos on `sb_board`:
-        let mut active_combos: Vec<(usize, u8, u8, usize)> = Vec::new(); // (tier, c1, c2, cl)
+        let mut all_board_combos: Vec<(usize, u8, u8, usize)> = Vec::new();
+        let mut active_combos: Vec<(usize, u8, u8, usize)> = Vec::new();
         for t in 0..(sb_board.tier_starts.len() - 1) {
             for idx in sb_board.tier_starts[t]..sb_board.tier_starts[t + 1] {
                 let cl = sb_board.classes[idx] as usize;
+                let item = (t, sb_board.c1[idx], sb_board.c2[idx], cl);
+                all_board_combos.push(item);
                 if r0[cl] > 0.0 || r1[cl] > 0.0 || r2[cl] > 0.0 {
-                    active_combos.push((t, sb_board.c1[idx], sb_board.c2[idx], cl));
+                    active_combos.push(item);
                 }
             }
         }
+        let ord_of = |t0: usize, t1: usize, t2: usize| -> usize {
+            match (t0.cmp(&t1), t0.cmp(&t2), t1.cmp(&t2)) {
+                (std::cmp::Ordering::Greater, std::cmp::Ordering::Greater, std::cmp::Ordering::Greater) => 0,
+                (std::cmp::Ordering::Greater, std::cmp::Ordering::Greater, std::cmp::Ordering::Less) => 1,
+                (std::cmp::Ordering::Less, std::cmp::Ordering::Greater, _) => 2,
+                (std::cmp::Ordering::Less, std::cmp::Ordering::Less, std::cmp::Ordering::Greater) => 3,
+                (std::cmp::Ordering::Greater, std::cmp::Ordering::Less, _) => 4,
+                (std::cmp::Ordering::Less, std::cmp::Ordering::Less, std::cmp::Ordering::Less) => 5,
+                (std::cmp::Ordering::Equal, std::cmp::Ordering::Greater, _) => 6,
+                (std::cmp::Ordering::Greater, std::cmp::Ordering::Equal, _) => 7,
+                (std::cmp::Ordering::Less, std::cmp::Ordering::Less, std::cmp::Ordering::Equal) => 8,
+                (std::cmp::Ordering::Greater, std::cmp::Ordering::Greater, std::cmp::Ordering::Equal) => 9,
+                (std::cmp::Ordering::Less, std::cmp::Ordering::Equal, _) => 10,
+                (std::cmp::Ordering::Equal, std::cmp::Ordering::Less, _) => 11,
+                (std::cmp::Ordering::Equal, std::cmp::Ordering::Equal, std::cmp::Ordering::Equal) => 12,
+                _ => unreachable!(),
+            }
+        };
         let mut bf_num = [[0.0f64; NUM_CLASSES_169]; 3];
-        let mut bf_den = [[0.0f64; NUM_CLASSES_169]; 3];
         let mut bf_ord = [0.0f64; NUM_3WAY_OUTCOMES];
-        let mut bf_gden = 0.0f64;
+        // Active-opponent pairs × ALL 1,081 board combos for the evaluated player (testing BOTH
+        // active classes AND zero-own-reach counterfactual classes like 22 to < 1e-12!).
+        for &(t1, a1, b1, cl1) in &active_combos {
+            let w1 = r1[cl1];
+            if w1 <= 0.0 {
+                continue;
+            }
+            for &(t2, a2, b2, cl2) in &active_combos {
+                if a2 == a1 || a2 == b1 || b2 == a1 || b2 == b1 {
+                    continue;
+                }
+                let w2 = r2[cl2];
+                if w2 <= 0.0 {
+                    continue;
+                }
+                let w12 = w1 * w2;
+                for &(t0, a0, b0, cl0) in &all_board_combos {
+                    if a0 == a1 || a0 == b1 || b0 == a1 || b0 == b1 || a0 == a2 || a0 == b2 || b0 == a2 || b0 == b2 {
+                        continue;
+                    }
+                    let ord = ord_of(t0, t1, t2);
+                    bf_num[0][cl0] += w12 * u3_4p[ord][0];
+                    let w0 = r0[cl0];
+                    if w0 > 0.0 {
+                        bf_ord[ord] += w0 * w12;
+                    }
+                }
+            }
+        }
         for &(t0, a0, b0, cl0) in &active_combos {
-            let w0 = r0[cl0] as f64;
+            let w0 = r0[cl0];
+            if w0 <= 0.0 {
+                continue;
+            }
+            for &(t2, a2, b2, cl2) in &active_combos {
+                if a2 == a0 || a2 == b0 || b2 == a0 || b2 == b0 {
+                    continue;
+                }
+                let w2 = r2[cl2];
+                if w2 <= 0.0 {
+                    continue;
+                }
+                let w02 = w0 * w2;
+                for &(t1, a1, b1, cl1) in &all_board_combos {
+                    if a1 == a0 || a1 == b0 || b1 == a0 || b1 == b0 || a1 == a2 || a1 == b2 || b1 == a2 || b1 == b2 {
+                        continue;
+                    }
+                    let ord = ord_of(t0, t1, t2);
+                    bf_num[1][cl1] += w02 * u3_4p[ord][1];
+                }
+            }
             for &(t1, a1, b1, cl1) in &active_combos {
                 if a1 == a0 || a1 == b0 || b1 == a0 || b1 == b0 {
                     continue;
                 }
-                let w1 = r1[cl1] as f64;
-                for &(t2, a2, b2, cl2) in &active_combos {
+                let w1 = r1[cl1];
+                if w1 <= 0.0 {
+                    continue;
+                }
+                let w01 = w0 * w1;
+                for &(t2, a2, b2, cl2) in &all_board_combos {
                     if a2 == a0 || a2 == b0 || b2 == a0 || b2 == b0 || a2 == a1 || a2 == b1 || b2 == a1 || b2 == b1 {
                         continue;
                     }
-                    let w2 = r2[cl2] as f64;
-                    let ord = match (t0.cmp(&t1), t0.cmp(&t2), t1.cmp(&t2)) {
-                        (std::cmp::Ordering::Greater, std::cmp::Ordering::Greater, std::cmp::Ordering::Greater) => 0,
-                        (std::cmp::Ordering::Greater, std::cmp::Ordering::Greater, std::cmp::Ordering::Less) => 1,
-                        (std::cmp::Ordering::Less, std::cmp::Ordering::Greater, _) => 2,
-                        (std::cmp::Ordering::Less, std::cmp::Ordering::Less, std::cmp::Ordering::Greater) => 3,
-                        (std::cmp::Ordering::Greater, std::cmp::Ordering::Less, _) => 4,
-                        (std::cmp::Ordering::Less, std::cmp::Ordering::Less, std::cmp::Ordering::Less) => 5,
-                        (std::cmp::Ordering::Equal, std::cmp::Ordering::Greater, _) => 6,
-                        (std::cmp::Ordering::Greater, std::cmp::Ordering::Equal, _) => 7,
-                        (std::cmp::Ordering::Less, std::cmp::Ordering::Less, std::cmp::Ordering::Equal) => 8,
-                        (std::cmp::Ordering::Greater, std::cmp::Ordering::Greater, std::cmp::Ordering::Equal) => 9,
-                        (std::cmp::Ordering::Less, std::cmp::Ordering::Equal, _) => 10,
-                        (std::cmp::Ordering::Equal, std::cmp::Ordering::Less, _) => 11,
-                        (std::cmp::Ordering::Equal, std::cmp::Ordering::Equal, std::cmp::Ordering::Equal) => 12,
-                        _ => unreachable!(),
-                    };
-                    if w1 > 0.0 && w2 > 0.0 {
-                        let w12 = w1 * w2;
-                        bf_num[0][cl0] += w12 * u3_4p[ord][0];
-                        bf_den[0][cl0] += w12;
-                    }
-                    if w0 > 0.0 && w2 > 0.0 {
-                        let w02 = w0 * w2;
-                        bf_num[1][cl1] += w02 * u3_4p[ord][1];
-                        bf_den[1][cl1] += w02;
-                    }
-                    if w0 > 0.0 && w1 > 0.0 {
-                        let w01 = w0 * w1;
-                        bf_num[2][cl2] += w01 * u3_4p[ord][2];
-                        bf_den[2][cl2] += w01;
-                    }
-                    if w0 > 0.0 && w1 > 0.0 && w2 > 0.0 {
-                        let w012 = w0 * w1 * w2;
-                        bf_ord[ord] += w012;
-                        bf_gden += w012;
-                    }
+                    let ord = ord_of(t0, t1, t2);
+                    bf_num[2][cl2] += w01 * u3_4p[ord][2];
                 }
             }
         }
-        assert!(bf_gden > 0.0);
+        let inv_tot = 1.0 / (1081.0 * 990.0 * 903.0);
         for k in 0..3 {
             for c in 0..NUM_CLASSES_169 {
-                if bf_den[k][c] > 1e-12 {
-                    let exp = bf_num[k][c] / bf_den[k][c];
-                    assert!(
-                        (u_fast[k][c] - exp).abs() < 1e-12,
-                        "exact 3-way card-removal mismatch (4p) p={k} cls={} ({}): fast={} vs bf={}",
-                        c,
-                        class169_label(c),
-                        u_fast[k][c],
-                        exp
-                    );
-                    assert!(
-                        (u_fast_3p[k][c] - exp).abs() < 1e-12,
-                        "exact 3-way card-removal mismatch (3p merged) p={k} cls={} ({}): fast={} vs bf={}",
-                        c,
-                        class169_label(c),
-                        u_fast_3p[k][c],
-                        exp
-                    );
-                }
+                let exp = (1326.0 / class169_combo_count(c) as f64) * bf_num[k][c] * inv_tot;
+                assert!(
+                    (u_fast[k][c] - exp).abs() < 1e-12,
+                    "exact 3-way joint mismatch (4p) p={k} cls={} ({}): fast={} vs bf={}",
+                    c,
+                    class169_label(c),
+                    u_fast[k][c],
+                    exp
+                );
+                assert!(
+                    (u_fast_3p[k][c] - exp).abs() < 1e-12,
+                    "exact 3-way joint mismatch (3p merged) p={k} cls={} ({}): fast={} vs bf={}",
+                    c,
+                    class169_label(c),
+                    u_fast_3p[k][c],
+                    exp
+                );
             }
         }
         for s in 0..4 {
             let exp_by: f64 = (0..NUM_3WAY_OUTCOMES)
-                .map(|o| (bf_ord[o] / bf_gden) * u3_4p[o][s])
+                .map(|o| (bf_ord[o] * inv_tot) * u3_4p[o][s])
                 .sum();
             assert!(
                 (by_fast[s] - exp_by).abs() < 1e-12,
-                "exact 3-way bystander mismatch seat={s}: fast={} vs bf={exp_by}",
+                "exact 3-way bystander joint mismatch seat={s}: fast={} vs bf={exp_by}",
                 by_fast[s]
             );
         }

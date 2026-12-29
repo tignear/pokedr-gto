@@ -441,22 +441,83 @@ pub fn audit_mtt_leaf_g6_backup(
         class_prob[c] = class169_combo_count(c) as f64 / 1326.0;
     }
 
+    // Astra R6 P1-5: Independently reconstruct the EXACT expected HU Flop leaf set from `spot`
+    // via `build_mtt_tree` and require a 1-to-1 bijection (catching missing, extra, or duplicated
+    // leaves as well as corrupted leaf metadata or ranges!).
+    spot.validate()?;
+    let (total_commits, live_bets) = spot.posted_commits_and_live();
+    let folded_init: u16 = if spot.initial_folded_seats > 0 {
+        ((1u32 << spot.initial_folded_seats) - 1) as u16
+    } else {
+        0u16
+    };
+    let mut allin_init = 0u16;
+    for p in spot.initial_folded_seats..n {
+        if total_commits[p] >= spot.stacks[p] {
+            allin_init |= 1u16 << p;
+        }
+    }
+    let highest_live_init = live_bets.iter().copied().max().unwrap_or(0);
+    let root_st = BuildState {
+        next_seat: spot.initial_folded_seats.min(n.saturating_sub(1)),
+        total_commits,
+        live_bets,
+        folded: folded_init,
+        allin: allin_init,
+        acted_since_raise: 0,
+        highest_live_bet: highest_live_init,
+        num_raises: 0,
+        last_raiser: None,
+        caller_count: 0,
+    };
+    let mut expected_nodes: Vec<MttTreeNode> = Vec::new();
+    build_mtt_tree(&mut expected_nodes, spot, root_st, String::new())?;
+    let mut expected_hu_meta: HashMap<String, (usize, usize, u32, u32, u32, u32, bool, Vec<f64>)> =
+        HashMap::new();
+    for nd in &expected_nodes {
+        if let MttNodeKind::HuFlop(meta) = &nd.kind {
+            expected_hu_meta.insert(
+                nd.key.clone(),
+                (
+                    meta.oop,
+                    meta.ip,
+                    meta.pot,
+                    meta.eff_stack,
+                    meta.oop_rem,
+                    meta.ip_rem,
+                    meta.can_donk,
+                    meta.base_rem.clone(),
+                ),
+            );
+        }
+    }
+
     let mut max_hull_err = 0.0f64;
     let mut max_cons_err = 0.0f64;
     let mut max_seat_err = 0.0f64;
     let mut audited = 0usize;
+    let mut seen_keys: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(sol.flop_leaves.len());
 
     for lf in &sol.flop_leaves {
-        // Reject non-finite fields unconditionally on EVERY leaf (reached or unreached; Astra R5 P1-3B)!
+        if !seen_keys.insert(lf.key.as_str()) {
+            return Err(format!("G6 duplicate exported HU flop leaf key {:?}", lf.key));
+        }
+        let exp_meta = expected_hu_meta.get(&lf.key).ok_or_else(|| {
+            format!("G6 unexpected exported HU flop leaf key {:?} not in rebuilt spot tree", lf.key)
+        })?;
+        // Reject non-finite or negative fields unconditionally on EVERY leaf (including ranges; Astra R5 P1-3B & R6 P1-5)!
         if !lf.reach_prob.is_finite()
             || lf.reach_prob < 0.0
             || !lf.leaf_mean_uo.is_finite()
             || !lf.leaf_mean_ui.is_finite()
             || lf.leaf_bystander_u.iter().any(|u| !u.is_finite())
             || lf.base_rem_stacks.iter().any(|s| !s.is_finite() || *s < 0.0)
+            || lf.oop_range_169.iter().any(|r| !r.is_finite() || *r < 0.0)
+            || lf.ip_range_169.iter().any(|r| !r.is_finite() || *r < 0.0)
         {
             return Err(format!(
-                "G6 leaf {} contains non-finite or invalid exported values (reach={}, uo={}, ui={})",
+                "G6 leaf {} contains non-finite or invalid exported values/ranges (reach={}, uo={}, ui={})",
                 lf.key, lf.reach_prob, lf.leaf_mean_uo, lf.leaf_mean_ui
             ));
         }
@@ -466,6 +527,19 @@ pub fn audit_mtt_leaf_g6_backup(
                 lf.key,
                 lf.base_rem_stacks.len(),
                 lf.leaf_bystander_u.len()
+            ));
+        }
+        if (lf.oop_seat, lf.ip_seat, lf.pot, lf.eff_stack, lf.oop_stack, lf.ip_stack, lf.can_donk)
+            != (exp_meta.0, exp_meta.1, exp_meta.2, exp_meta.3, exp_meta.4, exp_meta.5, exp_meta.6)
+            || lf
+                .base_rem_stacks
+                .iter()
+                .zip(exp_meta.7.iter())
+                .any(|(a, b)| !((a - b).abs() < 1e-6))
+        {
+            return Err(format!(
+                "G6 leaf {} metadata mismatch against independently rebuilt tree",
+                lf.key
             ));
         }
 
@@ -509,11 +583,13 @@ pub fn audit_mtt_leaf_g6_backup(
             }
         }
         let mut expected_reach = 1.0f64;
+        let mut seat_masses = vec![0.0f64; n];
         for s in 0..n {
             let mut m_s = 0.0f64;
             for c in 0..NUM_CLASSES_169 {
                 m_s += class_prob[c] * seat_reaches[s][c];
             }
+            seat_masses[s] = m_s;
             expected_reach *= m_s;
         }
         if !((lf.reach_prob - expected_reach).abs() < 1e-4) {
@@ -524,6 +600,28 @@ pub fn audit_mtt_leaf_g6_backup(
         }
         if expected_reach <= 1e-12 {
             continue;
+        }
+        // Validate exported 169-class OOP/IP ranges against policy-reconstructed reaches BEFORE
+        // passing them into `pvn` (prevents range corruption or silent uniform fallback; Astra R6 P1-5)!
+        let mo_rec = seat_masses[lf.oop_seat].max(1e-12);
+        let mi_rec = seat_masses[lf.ip_seat].max(1e-12);
+        for c in 0..NUM_CLASSES_169 {
+            let exp_o = seat_reaches[lf.oop_seat][c] / mo_rec;
+            let exp_i = seat_reaches[lf.ip_seat][c] / mi_rec;
+            let tol_o = 2e-3 * exp_o.abs().max(1.0);
+            let tol_i = 2e-3 * exp_i.abs().max(1.0);
+            if !((lf.oop_range_169[c] as f64 - exp_o).abs() < tol_o) {
+                return Err(format!(
+                    "G6 leaf {} oop_range_169[{c}] mismatch: exported={:.6} vs reconstructed={exp_o:.6}",
+                    lf.key, lf.oop_range_169[c]
+                ));
+            }
+            if !((lf.ip_range_169[c] as f64 - exp_i).abs() < tol_i) {
+                return Err(format!(
+                    "G6 leaf {} ip_range_169[{c}] mismatch: exported={:.6} vs reconstructed={exp_i:.6}",
+                    lf.key, lf.ip_range_169[c]
+                ));
+            }
         }
 
         let base_rem = &lf.base_rem_stacks;
@@ -716,7 +814,19 @@ pub fn audit_mtt_leaf_g6_backup(
         audited += 1;
     }
 
-    if audited == 0 {
+    if seen_keys.len() != expected_hu_meta.len() {
+        let missing: Vec<&String> = expected_hu_meta
+            .keys()
+            .filter(|k| !seen_keys.contains(k.as_str()))
+            .take(5)
+            .collect();
+        return Err(format!(
+            "G6 leaf set incomplete: exported {} vs expected {} HU flop leaves (e.g. missing {missing:?})",
+            seen_keys.len(),
+            expected_hu_meta.len()
+        ));
+    }
+    if audited == 0 && !expected_hu_meta.is_empty() {
         return Err("G6 audit found 0 reached HU flop leaves to verify".to_string());
     }
     Ok((max_hull_err, max_cons_err, max_seat_err))
@@ -1511,15 +1621,6 @@ fn eval_mtt_terminals(
             }
             p
         };
-        let prod_excl_3 = |a: usize, b: usize, c: usize| -> f64 {
-            let mut p = 1.0f64;
-            for k in 0..n_players {
-                if k != a && k != b && k != c {
-                    p *= m_node[k];
-                }
-            }
-            p
-        };
 
         // Precompute exact blocker-aware conditional opponent reach `m_excl[j][a]` for every
         // seat `j` and every hand class `a`:
@@ -1570,8 +1671,10 @@ fn eval_mtt_terminals(
                 u_tie,
             } => {
                 let (p0, p1) = (*p0, *p1);
-                let other_prob = prod_excl_2(p0, p1);
-                if other_prob <= 1e-18 || (m_node[p0] <= 1e-18 && m_node[p1] <= 1e-18) {
+                // Astra R6 P1-3: Only shortcut globally when >= 2 distinct seats have zero reach
+                // so a unique zero-reach folded bystander keeps its exact counterfactual Fold EV!
+                let n_zero_all = (0..n_players).filter(|&j| m_node[j] <= 1e-18).count();
+                if n_zero_all >= 2 {
                     for s in 0..n_players {
                         val_node[s].fill(0.0);
                     }
@@ -1581,9 +1684,10 @@ fn eval_mtt_terminals(
                     (0..n_players).map(compute_m_excl_for_seat).collect();
                 let r0 = &r_node[p0];
                 let r1 = &r_node[p1];
+                let ext_live_for_active = prod_excl_2(p0, p1) > 1e-18;
 
                 // Active player p0 (only depends on OTHER seats' reach, NEVER zeroed by m_node[p0]!)
-                if m_node[p1] > 1e-18 {
+                if ext_live_for_active && m_node[p1] > 1e-18 {
                     for a in 0..NUM_CLASSES_169 {
                         let row = a * NUM_CLASSES_169;
                         let inv_1225_wa = 1.0 / (1225.0 * class169_combo_count(a) as f64);
@@ -1613,7 +1717,7 @@ fn eval_mtt_terminals(
                     val_node[p0].fill(0.0);
                 }
                 // Active player p1 (only depends on OTHER seats' reach, NEVER zeroed by m_node[p1]!)
-                if m_node[p0] > 1e-18 {
+                if ext_live_for_active && m_node[p0] > 1e-18 {
                     for b in 0..NUM_CLASSES_169 {
                         let row = b * NUM_CLASSES_169;
                         let inv_1225_wb = 1.0 / (1225.0 * class169_combo_count(b) as f64);
@@ -1701,75 +1805,66 @@ fn eval_mtt_terminals(
                 u_outcomes,
             } => {
                 let (p0, p1, p2) = (*p0, *p1, *p2);
-                let other_prob = prod_excl_3(p0, p1, p2);
-                let n_zero = (m_node[p0] <= 1e-18) as usize
-                    + (m_node[p1] <= 1e-18) as usize
-                    + (m_node[p2] <= 1e-18) as usize;
-                if other_prob <= 1e-18 || n_zero >= 2 {
+                // Astra R6 P1-3: Global shortcut only when >= 2 distinct seats have zero reach!
+                let n_zero_all = (0..n_players).filter(|&j| m_node[j] <= 1e-18).count();
+                if n_zero_all >= 2 {
                     for s in 0..n_players {
                         val_node[s].fill(0.0);
                     }
                     return;
                 }
-                let m_excl: Vec<[f64; NUM_CLASSES_169]> =
-                    (0..n_players).map(compute_m_excl_for_seat).collect();
-                let norm_or_unif = |seat: usize| -> [f32; NUM_CLASSES_169] {
-                    let mut out = [1.0f32; NUM_CLASSES_169];
-                    if m_node[seat] > 1e-18 {
-                        for c in 0..NUM_CLASSES_169 {
-                            out[c] = (r_node[seat][c] / m_node[seat]) as f32;
-                        }
-                    }
-                    out
-                };
-                let n0 = norm_or_unif(p0);
-                let n1 = norm_or_unif(p1);
-                let n2 = norm_or_unif(p2);
-                let (u_cond, u_bystander) = eval_3way_showdown_icm(
+                // Astra R6 P0-2: Exact joint-distribution 3-way evaluation from raw reaches `(r0, r1, r2)`!
+                let (cfv_joint, byst_joint) = eval_3way_showdown_icm(
                     boards_3way,
-                    &n0,
-                    &n1,
-                    &n2,
+                    &r_node[p0],
+                    &r_node[p1],
+                    &r_node[p2],
                     u_outcomes,
                     p0,
                     p1,
                     p2,
                 );
-                for c in 0..NUM_CLASSES_169 {
-                    let (mut o0, mut o1, mut o2) = (1.0f64, 1.0f64, 1.0f64);
-                    for j in 0..n_players {
-                        if j != p0 { o0 *= m_excl[j][c]; }
-                        if j != p1 { o1 *= m_excl[j][c]; }
-                        if j != p2 { o2 *= m_excl[j][c]; }
-                    }
-                    val_node[p0][c] = o0 * u_cond[0][c];
-                    val_node[p1][c] = o1 * u_cond[1][c];
-                    val_node[p2][c] = o2 * u_cond[2][c];
-                }
-                for s in 0..n_players {
-                    if s == p0 || s == p1 || s == p2 {
-                        continue;
-                    }
-                    let us = u_bystander[s];
+                if n_players == 3 {
+                    val_node[p0] = cfv_joint[0];
+                    val_node[p1] = cfv_joint[1];
+                    val_node[p2] = cfv_joint[2];
+                } else {
+                    let m_excl: Vec<[f64; NUM_CLASSES_169]> =
+                        (0..n_players).map(compute_m_excl_for_seat).collect();
                     for c in 0..NUM_CLASSES_169 {
-                        let mut reach_s = 1.0f64;
+                        let mut ext_act = 1.0f64;
                         for j in 0..n_players {
-                            if j != s {
-                                reach_s *= m_excl[j][c];
+                            if j != p0 && j != p1 && j != p2 {
+                                ext_act *= m_excl[j][c];
                             }
                         }
-                        val_node[s][c] = reach_s * us;
+                        val_node[p0][c] = ext_act * cfv_joint[0][c];
+                        val_node[p1][c] = ext_act * cfv_joint[1][c];
+                        val_node[p2][c] = ext_act * cfv_joint[2][c];
+                    }
+                    for s in 0..n_players {
+                        if s == p0 || s == p1 || s == p2 {
+                            continue;
+                        }
+                        let us = byst_joint[s];
+                        for c in 0..NUM_CLASSES_169 {
+                            let mut ext_s = 1.0f64;
+                            for j in 0..n_players {
+                                if j != p0 && j != p1 && j != p2 && j != s {
+                                    ext_s *= m_excl[j][c];
+                                }
+                            }
+                            val_node[s][c] = ext_s * us;
+                        }
                     }
                 }
             }
             MttNodeKind::HuFlop(meta) => {
                 let (oop, ip) = (meta.oop, meta.ip);
-                let other_prob = prod_excl_2(oop, ip);
-                // Counterfactual values only vanish when BOTH contenders (or a bystander) have 0 reach!
-                // When ONLY self has 0 reach (e.g. an unplayed 3-bet branch), we MUST still evaluate
-                // self's counterfactual value against the opponent's live range using a uniform self
-                // prior for PDRPFVN2 so counterfactual regret stays live and unbiased!
-                if other_prob <= 1e-18 || (m_node[oop] <= 1e-18 && m_node[ip] <= 1e-18) {
+                // Astra R6 P1-3: Global shortcut only when >= 2 distinct seats have zero reach so a
+                // unique zero-reach active seat OR folded bystander keeps its exact counterfactual EV!
+                let n_zero_all = (0..n_players).filter(|&j| m_node[j] <= 1e-18).count();
+                if n_zero_all >= 2 {
                     for s in 0..n_players {
                         val_node[s].fill(0.0);
                     }
@@ -2390,7 +2485,7 @@ pub fn solve_mtt_preflop(
         .iter()
         .any(|nd| matches!(nd.kind, MttNodeKind::AllIn3 { .. }));
     let boards_3way = if has_3way {
-        precompute_3way_boards(16, 2026_1490)
+        precompute_3way_boards(26, 2026_1490)
     } else {
         Vec::new()
     };
@@ -3038,16 +3133,99 @@ mod tests {
             );
         }
 
-        // Astra Round-5 P1-3B & P1-3C:
+        // Astra Round-5 P1-3B, P1-3C & Round-6 P1-5:
         // 1. Non-finite `NaN` active means on a 2-player HU leaf MUST be rejected!
         let hu_sp = MttPreflopSpot::new(vec![3000, 3000], 50, 100, 0, 100, vec![1.0]);
-        let mut hu_sol = solve_mtt_preflop(hu_sp.clone(), &v3_nz, Some(&eq_tbl), 6).unwrap();
-        audit_mtt_leaf_g6_backup(&hu_sp, &v3_nz, &hu_sol).unwrap();
-        hu_sol.flop_leaves[0].leaf_mean_uo = f64::NAN;
-        hu_sol.flop_leaves[0].leaf_mean_ui = f64::NAN;
-        let nan_err = audit_mtt_leaf_g6_backup(&hu_sp, &v3_nz, &hu_sol)
+        let hu_sol_clean = solve_mtt_preflop(hu_sp.clone(), &v3_nz, Some(&eq_tbl), 6).unwrap();
+        audit_mtt_leaf_g6_backup(&hu_sp, &v3_nz, &hu_sol_clean).unwrap();
+        let mut hu_nan = hu_sol_clean.clone();
+        hu_nan.flop_leaves[0].leaf_mean_uo = f64::NAN;
+        hu_nan.flop_leaves[0].leaf_mean_ui = f64::NAN;
+        let nan_err = audit_mtt_leaf_g6_backup(&hu_sp, &v3_nz, &hu_nan)
             .expect_err("G6 audit MUST reject NaN active means on 2-player HU leaves!");
         assert!(nan_err.contains("non-finite"), "unexpected NaN error: {nan_err}");
+
+        // Astra R6 P1-5 mutations:
+        // (a) Duplicating a leaf (`flop_leaves[1] = flop_leaves[0].clone()`) MUST be rejected!
+        let mut hu_dup = hu_sol_clean.clone();
+        assert!(hu_dup.flop_leaves.len() >= 2);
+        hu_dup.flop_leaves[1] = hu_dup.flop_leaves[0].clone();
+        let dup_err = audit_mtt_leaf_g6_backup(&hu_sp, &v3_nz, &hu_dup)
+            .expect_err("G6 audit MUST reject duplicated HU leaves!");
+        assert!(dup_err.contains("duplicate"), "unexpected dup error: {dup_err}");
+
+        // (b) Deleting a leaf MUST be rejected!
+        let mut hu_del = hu_sol_clean.clone();
+        hu_del.flop_leaves.pop();
+        let del_err = audit_mtt_leaf_g6_backup(&hu_sp, &v3_nz, &hu_del)
+            .expect_err("G6 audit MUST reject missing/deleted HU leaves!");
+        assert!(del_err.contains("incomplete"), "unexpected delete error: {del_err}");
+
+        // (c) Corrupting exported 169-class ranges (`NaN` or mismatched uniform range) MUST be rejected!
+        let mut hu_rnan = hu_sol_clean.clone();
+        hu_rnan.flop_leaves[0].oop_range_169[0] = f32::NAN;
+        let rnan_err = audit_mtt_leaf_g6_backup(&hu_sp, &v3_nz, &hu_rnan)
+            .expect_err("G6 audit MUST reject NaN exported range!");
+        assert!(rnan_err.contains("non-finite"), "unexpected range NaN error: {rnan_err}");
+
+        let mut hu_rtamp = hu_sol_clean.clone();
+        let reached_idx = hu_rtamp
+            .flop_leaves
+            .iter()
+            .position(|lf| lf.reach_prob > 1e-6 && lf.oop_range_169.iter().any(|&x| (x - 1.0).abs() > 0.05))
+            .expect("expected a non-uniform reached HU leaf");
+        hu_rtamp.flop_leaves[reached_idx].oop_range_169 = [1.0; NUM_CLASSES_169];
+        let rtamp_err = audit_mtt_leaf_g6_backup(&hu_sp, &v3_nz, &hu_rtamp)
+            .expect_err("G6 audit MUST reject range tampering vs reconstructed policy!");
+        assert!(rtamp_err.contains("oop_range_169"), "unexpected range tamper error: {rtamp_err}");
+
+        // Astra R6 P0-2 MTT all-forced 3-way `[10, 60, 110]` ante 10 WTA conservation regression!
+        let sp_mtt_all3 = MttPreflopSpot::new(vec![10, 60, 110], 50, 100, 10, 0, vec![1.0]);
+        let sol_mtt_all3 = solve_mtt_preflop(sp_mtt_all3, &v3_nz, Some(&eq_tbl), 1).unwrap();
+        let sum_mtt_all3: f64 = sol_mtt_all3.eq_ev.iter().sum();
+        assert!(
+            (sum_mtt_all3 - 1.0).abs() < 1e-12,
+            "MTT all-forced [10,60,110] violated exact conservation: sum={sum_mtt_all3}"
+        );
+        for (i, &exp_c) in [10.0f64, 60.0, 110.0].iter().enumerate() {
+            assert!(
+                (sol_mtt_all3.eq_ev[i] - exp_c / 180.0).abs() < 1e-12,
+                "MTT all-forced seat {i}: got {:.12} vs exp {:.12}",
+                sol_mtt_all3.eq_ev[i],
+                exp_c / 180.0
+            );
+        }
+
+        // Astra R6 P1-3: Zero-own-reach folded bystander counterfactuals in MTT `AllIn2`!
+        let nd_a2 = MttTreeNode {
+            key: "F".to_string(),
+            kind: MttNodeKind::AllIn2 {
+                p0: 1,
+                p1: 2,
+                u_p0_wins: vec![0.4, 0.4, 0.2],
+                u_p1_wins: vec![0.4, 0.0, 0.6],
+                u_tie: vec![0.4, 0.2, 0.4],
+            },
+            regrets: Vec::new(),
+            strat_sum: Vec::new(),
+        };
+        let r_b2 = vec![vec![
+            [0.0f64; NUM_CLASSES_169],
+            [1.0f64; NUM_CLASSES_169],
+            [1.0f64; NUM_CLASSES_169],
+        ]];
+        let m_b2 = vec![vec![0.0, 1.0, 1.0]];
+        let mut v_b2 = vec![vec![[0.0f64; NUM_CLASSES_169]; 3]];
+        eval_mtt_terminals(&[nd_a2], &r_b2, &m_b2, &eq_tbl, &v3_nz, &[], &mut v_b2);
+        for c in 0..NUM_CLASSES_169 {
+            assert!(
+                (v_b2[0][0][c] - 0.4).abs() < 1e-12,
+                "MTT zero-reach folded bystander in AllIn2 must get 0.4, got {}",
+                v_b2[0][0][c]
+            );
+            assert_eq!(v_b2[0][1][c], 0.0);
+            assert_eq!(v_b2[0][2][c], 0.0);
+        }
 
         // 2. FGS-1 G6 audit (independent uninterpolated FGS curve verification)!
         let fgs_sp = MttPreflopSpot::new(

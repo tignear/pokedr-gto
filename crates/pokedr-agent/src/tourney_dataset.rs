@@ -33,6 +33,37 @@ pub const PDRTC2_MAGIC: &[u8; 8] = b"PDRTC002";
 pub const HU_HULL_MAX: usize = 68;
 pub const PDRTC2_RECORD_BYTES: usize = 1240;
 
+pub const PDRTGRP_MAGIC: &[u8; 8] = b"PDRTGRP1";
+
+/// Write aligned per-sample source-tree provenance group IDs (`PDRTGRP1`, 20-byte header + `8*N` bytes)
+/// so V16 training splits WHOLE solved trees cleanly with zero sibling-leaf leakage (Astra R6 P1-6).
+pub fn write_pdrtgrp_file(
+    path: impl AsRef<Path>,
+    street_tag: u32,
+    tree_gids: &[u64],
+) -> Result<(), String> {
+    if let Some(parent) = path.as_ref().parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        }
+    }
+    let file = File::create(path.as_ref())
+        .map_err(|e| format!("failed to create {}: {e}", path.as_ref().display()))?;
+    let mut w = BufWriter::new(file);
+    w.write_all(PDRTGRP_MAGIC)
+        .map_err(|e| format!("write .pdrtgrp magic failed: {e}"))?;
+    w.write_all(&street_tag.to_le_bytes())
+        .map_err(|e| format!("write .pdrtgrp street_tag failed: {e}"))?;
+    w.write_all(&(tree_gids.len() as u64).to_le_bytes())
+        .map_err(|e| format!("write .pdrtgrp count failed: {e}"))?;
+    for &gid in tree_gids {
+        w.write_all(&gid.to_le_bytes())
+            .map_err(|e| format!("write .pdrtgrp gid failed: {e}"))?;
+    }
+    w.flush().map_err(|e| format!("flush .pdrtgrp failed: {e}"))
+}
+
 /// Companion per-sample unified `HuUtilityCurve` record (`PDRTC002`, 1,240 bytes) for `PDRVN016-ICM`.
 /// Exact byte layout mirrors `PDRTC2_DTYPE` in `train/train_v16_tourney.py`!
 #[derive(Debug, Clone)]
@@ -1129,12 +1160,23 @@ pub fn generate_tourney_flop_end_dataset(
     let mut samples = Vec::new();
     let mut curves = Vec::new();
     let mut hu_curves = Vec::new();
+    let mut tree_gids = Vec::new();
     let mut regime_counts = [0usize; 6];
     let mut nc_sum = 0.0f64;
     let mut nc_cnt = 0usize;
-    for item in per_tree.into_iter().flatten() {
+    for (tree_idx, item_opt) in per_tree.into_iter().enumerate() {
+        let Some(item) = item_opt else {
+            continue;
+        };
         nc_sum += item.1 as f64;
         nc_cnt += 1;
+        // Globally unique SplitMix64 source-tree provenance ID shared by all sibling leaves of `tree_idx`!
+        let mut z = cfg
+            .seed
+            .wrapping_add((tree_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let t_gid = z ^ (z >> 31);
         for (s, c, c2) in item.0 {
             if (c.regime_tag as usize) < 6 {
                 regime_counts[c.regime_tag as usize] += 1;
@@ -1142,6 +1184,7 @@ pub fn generate_tourney_flop_end_dataset(
             samples.push(s);
             curves.push(c);
             hu_curves.push(c2);
+            tree_gids.push(t_gid);
         }
     }
 
@@ -1150,6 +1193,8 @@ pub fn generate_tourney_flop_end_dataset(
     write_pdrtc_file(&out_pdrtc, street_tag, &curves)?;
     let out_pdrtc2 = out_pdrtc.as_ref().with_extension("pdrtc2");
     write_pdrtc2_file(&out_pdrtc2, street_tag, &hu_curves)?;
+    let out_pdrtgrp = out_pdrds.as_ref().with_extension("pdrtgrp");
+    write_pdrtgrp_file(&out_pdrtgrp, street_tag, &tree_gids)?;
 
     Ok(TourneyDatasetGenStats {
         trees_attempted: cfg.num_trees,
@@ -1198,8 +1243,22 @@ mod tests {
             20 + stats.end_samples * PDRTC2_RECORD_BYTES,
             "exact .pdrtc2 binary file size mismatch"
         );
+        let tmp_tgrp = tmp_ds.with_extension("pdrtgrp");
+        let tgrp_bytes = std::fs::read(&tmp_tgrp).unwrap();
+        assert_eq!(&tgrp_bytes[..8], PDRTGRP_MAGIC);
+        assert_eq!(u32::from_le_bytes(tgrp_bytes[8..12].try_into().unwrap()), 3u32);
+        assert_eq!(
+            u64::from_le_bytes(tgrp_bytes[12..20].try_into().unwrap()) as usize,
+            stats.end_samples
+        );
+        assert_eq!(tgrp_bytes.len(), 20 + stats.end_samples * 8);
+        let gids: std::collections::HashSet<u64> = (0..stats.end_samples)
+            .map(|i| u64::from_le_bytes(tgrp_bytes[20 + i * 8..28 + i * 8].try_into().unwrap()))
+            .collect();
+        assert_eq!(gids.len(), stats.trees_kept, "each kept tree must produce a distinct .pdrtgrp ID");
         let _ = std::fs::remove_file(&tmp_ds);
         let _ = std::fs::remove_file(&tmp_tc);
         let _ = std::fs::remove_file(&tmp_tc2);
+        let _ = std::fs::remove_file(&tmp_tgrp);
     }
 }

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import struct
 import time
 from pathlib import Path
@@ -41,9 +42,11 @@ from train_v15_tourney import (
     unpack_split_batch,
 )
 from train_v4 import load_weighted_shards_to_gpu, weighted_eqv2_loss
+from train_value_net import PDRDS_MAGIC, RECORD_DTYPE
 
 PDRTC2_MAGIC = b"PDRTC002"
 PDRTIE_MAGIC = b"PDRTIE01"
+PDRTGRP_MAGIC = b"PDRTGRP1"
 HU_HULL_MAX = 68
 NUM_COMBOS = 1326
 
@@ -75,14 +78,222 @@ PDRTC2_DTYPE = np.dtype(
 assert PDRTC2_DTYPE.itemsize == 1240, f"Unexpected PDRTC2 record size {PDRTC2_DTYPE.itemsize}"
 
 
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _assert_canonical_sibling(primary: Path, sidecar: Path, allowed_suffixes: tuple[str, ...], label: str) -> None:
+    rp = primary.resolve()
+    rs = sidecar.resolve()
+    if rs.parent != rp.parent or rs.stem != rp.stem or rs.suffix not in allowed_suffixes:
+        raise ValueError(
+            f"Misbound {label} sidecar rejected: {sidecar} does not match canonical sibling of {primary} "
+            f"(expected stem={rp.stem!r}, dir={rp.parent}, suffix in {allowed_suffixes})"
+        )
+
+
+def validate_v16_shard_bindings(
+    chipev_ds: list[Path],
+    chipev_eq: list[Path],
+    tourney_ds: list[Path],
+    tourney_eq: list[Path],
+    tourney_tc2: list[Path],
+    tourney_tie: list[Path],
+) -> None:
+    """Validate list lengths, canonical sibling binding, unique paths, and unique SHA-256 across all V16 shards."""
+    if len(chipev_ds) != len(chipev_eq):
+        raise ValueError(f"ChipEV list length mismatch: {len(chipev_ds)} .pdrds vs {len(chipev_eq)} .pdreq")
+    if len(tourney_ds) != len(tourney_eq):
+        raise ValueError(f"Tourney list length mismatch: {len(tourney_ds)} .pdrds vs {len(tourney_eq)} .pdreq")
+    if len(tourney_ds) != len(tourney_tc2):
+        raise ValueError(f"Tourney list length mismatch: {len(tourney_ds)} .pdrds vs {len(tourney_tc2)} .pdrtc2")
+    if len(tourney_ds) != len(tourney_tie):
+        raise ValueError(f"Tourney list length mismatch: {len(tourney_ds)} .pdrds vs {len(tourney_tie)} .pdrtie")
+
+    # Reject duplicate paths or duplicate file contents across ALL primary .pdrds shards (ChipEV + Tourney)!
+    seen_paths: set[Path] = set()
+    seen_digests: dict[str, Path] = {}
+    for pp in list(chipev_ds) + list(tourney_ds):
+        rp = pp.resolve()
+        if rp in seen_paths:
+            raise ValueError(f"Duplicate .pdrds shard path rejected: {pp}")
+        seen_paths.add(rp)
+        dg = _file_sha256(pp)
+        if dg in seen_digests:
+            raise ValueError(
+                f"Duplicate .pdrds shard content rejected: {pp} matches {seen_digests[dg]} (sha256={dg[:16]})"
+            )
+        seen_digests[dg] = pp
+
+    # Enforce strict canonical sibling binding + unique sidecar digests (Astra R6 P1-8)!
+    for ds_p, eq_p in zip(chipev_ds, chipev_eq):
+        _assert_canonical_sibling(ds_p, eq_p, (".pdreq", ".pdreq2"), "chipev-equity")
+    seen_tc2_dg: dict[str, Path] = {}
+    seen_tie_dg: dict[str, Path] = {}
+    for ds_p, eq_p, tc_p, ti_p in zip(tourney_ds, tourney_eq, tourney_tc2, tourney_tie):
+        _assert_canonical_sibling(ds_p, eq_p, (".pdreq", ".pdreq2"), "tourney-equity")
+        _assert_canonical_sibling(ds_p, tc_p, (".pdrtc2",), "tourney-curve2")
+        _assert_canonical_sibling(ds_p, ti_p, (".pdrtie",), "tourney-tie")
+        tc_dg = _file_sha256(tc_p)
+        if tc_dg in seen_tc2_dg:
+            raise ValueError(
+                f"Duplicate .pdrtc2 sidecar content rejected: {tc_p} matches {seen_tc2_dg[tc_dg]} (sha256={tc_dg[:16]})"
+            )
+        seen_tc2_dg[tc_dg] = tc_p
+        if ti_p.exists():
+            ti_dg = _file_sha256(ti_p)
+            if ti_dg in seen_tie_dg:
+                raise ValueError(
+                    f"Duplicate .pdrtie sidecar content rejected: {ti_p} matches {seen_tie_dg[ti_dg]} (sha256={ti_dg[:16]})"
+                )
+            seen_tie_dg[ti_dg] = ti_p
+
+
+def compute_whole_tree_splits(
+    pdrds_paths: list[Path],
+    pdrtc2_paths: list[Path] | None,
+    val_frac: float,
+    seed: int,
+    allow_legacy_no_tgrp: bool,
+    require_tgrp: bool,
+) -> tuple[list[tuple[np.ndarray, np.ndarray]], str]:
+    """Build globally disjoint whole-tree `(tr_idx, va_idx)` splits per shard (Astra R6 P1-6).
+
+    - Uses `.pdrtgrp` (`PDRTGRP1`) source-tree provenance IDs whenever available (and required by
+      default for `--tourney-dataset`), guaranteeing sibling leaves from the same solved tree NEVER
+      straddle train and validation splits!
+    - Under explicit `--allow-legacy-no-tgrp` (or legacy ChipEV replay without `.pdrtgrp`), falls
+      back to grouping by exact `(board_len, board_cards[, regime_tag, nash_conv_bits])` tree
+      signatures and asserts global signature disjointness across all shards!
+    """
+    tgrp_paths = [p.with_suffix(".pdrtgrp") for p in pdrds_paths]
+    present = [gp.exists() for gp in tgrp_paths]
+    if any(present) and not all(present):
+        missing = [str(gp) for gp, ok in zip(tgrp_paths, present) if not ok]
+        raise ValueError(f"Mixed .pdrtgrp provenance shards rejected (missing={missing})")
+    use_tgrp = all(present)
+    if require_tgrp and not use_tgrp and not allow_legacy_no_tgrp:
+        raise FileNotFoundError(
+            f"Missing required .pdrtgrp tree-provenance sidecars: {[str(p) for p in tgrp_paths]}. "
+            "Re-generate with `pokedr-cli gen-tourney-dataset` (or pass --allow-legacy-no-tgrp for legacy shards)."
+        )
+
+    groups: dict[object, list[tuple[int, int]]] = {}
+    shard_totals: list[int] = []
+    row_sigs_by_shard: list[list[object]] = []
+    seen_tgrp_dg: dict[str, Path] = {}
+
+    for si, ds_p in enumerate(pdrds_paths):
+        with ds_p.open("rb") as f:
+            magic = f.read(8)
+            if magic != PDRDS_MAGIC:
+                raise ValueError(f"bad .pdrds magic in {ds_p}: {magic!r}")
+            ds_street, ds_total = struct.unpack("<IQ", f.read(12))
+        shard_totals.append(int(ds_total))
+        sigs: list[object] = []
+        if use_tgrp:
+            gp = tgrp_paths[si]
+            dg = _file_sha256(gp)
+            if dg in seen_tgrp_dg:
+                raise ValueError(
+                    f"Duplicate .pdrtgrp content rejected: {gp} matches {seen_tgrp_dg[dg]} (sha256={dg[:16]})"
+                )
+            seen_tgrp_dg[dg] = gp
+            raw = gp.read_bytes()
+            if len(raw) < 20 or raw[:8] != PDRTGRP_MAGIC:
+                raise ValueError(f"bad .pdrtgrp magic in {gp}: {raw[:8]!r}")
+            g_street, g_total = struct.unpack_from("<IQ", raw, 8)
+            if g_street != ds_street:
+                raise ValueError(f".pdrtgrp street_tag mismatch in {gp}: {g_street} != {ds_street}")
+            if g_total != ds_total:
+                raise ValueError(f".pdrtgrp count mismatch in {gp}: {g_total} != {ds_total}")
+            if len(raw) != 20 + int(g_total) * 8:
+                raise ValueError(f"truncated/corrupt .pdrtgrp {gp}: len={len(raw)} != {20 + int(g_total) * 8}")
+            gids = np.frombuffer(raw, dtype="<u8", count=g_total, offset=20)
+            for row_i in range(ds_total):
+                key = ("tgrp", int(gids[row_i]))
+                sigs.append(key)
+                groups.setdefault(key, []).append((si, row_i))
+        else:
+            mm_ds = np.memmap(ds_p, dtype=RECORD_DTYPE, mode="r", offset=20, shape=(ds_total,))
+            blens = mm_ds["board_len"]
+            bcards = mm_ds["board_cards"]
+            if pdrtc2_paths is not None:
+                tc_p = pdrtc2_paths[si]
+                mm_tc = np.memmap(tc_p, dtype=PDRTC2_DTYPE, mode="r", offset=20, shape=(ds_total,))
+                nc_u32 = mm_tc["nash_conv_pot"].view(np.uint32)
+                reg_u32 = mm_tc["regime_tag"]
+                for row_i in range(ds_total):
+                    key = (
+                        "legacy_tree",
+                        int(blens[row_i]),
+                        bytes(bcards[row_i]),
+                        int(reg_u32[row_i]),
+                        int(nc_u32[row_i]),
+                    )
+                    sigs.append(key)
+                    groups.setdefault(key, []).append((si, row_i))
+            else:
+                for row_i in range(ds_total):
+                    key = ("legacy_board", int(blens[row_i]), bytes(bcards[row_i]))
+                    sigs.append(key)
+                    groups.setdefault(key, []).append((si, row_i))
+        row_sigs_by_shard.append(sigs)
+
+    if len(groups) < 2:
+        raise ValueError(f"Need at least 2 provenance tree groups for train/val split, got {len(groups)}")
+    rng = np.random.default_rng(seed)
+    gkeys = list(groups.keys())
+    rng.shuffle(gkeys)
+    total_rows = sum(shard_totals)
+    target_val = max(1, int(total_rows * val_frac))
+    va_per_shard: list[list[int]] = [[] for _ in pdrds_paths]
+    tr_per_shard: list[list[int]] = [[] for _ in pdrds_paths]
+    va_keys: set[object] = set()
+    tr_keys: set[object] = set()
+    va_count = 0
+    for gk in gkeys:
+        members = groups[gk]
+        if va_count < target_val and len(va_keys) + 1 < len(gkeys):
+            for si, ri in members:
+                va_per_shard[si].append(ri)
+            va_keys.add(gk)
+            va_count += len(members)
+        else:
+            for si, ri in members:
+                tr_per_shard[si].append(ri)
+            tr_keys.add(gk)
+    assert tr_keys.isdisjoint(va_keys), "Whole-tree split violation: shared group key!"
+    tr_check = {row_sigs_by_shard[si][ri] for si, rows in enumerate(tr_per_shard) for ri in rows}
+    va_check = {row_sigs_by_shard[si][ri] for si, rows in enumerate(va_per_shard) for ri in rows}
+    assert tr_check.isdisjoint(va_check), "Whole-tree split violation: sibling leaf leaked across train/val!"
+    splits = [
+        (np.array(sorted(tr_per_shard[si]), dtype=np.int64), np.array(sorted(va_per_shard[si]), dtype=np.int64))
+        for si in range(len(pdrds_paths))
+    ]
+    mode = f".pdrtgrp ({len(groups)} trees)" if use_tgrp else f"legacy signature ({len(groups)} groups)"
+    return splits, mode
+
+
 def load_pdrtc2_shards(
     pdrtc2_paths: list[Path],
     pdrds_paths: list[Path],
-    val_frac: float,
-    exact_val_frac: float,
+    expected_street_tag: int,
+    shard_splits: list[tuple[np.ndarray, np.ndarray]],
     device: torch.device,
 ):
-    """Load `.pdrtc2` unified `HuUtilityCurve` companion shards aligned with `.pdrds` splits."""
+    """Load `.pdrtc2` unified `HuUtilityCurve` companion shards aligned with `.pdrds` whole-tree splits."""
+    if len(pdrtc2_paths) != len(pdrds_paths) or len(shard_splits) != len(pdrds_paths):
+        raise ValueError(
+            f"pdrtc2/pdrds/splits length mismatch: {len(pdrtc2_paths)} / {len(pdrds_paths)} / {len(shard_splits)}"
+        )
     fields_tr: dict[str, list[np.ndarray]] = {
         k: [] for k in ("ko", "ki", "uo_k", "ui_k", "scalars", "hull", "reg")
     }
@@ -91,24 +302,29 @@ def load_pdrtc2_shards(
     }
     for shard_idx, (tc_path, ds_path) in enumerate(zip(pdrtc2_paths, pdrds_paths)):
         with ds_path.open("rb") as f:
-            f.seek(12)
-            ds_total = struct.unpack("<Q", f.read(8))[0]
+            f.seek(8)
+            ds_street, ds_total = struct.unpack("<IQ", f.read(12))
         with tc_path.open("rb") as f:
             magic = f.read(8)
             if magic != PDRTC2_MAGIC:
                 raise ValueError(f"bad .pdrtc2 magic in {tc_path}: {magic!r}")
-            _, total = struct.unpack("<IQ", f.read(12))
+            tc_street, total = struct.unpack("<IQ", f.read(12))
+            if tc_street != expected_street_tag or tc_street != ds_street:
+                raise ValueError(
+                    f"street_tag mismatch in {tc_path}: got {tc_street}, expected {expected_street_tag} (ds={ds_street})"
+                )
             if total != ds_total:
                 raise ValueError(f"count mismatch {tc_path} ({total}) vs {ds_path} ({ds_total})")
+        exp_bytes = 20 + int(total) * PDRTC2_DTYPE.itemsize
+        if tc_path.stat().st_size != exp_bytes:
+            raise ValueError(
+                f"truncated/corrupt .pdrtc2 {tc_path}: size={tc_path.stat().st_size} != expected {exp_bytes}"
+            )
         mm = np.memmap(tc_path, dtype=PDRTC2_DTYPE, mode="r", offset=20, shape=(total,))
         ko = np.asarray(mm["kappa_oop"], dtype=np.float32)
         ki = np.asarray(mm["kappa_ip"], dtype=np.float32)
         uo_k = np.asarray(mm["u_o_knots"], dtype=np.float32)
         ui_k = np.asarray(mm["u_i_knots"], dtype=np.float32)
-        # scalars[12]:
-        # [0:4] bust_plus_o, ko_minus_o, bust_plus_i, ko_minus_i
-        # [4:8] alpha_ceil_o, alpha_ceil_i, delta_ko_raw_o, delta_ko_raw_i
-        # [8:12] u_tie_o, u_tie_i, u_max_o, u_max_i
         scalars = np.stack(
             [
                 np.asarray(mm["u_o_bust_plus"], dtype=np.float32),
@@ -129,9 +345,7 @@ def load_pdrtc2_shards(
         hull = np.asarray(mm["hull_pts"], dtype=np.float32)
         reg = np.asarray(mm["regime_tag"], dtype=np.int64)
 
-        vf = exact_val_frac if (shard_idx > 0 and exact_val_frac > 0.0) else val_frac
-        vn = max(1, int(total * vf))
-        tn = total - vn
+        tr_idx, va_idx = shard_splits[shard_idx]
         for name, arr in (
             ("ko", ko),
             ("ki", ki),
@@ -141,8 +355,10 @@ def load_pdrtc2_shards(
             ("hull", hull),
             ("reg", reg),
         ):
-            fields_tr[name].append(arr[:tn])
-            fields_va[name].append(arr[tn:])
+            if len(tr_idx) > 0:
+                fields_tr[name].append(arr[tr_idx])
+            if len(va_idx) > 0:
+                fields_va[name].append(arr[va_idx])
 
     def pack(d: dict[str, list[np.ndarray]]):
         def cat_t(parts, dtype):
@@ -166,16 +382,15 @@ def load_pdrtie_shards(
     pdrtie_paths: list[Path],
     pdrds_paths: list[Path],
     expected_street_tag: int,
-    val_frac: float,
-    exact_val_frac: float,
+    shard_splits: list[tuple[np.ndarray, np.ndarray]],
     device: torch.device,
     allow_legacy_no_tie: bool = False,
 ):
-    """Load companion `.pdrtie` (`PDRTIE01`) exact `p_tie_oop / p_tie_ip` sidecars aligned with `.pdrds`.
-
-    Validates magic, exact `street_tag == expected_street_tag`, exact record count, exact file size,
-    and rejects mixed legacy/present `.pdrtie` shard lists.
-    """
+    """Load companion `.pdrtie` (`PDRTIE01`) exact `p_tie_oop / p_tie_ip` sidecars aligned with `.pdrds` splits."""
+    if len(pdrtie_paths) != len(pdrds_paths) or len(shard_splits) != len(pdrds_paths):
+        raise ValueError(
+            f"pdrtie/pdrds/splits length mismatch: {len(pdrtie_paths)} / {len(pdrds_paths)} / {len(shard_splits)}"
+        )
     present = [tp.exists() for tp in pdrtie_paths]
     if any(present) and not all(present):
         missing = [str(tp) for tp, ok in zip(pdrtie_paths, present) if not ok]
@@ -219,13 +434,13 @@ def load_pdrtie_shards(
             mm = np.memmap(tie_path, dtype="<f4", mode="r", offset=20, shape=(total, 2, NUM_COMBOS))
             pto = np.asarray(mm[:, 0, :], dtype=np.float32)
             pti = np.asarray(mm[:, 1, :], dtype=np.float32)
-        vf = exact_val_frac if (shard_idx > 0 and exact_val_frac > 0.0) else val_frac
-        vn = max(1, int(ds_total * vf))
-        tn = ds_total - vn
-        pt_o_tr.append(pto[:tn])
-        pt_i_tr.append(pti[:tn])
-        pt_o_va.append(pto[tn:])
-        pt_i_va.append(pti[tn:])
+        tr_idx, va_idx = shard_splits[shard_idx]
+        if len(tr_idx) > 0:
+            pt_o_tr.append(pto[tr_idx])
+            pt_i_tr.append(pti[tr_idx])
+        if len(va_idx) > 0:
+            pt_o_va.append(pto[va_idx])
+            pt_i_va.append(pti[va_idx])
 
     def cat_t(parts):
         arr = np.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
@@ -292,6 +507,7 @@ def main() -> int:
     parser.add_argument("--tourney-equity", type=Path, nargs="+", required=True)
     parser.add_argument("--tourney-tie", type=Path, nargs="*", default=[])
     parser.add_argument("--allow-legacy-no-tie", action="store_true")
+    parser.add_argument("--allow-legacy-no-tgrp", action="store_true")
     parser.add_argument("--tourney-curve2", type=Path, nargs="+", required=True)
     parser.add_argument("--tourney-weights", type=float, nargs="*", default=[])
     parser.add_argument("--out", type=Path, required=True)
@@ -329,6 +545,37 @@ def main() -> int:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
 
+    tie_paths = (
+        list(args.tourney_tie)
+        if args.tourney_tie
+        else [p.with_suffix(".pdrtie") for p in args.tourney_dataset]
+    )
+    validate_v16_shard_bindings(
+        args.chipev_dataset,
+        args.chipev_equity,
+        args.tourney_dataset,
+        args.tourney_equity,
+        args.tourney_curve2,
+        tie_paths,
+    )
+    ce_splits, ce_split_mode = compute_whole_tree_splits(
+        args.chipev_dataset,
+        None,
+        args.chipev_val_frac,
+        args.seed + 101,
+        allow_legacy_no_tgrp=True,
+        require_tgrp=False,
+    )
+    tn_splits, tn_split_mode = compute_whole_tree_splits(
+        args.tourney_dataset,
+        args.tourney_curve2,
+        args.val_frac,
+        args.seed + 202,
+        allow_legacy_no_tgrp=args.allow_legacy_no_tgrp,
+        require_tgrp=True,
+    )
+    print(f"Whole-tree disjoint split modes: chipev=[{ce_split_mode}] tourney=[{tn_split_mode}]", flush=True)
+
     print("=== Loading ChipEV Replay Shards ===", flush=True)
     street_tag, _, ce_tr, ce_va, _ = load_weighted_shards_to_gpu(
         args.chipev_dataset,
@@ -339,6 +586,7 @@ def main() -> int:
         args.chipev_val_frac,
         include_can_donk=True,
         include_draw_geom=True,
+        shard_splits=ce_splits,
     )
     print("=== Loading 6-Regime Tournament HuUtilityCurve Shards (.pdrtc2) ===", flush=True)
     t_street, _, tn_tr, tn_va, _ = load_weighted_shards_to_gpu(
@@ -350,26 +598,17 @@ def main() -> int:
         args.val_frac,
         include_can_donk=True,
         include_draw_geom=True,
+        shard_splits=tn_splits,
     )
     assert t_street == street_tag, f"street mismatch {t_street} vs {street_tag}"
     tc_tr, tc_va = load_pdrtc2_shards(
-        args.tourney_curve2, args.tourney_dataset, args.val_frac, args.val_frac, device
+        args.tourney_curve2, args.tourney_dataset, t_street, tn_splits, device
     )
-    tie_paths = (
-        list(args.tourney_tie)
-        if args.tourney_tie
-        else [p.with_suffix(".pdrtie") for p in args.tourney_equity]
-    )
-    if len(tie_paths) != len(args.tourney_dataset):
-        raise ValueError(
-            f"--tourney-tie len ({len(tie_paths)}) != --tourney-dataset len ({len(args.tourney_dataset)})"
-        )
     tie_tr, tie_va, tie_active = load_pdrtie_shards(
         tie_paths,
         args.tourney_dataset,
         t_street,
-        args.val_frac,
-        args.val_frac,
+        tn_splits,
         device,
         allow_legacy_no_tie=args.allow_legacy_no_tie,
     )

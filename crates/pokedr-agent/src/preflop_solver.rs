@@ -3592,6 +3592,30 @@ pub fn replay_preflop_with_realtime_solver_for_root(
     cache: &mut HashMap<String, SolvedPreflopOfftreeNode>,
     hero_seat: Option<Seat>,
 ) -> Result<PreflopRealtimeTrace, String> {
+    replay_preflop_with_realtime_solver_for_root_with_live_cache(
+        root_state,
+        preflop_action_str,
+        blueprint,
+        preflop_vnet,
+        None,
+        cache,
+        hero_seat,
+    )
+}
+
+/// Same as [`replay_preflop_with_realtime_solver_for_root`], with an optional read-only
+/// authoritative `live_cache` consulted at each canonical off-tree cache key BEFORE checking or
+/// writing the isolated `cache` (used by seat-aware probes so read-through hits live entries with
+/// identical canonical keys while keeping writes strictly isolated; Astra R6 P2-9).
+pub fn replay_preflop_with_realtime_solver_for_root_with_live_cache(
+    root_state: HunlState,
+    preflop_action_str: &str,
+    blueprint: Option<&PreflopBlueprint>,
+    preflop_vnet: &crate::preflop_vnet::PreflopFlopAvgNet,
+    live_cache: Option<&HashMap<String, SolvedPreflopOfftreeNode>>,
+    cache: &mut HashMap<String, SolvedPreflopOfftreeNode>,
+    hero_seat: Option<Seat>,
+) -> Result<PreflopRealtimeTrace, String> {
     let is_default_200bb =
         root_state.sb_stack == 19_950 && root_state.bb_stack == 19_900 && root_state.pot == 150;
     let root_tag = format!(
@@ -3766,7 +3790,10 @@ pub fn replay_preflop_with_realtime_solver_for_root(
         } else {
             format!("{root_tag}:{seat_tag}:{next_prefix}")
         };
-        let solved = if let Some(hit) = cache.get(&cache_key) {
+        let solved = if let Some(hit) = live_cache
+            .and_then(|lc| lc.get(&cache_key))
+            .or_else(|| cache.get(&cache_key))
+        {
             hit.clone()
         } else {
             let s = solve_preflop_safe_offtree_subgame(

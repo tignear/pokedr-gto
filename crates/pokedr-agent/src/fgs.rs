@@ -271,41 +271,75 @@ pub fn fgs_equities(
             rem_vec[caller] = (rem_vec[caller] - extra).max(0.0);
         }
 
-        // Exact uniform strict-ranking showdown over `contenders`:
-        // - For `k <= 5` (all 2..5-way forced all-ins): exact enumeration of all `k!` permutations.
-        // - For `k >= 6`: balanced cyclic+reverse deterministic sweep over `2*k` rankings so
-        //   every contender occupies every rank slot equally with exact conservation!
-        let k = contenders.len();
-        if k <= 5 {
-            let mut perms: Vec<Vec<usize>> = Vec::new();
-            fn gen_perms(arr: &mut [usize], start: usize, out: &mut Vec<Vec<usize>>) {
-                if start == arr.len() {
-                    out.push(arr.to_vec());
-                    return;
+        // Exact uniform strict-ranking side-pot settlement for ANY `k = 1..=9` contenders via
+        // nested side-pot winner-chain recursion (Astra R6 P1-4):
+        // Because `(indiv_ante_posted, live_vec)` is totally ordered across contenders (any seat
+        // short on `indiv_ante` is already all-in with `live == 0`), the eligible sets form a
+        // nested chain. Choosing the best-ranked winner uniformly from each remaining eligible
+        // suffix `start..k` reproduces the EXACT uniform `k!` permutation distribution in at most
+        // `2^{k-1}` branches (<= 32 for k=6, <= 256 for k=9) with ZERO seat bias!
+        let mut sorted_c = contenders;
+        sorted_c.sort_by(|&a, &b| {
+            indiv_ante_posted[a]
+                .total_cmp(&indiv_ante_posted[b])
+                .then_with(|| live_vec[a].total_cmp(&live_vec[b]))
+                .then_with(|| a.cmp(&b))
+        });
+        let mut chains: Vec<(f64, Vec<usize>)> = Vec::new();
+        fn enum_nested_winner_chains(
+            sorted_c: &[usize],
+            indiv_ante: &[f64],
+            live_vec: &[f64],
+            start: usize,
+            prob: f64,
+            chain: &mut Vec<usize>,
+            out: &mut Vec<(f64, Vec<usize>)>,
+        ) {
+            let k = sorted_c.len();
+            let rem = k - start;
+            if rem == 0 {
+                return;
+            }
+            let p_step = prob / rem as f64;
+            for w_idx in start..k {
+                let w = sorted_c[w_idx];
+                chain.push(w);
+                let mut next_start = w_idx + 1;
+                while next_start < k
+                    && indiv_ante[sorted_c[next_start]] <= indiv_ante[w] + 1e-12
+                    && live_vec[sorted_c[next_start]] <= live_vec[w] + 1e-12
+                {
+                    next_start += 1;
                 }
-                for i in start..arr.len() {
-                    arr.swap(start, i);
-                    gen_perms(arr, start + 1, out);
-                    arr.swap(start, i);
+                if next_start >= k {
+                    out.push((p_step, chain.clone()));
+                } else {
+                    enum_nested_winner_chains(
+                        sorted_c,
+                        indiv_ante,
+                        live_vec,
+                        next_start,
+                        p_step,
+                        chain,
+                        out,
+                    );
                 }
+                chain.pop();
             }
-            let mut buf = contenders;
-            gen_perms(&mut buf, 0, &mut perms);
-            let w = 1.0 / perms.len() as f64;
-            for perm in &perms {
-                let next_s = settle_fgs_showdown(&rem_vec, &live_vec, perm);
-                add_branch(w, &next_s)?;
-            }
-        } else {
-            let w = 1.0 / (2 * k) as f64;
-            for shift in 0..k {
-                let fwd: Vec<usize> = (0..k).map(|i| contenders[(i + shift) % k]).collect();
-                let rev: Vec<usize> = fwd.iter().copied().rev().collect();
-                let next_f = settle_fgs_showdown(&rem_vec, &live_vec, &fwd);
-                let next_r = settle_fgs_showdown(&rem_vec, &live_vec, &rev);
-                add_branch(w, &next_f)?;
-                add_branch(w, &next_r)?;
-            }
+        }
+        let mut chain_buf = Vec::with_capacity(sorted_c.len());
+        enum_nested_winner_chains(
+            &sorted_c,
+            &indiv_ante_posted,
+            &live_vec,
+            0,
+            1.0,
+            &mut chain_buf,
+            &mut chains,
+        );
+        for (w, chain) in &chains {
+            let next_s = settle_fgs_showdown(&rem_vec, &live_vec, chain);
+            add_branch(*w, &next_s)?;
         }
     } else {
         // Case C: Every seat has chips behind. Compute position-weighted open-steal + BB-defense
@@ -694,5 +728,29 @@ mod tests {
             "Case C [80,1000] must disable impossible steal (exp={exp_sb_no_steal:.10}, got={:.10})",
             eq_no_steal[1]
         );
+
+        // 9. Astra Round-6 P1-4: Six-way all-forced showdown MUST be 100% permutation-invariant
+        //    across identical ante-only contenders (zero cyclic/reverse seat bias!).
+        //    Input `[110, 1, 1, 10, 10, 60]`, WTA `[1.0]`, 50/100, indiv ante 10, BBA 0:
+        //    Both 10-chip seats must receive EXACTLY 10.0000000000 expected chips (`10/192`),
+        //    and both 1-chip seats must receive EXACTLY 1.0000000000 expected chip (`1/192`)!
+        let st6 = [110.0, 1.0, 1.0, 10.0, 10.0, 60.0];
+        let eq6 = fgs_equities(&st6, &[1.0], 50.0, 100.0, 10.0, 0.0, 1).unwrap();
+        let tot6: f64 = st6.iter().sum(); // 192.0
+        for (i, &s) in st6.iter().enumerate() {
+            let exp_i = s / tot6;
+            assert!(
+                (eq6[i] - exp_i).abs() < 1e-12,
+                "6-way FGS seat {i} (stack {s}) violated uniform-ranking exchangeability: got {:.12}, exp {exp_i:.12} (all={eq6:?})",
+                eq6[i]
+            );
+        }
+        // Also verify ICM permutation invariance on equal-contribution seats under non-linear payouts!
+        let eq6_icm = fgs_equities(&st6, &[0.5, 0.3, 0.2], 50.0, 100.0, 10.0, 0.0, 1).unwrap();
+        assert!(
+            (eq6_icm[1] - eq6_icm[2]).abs() < 1e-12 && (eq6_icm[3] - eq6_icm[4]).abs() < 1e-12,
+            "6-way FGS ICM equal-stack seats must have identical equity: {eq6_icm:?}"
+        );
+        assert!((eq6_icm.iter().sum::<f64>() - 1.0).abs() < 1e-12);
     }
 }
