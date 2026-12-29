@@ -376,26 +376,38 @@ def compute_global_pf_splits(
     ce_tr_l, ce_va_l = per_role[0].get(0, ([], []))
     icm_tr_l, icm_va_l = per_role[1].get(0, ([], []))
 
-    # Explicit combined post-filter raw-ID disjointness check across BOTH ChipEV and ICM!
+    # Explicit combined post-filter raw-ID & pf_state disjointness check across BOTH ChipEV and ICM!
     comb_tr_gids: set[tuple[int, int]] = set()
     comb_va_gids: set[tuple[int, int]] = set()
-    if ce_gids is not None:
-        for i in ce_tr_l:
+    comb_tr_states: set[object] = set()
+    comb_va_states: set[object] = set()
+    for i in ce_tr_l:
+        comb_tr_states.add(ce_rows[i][2][0])
+        if ce_gids is not None:
             g = int(ce_gids[i])
             comb_tr_gids.add((g >> 63, g))
-        for i in ce_va_l:
+    for i in ce_va_l:
+        comb_va_states.add(ce_rows[i][2][0])
+        if ce_gids is not None:
             g = int(ce_gids[i])
             comb_va_gids.add((g >> 63, g))
-    if icm_gids is not None:
-        for i in icm_tr_l:
+    for i in icm_tr_l:
+        comb_tr_states.add(icm_rows[i][2][0])
+        if icm_gids is not None:
             g = int(icm_gids[i])
             comb_tr_gids.add((g >> 63, g))
-        for i in icm_va_l:
+    for i in icm_va_l:
+        comb_va_states.add(icm_rows[i][2][0])
+        if icm_gids is not None:
             g = int(icm_gids[i])
             comb_va_gids.add((g >> 63, g))
     if not comb_tr_gids.isdisjoint(comb_va_gids):
         raise ValueError(
             f"Combined ChipEV+ICM raw .pdrgrp provenance leakage: {len(comb_tr_gids & comb_va_gids)} shared IDs!"
+        )
+    if not comb_tr_states.isdisjoint(comb_va_states):
+        raise ValueError(
+            f"Combined ChipEV+ICM preflop state leakage: {len(comb_tr_states & comb_va_states)} shared states!"
         )
 
     rng_shuf = np.random.default_rng(seed + 17)

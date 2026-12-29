@@ -1752,13 +1752,30 @@ impl PreflopFlopAvgNet {
         bb_reach: &[f32; NUM_CLASSES_169],
         curve: &HuUtilityCurve,
     ) -> ([f32; NUM_CLASSES_169], [f32; NUM_CLASSES_169]) {
+        if curve.is_flat_oop() && curve.is_flat_ip() {
+            return ([0.0; NUM_CLASSES_169], [0.0; NUM_CLASSES_169]);
+        }
         if curve.is_chipev || self.icm_v3.is_none() {
-            return self.evaluate_cond_ev_both(pot, eff_stack, can_donk, sb_reach, bb_reach);
+            let (mut pred_sb, mut pred_bb) =
+                self.evaluate_cond_ev_both(pot, eff_stack, can_donk, sb_reach, bb_reach);
+            if curve.is_flat_oop() {
+                pred_bb = [0.0; NUM_CLASSES_169];
+            }
+            if curve.is_flat_ip() {
+                pred_sb = [0.0; NUM_CLASSES_169];
+            }
+            return (pred_sb, pred_bb);
         }
         let (sb_norm, _) = normalize_reach_169(sb_reach);
         let (bb_norm, _) = normalize_reach_169(bb_reach);
         let (mut pred_sb, mut pred_bb, m_bb, m_sb, total_mass) =
             self.forward_raw_cond_ev_ex(pot, eff_stack, can_donk, &sb_norm, &bb_norm, Some(curve));
+        if curve.is_flat_oop() {
+            pred_bb = [0.0; NUM_CLASSES_169];
+        }
+        if curve.is_flat_ip() {
+            pred_sb = [0.0; NUM_CLASSES_169];
+        }
         if total_mass <= 1e-12 {
             return (pred_sb, pred_bb);
         }
@@ -1770,6 +1787,12 @@ impl PreflopFlopAvgNet {
         }
         // OOP = BB, IP = SB!
         curve.project_combos_to_conv_gamma(&mut pred_bb, &mut pred_sb, &w_bb, &w_sb, total_mass);
+        if curve.is_flat_oop() {
+            pred_bb = [0.0; NUM_CLASSES_169];
+        }
+        if curve.is_flat_ip() {
+            pred_sb = [0.0; NUM_CLASSES_169];
+        }
         (pred_sb, pred_bb)
     }
 
@@ -2203,6 +2226,7 @@ pub fn generate_preflop_flop_avg_dataset(
     let mut rng = SplitMix::new(seed);
     let mut max_zs_err = 0.0f32;
     let mut written = 0usize;
+    let mut source_groups: Vec<u64> = Vec::with_capacity(num_samples);
 
     // 5-stratum SPR sampler ensuring dense coverage of 5BP/4BP/3BP/SRP/Limp
     let sample_stratified_spr = |rng: &mut SplitMix, idx: usize| -> (u32, u32) {
@@ -2338,6 +2362,13 @@ pub fn generate_preflop_flop_avg_dataset(
         write_f32_slice(&mut w, &bb_ev)?;
         write_f32_slice(&mut w, &eq_sb)?;
         write_f32_slice(&mut w, &eq_bb)?;
+        // Synthetic per-row provenance ID (MSB bit 63 = 1, matching `.pdrgrp` v3 convention; Astra R8 P1-6 / Carbon R8 P1-1)
+        let syn_gid = 0x8000_0000_0000_0000u64
+            | (seed
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(written as u64)
+                & 0x7FFF_FFFF_FFFF_FFFFu64);
+        source_groups.push(syn_gid);
 
         written += 1;
         if log_interval > 0 && (written % log_interval == 0 || written == num_samples) {
@@ -2351,6 +2382,29 @@ pub fn generate_preflop_flop_avg_dataset(
         }
     }
     w.flush().map_err(|e| format!("flush failed: {e}"))?;
+    drop(w);
+    // Emit `.pdrgrp` v3 (with embedded `.pdrpfds` SHA-256) + canonical `<stem>.pdrmanifest.json`
+    // so fresh ChipEV preflop shards work natively with strict default training (Astra R8 P1-6 / Carbon R8 P1-1)!
+    let primary_sha = crate::tourney_dataset::sha256_file(out_path)?;
+    let grp_path = out_path.with_extension("pdrgrp");
+    let grp_file = File::create(&grp_path)
+        .map_err(|e| format!("failed to create {}: {e}", grp_path.display()))?;
+    let mut gw = BufWriter::new(grp_file);
+    gw.write_all(b"PDRGRP01")
+        .map_err(|e| format!("write pdrgrp magic failed: {e}"))?;
+    gw.write_all(&3u32.to_le_bytes())
+        .map_err(|e| format!("write pdrgrp version failed: {e}"))?;
+    gw.write_all(&(source_groups.len() as u64).to_le_bytes())
+        .map_err(|e| format!("write pdrgrp count failed: {e}"))?;
+    gw.write_all(&primary_sha)
+        .map_err(|e| format!("write pdrgrp primary_sha256 failed: {e}"))?;
+    for gid in &source_groups {
+        gw.write_all(&gid.to_le_bytes())
+            .map_err(|e| format!("write pdrgrp gid failed: {e}"))?;
+    }
+    gw.flush().map_err(|e| format!("flush pdrgrp failed: {e}"))?;
+    drop(gw);
+    crate::tourney_dataset::update_shard_manifest(out_path, ".pdrgrp", &grp_path)?;
     Ok(())
 }
 
@@ -2680,14 +2734,22 @@ pub fn generate_preflop_icm_dataset(
         let mut mean_i = 0.0f64;
         for c in 0..NUM_CLASSES_169 {
             sb_ev[c] = if m_bb[c] > 1e-12 {
-                let cond = sb_cfv[c] as f64 / m_bb[c] as f64;
-                ((cond - hc.u_fold_ip) / hc.d_eff_ip).clamp(0.0, umax_i) as f32
+                if hc.d_eff_ip > 1e-15 {
+                    let cond = sb_cfv[c] as f64 / m_bb[c] as f64;
+                    ((cond - hc.u_fold_ip) / hc.d_eff_ip).clamp(0.0, umax_i) as f32
+                } else {
+                    0.0
+                }
             } else {
                 eq_sb[c]
             };
             bb_ev[c] = if m_sb[c] > 1e-12 {
-                let cond = bb_cfv[c] as f64 / m_sb[c] as f64;
-                ((cond - hc.u_fold_oop) / hc.d_eff_oop).clamp(0.0, umax_o) as f32
+                if hc.d_eff_oop > 1e-15 {
+                    let cond = bb_cfv[c] as f64 / m_sb[c] as f64;
+                    ((cond - hc.u_fold_oop) / hc.d_eff_oop).clamp(0.0, umax_o) as f32
+                } else {
+                    0.0
+                }
             } else {
                 eq_bb[c]
             };

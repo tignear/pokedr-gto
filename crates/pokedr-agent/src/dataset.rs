@@ -1577,8 +1577,11 @@ pub fn generate_cfv_dataset(
         (Street::River, _) => 5,
     };
     write_pdrds_file(&out_path, street_tag, &samples)?;
+    crate::tourney_dataset::write_primary_manifest(&out_path)?;
     if cfg.sobolev_tree && cfg.turn_leaf_evaluator.is_none() {
-        write_pdrsob_file(pdrsob_path_for(&out_path), street_tag, &samples)?;
+        let sob_path = pdrsob_path_for(&out_path);
+        write_pdrsob_file(&sob_path, street_tag, &samples)?;
+        crate::tourney_dataset::update_shard_manifest(&out_path, ".pdrsob", &sob_path)?;
     }
     if let Some(ref h_path) = cfg.harvest_end_path {
         let h_tag: u32 = match cfg.street {
@@ -1587,8 +1590,11 @@ pub fn generate_cfv_dataset(
             Street::River => 5,
         };
         write_pdrds_file(h_path, h_tag, &harvested_all)?;
+        crate::tourney_dataset::write_primary_manifest(h_path)?;
         if cfg.sobolev_tree && cfg.turn_leaf_evaluator.is_none() {
-            write_pdrsob_file(pdrsob_path_for(h_path), h_tag, &harvested_all)?;
+            let h_sob = pdrsob_path_for(h_path);
+            write_pdrsob_file(&h_sob, h_tag, &harvested_all)?;
+            crate::tourney_dataset::update_shard_manifest(h_path, ".pdrsob", &h_sob)?;
         }
         println!(
             "harvested_end_done street_tag={h_tag} samples={} out={}",
@@ -2167,10 +2173,16 @@ pub fn generate_exact_flop_ground_truth(
     }
 
     write_pdrds_file(&out_flop_root, 30, &root_samples)?;
+    crate::tourney_dataset::write_primary_manifest(&out_flop_root)?;
     write_pdrds_file(&out_flop_end, 3, &end_samples)?;
+    crate::tourney_dataset::write_primary_manifest(&out_flop_end)?;
     if cfg.sobolev_tree {
-        write_pdrsob_file(pdrsob_path_for(&out_flop_root), 30, &root_samples)?;
-        write_pdrsob_file(pdrsob_path_for(&out_flop_end), 3, &end_samples)?;
+        let root_sob = pdrsob_path_for(&out_flop_root);
+        let end_sob = pdrsob_path_for(&out_flop_end);
+        write_pdrsob_file(&root_sob, 30, &root_samples)?;
+        crate::tourney_dataset::update_shard_manifest(&out_flop_root, ".pdrsob", &root_sob)?;
+        write_pdrsob_file(&end_sob, 3, &end_samples)?;
+        crate::tourney_dataset::update_shard_manifest(&out_flop_end, ".pdrsob", &end_sob)?;
     }
     Ok(ExactFlopGenStats {
         trees_solved: cfg.num_trees,

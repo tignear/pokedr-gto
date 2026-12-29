@@ -3311,7 +3311,8 @@ pub fn enrich_pdrds_with_equity(
     w_tie.flush().map_err(|e| format!("flush pdrtie error: {e}"))?;
     drop(w);
     drop(w_tie);
-    // Cryptographically bind canonical sibling `.pdreq` & `.pdrtie` sidecars into `.pdrmanifest.json` (Astra R7-6)!
+    // Cryptographically bind canonical sibling `.pdreq` / `.pdreq2`, `.pdrtie`, and optional
+    // `.pdrsob` sidecars into `.pdrmanifest.json` (Astra R7-6 & R8 P1-5 / Carbon R8 P1-2)!
     let p_in = pdrds_path.as_ref();
     let p_eq = out_pdreq_path.as_ref();
     if p_in.parent() == p_eq.parent() && p_in.file_stem() == p_eq.file_stem() {
@@ -3322,6 +3323,14 @@ pub fn enrich_pdrds_with_equity(
             .unwrap_or_else(|| ".pdreq".to_string());
         crate::tourney_dataset::update_shard_manifest(p_in, &eq_ext, p_eq)?;
         crate::tourney_dataset::update_shard_manifest(p_in, ".pdrtie", &out_pdrtie_path)?;
+        let sob_p = p_in.with_extension("pdrsob");
+        if sob_p.exists()
+            && !std::fs::symlink_metadata(&sob_p)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(true)
+        {
+            crate::tourney_dataset::update_shard_manifest(p_in, ".pdrsob", &sob_p)?;
+        }
     }
     Ok((total, started.elapsed().as_secs_f64()))
 }

@@ -35,9 +35,17 @@ pub const PDRTC2_RECORD_BYTES: usize = 1240;
 
 pub const PDRTGRP_MAGIC: &[u8; 8] = b"PDRTGRP2";
 
-/// Minimal FIPS 180-4 SHA-256 implementation (zero external dependencies) for cryptographic
-/// primary-to-sidecar shard binding (`.pdrtgrp`, `.pdrgrp`, `.pdrmanifest.json`, Astra R7-6).
-pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+/// Streaming FIPS 180-4 SHA-256 hasher (zero external dependencies, O(1) memory) for cryptographic
+/// primary-to-sidecar shard binding (`.pdrtgrp`, `.pdrgrp`, `.pdrsob`, `.pdrmanifest.json`,
+/// Astra R7-6 & R8 P2-2).
+pub struct Sha256Hasher {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha256Hasher {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
         0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -48,11 +56,21 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
         0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
     ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-    ];
-    let compress = |h: &mut [u32; 8], block: &[u8]| {
+
+    pub fn new() -> Self {
+        Self {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    #[inline]
+    fn compress(h: &mut [u32; 8], block: &[u8]) {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes(block[4 * i..4 * i + 4].try_into().unwrap());
@@ -66,7 +84,7 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(Self::K[i]).wrapping_add(w[i]);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let t2 = s0.wrapping_add(maj);
@@ -82,26 +100,54 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
         for (dst, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
             *dst = dst.wrapping_add(add);
         }
-    };
-    let mut chunks = data.chunks_exact(64);
-    for blk in &mut chunks {
-        compress(&mut h, blk);
     }
-    let rem = chunks.remainder();
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut tail = [0u8; 128];
-    tail[..rem.len()].copy_from_slice(rem);
-    tail[rem.len()] = 0x80;
-    let total_tail = if rem.len() < 56 { 64 } else { 128 };
-    tail[total_tail - 8..total_tail].copy_from_slice(&bit_len.to_be_bytes());
-    for blk in tail[..total_tail].chunks_exact(64) {
-        compress(&mut h, blk);
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let blk = self.buf;
+                Self::compress(&mut self.h, &blk);
+                self.buf_len = 0;
+            }
+        }
+        let mut chunks = data.chunks_exact(64);
+        for blk in &mut chunks {
+            Self::compress(&mut self.h, blk);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
+        }
     }
-    let mut out = [0u8; 32];
-    for i in 0..8 {
-        out[4 * i..4 * i + 4].copy_from_slice(&h[i].to_be_bytes());
+
+    pub fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        let mut tail = [0u8; 128];
+        tail[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
+        tail[self.buf_len] = 0x80;
+        let total_tail = if self.buf_len < 56 { 64 } else { 128 };
+        tail[total_tail - 8..total_tail].copy_from_slice(&bit_len.to_be_bytes());
+        for blk in tail[..total_tail].chunks_exact(64) {
+            Self::compress(&mut self.h, blk);
+        }
+        let mut out = [0u8; 32];
+        for i in 0..8 {
+            out[4 * i..4 * i + 4].copy_from_slice(&self.h[i].to_be_bytes());
+        }
+        out
     }
-    out
+}
+
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(data);
+    hasher.finalize()
 }
 
 pub fn sha256_file(path: impl AsRef<Path>) -> Result<[u8; 32], String> {
@@ -109,10 +155,18 @@ pub fn sha256_file(path: impl AsRef<Path>) -> Result<[u8; 32], String> {
     let file = File::open(path.as_ref())
         .map_err(|e| format!("sha256_file open {} failed: {e}", path.as_ref().display()))?;
     let mut r = std::io::BufReader::with_capacity(1 << 20, file);
-    let mut buf = Vec::new();
-    r.read_to_end(&mut buf)
-        .map_err(|e| format!("sha256_file read {} failed: {e}", path.as_ref().display()))?;
-    Ok(sha256_bytes(&buf))
+    let mut hasher = Sha256Hasher::new();
+    let mut chunk = vec![0u8; 1 << 20];
+    loop {
+        let n = r
+            .read(&mut chunk)
+            .map_err(|e| format!("sha256_file read {} failed: {e}", path.as_ref().display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&chunk[..n]);
+    }
+    Ok(hasher.finalize())
 }
 
 pub fn sha256_hex(digest: &[u8; 32]) -> String {
@@ -124,23 +178,18 @@ pub fn sha256_hex(digest: &[u8; 32]) -> String {
     s
 }
 
-/// Atomically create or update the canonical `<stem>.pdrmanifest.json` cryptographic shard manifest
-/// binding `primary_path` to its companion sidecar `sidecar_path` (Astra R7-6).
-pub fn update_shard_manifest(
-    primary_path: impl AsRef<Path>,
-    sidecar_ext: &str,
-    sidecar_path: impl AsRef<Path>,
+fn write_manifest_atomic(
+    primary_path: &Path,
+    new_sidecar: Option<(&str, &Path)>,
 ) -> Result<(), String> {
-    let p_path = primary_path.as_ref();
-    let s_path = sidecar_path.as_ref();
-    let primary_ext = p_path
+    static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+    let primary_ext = primary_path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| format!(".{e}"))
         .unwrap_or_default();
-    let p_hex = sha256_hex(&sha256_file(p_path)?);
-    let s_hex = sha256_hex(&sha256_file(s_path)?);
-    let manifest_path = p_path.with_extension("pdrmanifest.json");
+    let p_hex = sha256_hex(&sha256_file(primary_path)?);
+    let manifest_path = primary_path.with_extension("pdrmanifest.json");
 
     let mut sidecars: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     if let Ok(existing) = std::fs::read_to_string(&manifest_path) {
@@ -155,7 +204,7 @@ pub fn update_shard_manifest(
                         if parts.len() == 2 {
                             let k = parts[0].trim().trim_matches('"');
                             let v = parts[1].trim().trim_matches('"');
-                            if !k.is_empty() && v.len() == 64 {
+                            if !k.is_empty() && v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()) {
                                 sidecars.insert(k.to_string(), v.to_string());
                             }
                         }
@@ -164,7 +213,10 @@ pub fn update_shard_manifest(
             }
         }
     }
-    sidecars.insert(sidecar_ext.to_string(), s_hex);
+    if let Some((sidecar_ext, s_path)) = new_sidecar {
+        let s_hex = sha256_hex(&sha256_file(s_path)?);
+        sidecars.insert(sidecar_ext.to_string(), s_hex);
+    }
 
     let mut json = String::new();
     json.push_str("{\n");
@@ -179,8 +231,49 @@ pub fn update_shard_manifest(
     }
     json.push_str("  }\n");
     json.push_str("}\n");
-    std::fs::write(&manifest_path, json)
-        .map_err(|e| format!("write shard manifest {} failed: {e}", manifest_path.display()))
+
+    // Atomic temp-file write + rename in the same directory (Astra R8 P2-2).
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_name = format!(
+        "{}.tmp.{pid}.{seq}",
+        manifest_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("shard.pdrmanifest.json")
+    );
+    let tmp_path = manifest_path.with_file_name(tmp_name);
+    {
+        let mut f = File::create(&tmp_path)
+            .map_err(|e| format!("create temp shard manifest {} failed: {e}", tmp_path.display()))?;
+        f.write_all(json.as_bytes())
+            .map_err(|e| format!("write temp shard manifest {} failed: {e}", tmp_path.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("sync temp shard manifest {} failed: {e}", tmp_path.display()))?;
+    }
+    std::fs::rename(&tmp_path, &manifest_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!(
+            "atomic rename shard manifest {} -> {} failed: {e}",
+            tmp_path.display(),
+            manifest_path.display()
+        )
+    })
+}
+
+/// Atomically create or preserve a primary-only `<stem>.pdrmanifest.json` cryptographic shard manifest.
+pub fn write_primary_manifest(primary_path: impl AsRef<Path>) -> Result<(), String> {
+    write_manifest_atomic(primary_path.as_ref(), None)
+}
+
+/// Atomically create or update the canonical `<stem>.pdrmanifest.json` cryptographic shard manifest
+/// binding `primary_path` to its companion sidecar `sidecar_path` (Astra R7-6 & R8 P2-2).
+pub fn update_shard_manifest(
+    primary_path: impl AsRef<Path>,
+    sidecar_ext: &str,
+    sidecar_path: impl AsRef<Path>,
+) -> Result<(), String> {
+    write_manifest_atomic(primary_path.as_ref(), Some((sidecar_ext, sidecar_path.as_ref())))
 }
 
 /// Write aligned per-sample source-tree provenance group IDs (`PDRTGRP2`, 52-byte header with
@@ -817,8 +910,12 @@ fn pack_tourney_node_sample(
             let opp_mass = ip_sum * m_ip;
             if opp_mass > 1e-9 {
                 let cond_u = (oop_cfv_raw[i] as f64) / (opp_mass as f64);
-                let u_tilde = ((cond_u - hu_curve.u_fold_oop) / hu_curve.d_eff_oop)
-                    .clamp(0.0, hu_curve.u_max(true));
+                let u_tilde = if hu_curve.d_eff_oop > 1e-15 {
+                    ((cond_u - hu_curve.u_fold_oop) / hu_curve.d_eff_oop)
+                        .clamp(0.0, hu_curve.u_max(true))
+                } else {
+                    0.0
+                };
                 oop_cfv_1326[idx] = u_tilde as f32;
                 let w = (oop_range_1326[idx] as f64) * (m_ip as f64);
                 if w > 0.0 {
@@ -837,8 +934,12 @@ fn pack_tourney_node_sample(
             let opp_mass = oop_sum * m_oop;
             if opp_mass > 1e-9 {
                 let cond_u = (ip_cfv_raw[j] as f64) / (opp_mass as f64);
-                let u_tilde = ((cond_u - hu_curve.u_fold_ip) / hu_curve.d_eff_ip)
-                    .clamp(0.0, hu_curve.u_max(false));
+                let u_tilde = if hu_curve.d_eff_ip > 1e-15 {
+                    ((cond_u - hu_curve.u_fold_ip) / hu_curve.d_eff_ip)
+                        .clamp(0.0, hu_curve.u_max(false))
+                } else {
+                    0.0
+                };
                 ip_cfv_1326[idx] = u_tilde as f32;
                 let w = (ip_range_1326[idx] as f64) * (m_oop as f64);
                 if w > 0.0 {

@@ -831,6 +831,27 @@ pub(crate) fn eval_allin2_active_3player_exact(
     out
 }
 
+/// Exact `f64` anti-symmetric `(eq(a, b), tie_prob(a, b))` accessor over `PreflopEquityTable`
+/// satisfying `eq(a, b) + eq(b, a) == 1.0` and `tie_prob(a, b) == tie_prob(b, a)` identically in `f64`
+/// (eliminating ~1e-11 `f32` directional rounding drift in 2-player & multi-way `AllIn2` showdowns;
+/// Astra R8 P1-2).
+#[inline(always)]
+pub(crate) fn exact_antisym_eq_tp(
+    eq_table: &PreflopEquityTable,
+    a: usize,
+    b: usize,
+) -> (f64, f64) {
+    let eq = if a < b {
+        eq_table.equity[a * NUM_CLASSES_169 + b] as f64
+    } else if a > b {
+        1.0 - eq_table.equity[b * NUM_CLASSES_169 + a] as f64
+    } else {
+        0.5
+    };
+    let tp = eq_table.tie_prob_at(a.min(b), a.max(b)) as f64;
+    (eq, tp)
+}
+
 /// Strength rank tuple `(r0, r1, r2)` (higher = stronger) defining each of the 13 3-way outcomes.
 const OUTCOME_RANKS_3WAY: [[u8; 3]; NUM_3WAY_OUTCOMES] = [
     [2, 1, 0], // 0: 0 > 1 > 2
@@ -934,7 +955,10 @@ impl Exact3WayClassTable {
         let total_triples = cur as usize;
         debug_assert_eq!(total_triples, 818_805);
 
-        // Generate `num_boards` (multiple of 13) stratified 13-rank cyclic 5-card boards!
+        // Generate `num_boards` (260 = 65 suit-texture-stratified base draws × 4 cyclic suit
+        // rotations!) matching true Hold'em max-suit distribution (M=2: 69.8% -> 45, M=3: 25.7% -> 17,
+        // M>=4: 4.5% -> 3 base draws = 12 four/five-flush boards, 3 per suit!) so all 4 suits have
+        // identical texture counts AND 4-flush runouts are reliably represented (Astra R8 P2-1)!
         let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut next_u64 = || {
             state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -947,6 +971,11 @@ impl Exact3WayClassTable {
         for c in g.deck {
             by_rs[c.rank.index()][c.suit.index()] = c;
         }
+        let n_base = num_boards.div_ceil(4);
+        let target_m4 = ((n_base as f64 * 0.0449).round() as usize).max(if n_base >= 20 { 1 } else { 0 });
+        let target_m3 = (n_base as f64 * 0.2573).round() as usize;
+        let target_m2 = n_base.saturating_sub(target_m3 + target_m4);
+        let mut quotas = [target_m2, target_m3, target_m4];
         let mut boards: Vec<[Card; 5]> = Vec::with_capacity(num_boards);
         while boards.len() < num_boards {
             let mut dk = g.deck;
@@ -954,16 +983,32 @@ impl Exact3WayClassTable {
                 let j = i + (next_u64() as usize % (52 - i));
                 dk.swap(i, j);
             }
-            for dr in 0..13usize {
+            let mut sc = [0u8; 4];
+            for c in &dk[..5] {
+                sc[c.suit.index()] += 1;
+            }
+            let max_s = *sc.iter().max().unwrap();
+            let bucket = if max_s <= 2 {
+                0
+            } else if max_s == 3 {
+                1
+            } else {
+                2
+            };
+            if quotas[bucket] == 0 {
+                continue;
+            }
+            quotas[bucket] -= 1;
+            for ds in 0..4usize {
                 if boards.len() >= num_boards {
                     break;
                 }
                 let b5 = [
-                    by_rs[(dk[0].rank.index() + dr) % 13][dk[0].suit.index()],
-                    by_rs[(dk[1].rank.index() + dr) % 13][dk[1].suit.index()],
-                    by_rs[(dk[2].rank.index() + dr) % 13][dk[2].suit.index()],
-                    by_rs[(dk[3].rank.index() + dr) % 13][dk[3].suit.index()],
-                    by_rs[(dk[4].rank.index() + dr) % 13][dk[4].suit.index()],
+                    by_rs[dk[0].rank.index()][(dk[0].suit.index() + ds) % 4],
+                    by_rs[dk[1].rank.index()][(dk[1].suit.index() + ds) % 4],
+                    by_rs[dk[2].rank.index()][(dk[2].suit.index() + ds) % 4],
+                    by_rs[dk[3].rank.index()][(dk[3].suit.index() + ds) % 4],
+                    by_rs[dk[4].rank.index()][(dk[4].suit.index() + ds) % 4],
                 ];
                 boards.push(b5);
             }
@@ -1078,7 +1123,9 @@ impl Exact3WayClassTable {
                                 let mut denom = 0u16;
                                 let base_off = a * 17 + b * 31 + c * 53;
                                 for (bi, (bmask, strengths)) in bd_ref.iter().enumerate() {
-                                    let (id1, id2, m6, _, _, _, _) = trips[(base_off + bi * 7) % nt];
+                                    // Stride 1 is guaranteed coprime to every `nt >= 1`, visiting
+                                    // ALL concrete assignments uniformly (fixes Astra R8 P2-1 stride=7 gcd(7,84)=7!).
+                                    let (id1, id2, m6, _, _, _, _) = trips[(base_off + bi) % nt];
                                     if (*bmask & m6) == 0 {
                                         let s0 = strengths[id0];
                                         let s1 = strengths[id1 as usize];
@@ -1218,7 +1265,10 @@ pub(crate) fn eval_3way_showdown_exact(
     // Fast Path 0: Constant utility across all 13 outcomes (e.g. flat satellite / `[1, 1, 1]`):
     // Exact O(169 * 52) 52-card joint distribution (15 microseconds, exact to 1e-15!).
     let is_constant = (1..NUM_3WAY_OUTCOMES).all(|o| {
-        (0..n_players).all(|s| (u_outcomes[o][s] - u_outcomes[0][s]).abs() <= 1e-15)
+        (0..n_players).all(|s| {
+            let scale = u_outcomes[0][s].abs().max(1.0);
+            (u_outcomes[o][s] - u_outcomes[0][s]).abs() <= 1e-14 * scale
+        })
     });
     if is_constant {
         let p0_j = eval_2opp_joint_prob_52(r1, r2);
@@ -2556,8 +2606,7 @@ fn eval_icm_terminals(
                                 continue;
                             }
                             let pw = eq_table.pair_weight[row + b] as f64;
-                            let eq = eq_table.equity[row + b] as f64;
-                            let tp = eq_table.tie_prob_at(a, b) as f64;
+                            let (eq, tp) = exact_antisym_eq_tp(eq_table, a, b);
                             let u0 = u_p1_wins[p0] + eq * du0 + tp * tb0;
                             sum_u0 += pw * rb * u0;
                         }
@@ -2585,8 +2634,7 @@ fn eval_icm_terminals(
                                 continue;
                             }
                             let pw = eq_table.pair_weight[row + a] as f64;
-                            let eq = eq_table.equity[row + a] as f64;
-                            let tp = eq_table.tie_prob_at(b, a) as f64;
+                            let (eq, tp) = exact_antisym_eq_tp(eq_table, b, a);
                             let u1 = u_p0_wins[p1] + eq * du1 + tp * tb1;
                             sum_u1 += pw * ra * u1;
                         }
@@ -3548,6 +3596,16 @@ mod tests {
             sum_triples,
             1326u64 * 1225 * 1128,
             "Exact3WayClassTable total disjoint triples must equal 1326*1225*1128"
+        );
+        // Astra R8 P2-1: Verify suit-balanced 260-board table includes 4-flush runouts so
+        // `AKo / AKo / AKo` has non-zero non-tie flush outcomes (not 100% 3-way tie!).
+        let ako_cls = (0..NUM_CLASSES_169).find(|&c| class169_label(c) == "AKo").unwrap();
+        let e_ako3 = tbl.entry_sorted(ako_cls, ako_cls, ako_cls);
+        let non_tie_ako3: u32 = e_ako3.ord[..12].iter().map(|&x| x as u32).sum();
+        assert!(
+            non_tie_ako3 > 0,
+            "R8 P2-1: AKo/AKo/AKo must have > 0 non-tie flush outcomes across 260 suit-balanced boards, got {:?}",
+            e_ako3.ord
         );
 
         // (a) `AA vs AA vs AA`: exact 0.0!

@@ -103,6 +103,23 @@ def _assert_canonical_sibling(primary: Path, sidecar: Path, allowed_suffixes: tu
         )
 
 
+_MANDATORY_DECLARED_SIDECARS = (".pdrtgrp", ".pdrgrp", ".pdrsob", ".pdrtc2", ".pdrtie")
+
+
+def _canonical_board_key(blen: int, bcards_row: np.ndarray) -> tuple[int, tuple[int, ...], tuple[int, ...]]:
+    """Order-invariant canonical physical board key (Astra R8 P1-4).
+
+    Flop cards `[:min(blen, 3)]` are sorted ascending so identical physical flops stored in
+    different card orders (e.g. `(10, 5, 39)` vs `(5, 10, 39)`) always share the same key,
+    while Turn (`[3]`) and River (`[4]`) street order is preserved.
+    """
+    bl = int(blen)
+    n_flop = min(bl, 3)
+    flop_sorted = tuple(sorted(int(bcards_row[i]) for i in range(n_flop)))
+    post_flop = tuple(int(bcards_row[i]) for i in range(3, bl))
+    return (bl, flop_sorted, post_flop)
+
+
 def verify_shard_manifest(
     primary: Path,
     primary_digest: str,
@@ -111,15 +128,25 @@ def verify_shard_manifest(
 ) -> bool:
     """Verify canonical `<stem>.pdrmanifest.json` cryptographic binding between primary shard and all sidecars.
 
-    Detects renamed, swapped, stale, or symlink-redirected same-size companion files (Astra R7-6).
-    A present manifest whose hashes do not match is ALWAYS rejected even under `allow_legacy_unbound=True`.
+    Detects renamed, swapped, stale, deleted-declared, or symlink-redirected companion files
+    (Astra R7-6, R8 P1-5, R8 P1-6 / Carbon R8 P1-1, P1-2).
+    - A standalone primary-only shard with ZERO sidecars (`len(sidecars) == 0`) and NO manifest file
+      is accepted cleanly without needing `--allow-legacy-unbound-sidecars`.
+    - Whenever a manifest exists, it is ALWAYS strictly validated (including every supplied sidecar
+      AND every mandatory provenance/supervision sidecar declared in the manifest, refusing silent
+      fallback if a declared `.pdrtgrp`/`.pdrgrp`/`.pdrsob`/`.pdrtc2`/`.pdrtie` was deleted), even
+      under `allow_legacy_unbound=True`!
     """
     rp = primary.resolve()
     mp = rp.with_suffix(".pdrmanifest.json")
+    if mp.is_symlink():
+        raise ValueError(f"Symlink shard manifest rejected: {mp}")
     if not mp.exists():
+        if len(sidecars) == 0:
+            return False
         if not allow_legacy_unbound:
             raise FileNotFoundError(
-                f"Missing required shard manifest {mp} binding {primary} to its sidecars "
+                f"Missing required shard manifest {mp} binding {primary} to its sidecars {sorted(sidecars)} "
                 "(re-generate with updated `pokedr-cli` or pass --allow-legacy-unbound-sidecars for legacy shards)."
             )
         return False
@@ -141,6 +168,9 @@ def verify_shard_manifest(
     sc_map = data.get("sidecars")
     if not isinstance(sc_map, dict):
         raise ValueError(f"Corrupt sidecars map in shard manifest {mp}")
+    for decl_ext, decl_dg in sc_map.items():
+        if not isinstance(decl_ext, str) or not isinstance(decl_dg, str) or len(decl_dg) != 64:
+            raise ValueError(f"Malformed sidecar entry in shard manifest {mp}: {decl_ext!r}: {decl_dg!r}")
     for ext, (sc_path, sc_digest) in sidecars.items():
         if ext not in sc_map:
             raise ValueError(
@@ -151,6 +181,32 @@ def verify_shard_manifest(
                 f"Sidecar {sc_path} SHA-256 mismatch vs shard manifest {mp}: "
                 f"manifest={str(sc_map[ext])[:16]} != actual {sc_digest[:16]} (renamed/swapped/stale sidecar rejected!)"
             )
+    # Complete manifest inventory check (Astra R8 P1-5): refuse silent fallback when a manifest
+    # declares a mandatory provenance/supervision companion that was omitted or deleted on disk!
+    for decl_ext, decl_dg in sc_map.items():
+        if decl_ext in sidecars:
+            continue
+        if decl_ext in _MANDATORY_DECLARED_SIDECARS:
+            raise ValueError(
+                f"Shard manifest {mp} declares mandatory companion {decl_ext!r} which was omitted or "
+                f"missing on disk for {primary} — refusing silent fallback!"
+            )
+        if decl_ext in (".pdreq", ".pdreq2"):
+            alt_ext = ".pdreq2" if decl_ext == ".pdreq" else ".pdreq"
+            if alt_ext not in sidecars:
+                raise ValueError(
+                    f"Shard manifest {mp} declares equity companion {decl_ext!r} which was not supplied for {primary}"
+                )
+        disk_p = rp.with_suffix(decl_ext)
+        if disk_p.exists():
+            if disk_p.is_symlink():
+                raise ValueError(f"Symlink declared companion rejected: {disk_p}")
+            disk_dg = _file_sha256(disk_p)
+            if disk_dg != decl_dg:
+                raise ValueError(
+                    f"Declared companion {disk_p} SHA-256 mismatch vs manifest {mp}: "
+                    f"manifest={decl_dg[:16]} != actual {disk_dg[:16]}"
+                )
     return True
 
 
@@ -159,16 +215,20 @@ def assign_global_disjoint_partitions(
     role_val_fracs: list[float],
     seed: int,
 ) -> tuple[list[dict[int, tuple[list[int], list[int]]]], list[int]]:
-    """Build ONE global source-provenance partition across ALL input roles (ChipEV + Tourney/ICM).
+    """Build ONE global source-provenance train/val partition across ALL input roles (ChipEV + Tourney/ICM).
 
     Each row in `role_rows[role_id]` is `(shard_idx, row_idx, keys_tuple)` where `keys_tuple`
     contains every provenance/content key that links sibling or shared rows (e.g. raw `.pdrtgrp` /
-    `.pdrgrp` IDs AND common comparable content signatures across roles). Union-Find merges all
-    rows sharing ANY key into a single global connected component, then assigns each component
-    wholly to `train` or `val` across ALL roles simultaneously (Astra R7-5).
+    `.pdrgrp` IDs, canonical physical board keys, and common comparable content signatures across
+    roles). Union-Find merges all rows sharing ANY key into a single global connected component,
+    then assigns each component wholly to `train` or `val` across ALL roles simultaneously
+    (Astra R7-5 & R8 P1-4).
 
-    Raises `ValueError` (never `assert`) if any role cannot get >= 1 train and >= 1 val row or if
-    combined train/val keys ever overlap.
+    Semantics (Astra R8 P2-3):
+    - Partitions rows into disjoint `train` and `val` splits only (no separate third test partition).
+    - Every non-empty role receives at least 1 validation row (`max(1, int(tot * val_frac))`, even
+      if `val_frac == 0`) and at least 1 training row; raises `ValueError` (never `assert`) if any
+      non-empty role spans `< 2` global components or if combined train/val keys ever overlap.
     """
     n_roles = len(role_rows)
     flat_items: list[tuple[int, int, int, tuple[object, ...]]] = []
@@ -329,15 +389,51 @@ def validate_v16_shard_bindings(
         primary_digests[rp] = dg
 
     # Enforce strict canonical sibling binding + unique paths + unique digests for EVERY companion:
-    # `.pdreq`/`.pdreq2` (BOTH ChipEV & Tourney!), `.pdrtc2`, `.pdrtie`, `.pdrtgrp`, AND `.pdrmanifest.json`!
+    # `.pdreq`/`.pdreq2`, `.pdrsob` (Sobolev supervision), `.pdrtc2`, `.pdrtie`, `.pdrtgrp`, AND `.pdrmanifest.json`!
     seen_eq_paths: set[Path] = set()
     seen_eq_dg: dict[str, Path] = {}
+    seen_sob_paths: set[Path] = set()
+    seen_sob_dg: dict[str, Path] = {}
     seen_tc2_paths: set[Path] = set()
     seen_tc2_dg: dict[str, Path] = {}
     seen_tie_paths: set[Path] = set()
     seen_tie_dg: dict[str, Path] = {}
     seen_tgrp_paths: set[Path] = set()
     seen_tgrp_dg: dict[str, Path] = {}
+
+    def _check_optional_sob(ds_p: Path, label: str, sidecars: dict[str, tuple[Path, str]]) -> None:
+        sob_p = ds_p.with_suffix(".pdrsob")
+        if not sob_p.exists():
+            return
+        _assert_canonical_sibling(ds_p, sob_p, (".pdrsob",), label)
+        rsob = sob_p.resolve()
+        if rsob in seen_sob_paths:
+            raise ValueError(f"Duplicate .pdrsob sidecar path rejected: {sob_p}")
+        seen_sob_paths.add(rsob)
+        with ds_p.open("rb") as fd:
+            if fd.read(8) != PDRDS_MAGIC:
+                raise ValueError(f"Bad .pdrds magic in {ds_p}")
+            ds_street, ds_total = struct.unpack("<IQ", fd.read(12))
+        exp_bytes = 20 + int(ds_total) * 4
+        if sob_p.stat().st_size != exp_bytes:
+            raise ValueError(
+                f"Corrupt/size-mismatch .pdrsob {sob_p}: size={sob_p.stat().st_size} != expected {exp_bytes}"
+            )
+        with sob_p.open("rb") as fs:
+            if fs.read(8) != b"PDRSOB01":
+                raise ValueError(f"Bad .pdrsob magic in {sob_p}")
+            s_street, s_total = struct.unpack("<IQ", fs.read(12))
+            if s_street != ds_street or s_total != ds_total:
+                raise ValueError(
+                    f".pdrsob header mismatch vs {ds_p}: ({s_street}, {s_total}) != ({ds_street}, {ds_total})"
+                )
+        sob_dg = _file_sha256(sob_p)
+        if sob_dg in seen_sob_dg:
+            raise ValueError(
+                f"Duplicate .pdrsob sidecar content rejected: {sob_p} matches {seen_sob_dg[sob_dg]} (sha256={sob_dg[:16]})"
+            )
+        seen_sob_dg[sob_dg] = sob_p
+        sidecars[".pdrsob"] = (sob_p, sob_dg)
 
     for ds_p, eq_p in zip(chipev_ds, chipev_eq):
         _assert_canonical_sibling(ds_p, eq_p, (".pdreq", ".pdreq2"), "chipev-equity")
@@ -352,6 +448,7 @@ def validate_v16_shard_bindings(
             )
         seen_eq_dg[eq_dg] = eq_p
         sidecars: dict[str, tuple[Path, str]] = {req_p.suffix: (eq_p, eq_dg)}
+        _check_optional_sob(ds_p, "chipev-sobolev", sidecars)
         tgrp_p = ds_p.with_suffix(".pdrtgrp")
         if tgrp_p.exists():
             _assert_canonical_sibling(ds_p, tgrp_p, (".pdrtgrp",), "chipev-tgrp")
@@ -403,6 +500,7 @@ def validate_v16_shard_bindings(
             req_p.suffix: (eq_p, eq_dg),
             ".pdrtc2": (tc_p, tc_dg),
         }
+        _check_optional_sob(ds_p, "tourney-sobolev", sidecars)
         if ti_p.exists():
             rti_p = ti_p.resolve()
             if rti_p in seen_tie_paths:
@@ -555,30 +653,29 @@ def _extract_v16_role_rows(
             mm_tc = np.memmap(tc_p, dtype=PDRTC2_DTYPE, mode="r", offset=20, shape=(ds_total,))
 
         for row_i in range(ds_total):
+            # Canonical order-invariant physical board key (flop sorted; turn/river order preserved; Astra R8 P1-4)!
+            canon_board = _canonical_board_key(int(blens[row_i]), bcards[row_i])
             # Common comparable content signature across BOTH ChipEV & Tourney roles!
             h = hashlib.blake2b(digest_size=16)
             h.update(struct.pack("<BII B", int(blens[row_i]), int(pots[row_i]), int(effs[row_i]), int(pads[row_i, 0])))
-            h.update(bytes(bcards[row_i]))
+            h.update(bytes(canon_board[1]) + bytes(canon_board[2]))
             h.update(oop_rs[row_i].tobytes())
             h.update(ip_rs[row_i].tobytes())
-            keys: list[object] = [("content_sig", h.digest())]
+            keys: list[object] = [
+                ("content_sig", h.digest()),
+                ("board", canon_board),
+            ]
             if gids is not None:
                 keys.append(("tgrp", int(gids[row_i])))
-            else:
-                if mm_tc is not None:
-                    keys.append(
-                        (
-                            "legacy_tree",
-                            int(blens[row_i]),
-                            bytes(bcards[row_i]),
-                            int(mm_tc["regime_tag"][row_i]),
-                            int(mm_tc["nash_conv_pot"][row_i].view(np.uint32)),
-                        )
+            elif mm_tc is not None:
+                keys.append(
+                    (
+                        "legacy_tree",
+                        canon_board,
+                        int(mm_tc["regime_tag"][row_i]),
+                        int(mm_tc["nash_conv_pot"][row_i].view(np.uint32)),
                     )
-                else:
-                    keys.append(("legacy_board", int(blens[row_i]), bytes(bcards[row_i])))
-            if include_board_key:
-                keys.append(("legacy_board", int(blens[row_i]), bytes(bcards[row_i])))
+                )
             rows_out.append((si, row_i, tuple(keys)))
     return rows_out, shard_totals, use_tgrp
 
@@ -594,13 +691,11 @@ def compute_global_v16_splits(
     allow_legacy_unbound_sidecars: bool = False,
     primary_digests: dict[Path, str] | None = None,
 ) -> tuple[list[tuple[np.ndarray, np.ndarray]], list[tuple[np.ndarray, np.ndarray]], str]:
-    """Build ONE global cross-role whole-tree disjoint partition across ChipEV + Tourney shards (Astra R7-5/R7-6)."""
+    """Build ONE global cross-role whole-tree & board-disjoint partition across ChipEV + Tourney shards (Astra R7-5/R8 P1-4)."""
     p_digests = primary_digests if primary_digests is not None else {}
-    ce_has_all_tgrp = all(p.with_suffix(".pdrtgrp").exists() for p in chipev_ds)
-    tn_has_all_tgrp = all(p.with_suffix(".pdrtgrp").exists() for p in tourney_ds)
-    # Whenever either role lacks `.pdrtgrp`, include common board key across BOTH roles so shared boards
-    # cannot leak between legacy ChipEV and `.pdrtgrp`-equipped Tourney!
-    include_board_key = not (ce_has_all_tgrp and tn_has_all_tgrp)
+    # ALWAYS link canonical physical board keys across BOTH roles (even when both have `.pdrtgrp`)
+    # so identical physical boards with distinct group IDs or pots can NEVER leak across train/val!
+    include_board_key = True
     seen_tgrp_dg: dict[str, Path] = {}
 
     ce_rows, ce_totals, ce_use_tgrp = _extract_v16_role_rows(
@@ -630,6 +725,26 @@ def compute_global_v16_splits(
         seed=seed,
     )
 
+    # Explicit post-partition canonical-board disjointness verification across BOTH roles (Astra R8 P1-4)!
+    tr_boards: set[object] = set()
+    va_boards: set[object] = set()
+    for role_id, rows in enumerate((ce_rows, tn_rows)):
+        row_lookup = {(si, ri): keys for si, ri, keys in rows}
+        for si, (tr_l, va_l) in per_role[role_id].items():
+            for ri in tr_l:
+                for k in row_lookup[(si, ri)]:
+                    if isinstance(k, tuple) and k[0] == "board":
+                        tr_boards.add(k)
+            for ri in va_l:
+                for k in row_lookup[(si, ri)]:
+                    if isinstance(k, tuple) and k[0] == "board":
+                        va_boards.add(k)
+    board_overlap = tr_boards & va_boards
+    if board_overlap:
+        raise ValueError(
+            f"Canonical board leakage detected across train/val after global partitioning: {len(board_overlap)} board(s)!"
+        )
+
     def to_shard_splits(role_map: dict[int, tuple[list[int], list[int]]], totals: list[int]):
         out = []
         for si, tot in enumerate(totals):
@@ -643,8 +758,8 @@ def compute_global_v16_splits(
 
     ce_splits = to_shard_splits(per_role[0], ce_totals)
     tn_splits = to_shard_splits(per_role[1], tn_totals)
-    ce_mode = ".pdrtgrp" if ce_use_tgrp else "legacy_board+content_sig"
-    tn_mode = ".pdrtgrp" if tn_use_tgrp else "legacy_tree+content_sig"
+    ce_mode = ".pdrtgrp+board" if ce_use_tgrp else "board+content_sig"
+    tn_mode = ".pdrtgrp+board" if tn_use_tgrp else "legacy_tree+board+content_sig"
     mode = f"global-union({stats[0]} comps | ce={ce_mode}, tn={tn_mode})"
     return ce_splits, tn_splits, mode
 

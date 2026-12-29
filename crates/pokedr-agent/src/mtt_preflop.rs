@@ -18,6 +18,7 @@ use crate::fgs::{terminal_tournament_equities, tournament_equities};
 use crate::icm_preflop::{
     Deck52Geometry, Exact3WayClassTable, IcmPreflopSpot, eval_2opp_joint_prob_52,
     eval_3way_showdown_exact, eval_allin2_active_3player_exact, eval_allin2_bystander_exact,
+    exact_antisym_eq_tp,
 };
 use crate::preflop_solver::{
     NUM_CLASSES_169, PreflopEquityTable, class169_combo_count, class169_label,
@@ -365,7 +366,11 @@ fn allocate_hu_leaf_bystander_utilities(
     let ip = meta.ip;
     let hc = &meta.hu_curve;
     let b_total = (meta.total_pool - mean_uo - mean_ui).max(0.0);
-    let e_bar = ((mean_uo - hc.u_fold_oop) / hc.d_eff_oop.max(1e-12)).clamp(0.0, 1.0);
+    let e_bar = if hc.d_eff_oop > 1e-15 {
+        ((mean_uo - hc.u_fold_oop) / hc.d_eff_oop).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
     let mut b_base = vec![0.0f64; n_players];
     let mut b_delta = vec![0.0f64; n_players];
     let mut sum_base = 0.0f64;
@@ -403,6 +408,13 @@ fn allocate_hu_leaf_bystander_utilities(
         for s in 0..n_players {
             if s != oop && s != ip {
                 u_by[s] = b_base[s] * scale;
+            }
+        }
+    } else if b_total > 0.0 {
+        let share = b_total / (n_players - 2) as f64;
+        for s in 0..n_players {
+            if s != oop && s != ip {
+                u_by[s] = share;
             }
         }
     }
@@ -507,19 +519,22 @@ pub fn audit_mtt_leaf_g6_backup(
         let exp_meta = expected_hu_meta.get(&lf.key).ok_or_else(|| {
             format!("G6 unexpected exported HU flop leaf key {:?} not in rebuilt spot tree", lf.key)
         })?;
-        // Reject non-finite or negative fields unconditionally on EVERY leaf (including ranges; Astra R5 P1-3B & R6 P1-5)!
+        // Reject non-finite, negative, or active-seat-polluted fields UNCONDITIONALLY on EVERY leaf
+        // (including zero-reach leaves; Astra R5 P1-3B, R6 P1-5, R8 P1-7)!
         if !lf.reach_prob.is_finite()
             || lf.reach_prob < 0.0
             || !lf.leaf_mean_uo.is_finite()
+            || lf.leaf_mean_uo < -1e-12
             || !lf.leaf_mean_ui.is_finite()
-            || lf.leaf_bystander_u.iter().any(|u| !u.is_finite())
+            || lf.leaf_mean_ui < -1e-12
+            || lf.leaf_bystander_u.iter().any(|&u| !u.is_finite() || u < -1e-12)
             || lf.base_rem_stacks.iter().any(|s| !s.is_finite() || *s < 0.0)
             || lf.oop_range_169.iter().any(|r| !r.is_finite() || *r < 0.0)
             || lf.ip_range_169.iter().any(|r| !r.is_finite() || *r < 0.0)
         {
             return Err(format!(
-                "G6 leaf {} contains non-finite or invalid exported values/ranges (reach={}, uo={}, ui={})",
-                lf.key, lf.reach_prob, lf.leaf_mean_uo, lf.leaf_mean_ui
+                "G6 leaf {} contains non-finite or negative exported values/ranges (reach={}, uo={}, ui={}, byst={:?})",
+                lf.key, lf.reach_prob, lf.leaf_mean_uo, lf.leaf_mean_ui, lf.leaf_bystander_u
             ));
         }
         if lf.base_rem_stacks.len() != n || lf.leaf_bystander_u.len() != n {
@@ -528,6 +543,14 @@ pub fn audit_mtt_leaf_g6_backup(
                 lf.key,
                 lf.base_rem_stacks.len(),
                 lf.leaf_bystander_u.len()
+            ));
+        }
+        if !(lf.leaf_bystander_u[lf.oop_seat].abs() < 1e-12
+            && lf.leaf_bystander_u[lf.ip_seat].abs() < 1e-12)
+        {
+            return Err(format!(
+                "G6 leaf {} non-zero bystander entry on active seats (oop={} ip={}): {:?}",
+                lf.key, lf.oop_seat, lf.ip_seat, lf.leaf_bystander_u
             ));
         }
         if (lf.oop_seat, lf.ip_seat, lf.pot, lf.eff_stack, lf.oop_stack, lf.ip_stack, lf.can_donk)
@@ -593,15 +616,23 @@ pub fn audit_mtt_leaf_g6_backup(
             seat_masses[s] = m_s;
             expected_reach *= m_s;
         }
-        if !((lf.reach_prob - expected_reach).abs() < 1e-4) {
+        // Astra R8 P1-7: Strict reach verification — when reconstructed reach is zero/negligible
+        // (`<= 1e-12`), reject any positive exported reach `> 1e-12` (never mask under `1e-4` tol!).
+        let structurally_zero = seat_masses.iter().any(|&m| m <= 1e-18);
+        let reach_tol = if structurally_zero || expected_reach <= 1e-12 {
+            1e-12
+        } else {
+            1e-4 * expected_reach.max(1e-4)
+        };
+        if !((lf.reach_prob - expected_reach).abs() <= reach_tol) {
             return Err(format!(
-                "G6 leaf {} reach_prob mismatch: exported={:.6e} vs policy-reconstructed={:.6e}",
+                "G6 leaf {} reach_prob mismatch: exported={:.6e} vs policy-reconstructed={:.6e} (tol={reach_tol:.1e})",
                 lf.key, lf.reach_prob, expected_reach
             ));
         }
         // Astra R7-7: ALWAYS validate BOTH exported 169-class OOP/IP ranges against
-        // policy-reconstructed reaches BEFORE the reach-based utility-reeval skip, using the
-        // exporter's exact normalization convention (`mass.max(1e-12)`)!
+        // policy-reconstructed reaches BEFORE any zero-reach skip, using the exporter's exact
+        // normalization convention (`mass.max(1e-12)`)!
         let mo_rec = seat_masses[lf.oop_seat].max(1e-12);
         let mi_rec = seat_masses[lf.ip_seat].max(1e-12);
         for c in 0..NUM_CLASSES_169 {
@@ -622,7 +653,31 @@ pub fn audit_mtt_leaf_g6_backup(
                 ));
             }
         }
-        if expected_reach <= 1e-12 {
+        // Astra R8 P1-7: Enforce explicit legal utility representation on zero/near-zero reach leaves!
+        // - Structurally zero-reach (`any seat mass <= 1e-18`): exported utilities MUST be exact zeros.
+        // - Near-zero reach (`<= 1e-12` but all seats > 1e-18): exported utilities MUST be either
+        //   exact zeros OR exact pool-conserving utilities (`|uo + ui + sum(by) - pool| < 1e-12 * pool`).
+        if structurally_zero || expected_reach <= 1e-12 {
+            let is_all_zero = lf.leaf_mean_uo.abs() < 1e-12
+                && lf.leaf_mean_ui.abs() < 1e-12
+                && lf.leaf_bystander_u.iter().all(|&u| u.abs() < 1e-12);
+            if structurally_zero {
+                if !is_all_zero {
+                    return Err(format!(
+                        "G6 structurally zero-reach leaf {} MUST export zero utilities (got uo={:.6} ui={:.6} byst={:?})",
+                        lf.key, lf.leaf_mean_uo, lf.leaf_mean_ui, lf.leaf_bystander_u
+                    ));
+                }
+            } else if !is_all_zero {
+                let by_sum_z: f64 = lf.leaf_bystander_u.iter().sum();
+                let cons_z = (lf.leaf_mean_uo + lf.leaf_mean_ui + by_sum_z - pool).abs();
+                if !(cons_z < 1e-12 * pool_scale) {
+                    return Err(format!(
+                        "G6 near-zero-reach leaf {} non-zero utilities fail conservation: err={cons_z:.3e} (uo={:.6} ui={:.6} by_sum={:.6} pool={:.6})",
+                        lf.key, lf.leaf_mean_uo, lf.leaf_mean_ui, by_sum_z, pool
+                    ));
+                }
+            }
             continue;
         }
 
@@ -691,17 +746,41 @@ pub fn audit_mtt_leaf_g6_backup(
             if s_wo > 1e-18 && s_wi > 1e-18 {
                 hc_exact.project_range_means_to_hull(s_no / s_wo, s_ni / s_wi)
             } else {
-                (mo_2p, mi_2p)
+                hc_exact.project_range_means_to_hull(mo_2p, mi_2p)
             }
+        } else if n == 2 {
+            hc_exact.project_range_means_to_hull(mo_2p, mi_2p)
         } else {
             (mo_2p, mi_2p)
         };
 
         // 1. Hull feasibility check on BOTH raw 2p re-evaluated AND directly exported active means (< 1e-5, NaN-safe!)
+        //    For flat tournament utility curves (`d_eff == 0`, Astra R8 P0-1), explicitly certify
+        //    exact constant utility `leaf_mean == u_fold` to `< 1e-12 * pool_scale`!
+        if hc_exact.is_flat_oop() && !((lf.leaf_mean_uo - hc_exact.u_fold_oop).abs() < 1e-12 * pool_scale) {
+            return Err(format!(
+                "G6 flat-OOP leaf {} violated exact constant utility: exported={:.12} vs u_fold={:.12}",
+                lf.key, lf.leaf_mean_uo, hc_exact.u_fold_oop
+            ));
+        }
+        if hc_exact.is_flat_ip() && !((lf.leaf_mean_ui - hc_exact.u_fold_ip).abs() < 1e-12 * pool_scale) {
+            return Err(format!(
+                "G6 flat-IP leaf {} violated exact constant utility: exported={:.12} vs u_fold={:.12}",
+                lf.key, lf.leaf_mean_ui, hc_exact.u_fold_ip
+            ));
+        }
         let (po, pi) = hc_exact.project_range_means_to_hull(mo_2p, mi_2p);
         let hull_err_re = ((mo_2p - po).powi(2) + (mi_2p - pi).powi(2)).sqrt();
-        let exp_mo = (lf.leaf_mean_uo - hc_exact.u_fold_oop) / hc_exact.d_eff_oop.max(1e-12);
-        let exp_mi = (lf.leaf_mean_ui - hc_exact.u_fold_ip) / hc_exact.d_eff_ip.max(1e-12);
+        let exp_mo = if hc_exact.d_eff_oop > 1e-15 {
+            (lf.leaf_mean_uo - hc_exact.u_fold_oop) / hc_exact.d_eff_oop
+        } else {
+            0.0
+        };
+        let exp_mi = if hc_exact.d_eff_ip > 1e-15 {
+            (lf.leaf_mean_ui - hc_exact.u_fold_ip) / hc_exact.d_eff_ip
+        } else {
+            0.0
+        };
         let (epo, epi) = hc_exact.project_range_means_to_hull(exp_mo, exp_mi);
         let hull_err_exp = ((exp_mo - epo).powi(2) + (exp_mi - epi).powi(2)).sqrt();
         let hull_err = hull_err_re.max(hull_err_exp);
@@ -714,29 +793,10 @@ pub fn audit_mtt_leaf_g6_backup(
         }
         max_hull_err = max_hull_err.max(hull_err);
 
-        // 2. Direct CFR-exported leaf conservation (< 1e-12 * pool) & non-negativity (NaN-safe!)
-        if lf.leaf_bystander_u.iter().any(|&u| !(u >= -1e-12)) {
-            return Err(format!(
-                "G6 leaf {} negative/non-finite bystander utility: {:?}",
-                lf.key, lf.leaf_bystander_u
-            ));
-        }
-        if !(lf.leaf_bystander_u[lf.oop_seat].abs() < 1e-12
-            && lf.leaf_bystander_u[lf.ip_seat].abs() < 1e-12)
-        {
-            return Err(format!(
-                "G6 leaf {} non-zero bystander entry on active seats (oop={} ip={}): {:?}",
-                lf.key, lf.oop_seat, lf.ip_seat, lf.leaf_bystander_u
-            ));
-        }
+        // 2. Direct CFR-exported leaf conservation (`< 1e-12 * pool` for ALL player counts `N >= 2`; Astra R8 P1-2)!
         let by_sum: f64 = lf.leaf_bystander_u.iter().sum();
         let cons_err = (lf.leaf_mean_uo + lf.leaf_mean_ui + by_sum - pool).abs();
-        let cons_tol = if n > 2 {
-            1e-12 * pool_scale
-        } else {
-            // Pure 2-player HU leaves have zero bystanders; active means reflect `f32` ValueNet output precision (~1e-7).
-            1e-5 * pool_scale
-        };
+        let cons_tol = 1e-12 * pool_scale;
         if !(cons_err < cons_tol) {
             return Err(format!(
                 "G6 leaf {} conservation error {cons_err:.3e} >= {cons_tol:.1e} (uo={:.6} ui={:.6} by_sum={:.6} pool={:.6})",
@@ -781,7 +841,11 @@ pub fn audit_mtt_leaf_g6_backup(
             let u_iwe = spot.eval_terminal_equities(&s_iwe)?;
 
             let b_total = (pool - lf.leaf_mean_uo - lf.leaf_mean_ui).max(0.0);
-            let e_bar = ((lf.leaf_mean_uo - hc_exact.u_fold_oop) / hc_exact.d_eff_oop.max(1e-12)).clamp(0.0, 1.0);
+            let e_bar = if hc_exact.d_eff_oop > 1e-15 {
+                ((lf.leaf_mean_uo - hc_exact.u_fold_oop) / hc_exact.d_eff_oop).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
             let mut b_base = vec![0.0f64; n];
             let mut b_delta = vec![0.0f64; n];
             let mut sum_base = 0.0f64;
@@ -1275,29 +1339,31 @@ fn build_mtt_tree(
 
     let mut actions: Vec<MttPreflopAction> = Vec::with_capacity(4);
     let max_contenders = spot.max_allin_players.clamp(2, 3);
-    // Exact count of OTHER live seats unavoidably committed to the current pot:
-    // - already `allin`, OR
-    // - already matched `highest_live_bet` (covers BB/SB in unopened pots AND raisers/callers!), OR
-    // - acted/raised on the current raise level.
-    // Induction invariant: every valid root satisfies `committed <= max_contenders`, and every
-    // non-fold entry requires `other_committed < max_contenders` (non-all-in raises also require
-    // `active_allin_count + 1 < max_contenders`), making >3-way showdowns mathematically impossible!
-    let other_committed = live_seats
-        .iter()
-        .filter(|&&p| {
-            p != seat
-                && ((st.allin & (1u16 << p)) != 0
-                    || st.live_bets[p] >= st.highest_live_bet
-                    || (st.num_raises > 0
-                        && (st.last_raiser == Some(p)
-                            || (st.acted_since_raise & (1u16 << p)) != 0)))
-        })
-        .count();
+    // Astra R8 P1-1: Prospective-wager contender admission matching `icm_preflop.rs`!
+    // Given a prospective live bet level `new_highest_live >= st.highest_live_bet`, the other live
+    // seats unavoidably committed at that bet level are those ALREADY `allin` OR with
+    // `live_bets[p] >= new_highest_live`. Any non-all-in seat with `live_bets[p] < new_highest_live`
+    // faces a positive call and CAN fold — so raising/shoving over BB (e.g. SB iso-shoving 2000 on
+    // `[40, 40, 2000, 2000]`) leaves BB foldable (`other_committed_at(2000) == 2 < 3`), while
+    // calling `100` keeps BB committed (`other_committed_at(100) == 3 >= 3`, properly suppressed)!
+    // Induction invariant: every valid state satisfies `committed(st) <= max_contenders`, and every
+    // non-fold action requires `other_committed_at(new_highest) < max_contenders`, so NO terminal
+    // can ever exceed `max_contenders` contenders!
+    let other_committed_at = |new_highest_live: u32| -> usize {
+        live_seats
+            .iter()
+            .filter(|&&p| {
+                p != seat
+                    && ((st.allin & (1u16 << p)) != 0 || st.live_bets[p] >= new_highest_live)
+            })
+            .count()
+    };
+    let other_committed_call = other_committed_at(st.highest_live_bet);
 
     if can_act_count == 1 && to_call > 0 {
         // Every other live seat is ALREADY all-in: only Fold or Call/AllIn-Call is legal!
         actions.push(MttPreflopAction::Fold);
-        if other_committed < max_contenders {
+        if other_committed_call < max_contenders {
             if rem <= to_call {
                 actions.push(MttPreflopAction::AllIn(max_live_to));
             } else {
@@ -1305,14 +1371,14 @@ fn build_mtt_tree(
             }
         }
     } else if st.num_raises == 0 {
-        // Unopened pot (or SB limped into BB option).
+        // Unopened pot (or SB limped into BB option, or sub-BB short-stack all-ins).
         if to_call > 0 {
             actions.push(MttPreflopAction::Fold);
             if rem <= to_call {
-                if other_committed < max_contenders {
+                if other_committed_call < max_contenders {
                     actions.push(MttPreflopAction::AllIn(max_live_to));
                 }
-            } else if other_committed < max_contenders
+            } else if other_committed_call < max_contenders
                 && ((seat == spot.sb_seat() && spot.allow_sb_limp && st.caller_count == 0)
                     || active_allin_count + 1 == max_contenders)
             {
@@ -1332,7 +1398,7 @@ fn build_mtt_tree(
             spot.open_size_bb
         };
         let open_to = ((open_mult * bb as f32).round() as u32).max(st.highest_live_bet + bb);
-        if other_committed < max_contenders
+        if other_committed_at(open_to) < max_contenders
             && active_allin_count + 1 < max_contenders
             && open_to < max_live_to
             && open_to < (eff_live as f32 * 0.60) as u32
@@ -1340,8 +1406,8 @@ fn build_mtt_tree(
             actions.push(MttPreflopAction::Open(open_to));
         }
         // Direct open-shove when short-stacked (<= 18 BB effective or open commits stack),
-        // OR when covering an opponent at <= 30 BB effective — strictly payout/FGS-independent
-        // so Tournament FGS-1 and ChipEV share the EXACT same action topology (fixes Astra R5 P0-1!).
+        // OR when covering an opponent at <= 30 BB effective, OR as a legal isolation shove when
+        // `active_allin_count + 1 == max_contenders` (matching `icm_preflop.rs` on `[40,40,2000,2000]`)!
         let min_opp_live = live_seats
             .iter()
             .filter(|&&p| p != seat)
@@ -1349,9 +1415,13 @@ fn build_mtt_tree(
             .min()
             .unwrap_or(u32::MAX);
         let is_cover_shove = max_live_to > min_opp_live && eff_live <= 30 * bb;
-        if (eff_live <= 18 * bb || is_cover_shove || open_to >= (eff_live as f32 * 0.60) as u32)
+        let is_cap_iso_shove = active_allin_count + 1 == max_contenders;
+        if (eff_live <= 18 * bb
+            || is_cover_shove
+            || is_cap_iso_shove
+            || open_to >= (eff_live as f32 * 0.60) as u32)
             && max_live_to > st.highest_live_bet
-            && other_committed < max_contenders
+            && other_committed_at(max_live_to) < max_contenders
             && active_allin_count < max_contenders
         {
             actions.push(MttPreflopAction::AllIn(max_live_to));
@@ -1366,23 +1436,31 @@ fn build_mtt_tree(
             .unwrap_or(false);
 
         if is_facing_allin {
-            // Facing open-shove: can only call all-in (or call if covering) up to `max_contenders`
-            if other_committed < max_contenders {
+            // Facing open-shove: can call up to `max_contenders`, OR iso-shove over a short all-in
+            // when another non-all-in player remains behind (`can_act_count > 1`)!
+            if other_committed_call < max_contenders {
                 if rem <= to_call {
                     actions.push(MttPreflopAction::AllIn(max_live_to));
                 } else {
                     actions.push(MttPreflopAction::Call);
                 }
             }
+            if can_act_count > 1
+                && max_live_to > st.highest_live_bet
+                && other_committed_at(max_live_to) < max_contenders
+                && active_allin_count < max_contenders
+            {
+                actions.push(MttPreflopAction::AllIn(max_live_to));
+            }
         } else {
             // Short-stack all-in call (`rem <= to_call`) is ALWAYS legal up to `max_contenders`
             // (even when `caller_count > 0`, routing cleanly to `AllIn3` showdown!).
             // Non-all-in flat call requires `caller_count == 0` to keep non-all-in Flops strictly HU!
             if rem <= to_call {
-                if other_committed < max_contenders {
+                if other_committed_call < max_contenders {
                     actions.push(MttPreflopAction::AllIn(max_live_to));
                 }
-            } else if st.caller_count == 0 && other_committed < max_contenders {
+            } else if st.caller_count == 0 && other_committed_call < max_contenders {
                 actions.push(MttPreflopAction::Call);
             }
             // 3-Bet / Squeeze
@@ -1401,17 +1479,19 @@ fn build_mtt_tree(
             let squeeze_bonus = if st.caller_count > 0 { st.highest_live_bet } else { 0 };
             let three_bet_to = ((st.highest_live_bet as f32 * mult).round() as u32 + squeeze_bonus)
                 .max(st.highest_live_bet + bb);
-            if other_committed < max_contenders
+            if other_committed_at(three_bet_to) < max_contenders
                 && active_allin_count + 1 < max_contenders
                 && three_bet_to < max_live_to
                 && three_bet_to < (eff_live as f32 * 0.58) as u32
             {
                 actions.push(MttPreflopAction::ThreeBet(three_bet_to));
             }
-            // 3-Bet All-In jam (<= 35 BB effective or 3-bet commits stack)
-            if (eff_live <= 35 * bb || three_bet_to >= (eff_live as f32 * 0.58) as u32)
+            // 3-Bet All-In jam (<= 35 BB effective or 3-bet commits stack or cap iso-shove)
+            if (eff_live <= 35 * bb
+                || active_allin_count + 1 == max_contenders
+                || three_bet_to >= (eff_live as f32 * 0.58) as u32)
                 && max_live_to > st.highest_live_bet
-                && other_committed < max_contenders
+                && other_committed_at(max_live_to) < max_contenders
                 && active_allin_count < max_contenders
             {
                 actions.push(MttPreflopAction::AllIn(max_live_to));
@@ -1426,15 +1506,22 @@ fn build_mtt_tree(
             .unwrap_or(false);
 
         if is_facing_allin {
-            if other_committed < max_contenders {
+            if other_committed_call < max_contenders {
                 if rem <= to_call {
                     actions.push(MttPreflopAction::AllIn(max_live_to));
                 } else {
                     actions.push(MttPreflopAction::Call);
                 }
             }
+            if can_act_count > 1
+                && max_live_to > st.highest_live_bet
+                && other_committed_at(max_live_to) < max_contenders
+                && active_allin_count < max_contenders
+            {
+                actions.push(MttPreflopAction::AllIn(max_live_to));
+            }
         } else {
-            // Flat-call 3-bet: short-stack all-in call allowed whenever `other_committed < max_contenders`;
+            // Flat-call 3-bet: short-stack all-in call allowed whenever `other_committed_call < max_contenders`;
             // non-all-in flat call strictly HU closing (`!other_unacted && caller_count == 0`).
             let other_unacted = live_seats.iter().any(|&p| {
                 p != seat
@@ -1442,16 +1529,16 @@ fn build_mtt_tree(
                     && (st.acted_since_raise & (1u16 << p)) == 0
             });
             if rem <= to_call {
-                if other_committed < max_contenders {
+                if other_committed_call < max_contenders {
                     actions.push(MttPreflopAction::AllIn(max_live_to));
                 }
-            } else if !other_unacted && st.caller_count == 0 && other_committed < max_contenders {
+            } else if !other_unacted && st.caller_count == 0 && other_committed_call < max_contenders {
                 actions.push(MttPreflopAction::Call);
             }
             // 4-Bet (deep enough: >= 45 BB effective)
             let four_bet_to = ((st.highest_live_bet as f32 * spot.four_bet_mult).round() as u32)
                 .max(st.highest_live_bet + bb);
-            if other_committed < max_contenders
+            if other_committed_at(four_bet_to) < max_contenders
                 && active_allin_count + 1 < max_contenders
                 && eff_live >= 45 * bb
                 && four_bet_to < max_live_to
@@ -1460,7 +1547,7 @@ fn build_mtt_tree(
                 actions.push(MttPreflopAction::FourBet(four_bet_to));
             }
             if max_live_to > st.highest_live_bet
-                && other_committed < max_contenders
+                && other_committed_at(max_live_to) < max_contenders
                 && active_allin_count < max_contenders
             {
                 actions.push(MttPreflopAction::AllIn(max_live_to));
@@ -1479,23 +1566,30 @@ fn build_mtt_tree(
                 && (st.acted_since_raise & (1u16 << p)) == 0
         });
         if is_facing_allin {
-            if other_committed < max_contenders {
+            if other_committed_call < max_contenders {
                 if rem <= to_call {
                     actions.push(MttPreflopAction::AllIn(max_live_to));
                 } else {
                     actions.push(MttPreflopAction::Call);
                 }
             }
+            if can_act_count > 1
+                && max_live_to > st.highest_live_bet
+                && other_committed_at(max_live_to) < max_contenders
+                && active_allin_count < max_contenders
+            {
+                actions.push(MttPreflopAction::AllIn(max_live_to));
+            }
         } else {
             if rem <= to_call {
-                if other_committed < max_contenders {
+                if other_committed_call < max_contenders {
                     actions.push(MttPreflopAction::AllIn(max_live_to));
                 }
-            } else if !other_unacted && st.caller_count == 0 && other_committed < max_contenders {
+            } else if !other_unacted && st.caller_count == 0 && other_committed_call < max_contenders {
                 actions.push(MttPreflopAction::Call);
             }
             if max_live_to > st.highest_live_bet
-                && other_committed < max_contenders
+                && other_committed_at(max_live_to) < max_contenders
                 && active_allin_count < max_contenders
             {
                 actions.push(MttPreflopAction::AllIn(max_live_to));
@@ -1824,11 +1918,10 @@ fn eval_mtt_terminals(
                                 continue;
                             }
                             let pw = eq_table.pair_weight[row + b] as f64 * rb;
-                            let eq = eq_table.equity[row + b] as f64;
-                            let tie = eq_table.tie_prob[row + b] as f64;
-                            let win = (eq - 0.5 * tie).clamp(0.0, 1.0);
-                            let lose = (1.0 - win - tie).clamp(0.0, 1.0);
-                            let u_ab = win * u_p0_wins[p0] + lose * u_p1_wins[p0] + tie * u_tie[p0];
+                            let (eq, tie) = exact_antisym_eq_tp(eq_table, a, b);
+                            let du = u_p0_wins[p0] - u_p1_wins[p0];
+                            let tb = u_tie[p0] - 0.5 * (u_p0_wins[p0] + u_p1_wins[p0]);
+                            let u_ab = u_p1_wins[p0] + eq * du + tie * tb;
                             sum_u += pw * u_ab;
                         }
                         val_node[p0][a] = other_a * sum_u * inv_1225_wa;
@@ -1854,11 +1947,10 @@ fn eval_mtt_terminals(
                                 continue;
                             }
                             let pw = eq_table.pair_weight[row + a] as f64 * ra;
-                            let eq = eq_table.equity[row + a] as f64;
-                            let tie = eq_table.tie_prob[row + a] as f64;
-                            let win = (eq - 0.5 * tie).clamp(0.0, 1.0);
-                            let lose = (1.0 - win - tie).clamp(0.0, 1.0);
-                            let u_ba = win * u_p1_wins[p1] + lose * u_p0_wins[p1] + tie * u_tie[p1];
+                            let (eq, tie) = exact_antisym_eq_tp(eq_table, b, a);
+                            let du = u_p1_wins[p1] - u_p0_wins[p1];
+                            let tb = u_tie[p1] - 0.5 * (u_p0_wins[p1] + u_p1_wins[p1]);
+                            let u_ba = u_p0_wins[p1] + eq * du + tie * tb;
                             sum_u += pw * u_ba;
                         }
                         val_node[p1][b] = other_b * sum_u * inv_1225_wb;
@@ -2071,6 +2163,51 @@ fn eval_mtt_terminals(
                     }
                     let m_excl: Vec<[f64; NUM_CLASSES_169]> =
                         (0..n_players).map(compute_m_excl_for_seat).collect();
+                    if n_players == 2 {
+                        // Astra R8 P1-2 & P0-1: Exact `f64` `conv(Gamma)` projection + exact 2-player
+                        // prize-pool closure (`< 1e-14 * Pool`, zero `f32` rounding residual, exact flat preservation)!
+                        let mut sum_no = 0.0f64;
+                        let mut sum_wo = 0.0f64;
+                        let mut sum_ni = 0.0f64;
+                        let mut sum_wi = 0.0f64;
+                        for c in 0..NUM_CLASSES_169 {
+                            let wo = class_prob[c] * r_oop[c] * m_excl[ip][c];
+                            let wi = class_prob[c] * r_ip[c] * m_excl[oop][c];
+                            sum_no += wo * (u_oop_norm[c] as f64);
+                            sum_wo += wo;
+                            sum_ni += wi * (u_ip_norm[c] as f64);
+                            sum_wi += wi;
+                        }
+                        let (shift_uo, shift_ui) = if sum_wo > 1e-18 && sum_wi > 1e-18 {
+                            let mo2 = sum_no / sum_wo;
+                            let mi2 = sum_ni / sum_wi;
+                            let (po2, pi2) = hc.project_range_means_to_hull(mo2, mi2);
+                            let mut so = hc.d_eff_oop * (po2 - mo2);
+                            let mut si = hc.d_eff_ip * (pi2 - mi2);
+                            let uo_proj = hc.u_fold_oop + hc.d_eff_oop * po2;
+                            let ui_proj = hc.u_fold_ip + hc.d_eff_ip * pi2;
+                            let pool_err = meta.total_pool - (uo_proj + ui_proj);
+                            match (hc.is_flat_oop(), hc.is_flat_ip()) {
+                                (true, true) => {}
+                                (true, false) => si += pool_err,
+                                (false, true) => so += pool_err,
+                                (false, false) => {
+                                    so += 0.5 * pool_err;
+                                    si += 0.5 * pool_err;
+                                }
+                            }
+                            (so, si)
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        for c in 0..NUM_CLASSES_169 {
+                            let u_a = hc.u_fold_oop + hc.d_eff_oop * (u_oop_norm[c] as f64) + shift_uo;
+                            let u_b = hc.u_fold_ip + hc.d_eff_ip * (u_ip_norm[c] as f64) + shift_ui;
+                            val_node[oop][c] = m_excl[ip][c] * u_a;
+                            val_node[ip][c] = m_excl[oop][c] * u_b;
+                        }
+                        return;
+                    }
                     let mut sum_uo = 0.0f64;
                     let mut sum_ui = 0.0f64;
                     let mut sum_wo = 0.0f64;
@@ -2101,49 +2238,56 @@ fn eval_mtt_terminals(
                         sum_ui += w_b * u_b;
                         sum_wi += w_b;
                     }
-                    if n_players > 2 {
-                        let mean_uo = if sum_wo > 1e-18 {
-                            sum_uo / sum_wo
-                        } else {
-                            0.5 * (meta.u_oop_win[oop] + meta.u_ip_win[oop])
-                        };
-                        let mean_ui = if sum_wi > 1e-18 {
-                            sum_ui / sum_wi
-                        } else {
-                            0.5 * (meta.u_oop_win[ip] + meta.u_ip_win[ip])
-                        };
-                        let u_by = allocate_hu_leaf_bystander_utilities(
-                            meta, n_players, mean_uo, mean_ui,
-                        );
-                        for s in 0..n_players {
-                            if s == oop || s == ip {
-                                continue;
-                            }
-                            let us = u_by[s];
-                            for a in 0..NUM_CLASSES_169 {
-                                let mut reach_s = 1.0f64;
-                                for j in 0..n_players {
-                                    if j != s {
-                                        reach_s *= m_excl[j][a];
-                                    }
+                    let mean_uo = if sum_wo > 1e-18 {
+                        sum_uo / sum_wo
+                    } else if hc.is_flat_oop() {
+                        hc.u_fold_oop
+                    } else {
+                        0.5 * (meta.u_oop_win[oop] + meta.u_ip_win[oop])
+                    };
+                    let mean_ui = if sum_wi > 1e-18 {
+                        sum_ui / sum_wi
+                    } else if hc.is_flat_ip() {
+                        hc.u_fold_ip
+                    } else {
+                        0.5 * (meta.u_oop_win[ip] + meta.u_ip_win[ip])
+                    };
+                    let u_by = allocate_hu_leaf_bystander_utilities(
+                        meta, n_players, mean_uo, mean_ui,
+                    );
+                    for s in 0..n_players {
+                        if s == oop || s == ip {
+                            continue;
+                        }
+                        let us = u_by[s];
+                        for a in 0..NUM_CLASSES_169 {
+                            let mut reach_s = 1.0f64;
+                            for j in 0..n_players {
+                                if j != s {
+                                    reach_s *= m_excl[j][a];
                                 }
-                                val_node[s][a] = reach_s * us;
                             }
+                            val_node[s][a] = reach_s * us;
                         }
                     }
                     return;
                 }
 
                 // Legacy `PDRPFVN1/2` fallback: 1,755-Flop-integrated conditional ChipEV pot shares + concavity mapping!
+                let hc_leg = &meta.hu_curve;
                 let m_excl: Vec<[f64; NUM_CLASSES_169]> =
                     (0..n_players).map(compute_m_excl_for_seat).collect();
-                let (cond_ip, cond_oop) = pvn.evaluate_cond_ev_both(
-                    meta.pot,
-                    meta.eff_stack,
-                    meta.can_donk,
-                    &ip_f32,
-                    &oop_f32,
-                );
+                let (cond_ip, cond_oop) = if hc_leg.is_flat_oop() && hc_leg.is_flat_ip() {
+                    ([0.0f32; NUM_CLASSES_169], [0.0f32; NUM_CLASSES_169])
+                } else {
+                    pvn.evaluate_cond_ev_both(
+                        meta.pot,
+                        meta.eff_stack,
+                        meta.can_donk,
+                        &ip_f32,
+                        &oop_f32,
+                    )
+                };
 
                 let map_utility = |e: f64, u0: f64, u1: f64, u_win_ex: f64, u_lose_ex: f64| -> f64 {
                     let lin = if e <= 1.0 {
@@ -2163,47 +2307,165 @@ fn eval_mtt_terminals(
                     * (spr_f / (spr_f + 0.5))
                     * (meta.bf_ip_allin / meta.bf_oop_allin).ln().clamp(-2.0, 2.0);
 
+                if n_players == 2 {
+                    // Astra R8 P1-2 & P1-3: Exact `f64` conservation & flat-utility preservation on 2p legacy HuFlop!
+                    let mut u_oop_arr = [0.0f64; NUM_CLASSES_169];
+                    let mut u_ip_arr = [0.0f64; NUM_CLASSES_169];
+                    let mut sum_uo = 0.0f64;
+                    let mut sum_wo = 0.0f64;
+                    let mut sum_ui = 0.0f64;
+                    let mut sum_wi = 0.0f64;
+                    for c in 0..NUM_CLASSES_169 {
+                        let u_a = if hc_leg.is_flat_oop() {
+                            hc_leg.u_fold_oop
+                        } else {
+                            let e = (cond_oop[c] as f64 + coercion_to_oop).clamp(0.0, 1.0 + spr_f);
+                            map_utility(
+                                e,
+                                meta.u_ip_win[oop],
+                                meta.u_oop_win[oop],
+                                meta.u_oop_win_extra[oop],
+                                meta.u_ip_win_extra[oop],
+                            )
+                        };
+                        let u_b = if hc_leg.is_flat_ip() {
+                            hc_leg.u_fold_ip
+                        } else {
+                            let e = (cond_ip[c] as f64 - coercion_to_oop).clamp(0.0, 1.0 + spr_f);
+                            map_utility(
+                                e,
+                                meta.u_oop_win[ip],
+                                meta.u_ip_win[ip],
+                                meta.u_ip_win_extra[ip],
+                                meta.u_oop_win_extra[ip],
+                            )
+                        };
+                        u_oop_arr[c] = u_a;
+                        u_ip_arr[c] = u_b;
+                        let wo = class_prob[c] * r_oop[c] * m_excl[ip][c];
+                        let wi = class_prob[c] * r_ip[c] * m_excl[oop][c];
+                        sum_uo += wo * u_a;
+                        sum_wo += wo;
+                        sum_ui += wi * u_b;
+                        sum_wi += wi;
+                    }
+                    let (du_o, du_i) = if sum_wo > 1e-18 && sum_wi > 1e-18 {
+                        let err = meta.total_pool - (sum_uo / sum_wo + sum_ui / sum_wi);
+                        match (hc_leg.is_flat_oop(), hc_leg.is_flat_ip()) {
+                            (true, true) => (0.0, 0.0),
+                            (true, false) => (0.0, err),
+                            (false, true) => (err, 0.0),
+                            (false, false) => (0.5 * err, 0.5 * err),
+                        }
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    for c in 0..NUM_CLASSES_169 {
+                        val_node[oop][c] = m_excl[ip][c] * (u_oop_arr[c] + du_o);
+                        val_node[ip][c] = m_excl[oop][c] * (u_ip_arr[c] + du_i);
+                    }
+                    return;
+                }
+
                 if n_players == 3 {
+                    // Astra R8 P1-3 & P0-1: Exact 3-player joint conservation (`< 1e-14 * Pool`) on legacy HuFlop!
                     let sb = 3 - oop - ip;
                     let p_opp_o = eval_2opp_joint_prob_52(r_ip, &r_node[sb]);
                     let p_opp_i = eval_2opp_joint_prob_52(r_oop, &r_node[sb]);
                     let p_opp_s = eval_2opp_joint_prob_52(r_oop, r_ip);
-                    let mut oop_ev_sum = 0.0f64;
-                    let mut oop_w_sum = 0.0f64;
-                    for a in 0..NUM_CLASSES_169 {
-                        let e = (cond_oop[a] as f64 + coercion_to_oop).clamp(0.0, 1.0 + spr_f);
-                        let u_a = map_utility(
-                            e,
-                            meta.u_ip_win[oop],
-                            meta.u_oop_win[oop],
-                            meta.u_oop_win_extra[oop],
-                            meta.u_ip_win_extra[oop],
-                        );
-                        val_node[oop][a] = p_opp_o[a] * u_a;
-                        let w_a = class_prob[a] * r_oop[a] * p_opp_o[a];
-                        oop_ev_sum += w_a * e;
-                        oop_w_sum += w_a;
+                    let mut u_oop_arr = [0.0f64; NUM_CLASSES_169];
+                    let mut u_ip_arr = [0.0f64; NUM_CLASSES_169];
+                    let mut sum_uo = 0.0f64;
+                    let mut sum_wo = 0.0f64;
+                    let mut sum_ui = 0.0f64;
+                    let mut sum_wi = 0.0f64;
+                    for c in 0..NUM_CLASSES_169 {
+                        let u_a = if hc_leg.is_flat_oop() {
+                            hc_leg.u_fold_oop
+                        } else {
+                            let e = (cond_oop[c] as f64 + coercion_to_oop).clamp(0.0, 1.0 + spr_f);
+                            map_utility(
+                                e,
+                                meta.u_ip_win[oop],
+                                meta.u_oop_win[oop],
+                                meta.u_oop_win_extra[oop],
+                                meta.u_ip_win_extra[oop],
+                            )
+                        };
+                        let u_b = if hc_leg.is_flat_ip() {
+                            hc_leg.u_fold_ip
+                        } else {
+                            let e = (cond_ip[c] as f64 - coercion_to_oop).clamp(0.0, 1.0 + spr_f);
+                            map_utility(
+                                e,
+                                meta.u_oop_win[ip],
+                                meta.u_ip_win[ip],
+                                meta.u_ip_win_extra[ip],
+                                meta.u_oop_win_extra[ip],
+                            )
+                        };
+                        u_oop_arr[c] = u_a;
+                        u_ip_arr[c] = u_b;
+                        let wo = class_prob[c] * r_oop[c] * p_opp_o[c];
+                        let wi = class_prob[c] * r_ip[c] * p_opp_i[c];
+                        sum_uo += wo * u_a;
+                        sum_wo += wo;
+                        sum_ui += wi * u_b;
+                        sum_wi += wi;
                     }
-                    for b in 0..NUM_CLASSES_169 {
-                        let e = (cond_ip[b] as f64 - coercion_to_oop).clamp(0.0, 1.0 + spr_f);
-                        let u_b = map_utility(
-                            e,
-                            meta.u_oop_win[ip],
-                            meta.u_ip_win[ip],
-                            meta.u_ip_win_extra[ip],
-                            meta.u_oop_win_extra[ip],
-                        );
-                        val_node[ip][b] = p_opp_i[b] * u_b;
-                    }
-                    let e_bar = if oop_w_sum > 1e-18 {
-                        (oop_ev_sum / oop_w_sum).clamp(0.0, 1.0)
+                    let (du_o, du_i, mean_uo, mean_ui) = if sum_wo > 1e-18 && sum_wi > 1e-18 {
+                        let raw_uo = sum_uo / sum_wo;
+                        let raw_ui = sum_ui / sum_wi;
+                        let mo3 = if hc_leg.d_eff_oop > 1e-15 {
+                            (raw_uo - hc_leg.u_fold_oop) / hc_leg.d_eff_oop
+                        } else {
+                            0.0
+                        };
+                        let mi3 = if hc_leg.d_eff_ip > 1e-15 {
+                            (raw_ui - hc_leg.u_fold_ip) / hc_leg.d_eff_ip
+                        } else {
+                            0.0
+                        };
+                        let (po3, pi3) = hc_leg.project_range_means_to_hull(mo3, mi3);
+                        let puo = hc_leg.u_fold_oop + hc_leg.d_eff_oop * po3;
+                        let pui = hc_leg.u_fold_ip + hc_leg.d_eff_ip * pi3;
+                        (puo - raw_uo, pui - raw_ui, puo, pui)
                     } else {
-                        0.5
+                        // Single-seat zero-reach fallback
+                        let mut s_uo2 = 0.0f64;
+                        let mut s_wo2 = 0.0f64;
+                        let mut s_ui2 = 0.0f64;
+                        let mut s_wi2 = 0.0f64;
+                        for c in 0..NUM_CLASSES_169 {
+                            let wa = class_prob[c] * r_oop[c] * m_excl[ip][c];
+                            let wb = class_prob[c] * r_ip[c] * m_excl[oop][c];
+                            s_uo2 += wa * u_oop_arr[c];
+                            s_wo2 += wa;
+                            s_ui2 += wb * u_ip_arr[c];
+                            s_wi2 += wb;
+                        }
+                        let muo = if s_wo2 > 1e-18 {
+                            s_uo2 / s_wo2
+                        } else if hc_leg.is_flat_oop() {
+                            hc_leg.u_fold_oop
+                        } else {
+                            0.5 * (meta.u_oop_win[oop] + meta.u_ip_win[oop])
+                        };
+                        let mui = if s_wi2 > 1e-18 {
+                            s_ui2 / s_wi2
+                        } else if hc_leg.is_flat_ip() {
+                            hc_leg.u_fold_ip
+                        } else {
+                            0.5 * (meta.u_oop_win[ip] + meta.u_ip_win[ip])
+                        };
+                        (0.0, 0.0, muo, mui)
                     };
-                    let clash_p = (4.0 * e_bar * (1.0 - e_bar) * meta.risk_frac).clamp(0.0, 0.70);
-                    let u_base = e_bar * meta.u_oop_win[sb] + (1.0 - e_bar) * meta.u_ip_win[sb];
-                    let u_clash = 0.5 * (meta.u_oop_win_extra[sb] + meta.u_ip_win_extra[sb]);
-                    let us = (1.0 - clash_p) * u_base + clash_p * u_clash;
+                    for c in 0..NUM_CLASSES_169 {
+                        val_node[oop][c] = p_opp_o[c] * (u_oop_arr[c] + du_o);
+                        val_node[ip][c] = p_opp_i[c] * (u_ip_arr[c] + du_i);
+                    }
+                    let u_by = allocate_hu_leaf_bystander_utilities(meta, 3, mean_uo, mean_ui);
+                    let us = u_by[sb];
                     for c in 0..NUM_CLASSES_169 {
                         val_node[sb][c] = p_opp_s[c] * us;
                     }
@@ -3439,6 +3701,147 @@ mod tests {
         assert!(
             zcorr_err.contains("ip_range_169") || zcorr_err.contains("oop_range_169"),
             "unexpected R7-7 zero-reach corruption error: {zcorr_err}"
+        );
+
+        // (e) Astra R8 P1-7 mutations on structurally zero-reach `O220-C`:
+        //     - Positive fake `reach_prob = 5e-5` MUST be rejected!
+        //     - Negative finite utilities (`-123.0`) or positive non-zero utilities (`456.0`) MUST be rejected!
+        //     - Valid zero-reach leaf (`reach_prob = 0.0`, `oop_range_169 = [0]`, zero utilities) MUST PASS!
+        let mut hu_zero_valid = hu_zero_corrupt.clone();
+        {
+            let lf = hu_zero_valid.flop_leaves.iter_mut().find(|l| l.key == "O220-C").unwrap();
+            lf.reach_prob = 0.0;
+            lf.ip_range_169 = hu_sol_clean.flop_leaves.iter().find(|l| l.key == "O220-C").unwrap().ip_range_169;
+            lf.oop_range_169 = [0.0; NUM_CLASSES_169];
+            lf.leaf_mean_uo = 0.0;
+            lf.leaf_mean_ui = 0.0;
+            lf.leaf_bystander_u.fill(0.0);
+        }
+        audit_mtt_leaf_g6_backup(&hu_sp, &v3_nz, &hu_zero_valid)
+            .expect("canonical structurally zero-reach leaf with exact zeros must pass G6");
+        let mut hu_z_reach = hu_zero_valid.clone();
+        hu_z_reach.flop_leaves.iter_mut().find(|l| l.key == "O220-C").unwrap().reach_prob = 5e-5;
+        assert!(
+            audit_mtt_leaf_g6_backup(&hu_sp, &v3_nz, &hu_z_reach).is_err(),
+            "R8 P1-7: fake positive reach_prob=5e-5 on zero-reach leaf MUST fail!"
+        );
+        let mut hu_z_neg = hu_zero_valid.clone();
+        {
+            let lf = hu_z_neg.flop_leaves.iter_mut().find(|l| l.key == "O220-C").unwrap();
+            lf.leaf_mean_uo = -123.0;
+            lf.leaf_mean_ui = 456.0;
+            lf.leaf_bystander_u[0] = -999.0;
+        }
+        assert!(
+            audit_mtt_leaf_g6_backup(&hu_sp, &v3_nz, &hu_z_neg).is_err(),
+            "R8 P1-7: negative/corrupted finite utilities on zero-reach leaf MUST fail!"
+        );
+        let mut hu_z_pos = hu_zero_valid.clone();
+        hu_z_pos.flop_leaves.iter_mut().find(|l| l.key == "O220-C").unwrap().leaf_mean_ui = 0.5;
+        assert!(
+            audit_mtt_leaf_g6_backup(&hu_sp, &v3_nz, &hu_z_pos).is_err(),
+            "R8 P1-7: non-zero positive utility on structurally zero-reach leaf MUST fail!"
+        );
+
+        // (f) Astra R8 P0-1: Flat tournament utility HuFlop regressions (`[2000,2000] payouts=[1,1]`,
+        //     `[2000,2000,2000] payouts=[0.1,0.1,0.1]`, `[2000,2000,2000] payouts=[1,1,1]`) MUST preserve
+        //     EXACT per-seat equity, `< 1e-12 * pool` conservation, and `0.0000%` NashConv (NO fake equity!)
+        //     under BOTH `PDRPFVN3-ICM` AND legacy `v2` nets!
+        for (label, stacks, payouts) in [
+            ("hu_flat_1_1", vec![2000, 2000], vec![1.0, 1.0]),
+            ("3p_flat_01", vec![2000, 2000, 2000], vec![0.1, 0.1, 0.1]),
+            ("3p_flat_1", vec![2000, 2000, 2000], vec![1.0, 1.0, 1.0]),
+        ] {
+            let sp = MttPreflopSpot::new(stacks.clone(), 50, 100, 0, 0, payouts.clone());
+            let pool_exp: f64 = payouts.iter().sum();
+            let sol_v3 = solve_mtt_preflop(sp.clone(), &v3_nz, Some(&eq_tbl), 5).unwrap();
+            assert!(sol_v3.num_hu_flop_leaves > 0, "{label} must exercise non-all-in HuFlop leaves");
+            assert!(
+                (sol_v3.eq_ev.iter().sum::<f64>() - pool_exp).abs() < 1e-12 * pool_exp,
+                "R8 P0-1 {label} v3 pool conservation failed: sum={:.12} vs pool={pool_exp}",
+                sol_v3.eq_ev.iter().sum::<f64>()
+            );
+            assert!(
+                sol_v3.total_exploitability_pct < 1e-8,
+                "R8 P0-1 {label} v3 fictitious exploitability: {:.3e}%",
+                sol_v3.total_exploitability_pct
+            );
+            for (s, &p_exp) in payouts.iter().enumerate() {
+                assert!(
+                    (sol_v3.eq_ev[s] - p_exp).abs() < 1e-12 * pool_exp,
+                    "R8 P0-1 {label} v3 seat {s} equity={:.12} vs exact {p_exp}",
+                    sol_v3.eq_ev[s]
+                );
+            }
+            audit_mtt_leaf_g6_backup(&sp, &v3_nz, &sol_v3)
+                .expect("R8 P0-1 flat-utility solution must pass G6");
+            // Also verify legacy v2 path!
+            let sol_v2 = solve_mtt_preflop(sp, &base_v2, Some(&eq_tbl), 5).unwrap();
+            assert!(
+                (sol_v2.eq_ev.iter().sum::<f64>() - pool_exp).abs() < 1e-12 * pool_exp
+                    && sol_v2.total_exploitability_pct < 1e-8,
+                "R8 P0-1 {label} legacy v2 failed: sum={:.12} exp={:.3e}%",
+                sol_v2.eq_ev.iter().sum::<f64>(),
+                sol_v2.total_exploitability_pct
+            );
+        }
+
+        // (g) Astra R8 P1-2: Ordinary 2-player HU conservation `< 1e-12 * Pool` at large scale `1e9`
+        //     for `[50,100]`, `[100,100]`, and `[2000,2000]` (with HuFlop leaves!) under BOTH v3 & legacy v2!
+        let big_pool = 1_000_000_000.0;
+        for stacks in [vec![50, 100], vec![100, 100], vec![2000, 2000]] {
+            let sp = MttPreflopSpot::new(stacks.clone(), 50, 100, 0, 0, vec![big_pool]);
+            let sol3 = solve_mtt_preflop(sp.clone(), &v3_nz, Some(&eq_tbl), 5).unwrap();
+            let err3 = (sol3.eq_ev.iter().sum::<f64>() - big_pool).abs() / big_pool;
+            assert!(
+                err3 < 1e-12,
+                "R8 P1-2 HU {stacks:?} v3 rel_err={err3:.3e} >= 1e-12"
+            );
+            audit_mtt_leaf_g6_backup(&sp, &v3_nz, &sol3).expect("R8 P1-2 HU G6 must pass < 1e-12");
+            let sol2 = solve_mtt_preflop(sp, &base_v2, Some(&eq_tbl), 5).unwrap();
+            let err2 = (sol2.eq_ev.iter().sum::<f64>() - big_pool).abs() / big_pool;
+            assert!(
+                err2 < 1e-12,
+                "R8 P1-2 HU {stacks:?} legacy v2 rel_err={err2:.3e} >= 1e-12"
+            );
+        }
+
+        // (h) Astra R8 P1-3: Legacy 3-player HuFlop `[2000,2000,2000]` bubble `[0.65,0.35]` MUST conserve `< 1e-12`!
+        let sp_leg3 = MttPreflopSpot::new(vec![2000, 2000, 2000], 50, 100, 0, 0, vec![0.65, 0.35]);
+        let sol_leg3 = solve_mtt_preflop(sp_leg3, &base_v2, Some(&eq_tbl), 5).unwrap();
+        let err_leg3 = (sol_leg3.eq_ev.iter().sum::<f64>() - 1.0).abs();
+        assert!(
+            err_leg3 < 1e-12,
+            "R8 P1-3 legacy 3-player HuFlop violated exact conservation: err={err_leg3:.3e}"
+        );
+
+        // (i) Astra R8 P1-1: MTT and ICM cross-builder parity on `[40,40,2000,2000]` & `[10,10,2000,2000]` ante 10!
+        //     After CO and BTN both shove short (`A40-A40`), SB MUST retain legal isolation shove `A2000`
+        //     (leaving BB foldable!) while flat `Call` remains suppressed (preventing 4-way showdown)!
+        let sp_iso = MttPreflopSpot::new(vec![40, 40, 2000, 2000], 50, 100, 0, 0, vec![1.0]);
+        let sol_iso = solve_mtt_preflop(sp_iso, &v3_nz, Some(&eq_tbl), 3).unwrap();
+        let dec_iso = sol_iso
+            .decision("A40-A40")
+            .expect("R8 P1-1 [40,40,2000,2000] must retain SB decision A40-A40");
+        assert!(
+            dec_iso.actions.iter().any(|a| matches!(a, MttPreflopAction::AllIn(2000))),
+            "R8 P1-1 [40,40,2000,2000] SB at A40-A40 must have legal AllIn(2000) iso-shove: {:?}",
+            dec_iso.actions
+        );
+        assert!(
+            !dec_iso.actions.iter().any(|a| matches!(a, MttPreflopAction::Call)),
+            "R8 P1-1 [40,40,2000,2000] SB at A40-A40 must NOT flat-call into 4-way: {:?}",
+            dec_iso.actions
+        );
+        let sp_iso_ante = MttPreflopSpot::new(vec![10, 10, 2000, 2000], 50, 100, 10, 0, vec![1.0]);
+        let sol_iso_ante = solve_mtt_preflop(sp_iso_ante, &v3_nz, Some(&eq_tbl), 2).unwrap();
+        let dec_iso_ante = sol_iso_ante
+            .decision("")
+            .expect("R8 P1-1 [10,10,2000,2000] ante 10 must retain SB root decision after 2 forced-ante all-ins");
+        assert!(
+            dec_iso_ante.actions.iter().any(|a| matches!(a, MttPreflopAction::AllIn(_))),
+            "R8 P1-1 [10,10,2000,2000] ante 10 SB must have legal AllIn iso-shove: {:?}",
+            dec_iso_ante.actions
         );
 
         // Astra R6 P0-2 & R7-2 MTT exact 3-player conservation regressions:

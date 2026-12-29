@@ -70,7 +70,6 @@ pub fn malmuth_harville_equities(stacks: &[f64], payouts: &[f64]) -> Result<Vec<
     }
 
     let k_paid = n_alive.min(payouts.len());
-    let total_chips: f64 = alive.iter().map(|&(_, s)| s).sum();
     let n_masks = 1usize << n_alive;
 
     // Precompute subset chip sums in O(2^n).
@@ -93,7 +92,10 @@ pub fn malmuth_harville_equities(stacks: &[f64], payouts: &[f64]) -> Result<Vec<
         if place >= k_paid {
             continue;
         }
-        let rem = total_chips - sum_chips[mask];
+        // Use exact precomputed complement sum `sum_chips[comp]` instead of `total_chips - sum_chips[mask]`
+        // to eliminate catastrophic cancellation when a dust stack is smaller than `ulp(total_chips)`!
+        let comp = (n_masks - 1) ^ mask;
+        let rem = sum_chips[comp];
         if rem <= 0.0 {
             continue;
         }
@@ -101,7 +103,7 @@ pub fn malmuth_harville_equities(stacks: &[f64], payouts: &[f64]) -> Result<Vec<
         let pay = payouts[place];
         let need_next = place + 1 < k_paid;
 
-        let mut avail = ((n_masks - 1) ^ mask) as u32;
+        let mut avail = comp as u32;
         while avail != 0 {
             let i = avail.trailing_zeros() as usize;
             avail &= avail - 1;
@@ -983,8 +985,16 @@ impl HuUtilityCurve {
         let mut span_i = (u_i_win - u_i_fold).abs();
 
         for k in 0..HU_CURVE_KNOTS {
-            let xi_o = -s + (k as f64) * step;
-            let (uo, ui) = eval_cont(xi_o);
+            let (uo, ui) = if k == 0 {
+                // Exact bust endpoint `xi_o = -s`: zero float cancellation dust on OOP stack!
+                u_fn((so0 - eff).max(0.0), si0 + p + eff)
+            } else if k == HU_CURVE_KNOTS - 1 {
+                // Exact KO endpoint `xi_o = 1 + s`: zero float cancellation dust on IP stack!
+                u_fn(so0 + p + eff, (si0 - eff).max(0.0))
+            } else {
+                let xi_o = -s + (k as f64) * step;
+                eval_cont(xi_o)
+            };
             raw_o[k] = uo;
             // IP's own chip share at OOP's `xi_o` is `xi_i = 1 - xi_o`, which corresponds to knot `64 - k`.
             raw_i[HU_CURVE_KNOTS - 1 - k] = ui;
@@ -1012,12 +1022,12 @@ impl HuUtilityCurve {
         let flat_o = span_o <= 1e-15 * u_o_fold.abs().max(1.0);
         let flat_i = span_i <= 1e-15 * u_i_fold.abs().max(1.0);
         let d_o_eff = if flat_o {
-            1.0
+            0.0
         } else {
             (u_o_win - u_o_fold).max(1e-6 * span_o)
         };
         let d_i_eff = if flat_i {
-            1.0
+            0.0
         } else {
             (u_i_win - u_i_fold).max(1e-6 * span_i)
         };
@@ -1028,12 +1038,12 @@ impl HuUtilityCurve {
         for k in 0..HU_CURVE_KNOTS {
             let xi = -s + (k as f64) * step;
             u_o[k] = if flat_o {
-                xi
+                0.0
             } else {
                 (raw_o[k] - u_o_fold) / d_o_eff
             };
             u_i[k] = if flat_i {
-                xi
+                0.0
             } else {
                 (raw_i[k] - u_i_fold) / d_i_eff
             };
@@ -1042,22 +1052,22 @@ impl HuUtilityCurve {
                 .max((u_i[k] - xi).abs());
         }
         let u_o_bust_plus = if flat_o {
-            -s
+            0.0
         } else {
             (raw_o_bust_plus - u_o_fold) / d_o_eff
         };
         let u_o_ko_minus = if flat_o {
-            1.0 + s
+            0.0
         } else {
             (raw_o_ko_minus - u_o_fold) / d_o_eff
         };
         let u_i_bust_plus = if flat_i {
-            -s
+            0.0
         } else {
             (raw_i_bust_plus - u_i_fold) / d_i_eff
         };
         let u_i_ko_minus = if flat_i {
-            1.0 + s
+            0.0
         } else {
             (raw_i_ko_minus - u_i_fold) / d_i_eff
         };
@@ -1066,7 +1076,8 @@ impl HuUtilityCurve {
             .max((u_o_ko_minus - (1.0 + s)).abs())
             .max((u_i_bust_plus - (-s)).abs())
             .max((u_i_ko_minus - (1.0 + s)).abs());
-        let is_chipev = max_lin_dev < 1e-6;
+        // A flat/constant tournament utility curve (e.g., locked equal payouts `[1, 1]`) is NEVER ChipEV!
+        let is_chipev = !flat_o && !flat_i && max_lin_dev < 1e-6;
 
         // Build exact 2D convex hull of `Gamma = {(u_tilde_O(xi), u_tilde_I(1 - xi))}`
         let mut pts: Vec<(f64, f64)> = Vec::with_capacity(HU_CURVE_KNOTS + 4);
@@ -1207,7 +1218,29 @@ impl HuUtilityCurve {
     }
 
     #[inline]
+    pub fn is_flat_oop(&self) -> bool {
+        self.d_eff_oop <= 0.0
+    }
+
+    #[inline]
+    pub fn is_flat_ip(&self) -> bool {
+        self.d_eff_ip <= 0.0
+    }
+
+    #[inline]
+    pub fn is_flat(&self, is_oop: bool) -> bool {
+        if is_oop {
+            self.is_flat_oop()
+        } else {
+            self.is_flat_ip()
+        }
+    }
+
+    #[inline]
     pub fn u_max(&self, is_oop: bool) -> f64 {
+        if self.is_flat(is_oop) {
+            return 0.0;
+        }
         let v = if is_oop {
             self.u_o_knots[HU_CURVE_KNOTS - 1]
         } else {
@@ -1398,6 +1431,9 @@ impl HuUtilityCurve {
     /// - Strictly independently affine-invariant (zero dependence on `w_O, w_I`).
     /// - Reduces identically to `bar_v_O + bar_v_I = 1.0` in ChipEV!
     pub fn project_range_means_to_hull(&self, v_o: f64, v_i: f64) -> (f64, f64) {
+        if self.is_flat_oop() && self.is_flat_ip() {
+            return (0.0, 0.0);
+        }
         let hi_o = self.u_max(true);
         let hi_i = self.u_max(false);
         if self.is_chipev {
@@ -1745,6 +1781,29 @@ mod tests {
         base.project_combos_to_conv_gamma(&mut po_s, &mut pi_s, &w, &w, 1.0);
         assert!(po_s[0] < po_s[1] && po_s[1] < po_s[2]);
         assert!(pi_s[0] < pi_s[1] && pi_s[1] < pi_s[2]);
+
+        // Astra R8 P0-1: Flat tournament utility curve (`payouts=[1, 1]` or one-sided locked ticket)
+        // MUST preserve exact constant utility (`d_eff == 0`, `is_chipev == false`, `u_max == 0`,
+        // `project_range_means_to_hull -> (0, 0)`), NEVER substituting linear ChipEV!
+        let flat_both = HuUtilityCurve::from_utility_fn(200, 1900, 1900, |_, _| (1.0, 1.0));
+        assert!(!flat_both.is_chipev);
+        assert!(flat_both.is_flat_oop() && flat_both.is_flat_ip());
+        assert_eq!(flat_both.d_eff_oop, 0.0);
+        assert_eq!(flat_both.d_eff_ip, 0.0);
+        assert_eq!(flat_both.u_max(true), 0.0);
+        assert_eq!(flat_both.u_max(false), 0.0);
+        assert_eq!(flat_both.project_range_means_to_hull(0.7, 0.6), (0.0, 0.0));
+        assert_eq!(flat_both.to_solver_cfv_oop(0.99, 1.0), 1.0);
+        assert_eq!(flat_both.to_solver_cfv_ip(0.99, 1.0), 1.0);
+
+        let flat_one = HuUtilityCurve::from_utility_fn(200, 1900, 1900, |_, si| (1.0, si / 4000.0));
+        assert!(!flat_one.is_chipev);
+        assert!(flat_one.is_flat_oop() && !flat_one.is_flat_ip());
+        assert_eq!(flat_one.d_eff_oop, 0.0);
+        assert!(flat_one.d_eff_ip > 0.0);
+        let (pfo, pfi) = flat_one.project_range_means_to_hull(0.8, 0.5);
+        assert_eq!(pfo, 0.0);
+        assert!((pfi - 0.5).abs() < 1e-12);
     }
 
     #[test]
@@ -1823,6 +1882,17 @@ mod tests {
         assert!((eq_bust[0] - (0.7 * 0.65 + 0.3 * 0.35)).abs() < 1e-9);
         assert!((eq_bust[1] - (0.3 * 0.65 + 0.7 * 0.35)).abs() < 1e-9);
         assert!((eq_bust.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+
+        // Dust stack smaller than `ulp(total_chips)` must NEVER suffer catastrophic cancellation!
+        let eq_dust = malmuth_harville_equities(&[4200.0, 1800.0, 1e-13], &[1.0, 1.0, 1.0]).unwrap();
+        for s in 0..3 {
+            assert!(
+                (eq_dust[s] - 1.0).abs() < 1e-12,
+                "dust-stack MH catastrophic cancellation seat {s}: got {:?}",
+                eq_dust
+            );
+        }
+        assert!((eq_dust.iter().sum::<f64>() - 3.0).abs() < 1e-12);
 
         // 3-way ITM [0.50, 0.30, 0.20]: busted player locks in 3rd place (0.20)
         let eq_itm = malmuth_harville_equities(&[70.0, 30.0, 0.0], &[0.50, 0.30, 0.20]).unwrap();
