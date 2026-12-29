@@ -485,13 +485,17 @@ enum Command {
     },
     #[command(about = "Run Full 5-Layer Non-Circular Tournament Evaluation Suite (NashConv/HRC, 49x48 ICM NLockBR, Duplicate $EV Arena, 3-Max SNG, Zero-Leak ICM-LBR)")]
     EvalTourney {
-        #[arg(long, help = "PDRVN015-Tourney Flop-End ValueNet (.pdrvn)")]
+        #[arg(long, help = "PDRVN015/016-Tourney Flop-End ValueNet (.pdrvn)")]
         v15_vnet: PathBuf,
         #[arg(long, help = "ChipEV V14u Flop-End ValueNet (.pdrvn) baseline")]
         v14_vnet: PathBuf,
-        #[arg(long, help = "PDRPFVN2 (.pdrpfvn) preflop value net")]
+        #[arg(long, help = "Optional legacy PDRVN015 Flop-End ValueNet (.pdrvn) to compare alongside PDRVN016 in Layer 6")]
+        compare_v15: Option<PathBuf>,
+        #[arg(long, help = "Optional PDRCR002-ICM Flop Sizing Critic (.pdrcr2) for Layer 6 G7 OOD Continuous Sizing")]
+        sizing_prior: Option<PathBuf>,
+        #[arg(long, help = "PDRPFVN2/3 (.pdrpfvn) preflop value net")]
         preflop_vnet: PathBuf,
-        #[arg(long, default_value = "all", help = "Comma-separated layers: 2a,2b,4a,4b,5 or 'all'")]
+        #[arg(long, default_value = "all", help = "Comma-separated layers: 2a,2b,4a,4b,5,6 or 'all'")]
         layers: String,
         #[arg(long, default_value_t = 96)]
         oracle_iters: u32,
@@ -1378,6 +1382,8 @@ fn main() -> Result<(), String> {
         Command::EvalTourney {
             v15_vnet,
             v14_vnet,
+            compare_v15,
+            sizing_prior,
             preflop_vnet,
             layers,
             oracle_iters,
@@ -1390,6 +1396,8 @@ fn main() -> Result<(), String> {
             agent_cli::run_eval_tourney(
                 v15_vnet,
                 v14_vnet,
+                compare_v15,
+                sizing_prior,
                 preflop_vnet,
                 layers,
                 oracle_iters,

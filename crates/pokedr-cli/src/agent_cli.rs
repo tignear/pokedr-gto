@@ -3595,6 +3595,8 @@ pub fn run_generate_tourney_dataset(
 pub fn run_eval_tourney(
     v15_vnet: PathBuf,
     v14_vnet: PathBuf,
+    compare_v15: Option<PathBuf>,
+    sizing_prior: Option<PathBuf>,
     preflop_vnet: PathBuf,
     layers: String,
     oracle_iters: u32,
@@ -3651,6 +3653,28 @@ pub fn run_eval_tourney(
             &preflop_vnet,
             lbr_hands,
             seed + 2000,
+        )?;
+    }
+    if has("6") || has("ood") {
+        let (v16_ev, _) = load_leaf_evaluator_with_tag(&v15_vnet)?;
+        let (v14_ev, _) = load_leaf_evaluator_with_tag(&v14_vnet)?;
+        let cmp_v15 = match compare_v15 {
+            Some(p) => Some(load_leaf_evaluator_with_tag(&p)?.0),
+            None => None,
+        };
+        let sp = match sizing_prior {
+            Some(p) => Some(Arc::new(pokedr_agent::AcmSizingPriorNet::load_file(&p)?)),
+            None => None,
+        };
+        let pvn = pokedr_agent::PreflopFlopAvgNet::load_file(&preflop_vnet)?;
+        pokedr_agent::run_layer6_ood_icm_falsification_gates(
+            v16_ev,
+            v14_ev,
+            cmp_v15,
+            &pvn,
+            sp,
+            oracle_iters,
+            agent_iters,
         )?;
     }
     Ok(())

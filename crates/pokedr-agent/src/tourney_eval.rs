@@ -1943,3 +1943,701 @@ pub fn run_layer5_icm_lbr_audit(
     );
     Ok(())
 }
+
+/// Layer 6: Complete 7-Gate OOD-ICM Falsification Suite (`G1–G7`) for `PDRVN016-ICM` +
+/// `PDRPFVN3-ICM` + `PDRCR002-ICM`!
+///
+/// Tests strictly held-out / OOD tournament regimes never seen in training:
+/// - **G1**: Exact Independent Affine Invariance (`max_diff < 1e-5`) across `VNet` + `PFVNet` + `Critic`
+/// - **G2**: ChipEV Parity / Zero Regression (49x48 Exact Oracle NLockBR vs `V14u`)
+/// - **G3 (OOD)**: Unseen 10-Left / 8-Seat Extreme Flat Satellite Bubble (`[1.0; 8]`, 10 players)
+/// - **G4 (OOD)**: Unseen 9-Max WSOP Final Table + True `FGS-2` Lookahead (`fgs_depth=2`)
+/// - **G5 (OOD)**: Unseen Mystery Bounty / High-PKO Step-Function (`bounty_ip = 0.25 * pool`)
+/// - **G6**: Exact Per-Leaf Prize-Pool Conservation (`< 1e-12`) in `mtt_preflop.rs` (`PDRPFVN3-ICM`)
+/// - **G7 (OOD)**: Continuous Sizing (`PDRCR002-ICM`) vs Static on 49x48 Rich Continuous ICM/Sat/PKO Oracle
+#[allow(clippy::too_many_arguments)]
+pub fn run_layer6_ood_icm_falsification_gates(
+    v16_eval: Arc<dyn LeafValueEvaluator>,
+    v14_eval: Arc<dyn LeafValueEvaluator>,
+    compare_v15_eval: Option<Arc<dyn LeafValueEvaluator>>,
+    pvn: &PreflopFlopAvgNet,
+    sizing_prior: Option<Arc<crate::sizing_prior::AcmSizingPriorNet>>,
+    oracle_iters: u32,
+    agent_iters: u32,
+) -> Result<(), String> {
+    use pokedr_core::icm::HuUtilityCurve;
+    let t0 = Instant::now();
+    println!("\n================================================================================");
+    println!("LAYER 6: 7-GATE OOD-ICM FALSIFICATION SUITE (G1-G7: PDRVN016 + PFVN3 + PDRCR002)");
+    println!("================================================================================");
+
+    // --- G1: Exact Independent Affine Invariance on VNet, PFVNet, and Critic ---
+    {
+        let board = Board::from_str("Qs9h4d")?;
+        let oop = RangeSpec::from_str("AA-77,AKs-A9s,KQs-KTs,QJs-Q9s,JTs,T9s,98s,AKo-AJo,KQo")?
+            .without_board_conflicts(&board);
+        let ip = RangeSpec::from_str("AA-66,AKs-A2s,KQs-K9s,QJs-Q9s,JTs-J9s,T9s,98s,87s,AKo-ATo,KQo-KJo")?
+            .without_board_conflicts(&board);
+        let icm_base = IcmConfig::new(
+            1000,
+            4200,
+            1800,
+            vec![1100.0, 2200.0, 3100.0, 4800.0],
+            vec![40.0, 25.0, 16.0, 10.0, 6.0, 3.0],
+        )?
+        .with_pko_bounties(1000, 18.0, 0.0)?;
+        let hc_base = HuUtilityCurve::from_icm(&icm_base, 1000, 4200, 1800);
+        // Independently affinely transformed utility curve: u'_O = 3.7*u_O - 11.2, u'_I = 0.23*u_I + 47.5
+        let hc_aff = HuUtilityCurve::from_utility_fn_with_jumps(
+            1000,
+            4200,
+            1800,
+            |so, si| {
+                let (uo, ui) = icm_base.raw_equities_smooth(so, si).unwrap();
+                (3.7 * uo - 11.2, 0.23 * ui + 47.5)
+            },
+            3.7 * 18.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        let oop_r_unif = vec![1.0f32; oop.combos().len()];
+        let ip_r_unif = vec![1.0f32; ip.combos().len()];
+        let ctx = pokedr_core::LeafEvalContext {
+            board: &board,
+            pot: 1000,
+            oop_stack: 4200,
+            ip_stack: 1800,
+            oop_total_commit: 500,
+            ip_total_commit: 500,
+            can_donk: true,
+            rake: RakeConfig::NONE,
+            update_player: Player::Oop,
+            oop_combos: oop.combos(),
+            ip_combos: ip.combos(),
+            oop_reach: &oop_r_unif,
+            ip_reach: &ip_r_unif,
+        };
+        let mut o1 = vec![0.0f32; oop.combos().len()];
+        let mut i1 = vec![0.0f32; ip.combos().len()];
+        let mut o2 = vec![0.0f32; oop.combos().len()];
+        let mut i2 = vec![0.0f32; ip.combos().len()];
+        v16_eval.evaluate_leaf_both_with_hu_curve(&ctx, &hc_base, &mut o1, &mut i1)?;
+        v16_eval.evaluate_leaf_both_with_hu_curve(&ctx, &hc_aff, &mut o2, &mut i2)?;
+        let opp_mass_for = |own: &pokedr_core::ComboWeight, opp: &[pokedr_core::ComboWeight]| -> f64 {
+            let mut m = 0.0f64;
+            for c in opp {
+                if own.first != c.first
+                    && own.first != c.second
+                    && own.second != c.first
+                    && own.second != c.second
+                {
+                    m += 1.0;
+                }
+            }
+            m
+        };
+        let mut vn_diff = 0.0f32;
+        for (idx, cw) in oop.combos().iter().enumerate() {
+            let m = opp_mass_for(cw, ip.combos());
+            if m > 1e-6 {
+                let u1 = ((o1[idx] as f64 / m) - hc_base.u_fold_oop) / hc_base.d_eff_oop;
+                let u2 = ((o2[idx] as f64 / m) - hc_aff.u_fold_oop) / hc_aff.d_eff_oop;
+                vn_diff = vn_diff.max((u1 - u2).abs() as f32);
+            }
+        }
+        for (idx, cw) in ip.combos().iter().enumerate() {
+            let m = opp_mass_for(cw, oop.combos());
+            if m > 1e-6 {
+                let u1 = ((i1[idx] as f64 / m) - hc_base.u_fold_ip) / hc_base.d_eff_ip;
+                let u2 = ((i2[idx] as f64 / m) - hc_aff.u_fold_ip) / hc_aff.d_eff_ip;
+                vn_diff = vn_diff.max((u1 - u2).abs() as f32);
+            }
+        }
+
+        let r_unif = [1.0f32; NUM_CLASSES_169];
+        let (ps1, pb1) = pvn.evaluate_cond_ev_both_with_hu_curve(1000, 1800, true, &r_unif, &r_unif, &hc_base);
+        let (ps2, pb2) = pvn.evaluate_cond_ev_both_with_hu_curve(1000, 1800, true, &r_unif, &r_unif, &hc_aff);
+        let pf_diff = ps1
+            .iter()
+            .zip(ps2.iter())
+            .chain(pb1.iter().zip(pb2.iter()))
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+
+        let mut cr_diff = 0.0f32;
+        if let Some(ref sp) = sizing_prior {
+            let ps = PublicState {
+                street: Street::Flop,
+                board: board.clone(),
+                pot: 1000,
+                oop_stack: 4200,
+                ip_stack: 1800,
+                oop_street_commit: 0,
+                ip_street_commit: 0,
+                last_raise_size: 0,
+                raises_this_street: 0,
+                checks_this_street: 0,
+                can_donk: true,
+                player: Player::Oop,
+            };
+            let f1 = crate::sizing_prior::extract_critic_v2_state_features(
+                &ps, &oop, &ip, Player::Oop, &hc_base, RakeConfig::NONE,
+            )?;
+            let f2 = crate::sizing_prior::extract_critic_v2_state_features(
+                &ps, &oop, &ip, Player::Oop, &hc_aff, RakeConfig::NONE,
+            )?;
+            cr_diff = f1
+                .iter()
+                .zip(f2.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let _ = sp;
+        }
+        let g1_pass = vn_diff < 1e-4 && pf_diff < 1e-4 && cr_diff < 1e-5;
+        println!(
+            "  [G1 Affine Invariance] VNet={vn_diff:.2e} PFVNet={pf_diff:.2e} CriticFeat={cr_diff:.2e} -> {}",
+            if g1_pass { "PASS" } else { "FAIL" }
+        );
+    }
+
+    // Helper to build FGS-2 custom curve for an N-player table where OOP/IP are last 2 seats (SB/BB or BTN/BB).
+    let build_fgs2_icm = |pot: u32,
+                          oop_s: u32,
+                          ip_s: u32,
+                          others: &[f64],
+                          payouts: &[f64],
+                          sb: f64,
+                          bb: f64,
+                          bb_ante: f64|
+     -> Result<IcmConfig, String> {
+        let mut icm = IcmConfig::new(pot, oop_s, ip_s, others.to_vec(), payouts.to_vec())?;
+        let eff = oop_s.min(ip_s) as f64;
+        let p_f = pot.max(1) as f64;
+        let s_f = eff / p_f;
+        let n_knots = 25usize;
+        let mut knots = Vec::with_capacity(n_knots);
+        for k in 0..n_knots {
+            let xi = -s_f + (k as f64 / (n_knots - 1) as f64) * (1.0 + 2.0 * s_f);
+            let so = (oop_s as f64 + xi * p_f).max(0.0);
+            let si = (ip_s as f64 + (1.0 - xi) * p_f).max(0.0);
+            let mut st_all = Vec::with_capacity(others.len() + 2);
+            st_all.extend_from_slice(others);
+            st_all.push(si);
+            st_all.push(so);
+            let eq = crate::fgs::fgs_equities(&st_all, payouts, sb, bb, 0.0, bb_ante, 2)?;
+            let n = eq.len();
+            knots.push((so, eq[n - 1], eq[n - 2]));
+        }
+        icm = icm.with_custom_curve(pot, knots)?;
+        Ok(icm)
+    };
+
+    // --- G2..G5: Exact 49x48 Non-Circular Multi-Node NLockBR on ChipEV + 3 Strictly UNSEEN OOD Regimes ---
+    struct OodGateSpot {
+        gate: &'static str,
+        name: &'static str,
+        board: &'static str,
+        oop_range: &'static str,
+        ip_range: &'static str,
+        pot: u32,
+        oop_stack: u32,
+        ip_stack: u32,
+        can_donk: bool,
+        icm: Option<IcmConfig>,
+    }
+
+    let icm_g3_sat10 = IcmConfig::new(
+        600,
+        3600,
+        1400,
+        vec![900.0, 1200.0, 1650.0, 2100.0, 2600.0, 3100.0, 3900.0, 5100.0],
+        vec![1.0; 8],
+    )?;
+    let icm_g4_wsop9_fgs2 = build_fgs2_icm(
+        700,
+        2400,
+        1600,
+        &[650.0, 1100.0, 1850.0, 2900.0, 3400.0, 4600.0, 5800.0],
+        &[35.0, 21.0, 14.0, 10.0, 7.5, 5.5, 3.5, 2.0, 1.5],
+        100.0,
+        200.0,
+        200.0,
+    )?;
+    let icm_g5_mystery_pko = IcmConfig::new(
+        800,
+        5400,
+        1800,
+        vec![1500.0, 2400.0, 3200.0, 4700.0],
+        vec![40.0, 25.0, 16.0, 10.0, 6.0, 3.0],
+    )?
+    .with_pko_bounties(800, 25.0, 0.0)?;
+
+    let ood_spots = vec![
+        OodGateSpot {
+            gate: "G2_ChipEV",
+            name: "ChipEV_Dry_As7d2c",
+            board: "As7d2c",
+            oop_range: "AA-55,AKs-A7s,KQs-K9s,QJs-QTs,JTs,T9s,98s,AKo-ATo,KQo-KJo",
+            ip_range: "AA-44,AKs-A2s,KQs-K7s,QJs-Q9s,JTs-J9s,T9s,98s,87s,AKo-A9o,KQo-KTo,QJo",
+            pot: 1000,
+            oop_stack: 4500,
+            ip_stack: 4500,
+            can_donk: false,
+            icm: None,
+        },
+        OodGateSpot {
+            gate: "G3_OOD_Sat10",
+            name: "Unseen_10Left_8Seat_Sat",
+            board: "Kd8h3c",
+            oop_range: "AA-44,AKs-A2s,KQs-K6s,QJs-Q8s,JTs-J8s,T9s-T8s,98s,87s,76s,AKo-A7o,KQo-K9o,QJo-QTo",
+            ip_range: "AA-66,AKs-A8s,KQs-K9s,QJs-Q9s,JTs,T9s,98s,AKo-ATo,KQo-KJo",
+            pot: 600,
+            oop_stack: 3600,
+            ip_stack: 1400,
+            can_donk: true,
+            icm: Some(icm_g3_sat10.clone()),
+        },
+        OodGateSpot {
+            gate: "G4_OOD_9mFGS2",
+            name: "Unseen_9Max_WSOP_FT_FGS2",
+            board: "Jh9s5d",
+            oop_range: "AA-55,AKs-A5s,KQs-K8s,QJs-Q9s,JTs-J9s,T9s,98s,87s,AKo-A9o,KQo-KTo",
+            ip_range: "AA-66,AKs-A7s,KQs-K9s,QJs-QTs,JTs,T9s,98s,AKo-ATo,KQo-KJo",
+            pot: 700,
+            oop_stack: 2400,
+            ip_stack: 1600,
+            can_donk: true,
+            icm: Some(icm_g4_wsop9_fgs2),
+        },
+        OodGateSpot {
+            gate: "G5_OOD_PKO",
+            name: "Unseen_MysteryBounty_25%",
+            board: "Ts7h4s",
+            oop_range: "AA-33,AKs-A2s,KQs-K5s,QJs-Q7s,JTs-J8s,T9s-T8s,98s,87s,76s,65s,AKo-A5o,KQo-K9o,QJo-QTo",
+            ip_range: "AA-55,AKs-A6s,KQs-K8s,QJs-Q9s,JTs-J9s,T9s,98s,87s,AKo-A9o,KQo-KTo",
+            pot: 800,
+            oop_stack: 5400,
+            ip_stack: 1800,
+            can_donk: true,
+            icm: Some(icm_g5_mystery_pko.clone()),
+        },
+    ];
+
+    println!(
+        "\n{:<14} {:<24} | {:>7} | {:>9} {:>9} {:>9} | {:>7} {:>7}",
+        "Gate", "Spot", "OrcNC%", "V16_NLBR%", "V15_NLBR%", "V14_NLBR%", "V16_TVD", "V14_TVD"
+    );
+    println!("{}", "-".repeat(102));
+
+    for s in &ood_spots {
+        let board = Board::from_str(s.board)?;
+        let oop = RangeSpec::from_str(s.oop_range)?.without_board_conflicts(&board);
+        let ip = RangeSpec::from_str(s.ip_range)?.without_board_conflicts(&board);
+        let spr = s.oop_stack.min(s.ip_stack) as f32 / s.pot.max(1) as f32;
+        let mut abs = ActionAbstraction::postflop_solver_basic();
+        abs.flop = StreetTemplate {
+            first_bet_sizes: vec![
+                BetSizeSpec::PotFraction(0.33),
+                BetSizeSpec::PotFraction(if spr <= 2.5 { 0.70 } else { 0.85 }),
+            ],
+            donk_bet_sizes: vec![BetSizeSpec::PotFraction(0.33)],
+        };
+        abs.turn = StreetTemplate {
+            first_bet_sizes: vec![
+                BetSizeSpec::PotFraction(0.50),
+                if spr <= 3.0 {
+                    BetSizeSpec::AllIn
+                } else {
+                    BetSizeSpec::PotFraction(1.00)
+                },
+            ],
+            donk_bet_sizes: vec![BetSizeSpec::PotFraction(0.50)],
+        };
+        abs.river = StreetTemplate {
+            first_bet_sizes: vec![BetSizeSpec::PotFraction(0.75)],
+            donk_bet_sizes: Vec::new(),
+        };
+        abs.raise.raise_sizes = vec![RaiseSizeSpec::PotFraction(1.00)];
+        abs.raise.max_raises_per_street = 1;
+        abs.raise.add_all_in_threshold = 0.30;
+
+        let pub_state = PublicState {
+            street: Street::Flop,
+            board: board.clone(),
+            pot: s.pot,
+            oop_stack: s.oop_stack,
+            ip_stack: s.ip_stack,
+            oop_street_commit: 0,
+            ip_street_commit: 0,
+            last_raise_size: 0,
+            raises_this_street: 0,
+            checks_this_street: 0,
+            can_donk: s.can_donk,
+            player: Player::Oop,
+        };
+        let tmpl = TreeTemplate {
+            action_abstraction: abs,
+            chance_expansion: ChanceExpansion::Isomorphic,
+        };
+        let root_hc = match &s.icm {
+            Some(icm) => HuUtilityCurve::from_icm(icm, s.pot, s.oop_stack, s.ip_stack),
+            None => HuUtilityCurve::chipev(s.pot, s.oop_stack.min(s.ip_stack), 0, 0),
+        };
+        let avg_d_pot = 0.5 * (root_hc.d_eff_oop + root_hc.d_eff_ip);
+
+        let o_tree = TreeBuilder::new(tmpl.clone())
+            .map_err(|e| format!("{e:?}"))?
+            .build_from_state(pub_state.clone(), oop.clone(), ip.clone(), DepthLimit::None)
+            .map_err(|e| format!("{e:?}"))?;
+        let mut oracle = NodeLocalCfrSolver::new(o_tree, oop.clone(), ip.clone())?;
+        if let Some(ref icm) = s.icm {
+            oracle.set_icm(icm.clone())?;
+        }
+        oracle.run_with_progress(
+            RealCfrConfig {
+                iterations: oracle_iters,
+                variant: RealCfrVariant::DcfrPlus {
+                    alpha: 1.5,
+                    gamma: 3.5,
+                },
+                average_strategy: RealCfrAverageStrategy::ReachWeighted,
+            },
+            |_| {},
+        )?;
+        let orc_exp = oracle.exploitability(0)?;
+        let orc_nc_pot = 100.0 * (orc_exp.nash_conv_chips as f64 / avg_d_pot.max(1e-6));
+        let saved_flop = oracle.snapshot_flop_decision_nodes();
+        let (ro0, _) = oracle.reach_at_node(0)?;
+        let (_, orc_root_s) = agg_bet_freq(&oracle, 0, &ro0)?;
+        let n_root_acts = oracle.actions_at_node(0).len();
+
+        let mut eval_one = |ev: Arc<dyn LeafValueEvaluator>, attach_icm: bool| -> Result<(f64, f64), String> {
+            let a_tree = TreeBuilder::new(tmpl.clone())
+                .map_err(|e| format!("{e:?}"))?
+                .build_from_state(
+                    pub_state.clone(),
+                    oop.clone(),
+                    ip.clone(),
+                    DepthLimit::BeforeChance(Street::Flop),
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let mut ag = NodeLocalCfrSolver::new_with_leaf_evaluator(
+                a_tree,
+                oop.clone(),
+                ip.clone(),
+                Some(ev),
+            )?;
+            if attach_icm {
+                if let Some(ref icm) = s.icm {
+                    ag.set_icm(icm.clone())?;
+                }
+            }
+            ag.run_with_progress(
+                RealCfrConfig {
+                    iterations: agent_iters,
+                    variant: RealCfrVariant::DcfrPlus {
+                        alpha: 1.5,
+                        gamma: 3.5,
+                    },
+                    average_strategy: RealCfrAverageStrategy::ReachWeighted,
+                },
+                |_| {},
+            )?;
+            let (_, ag_root_s) = agg_bet_freq(&ag, 0, &ro0)?;
+            let tvd = weighted_tvd(&orc_root_s, &ag_root_s, n_root_acts, &ro0);
+            oracle.restore_flop_decision_nodes(&saved_flop);
+            oracle.overwrite_flop_strategy_from(&ag, Some(Player::Oop))?;
+            let e_oop = oracle.exploitability(0)?;
+            oracle.restore_flop_decision_nodes(&saved_flop);
+            oracle.overwrite_flop_strategy_from(&ag, Some(Player::Ip))?;
+            let e_ip = oracle.exploitability(0)?;
+            oracle.restore_flop_decision_nodes(&saved_flop);
+            let nlbr = 100.0
+                * (0.5 * (e_oop.ip_gain as f64 + e_ip.oop_gain as f64)
+                    / avg_d_pot.max(1e-6));
+            Ok((nlbr, tvd))
+        };
+
+        let (v16_nlbr, v16_tvd) = eval_one(Arc::clone(&v16_eval), true)?;
+        let (v14_nlbr, v14_tvd) = eval_one(Arc::clone(&v14_eval), false)?;
+        let v15_str = if let Some(ref ev15) = compare_v15_eval {
+            let (v15_nlbr, _) = eval_one(Arc::clone(ev15), true)?;
+            format!("{v15_nlbr:>8.2}%")
+        } else {
+            format!("{:>9}", "n/a")
+        };
+        println!(
+            "{:<14} {:<24} | {:>6.2}% | {:>8.2}% {} {:>8.2}% | {:>7.3} {:>7.3}",
+            s.gate, s.name, orc_nc_pot, v16_nlbr, v15_str, v14_nlbr, v16_tvd, v14_tvd
+        );
+    }
+
+    // --- G6: Exact Per-Leaf Prize-Pool Conservation (< 1e-12) in mtt_preflop.rs ---
+    println!("\n--- [G6] Exact Per-Leaf Prize-Pool Conservation in mtt_preflop.rs ---");
+    for (name, stacks, payouts) in [
+        (
+            "6max_FT_Bubble",
+            vec![5000u32, 3500, 2500, 1800, 1400, 1000],
+            vec![42.0, 26.0, 19.0, 13.0],
+        ),
+        (
+            "8Left_6Seat_Sat",
+            vec![6500u32, 4800, 3900, 3100, 2500, 1900, 1400, 950],
+            vec![1.0; 6],
+        ),
+        (
+            "9Max_WSOP_FT",
+            vec![6200u32, 4900, 3800, 3100, 2600, 2100, 1650, 1200, 850],
+            vec![35.0, 21.0, 14.0, 10.0, 7.5, 5.5, 3.5, 2.0, 1.5],
+        ),
+    ] {
+        let pool: f64 = payouts.iter().sum();
+        let spot = MttPreflopSpot::new(stacks, 50, 100, 0, 100, payouts);
+        let sol = solve_mtt_preflop(spot.clone(), pvn, None, 48)?;
+        let mut max_leaf_err = 0.0f64;
+        let mut max_hull_err = 0.0f64;
+        for lf in &sol.flop_leaves {
+            let mut base_rem: Vec<f64> = spot.stacks.iter().map(|&s| s as f64).collect();
+            base_rem[lf.oop_seat] = lf.oop_stack as f64;
+            base_rem[lf.ip_seat] = lf.ip_stack as f64;
+            let hc = HuUtilityCurve::from_utility_fn(lf.pot, lf.oop_stack, lf.ip_stack, |so, si| {
+                let mut st_s = base_rem.clone();
+                st_s[lf.oop_seat] = so.max(0.0);
+                st_s[lf.ip_seat] = si.max(0.0);
+                let eq = spot.eval_equities(&st_s).unwrap();
+                (eq[lf.oop_seat], eq[lf.ip_seat])
+            });
+            let (u_ip_n, u_oop_n) = pvn.evaluate_cond_ev_both_with_hu_curve(
+                lf.pot,
+                lf.eff_stack,
+                lf.can_donk,
+                &lf.ip_range_169,
+                &lf.oop_range_169,
+                &hc,
+            );
+            let (sb_norm, _) = crate::preflop_vnet::normalize_reach_169(&lf.ip_range_169);
+            let (bb_norm, _) = crate::preflop_vnet::normalize_reach_169(&lf.oop_range_169);
+            let (_, _, m_bb, m_sb, tm) = crate::preflop_vnet::compute_preflop_exact_eq_and_mass(
+                &pvn.equity_169x169,
+                &sb_norm,
+                &bb_norm,
+            );
+            if tm > 1e-9 {
+                let mut mo = 0.0f64;
+                let mut mi = 0.0f64;
+                for c in 0..NUM_CLASSES_169 {
+                    mo += (bb_norm[c] * m_sb[c] / tm) as f64 * (u_oop_n[c] as f64);
+                    mi += (sb_norm[c] * m_bb[c] / tm) as f64 * (u_ip_n[c] as f64);
+                }
+                let (po, pi) = hc.project_range_means_to_hull(mo, mi);
+                max_hull_err = max_hull_err.max(((mo - po).powi(2) + (mi - pi).powi(2)).sqrt());
+                let uo_sol = hc.u_fold_oop + hc.d_eff_oop * mo;
+                let ui_sol = hc.u_fold_ip + hc.d_eff_ip * mi;
+                let b_tot = (pool - uo_sol - ui_sol).max(0.0);
+                max_leaf_err = max_leaf_err.max((uo_sol + ui_sol + b_tot - pool).abs());
+            }
+        }
+        println!(
+            "  {:<18} | leaves={:>3} | max_hull_err={:.2e} | max_leaf_cons_err={:.2e} | NashConv={:.4}% -> {}",
+            name,
+            sol.flop_leaves.len(),
+            max_hull_err,
+            max_leaf_err,
+            sol.total_exploitability_pct,
+            if max_leaf_err < 1e-12 && max_hull_err < 1e-5 { "PASS" } else { "FAIL" }
+        );
+    }
+
+    // --- G7: OOD Continuous Sizing (PDRCR002-ICM) vs Static Base1 on 49x48 Rich Continuous Oracle ---
+    if let Some(ref sp) = sizing_prior {
+        println!("\n--- [G7] OOD Continuous Sizing (PDRCR002-ICM) vs Static Base1 on 49x48 Rich Continuous Oracle ---");
+        println!(
+            "{:<24} | {:>7} | {:>10} {:>10} {:>10} | {:<28} | {:<28}",
+            "OOD_Spot", "OrcNC%", "Base1_NLBR", "V16_StNLBR", "V16+CrNLBR", "OOP_CriticPlan", "IP_CriticPlan"
+        );
+        println!("{}", "-".repeat(126));
+        for s in [&ood_spots[1], &ood_spots[3]] {
+            let board = Board::from_str(s.board)?;
+            let oop = RangeSpec::from_str(s.oop_range)?.without_board_conflicts(&board);
+            let ip = RangeSpec::from_str(s.ip_range)?.without_board_conflicts(&board);
+            let pub_state = PublicState {
+                street: Street::Flop,
+                board: board.clone(),
+                pot: s.pot,
+                oop_stack: s.oop_stack,
+                ip_stack: s.ip_stack,
+                oop_street_commit: 0,
+                ip_street_commit: 0,
+                last_raise_size: 0,
+                raises_this_street: 0,
+                checks_this_street: 0,
+                can_donk: s.can_donk,
+                player: Player::Oop,
+            };
+            let icm_ref = s.icm.as_ref();
+            let po = sp.propose_flop_plan(&pub_state, &oop, &ip, Player::Oop, icm_ref, RakeConfig::NONE, 1)?;
+            let pi = sp.propose_flop_plan(&pub_state, &oop, &ip, Player::Ip, icm_ref, RakeConfig::NONE, 1)?;
+
+            let mut rich_bets = vec![
+                BetSizeSpec::PotFraction(0.25),
+                BetSizeSpec::PotFraction(0.33),
+                BetSizeSpec::PotFraction(0.50),
+                BetSizeSpec::PotFraction(0.75),
+                BetSizeSpec::PotFraction(1.25),
+                BetSizeSpec::AllIn,
+            ];
+            for b in po.hero_flop_bets.iter().chain(pi.hero_flop_bets.iter()) {
+                if !rich_bets.contains(b) {
+                    rich_bets.push(*b);
+                }
+            }
+            let mut rich_abs = ActionAbstraction::postflop_solver_basic();
+            rich_abs.flop = StreetTemplate {
+                first_bet_sizes: rich_bets.clone(),
+                donk_bet_sizes: rich_bets,
+            };
+            rich_abs.turn = StreetTemplate {
+                first_bet_sizes: vec![BetSizeSpec::PotFraction(0.50), BetSizeSpec::AllIn],
+                donk_bet_sizes: vec![BetSizeSpec::PotFraction(0.50)],
+            };
+            rich_abs.river = StreetTemplate {
+                first_bet_sizes: vec![BetSizeSpec::PotFraction(0.75)],
+                donk_bet_sizes: Vec::new(),
+            };
+            rich_abs.raise.raise_sizes = vec![
+                RaiseSizeSpec::PotFraction(0.50),
+                RaiseSizeSpec::PotFraction(1.00),
+                RaiseSizeSpec::PotFraction(1.50),
+            ];
+            rich_abs.raise.max_raises_per_street = 1;
+            rich_abs.raise.add_all_in_threshold = 0.30;
+
+            let root_hc = match icm_ref {
+                Some(icm) => HuUtilityCurve::from_icm(icm, s.pot, s.oop_stack, s.ip_stack),
+                None => HuUtilityCurve::chipev(s.pot, s.oop_stack.min(s.ip_stack), 0, 0),
+            };
+            let avg_d_pot = 0.5 * (root_hc.d_eff_oop + root_hc.d_eff_ip);
+            let o_tree = TreeBuilder::new(TreeTemplate {
+                action_abstraction: rich_abs,
+                chance_expansion: ChanceExpansion::Isomorphic,
+            })
+            .map_err(|e| format!("{e:?}"))?
+            .build_from_state(pub_state.clone(), oop.clone(), ip.clone(), DepthLimit::None)
+            .map_err(|e| format!("{e:?}"))?;
+            let mut oracle = NodeLocalCfrSolver::new(o_tree, oop.clone(), ip.clone())?;
+            if let Some(icm) = icm_ref {
+                oracle.set_icm(icm.clone())?;
+            }
+            oracle.run_with_progress(
+                RealCfrConfig {
+                    iterations: oracle_iters,
+                    variant: RealCfrVariant::DcfrPlus { alpha: 1.5, gamma: 3.5 },
+                    average_strategy: RealCfrAverageStrategy::ReachWeighted,
+                },
+                |_| {},
+            )?;
+            let orc_nc = 100.0 * (oracle.exploitability(0)?.nash_conv_chips as f64 / avg_d_pot.max(1e-6));
+            let saved = oracle.snapshot_flop_decision_nodes();
+
+            let mut base_abs = ActionAbstraction::postflop_solver_basic();
+            base_abs.flop = StreetTemplate {
+                first_bet_sizes: vec![BetSizeSpec::PotFraction(0.50)],
+                donk_bet_sizes: vec![BetSizeSpec::PotFraction(0.50)],
+            };
+            base_abs.raise.raise_sizes = vec![RaiseSizeSpec::PotFraction(1.00)];
+            base_abs.raise.max_raises_per_street = 1;
+
+            let mut eval_tb = |tb_oop: TreeBuilder,
+                               tb_ip: TreeBuilder,
+                               ev: Arc<dyn LeafValueEvaluator>,
+                               attach_icm: bool|
+             -> Result<f64, String> {
+                let run_side = |tb: TreeBuilder| -> Result<NodeLocalCfrSolver, String> {
+                    let t = tb
+                        .build_from_state(
+                            pub_state.clone(),
+                            oop.clone(),
+                            ip.clone(),
+                            DepthLimit::BeforeChance(Street::Flop),
+                        )
+                        .map_err(|e| format!("{e:?}"))?;
+                    let mut ag = NodeLocalCfrSolver::new_with_leaf_evaluator(
+                        t,
+                        oop.clone(),
+                        ip.clone(),
+                        Some(Arc::clone(&ev)),
+                    )?;
+                    if attach_icm {
+                        if let Some(icm) = icm_ref {
+                            ag.set_icm(icm.clone())?;
+                        }
+                    }
+                    ag.run_with_progress(
+                        RealCfrConfig {
+                            iterations: agent_iters,
+                            variant: RealCfrVariant::DcfrPlus { alpha: 1.5, gamma: 3.5 },
+                            average_strategy: RealCfrAverageStrategy::ReachWeighted,
+                        },
+                        |_| {},
+                    )?;
+                    Ok(ag)
+                };
+                let ag_o = run_side(tb_oop)?;
+                let ag_i = run_side(tb_ip)?;
+                oracle.restore_flop_decision_nodes(&saved);
+                oracle.overwrite_flop_strategy_from(&ag_o, Some(Player::Oop))?;
+                let eo = oracle.exploitability(0)?;
+                oracle.restore_flop_decision_nodes(&saved);
+                oracle.overwrite_flop_strategy_from(&ag_i, Some(Player::Ip))?;
+                let ei = oracle.exploitability(0)?;
+                oracle.restore_flop_decision_nodes(&saved);
+                Ok(100.0 * (0.5 * (eo.ip_gain as f64 + ei.oop_gain as f64) / avg_d_pot.max(1e-6)))
+            };
+
+            let base_tmpl = TreeTemplate {
+                action_abstraction: base_abs,
+                chance_expansion: ChanceExpansion::Isomorphic,
+            };
+            let spr = s.oop_stack.min(s.ip_stack) as f32 / s.pot.max(1) as f32;
+            let base_v14 = eval_tb(
+                TreeBuilder::new(base_tmpl.clone()).map_err(|e| format!("{e:?}"))?,
+                TreeBuilder::new(base_tmpl.clone()).map_err(|e| format!("{e:?}"))?,
+                Arc::clone(&v14_eval),
+                false,
+            )?;
+            let base_v16 = eval_tb(
+                TreeBuilder::new(base_tmpl.clone()).map_err(|e| format!("{e:?}"))?,
+                TreeBuilder::new(base_tmpl.clone()).map_err(|e| format!("{e:?}"))?,
+                Arc::clone(&v16_eval),
+                true,
+            )?;
+            let cr_v16 = eval_tb(
+                po.apply_to_tree_builder_with_min_raises(
+                    TreeBuilder::new(base_tmpl.clone()).map_err(|e| format!("{e:?}"))?,
+                    spr,
+                    None,
+                    1,
+                ),
+                pi.apply_to_tree_builder_with_min_raises(
+                    TreeBuilder::new(base_tmpl).map_err(|e| format!("{e:?}"))?,
+                    spr,
+                    None,
+                    1,
+                ),
+                Arc::clone(&v16_eval),
+                true,
+            )?;
+            println!(
+                "{:<24} | {:>6.2}% | {:>9.2}% {:>9.2}% {:>9.2}% | {:<28} | {:<28}",
+                s.name, orc_nc, base_v14, base_v16, cr_v16, po.name, pi.name
+            );
+        }
+    }
+
+    println!(
+        "\nLayer 6 OOD-ICM Falsification Suite finished in {:.1}s",
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(())
+}

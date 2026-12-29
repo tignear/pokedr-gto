@@ -107,6 +107,7 @@ pub use tourney_dataset::{
 pub use tourney_eval::{
     NLockBrRow, run_layer2a_and_layer3_preflop_audit, run_layer2b_exact_icm_nlockbr,
     run_layer4a_duplicate_ev_arena, run_layer4b_3max_hyper_sng_arena, run_layer5_icm_lbr_audit,
+    run_layer6_ood_icm_falsification_gates,
 };
 pub use tourney_sizing::{
     ScreenedBetSizes, TournamentSizingProfile, TournamentSizingRole,
