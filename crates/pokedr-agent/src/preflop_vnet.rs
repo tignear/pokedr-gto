@@ -2434,45 +2434,59 @@ pub fn generate_preflop_icm_dataset(
             (1, MttPreflopSpot::new(vec![5800, 4600, 3400, 2900, 1850, 1100, 900, 650], 50, 100, 0, 100, vec![35.0, 21.0, 14.0, 10.0, 7.5, 5.5, 4.0, 3.0])),
         ];
         let mut out_leaves = Vec::new();
+        let mut solved_spots = 0usize;
         for (spot_idx, (rtag, sp)) in specs.iter().enumerate() {
-            if let Ok(sol) = solve_mtt_preflop(sp.clone(), seed_pvn, None, 110) {
-                for lf in sol.flop_leaves {
-                    if lf.reach_prob >= 0.001 && lf.pot > 0 && lf.oop_stack.min(lf.ip_stack) >= 150 {
-                        // Use exact remaining stacks of folded bystanders after all blinds/antes/commits
-                        // AND retain original full table action-order stack vector + `(oop_seat, ip_seat)`
-                        // so FGS blind rotation matches the real table bit-for-bit!
-                        let others: Vec<f64> = (0..lf.base_rem_stacks.len())
-                            .filter(|&s| s != lf.oop_seat && s != lf.ip_seat)
-                            .map(|s| lf.base_rem_stacks[s])
-                            .filter(|&x| x > 0.0)
-                            .collect();
-                        out_leaves.push(HarvestedMttLeaf {
-                            source_group_id: harvested_source_group_id(spot_idx, sp, &lf.key),
-                            pot: lf.pot,
-                            oop_stack: lf.oop_stack,
-                            ip_stack: lf.ip_stack,
-                            oop_seat: lf.oop_seat,
-                            ip_seat: lf.ip_seat,
-                            can_donk: lf.can_donk,
-                            oop_range: lf.oop_range_169,
-                            ip_range: lf.ip_range_169,
-                            full_rem_stacks: lf.base_rem_stacks,
-                            other_stacks: others,
-                            payouts: sp.payouts.clone(),
-                            fgs_depth: sp.fgs_depth,
-                            sb: sp.small_blind as f64,
-                            bb: sp.big_blind as f64,
-                            ante: sp.ante as f64,
-                            bb_ante: sp.bb_ante as f64,
-                            regime_tag: *rtag,
-                        });
-                    }
+            let sol = solve_mtt_preflop(sp.clone(), seed_pvn, None, 110).map_err(|e| {
+                format!(
+                    "preflop ICM harvest spot #{spot_idx} (stacks={:?}, fgs={}) failed: {e}",
+                    sp.stacks, sp.fgs_depth
+                )
+            })?;
+            solved_spots += 1;
+            for lf in sol.flop_leaves {
+                if lf.reach_prob >= 0.001 && lf.pot > 0 && lf.oop_stack.min(lf.ip_stack) >= 150 {
+                    // Use exact remaining stacks of folded bystanders after all blinds/antes/commits
+                    // AND retain original full table action-order stack vector + `(oop_seat, ip_seat)`
+                    // so FGS blind rotation matches the real table bit-for-bit!
+                    let others: Vec<f64> = (0..lf.base_rem_stacks.len())
+                        .filter(|&s| s != lf.oop_seat && s != lf.ip_seat)
+                        .map(|s| lf.base_rem_stacks[s])
+                        .filter(|&x| x > 0.0)
+                        .collect();
+                    out_leaves.push(HarvestedMttLeaf {
+                        source_group_id: harvested_source_group_id(spot_idx, sp, &lf.key),
+                        pot: lf.pot,
+                        oop_stack: lf.oop_stack,
+                        ip_stack: lf.ip_stack,
+                        oop_seat: lf.oop_seat,
+                        ip_seat: lf.ip_seat,
+                        can_donk: lf.can_donk,
+                        oop_range: lf.oop_range_169,
+                        ip_range: lf.ip_range_169,
+                        full_rem_stacks: lf.base_rem_stacks,
+                        other_stacks: others,
+                        payouts: sp.payouts.clone(),
+                        fgs_depth: sp.fgs_depth,
+                        sb: sp.small_blind as f64,
+                        bb: sp.big_blind as f64,
+                        ante: sp.ante as f64,
+                        bb_ante: sp.bb_ante as f64,
+                        regime_tag: *rtag,
+                    });
                 }
             }
         }
+        if solved_spots != specs.len() || out_leaves.is_empty() {
+            return Err(format!(
+                "preflop ICM harvest incomplete: solved {solved_spots}/{} spots, leaves={}",
+                specs.len(),
+                out_leaves.len()
+            ));
+        }
         println!(
-            "  Harvested {} real 3..8-max MTT preflop equilibrium HU leaves across {} spots in {:.1}s",
+            "  Harvested {} real 3..8-max MTT preflop equilibrium HU leaves across {}/{} spots in {:.1}s",
             out_leaves.len(),
+            solved_spots,
             specs.len(),
             started.elapsed().as_secs_f64()
         );
@@ -2617,7 +2631,15 @@ pub fn generate_preflop_icm_dataset(
             let eff_s = ((eff as f64 / pot.max(1) as f64) * pot_eval as f64)
                 .round()
                 .clamp(50.0, 250_000.0) as u32;
-            let synth_gid = (1u64 << 63) | ((seed ^ (written as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) & ((1u64 << 63) - 1));
+            // SplitMix64 finalizer guarantees globally collision-free 63-bit synthetic IDs across
+            // distinct `(seed, written)` pairs while strictly setting MSB bit 63 == 1!
+            let mut z = seed
+                .wrapping_mul(0xD1B5_4A32_D192_ED03)
+                ^ (written as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            let synth_gid = (1u64 << 63) | (z & ((1u64 << 63) - 1));
             (eff_s, can_donk_pf, sb_r, bb_r, None, synth_gid)
         };
         if sb_raw.iter().copied().sum::<f32>() <= 1e-8 { sb_raw.fill(1.0); }

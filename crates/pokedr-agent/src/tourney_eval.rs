@@ -1459,6 +1459,9 @@ pub fn run_layer4b_3max_hyper_sng_arena(
 
                         let sol_t = get_pf(&ord_stacks, bb, true, pvn.as_ref(), &pf_cache)?;
                         let sol_c = get_pf(&ord_stacks, bb, false, pvn.as_ref(), &pf_cache)?;
+                        sol_t.assert_same_action_topology(&sol_c).map_err(|e| {
+                            format!("Layer 4B topology mismatch stacks={ord_stacks:?} bb={bb}: {e}")
+                        })?;
 
                         // Strictly separate live wagers (`live_commits`) from dead BB ante (`dead_antes`)!
                         let mut live_commits = vec![0u32; n_live];
@@ -2194,12 +2197,12 @@ fn icm_lbr_action(
         }
     }
 
-    // Legal max bet/raise target: cap by own stack and opponent's total matchable stack (fixes facing-bet raise cap!)
+    // Legal max bet/raise target: cap by own stack and opponent's total matchable stack (fixes facing-bet raise cap
+    // and admits 1-chip legal all-in increments, Astra R5 P2-2!).
     let cur_comm = state.street_commit(lbr_seat) as f64;
     let opp_comm = state.street_commit(lbr_seat.other()) as f64;
     let max_matchable_to = (cur_comm + lbr_rem).min(opp_comm + def_rem);
-    let min_raise_floor = opp_comm + 1.0;
-    if max_matchable_to > min_raise_floor && lbr_rem > to_call + 1.0 {
+    if max_matchable_to > opp_comm && lbr_rem > to_call {
         let mut cands = Vec::new();
         // Rich off-grid + standard candidate probes (tests micro, 50%, pot, overbet, and AllIn!)
         for frac in [0.33f64, 0.50, 0.75, 1.00, 1.50, 100.0] {
@@ -3158,26 +3161,35 @@ pub fn run_layer6_ood_icm_falsification_gates(
         );
     }
 
-    // --- G6: Exact Per-Leaf Prize-Pool Conservation (< 1e-12) in mtt_preflop.rs ---
+    // --- G6: Exact Per-Leaf Prize-Pool Conservation (< 1e-12) in mtt_preflop.rs (incl. FGS-1!) ---
     println!("\n--- [G6] Exact Per-Leaf Prize-Pool Conservation in mtt_preflop.rs ---");
-    for (name, stacks, payouts) in [
+    for (name, stacks, payouts, fgs_depth) in [
         (
             "6max_FT_Bubble",
             vec![5000u32, 3500, 2500, 1800, 1400, 1000],
             vec![42.0, 26.0, 19.0, 13.0],
+            0u8,
+        ),
+        (
+            "3max_Bubble_FGS1",
+            vec![5000u32, 3000, 2000],
+            vec![0.65, 0.35],
+            1u8,
         ),
         (
             "8Left_6Seat_Sat",
             vec![6500u32, 4800, 3900, 3100, 2500, 1900, 1400, 950],
             vec![1.0; 6],
+            0u8,
         ),
         (
             "9Max_WSOP_FT",
             vec![6200u32, 4900, 3800, 3100, 2600, 2100, 1650, 1200, 850],
             vec![35.0, 21.0, 14.0, 10.0, 7.5, 5.5, 3.5, 2.0, 1.5],
+            0u8,
         ),
     ] {
-        let spot = MttPreflopSpot::new(stacks, 50, 100, 0, 100, payouts);
+        let spot = MttPreflopSpot::new(stacks, 50, 100, 0, 100, payouts).with_fgs_depth(fgs_depth);
         let sol = solve_mtt_preflop(spot.clone(), pvn, None, 48)?;
         let (max_hull_err, max_leaf_err, max_seat_err) =
             crate::mtt_preflop::audit_mtt_leaf_g6_backup(&spot, pvn, &sol)
@@ -3914,6 +3926,37 @@ mod tests {
             act_22,
             HunlAction::Call,
             "At 22% win prob with 1100 uncalled excess refund, BB MUST Call (10.78% > 9.24%), got {act_22:?}"
+        );
+
+        // 5. Astra Round-5 P2-2: 1-chip remaining with to_call == 0 MUST admit legal 1-chip all-in bet
+        //    against an always-fold defender!
+        let mut st_1chip = HunlState::new_hand_with_antes(50, 100, 101, 101, 0, 0, 0);
+        st_1chip.apply_action(HunlAction::Call).unwrap();
+        st_1chip.apply_action(HunlAction::Check).unwrap();
+        st_1chip
+            .set_board(vec![
+                Card::from_str("As").unwrap(),
+                Card::from_str("Kd").unwrap(),
+                Card::from_str("Qh").unwrap(),
+            ])
+            .unwrap();
+        assert_eq!(st_1chip.stack(Seat::Bb), 1);
+        assert_eq!(st_1chip.to_call(), 0);
+        let act_1chip = icm_lbr_action(
+            &st_1chip,
+            air,
+            &def_belief,
+            &mut always_fold,
+            &[2000.0],
+            &[0.65, 0.35],
+            Seat::Bb,
+            &mut rng,
+        )
+        .unwrap();
+        assert_eq!(
+            act_1chip,
+            HunlAction::BetTo(1),
+            "With 1 chip remaining and to_call=0 against always-fold defender, LBR must shove 1 chip!"
         );
     }
 }

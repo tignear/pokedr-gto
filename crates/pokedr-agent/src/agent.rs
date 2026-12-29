@@ -109,9 +109,15 @@ pub struct HunlAgent {
     /// exact off-tree preflop action prefix (e.g. `"b225b788"`, `"b225b1125"`).
     /// Cold off-tree solve takes ~6 ms; all subsequent hands hit in 0.001 ms!
     preflop_offtree_cache: HashMap<String, SolvedPreflopOfftreeNode>,
+    /// Isolated probe-only mirror of `preflop_offtree_cache` so hypothetical LBR probes NEVER
+    /// mutate or clear live Hero's preflop off-tree cache (Astra R5 P1-5).
+    probe_preflop_offtree_cache: HashMap<String, SolvedPreflopOfftreeNode>,
     /// Persistent cross-hand cache of ICM/FGS HU-with-bystanders preflop equilibrium solutions
     /// (~3ms cold solve via `solve_mtt_preflop`, 0.001ms cached!).
     icm_preflop_cache: HashMap<String, std::sync::Arc<crate::mtt_preflop::MttPreflopSolution>>,
+    /// Isolated probe-only mirror of `icm_preflop_cache` (read-only fallback from live cache,
+    /// writes isolated here so probes NEVER mutate or clear live `icm_preflop_cache`!).
+    probe_icm_preflop_cache: HashMap<String, std::sync::Arc<crate::mtt_preflop::MttPreflopSolution>>,
     /// Optional externally injected postflop starting ranges `(oop_169, ip_169, can_donk)` for
     /// exact multiway-to-HU handoffs (e.g., 3-max/6-max MTT preflop reaching a HU Flop) so
     /// postflop subgame solving preserves the exact preflop aggressor, `can_donk`, and ranges!
@@ -223,7 +229,9 @@ impl HunlAgent {
             solved_cache: HashMap::new(),
             executed_hero_policy: HashMap::new(),
             preflop_offtree_cache: HashMap::new(),
+            probe_preflop_offtree_cache: HashMap::new(),
             icm_preflop_cache: HashMap::new(),
+            probe_icm_preflop_cache: HashMap::new(),
             custom_preflop_ranges: None,
             last_postflop_root: None,
             last_query_used_fallback: false,
@@ -248,8 +256,11 @@ impl HunlAgent {
 
     /// Lazily solve & cache the exact ICM/FGS HU-with-bystanders preflop equilibrium for the
     /// active tournament config (`~3ms` cold, `0.001ms` cached).
+    /// When `is_probe == true`, reads live `icm_preflop_cache` read-only first and writes ONLY to
+    /// `probe_icm_preflop_cache` so hypothetical probes never mutate or evict live caches!
     fn get_or_solve_icm_preflop(
         &mut self,
+        is_probe: bool,
     ) -> Result<Option<std::sync::Arc<crate::mtt_preflop::MttPreflopSolution>>, String> {
         let (Some(icm_spec), Some(pvn)) = (&self.config.icm, &self.config.preflop_vnet) else {
             return Ok(None);
@@ -278,8 +289,10 @@ impl HunlAgent {
         if let Some(hit) = self.icm_preflop_cache.get(&key) {
             return Ok(Some(std::sync::Arc::clone(hit)));
         }
-        if self.icm_preflop_cache.len() > 256 {
-            self.icm_preflop_cache.clear();
+        if is_probe {
+            if let Some(hit) = self.probe_icm_preflop_cache.get(&key) {
+                return Ok(Some(std::sync::Arc::clone(hit)));
+            }
         }
         let spot = crate::mtt_preflop::MttPreflopSpot::new_hu_with_bystanders(
             sb_stack,
@@ -299,7 +312,17 @@ impl HunlAgent {
             None,
             160,
         )?);
-        self.icm_preflop_cache.insert(key, std::sync::Arc::clone(&sol));
+        if is_probe {
+            if self.probe_icm_preflop_cache.len() > 256 {
+                self.probe_icm_preflop_cache.clear();
+            }
+            self.probe_icm_preflop_cache.insert(key, std::sync::Arc::clone(&sol));
+        } else {
+            if self.icm_preflop_cache.len() > 256 {
+                self.icm_preflop_cache.clear();
+            }
+            self.icm_preflop_cache.insert(key, std::sync::Arc::clone(&sol));
+        }
         Ok(Some(sol))
     }
 
@@ -594,9 +617,19 @@ impl HunlAgent {
         let board_key: Vec<u8> = board_cards.iter().map(|c| c.index() as u8).collect();
         let exec_probs = solved.combo_probs_for_observed_action_purified(chosen, 0.05);
         self.executed_hero_policy.insert(
-            (board_key, action_str.to_string(), chosen),
+            (board_key.clone(), action_str.to_string(), chosen),
             (solved.combos.clone(), exec_probs),
         );
+        // Invalidate dependent probe trees (`3/4`) and probe game plans at or after this street so
+        // newer live executed history ALWAYS takes precedence over stale earlier probes!
+        let cur_blen = board_key.len();
+        self.street_tree_cache.retain(|k, _| {
+            !((k.solve_purpose == 3 || k.solve_purpose == 4) && k.board_cards.len() >= cur_blen)
+        });
+        self.flop_game_plan_cache
+            .retain(|k, _| !(k.is_probe && k.board_cards.len() >= cur_blen));
+        self.turn_game_plan_cache
+            .retain(|k, _| !(k.is_probe && k.board_cards.len() >= cur_blen));
     }
 
     fn decision_deadline_from(&self, wall_started: std::time::Instant) -> std::time::Instant {
@@ -656,7 +689,7 @@ impl HunlAgent {
         }
         if state.street == HandStreet::Preflop {
             let preflop_prefix = action_str.split('/').next().unwrap_or("");
-            let decision = if let Some(icm_sol) = self.get_or_solve_icm_preflop()? {
+            let decision = if let Some(icm_sol) = self.get_or_solve_icm_preflop(false)? {
                 let parsed_pf = parse_slumbot_action_string(preflop_prefix)?
                     .into_iter()
                     .next()
@@ -764,10 +797,20 @@ impl HunlAgent {
         // condition Hero's belief on this exact distribution (zero replay drift!).
         let board_key: Vec<u8> = state.board.cards().iter().map(|c| c.index() as u8).collect();
         let exec_probs = solved.combo_probs_for_observed_action_purified(chosen, 0.05);
+        let cur_blen = board_key.len();
         self.executed_hero_policy.insert(
             (board_key, action_str.to_string(), chosen),
             (solved.combos.clone(), exec_probs),
         );
+        // Invalidate dependent probe trees (`3/4`) and probe game plans at or after this street so
+        // newer live executed history ALWAYS supersedes any stale pre-execution probes (Astra R5 P1-5)!
+        self.street_tree_cache.retain(|k, _| {
+            !((k.solve_purpose == 3 || k.solve_purpose == 4) && k.board_cards.len() >= cur_blen)
+        });
+        self.flop_game_plan_cache
+            .retain(|k, _| !(k.is_probe && k.board_cards.len() >= cur_blen));
+        self.turn_game_plan_cache
+            .retain(|k, _| !(k.is_probe && k.board_cards.len() >= cur_blen));
         self.last_postflop_root = Some((state.clone(), solved.clone()));
         Ok(AgentDecision {
             action: chosen,
@@ -861,7 +904,7 @@ impl HunlAgent {
                         state.apply_action(act)?;
                     }
                     state.can_donk = can_donk_ov;
-                } else if let Some(icm_sol) = self.get_or_solve_icm_preflop()? {
+                } else if let Some(icm_sol) = self.get_or_solve_icm_preflop(is_probe)? {
                     let (sb_r, bb_r, _) =
                         icm_sol.replay_hu_preflop(&self.config.initial_hand_state(), street_actions);
                     belief = BeliefState::from_preflop_reaches_169(&sb_r, &bb_r);
@@ -874,15 +917,28 @@ impl HunlAgent {
                         .iter()
                         .map(|a| a.to_slumbot_incr())
                         .collect();
-                    if self.preflop_offtree_cache.len() > 512 {
-                        self.preflop_offtree_cache.clear();
-                    }
+                    let pf_cache = if is_probe {
+                        if self.probe_preflop_offtree_cache.len() > 512 {
+                            self.probe_preflop_offtree_cache.clear();
+                        }
+                        if let Some(live_hit) = self.preflop_offtree_cache.get(&pf_str) {
+                            self.probe_preflop_offtree_cache
+                                .entry(pf_str.clone())
+                                .or_insert_with(|| live_hit.clone());
+                        }
+                        &mut self.probe_preflop_offtree_cache
+                    } else {
+                        if self.preflop_offtree_cache.len() > 512 {
+                            self.preflop_offtree_cache.clear();
+                        }
+                        &mut self.preflop_offtree_cache
+                    };
                     let trace = replay_preflop_with_realtime_solver_for_root(
                         self.config.initial_hand_state(),
                         &pf_str,
                         self.config.preflop_blueprint.as_deref(),
                         pvn.as_ref(),
-                        &mut self.preflop_offtree_cache,
+                        pf_cache,
                         hero_seat,
                     )?;
                     belief = BeliefState::from_preflop_reaches_169(&trace.sb_reach, &trace.bb_reach);
@@ -1021,10 +1077,7 @@ impl HunlAgent {
                 }
                 None
             };
-            let hero_suffix_cached = if !is_last_street
-                && !compute_exploitability
-                && !self.street_tree_cache.contains_key(&cache_key)
-            {
+            let hero_suffix_cached = if !is_last_street && !compute_exploitability {
                 let live_purpose_opt = if is_probe {
                     match hero_seat {
                         Some(Seat::Sb) => Some(1u8),
@@ -1034,8 +1087,25 @@ impl HunlAgent {
                 } else {
                     None
                 };
-                lookup_past_street_tree(solve_purpose)
-                    .or_else(|| live_purpose_opt.and_then(lookup_past_street_tree))
+                if is_probe {
+                    // Authoritative live history (`1/2`) ALWAYS takes precedence over any stale
+                    // probe entry (`3/4`) — even if `cache_key` already exists in `3/4`!
+                    // Fixes Astra R5 P1-5 & Carbon P1-B (`b220c/b270` probe -> live -> `b220c/b270c/...`,
+                    // cold `b220c/kk/kb270` -> live Flop -> `b220c/kk/kb300`, and Turn->River bridges!).
+                    live_purpose_opt
+                        .and_then(lookup_past_street_tree)
+                        .or_else(|| {
+                            if self.street_tree_cache.contains_key(&cache_key) {
+                                None
+                            } else {
+                                lookup_past_street_tree(solve_purpose)
+                            }
+                        })
+                } else if !self.street_tree_cache.contains_key(&cache_key) {
+                    lookup_past_street_tree(solve_purpose)
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -1719,7 +1789,7 @@ impl HunlAgent {
         if state.street == HandStreet::Preflop {
             let preflop_prefix = action_str.split('/').next().unwrap_or("");
             let hero_seat = hero_opt.map(|(s, _)| s);
-            let icm_live_opt = if let Some(icm_sol) = self.get_or_solve_icm_preflop()? {
+            let icm_live_opt = if let Some(icm_sol) = self.get_or_solve_icm_preflop(true)? {
                 let parsed_pf = parse_slumbot_action_string(preflop_prefix)?
                     .into_iter()
                     .next()
@@ -1732,15 +1802,20 @@ impl HunlAgent {
             };
             let live_node_opt = if icm_live_opt.is_none() {
                 if let Some(ref pvn) = self.config.preflop_vnet {
-                    if self.preflop_offtree_cache.len() > 512 {
-                        self.preflop_offtree_cache.clear();
+                    if self.probe_preflop_offtree_cache.len() > 512 {
+                        self.probe_preflop_offtree_cache.clear();
+                    }
+                    if let Some(live_hit) = self.preflop_offtree_cache.get(preflop_prefix) {
+                        self.probe_preflop_offtree_cache
+                            .entry(preflop_prefix.to_string())
+                            .or_insert_with(|| live_hit.clone());
                     }
                     let trace = replay_preflop_with_realtime_solver_for_root(
                         self.config.initial_hand_state(),
                         preflop_prefix,
                         self.config.preflop_blueprint.as_deref(),
                         pvn.as_ref(),
-                        &mut self.preflop_offtree_cache,
+                        &mut self.probe_preflop_offtree_cache,
                         hero_seat,
                     )?;
                     trace.live_node.filter(|(actor, acts, _)| *actor == state.to_act && !acts.is_empty())
@@ -2413,9 +2488,9 @@ mod tests {
         cfg.turn_iterations = 24;
         cfg.max_range_combos_flop = Some(40);
         cfg.max_range_combos_turn = Some(40);
-        cfg.flop_budget_ms = 60_000;
-        cfg.turn_budget_ms = 60_000;
-        cfg.decision_budget_ms = 120_000;
+        cfg.flop_budget_ms = 300_000;
+        cfg.turn_budget_ms = 300_000;
+        cfg.decision_budget_ms = 600_000;
 
         let board4 = vec![
             Card::from_str("As").unwrap(),
@@ -2538,6 +2613,214 @@ mod tests {
         assert!(
             max_diff_sb < 1e-5,
             "cross-street Turn probe vs live SB policy diverged: max_diff={max_diff_sb:.2e}"
+        );
+
+        // --- Case 3 (Astra R5 P1-5): Stale cold probe (`24`-iter Flop) MUST be superseded by
+        //     newer authoritative live Flop (`48`-iter) when probing `b220c/kk/kb300`! ---
+        let mut ag_stale = HunlAgent::with_config(ag_bb.config.clone(), 44);
+        // Step 1: Cold probe caches 24-iter Flop replay in `purpose=4`.
+        let _ = ag_stale
+            .query_public_strategy_1326_for_seat("b220c/kk/kb270", &board4, Seat::Bb)
+            .unwrap();
+        let bkey_flop_s: Vec<u8> = board4[..3].iter().map(|c| c.index() as u8).collect();
+        let stale_kk_key = StreetTreeCacheKey {
+            board_cards: bkey_flop_s.clone(),
+            street_start_prefix: "b220c/".to_string(),
+            street_actions_str: "kk".to_string(),
+            solve_purpose: 4,
+        };
+        assert_eq!(ag_stale.street_tree_cache[&stale_kk_key].iterations, 24);
+        // Step 2: Live BB actually plays Flop at 48 iterations & records Check.
+        let d_live_f = ag_stale
+            .act_slumbot(0, hand, &board4[..3], "b220c/", Some("stale_h1"))
+            .unwrap();
+        if d_live_f.action != HunlAction::Check {
+            let solved_f = ag_stale.last_postflop_root.as_ref().unwrap().1.clone();
+            ag_stale.record_executed_hero_policy(&board4[..3], "b220c/", HunlAction::Check, &solved_f);
+        }
+        // Step 3: New Turn probe `b220c/kk/kb300` MUST inherit authoritative 48-iter live Flop tree!
+        let (st_p_acts, st_p_mat) = ag_stale
+            .query_public_strategy_1326_for_seat("b220c/kk/kb300", &board4, Seat::Bb)
+            .unwrap();
+        assert_eq!(
+            ag_stale.street_tree_cache[&stale_kk_key].iterations, 48,
+            "authoritative 48-iter live Flop tree must override stale 24-iter probe entry!"
+        );
+        let _ = ag_stale
+            .act_slumbot(0, hand, &board4, "b220c/kk/kb300", Some("stale_h1"))
+            .unwrap();
+        let (st_l_acts, st_l_mat) = ag_stale.last_executed_public_strategy_1326().unwrap();
+        assert_eq!(st_p_acts, st_l_acts);
+        let max_diff_st = st_p_mat
+            .iter()
+            .zip(st_l_mat.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff_st < 1e-5, "stale-probe override parity mismatch: {max_diff_st:.2e}");
+
+        // --- Case 4 (Carbon P1-B): Flop->Turn `b220c/b270c/b540` with prior Flop probe at different iters! ---
+        let mut ag_cb = HunlAgent::with_config(ag_bb.config.clone(), 45);
+        ag_cb.config.flop_iterations = 24;
+        let _ = ag_cb
+            .query_public_strategy_1326_for_seat("b220c/b270", &board4[..3], Seat::Sb)
+            .unwrap();
+        ag_cb.config.flop_iterations = 48;
+        let d_cb_f = ag_cb
+            .act_slumbot(1, hand, &board4[..3], "b220c/b270", Some("cb_h1"))
+            .unwrap();
+        if d_cb_f.action != HunlAction::Call {
+            let solved_f = ag_cb.last_postflop_root.as_ref().unwrap().1.clone();
+            ag_cb.record_executed_hero_policy(&board4[..3], "b220c/b270", HunlAction::Call, &solved_f);
+        }
+        let (cb_p_acts, cb_p_mat) = ag_cb
+            .query_public_strategy_1326_for_seat("b220c/b270c/b540", &board4, Seat::Sb)
+            .unwrap();
+        let cb_flop_probe_key = StreetTreeCacheKey {
+            board_cards: bkey_flop_s,
+            street_start_prefix: "b220c/".to_string(),
+            street_actions_str: "b270c".to_string(),
+            solve_purpose: 3,
+        };
+        assert_eq!(
+            ag_cb.street_tree_cache[&cb_flop_probe_key].iterations, 48,
+            "Turn probe b220c/b270c/b540 must inherit live 48-iter Flop tree over stale 24-iter probe!"
+        );
+        let _ = ag_cb
+            .act_slumbot(1, hand, &board4, "b220c/b270c/b540", Some("cb_h1"))
+            .unwrap();
+        let (cb_l_acts, cb_l_mat) = ag_cb.last_executed_public_strategy_1326().unwrap();
+        assert_eq!(cb_p_acts, cb_l_acts);
+        let max_diff_cb = cb_p_mat
+            .iter()
+            .zip(cb_l_mat.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff_cb < 1e-5, "Carbon P1-B Flop->Turn parity mismatch: {max_diff_cb:.2e}");
+
+        // --- Case 5 (Astra R5 P1-5b): Preflop cache isolation during probes! ---
+        let eq_p = crate::preflop_solver::compute_preflop_equity_table(64, 7);
+        let pvn_p = std::sync::Arc::new(crate::preflop_vnet::PreflopFlopAvgNet::neutral_test_model(&eq_p));
+        let mut cfg_pf_iso = SubgameConfig::for_mode(AgentMode::FastEval);
+        cfg_pf_iso.starting_stack = 3_000;
+        cfg_pf_iso.bb_starting_stack = Some(2_000);
+        cfg_pf_iso.bb_ante = 100;
+        cfg_pf_iso.preflop_vnet = Some(pvn_p);
+        cfg_pf_iso.icm = Some(crate::subgame::TournamentIcmSpec::new(
+            vec![5_000.0],
+            vec![0.65, 0.35],
+        ));
+        let mut ag_pf_iso = HunlAgent::with_config(cfg_pf_iso, 46);
+        let _ = ag_pf_iso
+            .query_public_strategy_1326_for_seat("", &[], Seat::Sb)
+            .unwrap();
+        assert!(
+            ag_pf_iso.icm_preflop_cache.is_empty(),
+            "probe must NEVER populate live icm_preflop_cache!"
+        );
+        assert!(
+            !ag_pf_iso.probe_icm_preflop_cache.is_empty(),
+            "probe must populate isolated probe_icm_preflop_cache!"
+        );
+        assert!(
+            ag_pf_iso.preflop_offtree_cache.is_empty(),
+            "probe must NEVER mutate live preflop_offtree_cache!"
+        );
+
+        // --- Case 6 (Astra R5 P1-5 / Carbon P1-B Turn->River TurnRiverBridge stale-probe override): ---
+        // Cold River probe (`b220c/kk/b540c/b1080`) caches a truncated cold Turn replay WITHOUT
+        // `TurnRiverBridge` in `purpose=3`. Then Live SB actually executes Turn (`b220c/kk/b540` at
+        // 16 iters with `max_range_combos_turn = None`, emitting `TurnRiverBridge` in `purpose=1`).
+        // A subsequent River probe (`b220c/kk/b540c/b1080`) MUST inherit the live 16-iter Turn tree
+        // WITH `TurnRiverBridge` (overriding stale probe!), leave live caches untouched, and match
+        // live SB River execution bit-for-bit!
+        let board5 = vec![
+            Card::from_str("As").unwrap(),
+            Card::from_str("Kd").unwrap(),
+            Card::from_str("7c").unwrap(),
+            Card::from_str("2h").unwrap(),
+            Card::from_str("9s").unwrap(),
+        ];
+        let bkey_turn: Vec<u8> = board5[..4].iter().map(|c| c.index() as u8).collect();
+        let mut cfg_tr = ag_bb.config.clone();
+        cfg_tr.turn_depth_limit = pokedr_core::DepthLimit::None;
+        cfg_tr.turn_leaf_evaluator = None;
+        cfg_tr.max_range_combos_turn = None; // Full Turn range -> live Turn emits TurnRiverBridge!
+        cfg_tr.turn_iterations = 16; // Strictly distinct from cold Turn replay_iters = 64!
+        cfg_tr.river_iterations = 24;
+        cfg_tr.turn_budget_ms = 300_000;
+        cfg_tr.river_budget_ms = 300_000;
+        cfg_tr.decision_budget_ms = 600_000;
+        let mut ag_tr = HunlAgent::with_config(cfg_tr, 47);
+
+        // Step 1: Cold River probe caches truncated Turn replay (`turn_river_bridge.is_none()`) in `purpose=3`.
+        let _ = ag_tr
+            .query_public_strategy_1326_for_seat("b220c/kk/b540c/b1080", &board5, Seat::Sb)
+            .unwrap();
+        let tr_turn_probe_key = StreetTreeCacheKey {
+            board_cards: bkey_turn.clone(),
+            street_start_prefix: "b220c/kk/".to_string(),
+            street_actions_str: "b540c".to_string(),
+            solve_purpose: 3,
+        };
+        assert!(
+            ag_tr.street_tree_cache[&tr_turn_probe_key]
+                .turn_river_bridge
+                .is_none(),
+            "cold Turn replay in stale probe must NOT emit TurnRiverBridge"
+        );
+
+        // Step 2: Live SB plays Turn `b220c/kk/b540` (emits TurnRiverBridge in `purpose=1`!) & records Call.
+        let d_tr_turn = ag_tr
+            .act_slumbot(1, hand, &board5[..4], "b220c/kk/b540", Some("tr_bridge_h1"))
+            .unwrap();
+        if d_tr_turn.action != HunlAction::Call {
+            let solved_t = ag_tr.last_postflop_root.as_ref().unwrap().1.clone();
+            ag_tr.record_executed_hero_policy(&board5[..4], "b220c/kk/b540", HunlAction::Call, &solved_t);
+        }
+        let tr_live_before: std::collections::HashSet<StreetTreeCacheKey> = ag_tr
+            .street_tree_cache
+            .keys()
+            .filter(|k| k.solve_purpose == 1 || k.solve_purpose == 2)
+            .cloned()
+            .collect();
+        let tr_exec_before = ag_tr.executed_hero_policy.len();
+
+        // Step 3: River probe MUST inherit authoritative live Turn tree WITH TurnRiverBridge!
+        let (tr_p_acts, tr_p_mat) = ag_tr
+            .query_public_strategy_1326_for_seat("b220c/kk/b540c/b1080", &board5, Seat::Sb)
+            .unwrap();
+        let tr_live_after: std::collections::HashSet<StreetTreeCacheKey> = ag_tr
+            .street_tree_cache
+            .keys()
+            .filter(|k| k.solve_purpose == 1 || k.solve_purpose == 2)
+            .cloned()
+            .collect();
+        assert_eq!(tr_live_before, tr_live_after, "River probe mutated live caches!");
+        assert_eq!(tr_exec_before, ag_tr.executed_hero_policy.len());
+        let inherited_turn = &ag_tr.street_tree_cache[&tr_turn_probe_key];
+        assert_eq!(
+            inherited_turn.iterations, 16,
+            "River probe must inherit live 16-iter Turn tree over stale cold probe!"
+        );
+        assert!(
+            inherited_turn.turn_river_bridge.is_some(),
+            "River probe must inherit authoritative TurnRiverBridge from live Turn tree!"
+        );
+
+        // Step 4: Live SB River execution MUST match River probe bit-for-bit!
+        let _ = ag_tr
+            .act_slumbot(1, hand, &board5, "b220c/kk/b540c/b1080", Some("tr_bridge_h1"))
+            .unwrap();
+        let (tr_l_acts, tr_l_mat) = ag_tr.last_executed_public_strategy_1326().unwrap();
+        assert_eq!(tr_p_acts, tr_l_acts, "Turn->River probe vs live actions diverged!");
+        let max_diff_tr = tr_p_mat
+            .iter()
+            .zip(tr_l_mat.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff_tr < 1e-5,
+            "Turn->River TurnRiverBridge probe vs live parity mismatch: max_diff={max_diff_tr:.2e}"
         );
     }
 

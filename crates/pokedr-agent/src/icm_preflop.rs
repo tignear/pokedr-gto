@@ -457,11 +457,14 @@ fn precompute_3way_icm_outcomes(
     Ok(out)
 }
 
-/// Precomputed sorted board for `O(m)` 3-way showdown rank-ordering evaluation.
+/// Precomputed sorted board for exact blocker-aware `O(M * 47)` 3-way showdown evaluation.
 pub(crate) struct SortedShowdownBoard {
-    /// Combos grouped into ascending strength tiers: `(class169, tier_idx)` sorted by `tier_idx`.
-    /// Each tier slice `[tier_starts[t]..tier_starts[t+1]]` holds combos of identical 7-card rank.
+    /// Class169 index of each valid non-board combo (sorted in ascending 7-card strength order).
     classes: Vec<u8>,
+    /// Compact non-board card indices (`0..47`, `c1[i] < c2[i]`) for exact 3-way card removal!
+    c1: Vec<u8>,
+    c2: Vec<u8>,
+    /// Tier boundaries into `(classes, c1, c2)`: combos in `tier_starts[t]..tier_starts[t+1]` tie.
     tier_starts: Vec<usize>,
 }
 
@@ -485,47 +488,245 @@ pub(crate) fn precompute_3way_boards(num_boards: usize, seed: u64) -> Vec<Sorted
     }
     boards
         .into_par_iter()
-        .filter_map(|board| {
-            let prep = PreparedTerminalBoard::new(&board).ok()?;
-            let mut items: Vec<(u64, u8)> = prep
-                .combos()
-                .iter()
-                .enumerate()
-                .map(|(i, pc)| {
-                    (
-                        prep.strength(i),
-                        class169_from_cards(pc.first, pc.second) as u8,
-                    )
-                })
-                .collect();
-            items.sort_unstable_by_key(|x| x.0);
-            let mut classes = Vec::with_capacity(items.len());
-            let mut tier_starts = vec![0usize];
-            let mut prev_s = items[0].0;
-            for (idx, &(s, cl)) in items.iter().enumerate() {
-                if s != prev_s {
-                    tier_starts.push(idx);
-                    prev_s = s;
-                }
-                classes.push(cl);
-            }
-            tier_starts.push(items.len());
-            Some(SortedShowdownBoard {
-                classes,
-                tier_starts,
-            })
-        })
+        .filter_map(|board| build_sorted_showdown_board(&board))
         .collect()
 }
 
-/// Evaluate exact 3-way showdown conditional ICM utilities (per-class, normalized by joint reach
-/// weight `1` per legal opponent combo pair) for all `N` players in `O(T)` per board!
+pub(crate) fn build_sorted_showdown_board(board: &Board) -> Option<SortedShowdownBoard> {
+    let prep = PreparedTerminalBoard::new(board).ok()?;
+    let mut card_to_compact = [255u8; 52];
+    let mut next_c = 0u8;
+    for c in 0..52usize {
+        if !board.cards().iter().any(|bc| bc.index() == c) {
+            card_to_compact[c] = next_c;
+            next_c += 1;
+        }
+    }
+    debug_assert_eq!(next_c, 47);
+    let mut items: Vec<(u64, u8, u8, u8)> = prep
+        .combos()
+        .iter()
+        .enumerate()
+        .map(|(i, pc)| {
+            let a = card_to_compact[pc.first.index()];
+            let b = card_to_compact[pc.second.index()];
+            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+            (
+                prep.strength(i),
+                class169_from_cards(pc.first, pc.second) as u8,
+                lo,
+                hi,
+            )
+        })
+        .collect();
+    items.sort_unstable_by_key(|x| x.0);
+    let mut classes = Vec::with_capacity(items.len());
+    let mut c1 = Vec::with_capacity(items.len());
+    let mut c2 = Vec::with_capacity(items.len());
+    let mut tier_starts = vec![0usize];
+    let mut prev_s = items[0].0;
+    for (idx, &(s, cl, lo, hi)) in items.iter().enumerate() {
+        if s != prev_s {
+            tier_starts.push(idx);
+            prev_s = s;
+        }
+        classes.push(cl);
+        c1.push(lo);
+        c2.push(hi);
+    }
+    tier_starts.push(items.len());
+    Some(SortedShowdownBoard {
+        classes,
+        c1,
+        c2,
+        tier_starts,
+    })
+}
+
+#[derive(Clone)]
+struct SingleSet47 {
+    tot: f64,
+    card: [f64; 48],
+    mat: [[f64; 48]; 47],
+}
+
+impl SingleSet47 {
+    fn zero() -> Self {
+        Self {
+            tot: 0.0,
+            card: [0.0; 48],
+            mat: [[0.0; 48]; 47],
+        }
+    }
+
+    #[inline(always)]
+    fn add(&mut self, a: usize, b: usize, w: f64) {
+        if w <= 0.0 {
+            return;
+        }
+        self.tot += w;
+        self.card[a] += w;
+        self.card[b] += w;
+        self.mat[a][b] += w;
+        self.mat[b][a] += w;
+    }
+
+    #[inline(always)]
+    fn sub_clamped(&mut self, a: usize, b: usize, w: f64) {
+        if w <= 0.0 {
+            return;
+        }
+        self.tot = (self.tot - w).max(0.0);
+        self.card[a] = (self.card[a] - w).max(0.0);
+        self.card[b] = (self.card[b] - w).max(0.0);
+        self.mat[a][b] = (self.mat[a][b] - w).max(0.0);
+        self.mat[b][a] = (self.mat[b][a] - w).max(0.0);
+    }
+
+    #[inline(always)]
+    fn clear_tier(&mut self, c1: &[u8], c2: &[u8], start: usize, end: usize) {
+        if self.tot == 0.0 {
+            return;
+        }
+        for idx in start..end {
+            let a = c1[idx] as usize;
+            let b = c2[idx] as usize;
+            self.card[a] = 0.0;
+            self.card[b] = 0.0;
+            self.mat[a][b] = 0.0;
+            self.mat[b][a] = 0.0;
+        }
+        self.tot = 0.0;
+    }
+}
+
+#[derive(Clone)]
+struct PairAccum47 {
+    tot: f64,
+    card: [f64; 48],
+    /// Directional pair table: `pair[a][b] + pair[b][a]` gives the exact symmetric weight.
+    pair: [[f64; 48]; 47],
+}
+
+impl PairAccum47 {
+    fn zero() -> Self {
+        Self {
+            tot: 0.0,
+            card: [0.0; 48],
+            pair: [[0.0; 48]; 47],
+        }
+    }
+
+    #[inline(always)]
+    fn reset(&mut self) {
+        if self.tot != 0.0 {
+            self.tot = 0.0;
+            self.card = [0.0; 48];
+            self.pair = [[0.0; 48]; 47];
+        }
+    }
+
+    /// Fully branchless 48-lane SIMD-vectorizable update (no serial `tzcnt` chain!).
+    #[inline(always)]
+    fn add_against(&mut self, a1: usize, a2: usize, wa: f64, sb: &SingleSet47) {
+        if wa == 0.0 || sb.tot <= 1e-18 {
+            return;
+        }
+        let disj = sb.tot - sb.card[a1] - sb.card[a2] + sb.mat[a1][a2];
+        if disj <= 1e-18 {
+            return;
+        }
+        let df = wa * disj;
+        self.tot += df;
+        self.card[a1] += df;
+        self.card[a2] += df;
+        let r1 = &sb.mat[a1];
+        let r2 = &sb.mat[a2];
+        let (p1, p2) = if a1 < a2 {
+            let (lo, hi) = self.pair.split_at_mut(a2);
+            (&mut lo[a1], &mut hi[0])
+        } else {
+            let (lo, hi) = self.pair.split_at_mut(a1);
+            (&mut hi[0], &mut lo[a2])
+        };
+        for x in 0..48 {
+            let wx = wa * (sb.card[x] - r1[x] - r2[x]);
+            self.card[x] += wx;
+            p1[x] += wx;
+            p2[x] += wx;
+        }
+        // Undo the two excluded lanes `a1` and `a2` in O(1) (`r1[a1] == 0`, `r2[a2] == 0`).
+        let w_a1 = wa * (sb.card[a1] - r2[a1]);
+        let w_a2 = wa * (sb.card[a2] - r1[a2]);
+        self.card[a1] -= w_a1;
+        p1[a1] -= w_a1;
+        p2[a1] -= w_a1;
+        self.card[a2] -= w_a2;
+        p1[a2] -= w_a2;
+        p2[a2] -= w_a2;
+    }
+
+    #[inline(always)]
+    fn query_disjoint(&self, a: usize, b: usize) -> f64 {
+        if self.tot == 0.0 {
+            return 0.0;
+        }
+        self.tot - self.card[a] - self.card[b] + self.pair[a][b] + self.pair[b][a]
+    }
+}
+
+/// Exact branchless 48-lane SIMD disjoint-pair mass:
+/// `sum_{h1 in s1, h2 in s2, h1 ∩ h2 = h1 ∩ {a,b} = h2 ∩ {a,b} = ∅} w1*w2`.
+#[inline(always)]
+fn disjoint_product_excluding(
+    s1: &SingleSet47,
+    s2: &SingleSet47,
+    a: usize,
+    b: usize,
+    same_tier_info: Option<(f64, &[f64; 48])>,
+) -> f64 {
+    if s1.tot <= 1e-18 || s2.tot <= 1e-18 {
+        return 0.0;
+    }
+    let w1p = s1.tot - s1.card[a] - s1.card[b] + s1.mat[a][b];
+    if w1p <= 1e-18 {
+        return 0.0;
+    }
+    let w2p = s2.tot - s2.card[a] - s2.card[b] + s2.mat[a][b];
+    if w2p <= 1e-18 {
+        return 0.0;
+    }
+    let r1a = &s1.mat[a];
+    let r1b = &s1.mat[b];
+    let r2a = &s2.mat[a];
+    let r2b = &s2.mat[b];
+    let mut card_ov = 0.0f64;
+    for x in 0..48 {
+        let c1x = s1.card[x] - r1a[x] - r1b[x];
+        let c2x = s2.card[x] - r2a[x] - r2b[x];
+        card_ov += c1x * c2x;
+    }
+    // Subtract `x == a` and `x == b` in O(1) (`r1a[a] == r2a[a] == r1b[b] == r2b[b] == 0`).
+    let c1a = s1.card[a] - r1b[a];
+    let c2a = s2.card[a] - r2b[a];
+    let c1b = s1.card[b] - r1a[b];
+    let c2b = s2.card[b] - r2a[b];
+    card_ov -= c1a * c2a + c1b * c2b;
+    let same_bonus = if let Some((st_tot, st_card)) = same_tier_info {
+        (st_tot - st_card[a] - st_card[b] + s1.mat[a][b] * s2.mat[a][b]).max(0.0)
+    } else {
+        0.0
+    };
+    (w1p * w2p - card_ov + same_bonus).max(0.0)
+}
+
+/// Evaluate **EXACT card-removal-aware** 3-way showdown conditional ICM utilities per hand class
+/// (excluding ALL overlapping private cards among `(h0, h1, h2)` so impossible triples such as
+/// `AA vs AA vs AA` receive exact weight `0.0`!) for all `N` players.
 ///
-/// Uses normalized player reaches `n0, n1, n2` (`sum_c w_c n_k[c] == 1`) and returns:
-/// - `u_cond[0..3][169]`: conditional ICM utility for each active contender `p0, p1, p2` given
-///   their private hand class `c` (so total CFV = `reach_other_product * u_cond`),
-/// - `u_bystander[0..N]`: expected ICM utility for every folded/idle bystander (independent of
-///   bystander's private hand class!).
+/// Uses merged utility-weighted `PairAccum47` accumulators (only 5 buffers reused across passes,
+/// branchless 48-lane SIMD loops, exact denominator from full-board sets) for `< 1e-12` exactness
+/// at high speed.
 pub(crate) fn eval_3way_showdown_icm(
     boards: &[SortedShowdownBoard],
     n0: &[f32; NUM_CLASSES_169],
@@ -540,12 +741,7 @@ pub(crate) fn eval_3way_showdown_icm(
     Vec<f64>,
 ) {
     let n_players = u_outcomes[0].len();
-    let mut acc_num = [[0.0f64; NUM_CLASSES_169]; 3];
-    let mut acc_den = [[0.0f64; NUM_CLASSES_169]; 3];
-    let mut global_ord_prob = [0.0f64; NUM_3WAY_OUTCOMES];
-    let mut global_den = 0.0f64;
-
-    // Precompute per-player utility vectors across the 13 outcomes
+    let need_bystanders = n_players > 3;
     let mut u_p = [[0.0f64; NUM_3WAY_OUTCOMES]; 3];
     for o in 0..NUM_3WAY_OUTCOMES {
         u_p[0][o] = u_outcomes[o][p0];
@@ -553,190 +749,504 @@ pub(crate) fn eval_3way_showdown_icm(
         u_p[2][o] = u_outcomes[o][p2];
     }
 
-    for b in boards {
+    let eval_one_board = |b: &SortedShowdownBoard| -> (
+        [[f64; NUM_CLASSES_169]; 3],
+        [[f64; NUM_CLASSES_169]; 3],
+        [f64; NUM_3WAY_OUTCOMES],
+        f64,
+    ) {
+        let mut b_num = [[0.0f64; NUM_CLASSES_169]; 3];
+        let mut b_den = [[0.0f64; NUM_CLASSES_169]; 3];
+        let mut b_ord = [0.0f64; NUM_3WAY_OUTCOMES];
+        let mut b_gden = 0.0f64;
+
         let nt = b.tier_starts.len() - 1;
-        // Tier masses for players 0, 1, 2
-        let mut w0 = vec![0.0f64; nt];
-        let mut w1 = vec![0.0f64; nt];
-        let mut w2 = vec![0.0f64; nt];
+        let mut l0 = SingleSet47::zero();
+        let mut l1 = SingleSet47::zero();
+        let mut l2 = SingleSet47::zero();
+        let mut t0 = SingleSet47::zero();
+        let mut t1 = SingleSet47::zero();
+        let mut t2 = SingleSet47::zero();
+        let mut s12_card = [0.0f64; 48];
+        let mut s02_card = [0.0f64; 48];
+        let mut s01_card = [0.0f64; 48];
+        let mut all12_tot = 0.0f64;
+        let mut all12_card = [0.0f64; 48];
+        let mut all02_tot = 0.0f64;
+        let mut all02_card = [0.0f64; 48];
+        let mut all01_tot = 0.0f64;
+        let mut all01_card = [0.0f64; 48];
+
+        // Only 5 `PairAccum47` buffers total (reused between Pass 1 and Pass 2!):
+        // - `acc0a, acc0b, acc0c`: exact `(1>2, 2>1, 1==2)` for p0 (and bystanders when `need_bystanders`),
+        //   or merged into `acc0a` alone when `n_players == 3`!
+        // - `acc1`: merged utility-weighted accumulator for p1!
+        // - `acc2`: merged utility-weighted accumulator for p2!
+        let mut acc0a = PairAccum47::zero();
+        let mut acc0b = PairAccum47::zero();
+        let mut acc0c = PairAccum47::zero();
+        let mut acc1 = PairAccum47::zero();
+        let mut acc2 = PairAccum47::zero();
+
+        // Pass 1 (Forward `t = 0..nt`): prefix & same-tier orderings!
         for t in 0..nt {
-            let mut s0 = 0.0f64;
-            let mut s1 = 0.0f64;
-            let mut s2 = 0.0f64;
-            for idx in b.tier_starts[t]..b.tier_starts[t + 1] {
+            let start = b.tier_starts[t];
+            let end = b.tier_starts[t + 1];
+            let mut s12_tot = 0.0f64;
+            let mut s02_tot = 0.0f64;
+            let mut s01_tot = 0.0f64;
+            for idx in start..end {
                 let cl = b.classes[idx] as usize;
-                s0 += n0[cl] as f64;
-                s1 += n1[cl] as f64;
-                s2 += n2[cl] as f64;
-            }
-            w0[t] = s0;
-            w1[t] = s1;
-            w2[t] = s2;
-        }
-        let tot0: f64 = w0.iter().sum();
-        let tot1: f64 = w1.iter().sum();
-        let tot2: f64 = w2.iter().sum();
-        if tot0 <= 1e-12 || tot1 <= 1e-12 || tot2 <= 1e-12 {
-            continue;
-        }
-
-        // Prefix/suffix sums of tier weights: L_k[t] = sum_{u < t} w_k[u], G_k[t] = sum_{u > t} w_k[u]
-        let mut l0 = vec![0.0f64; nt];
-        let mut l1 = vec![0.0f64; nt];
-        let mut l2 = vec![0.0f64; nt];
-        let mut g0 = vec![0.0f64; nt];
-        let mut g1 = vec![0.0f64; nt];
-        let mut g2 = vec![0.0f64; nt];
-        for t in 1..nt {
-            l0[t] = l0[t - 1] + w0[t - 1];
-            l1[t] = l1[t - 1] + w1[t - 1];
-            l2[t] = l2[t - 1] + w2[t - 1];
-        }
-        for t in (0..nt.saturating_sub(1)).rev() {
-            g0[t] = g0[t + 1] + w0[t + 1];
-            g1[t] = g1[t + 1] + w1[t + 1];
-            g2[t] = g2[t + 1] + w2[t + 1];
-        }
-
-        // Pairwise prefix/suffix sums for exact 3-way strict & tie ordering probabilities:
-        //   below_1gt2[t] = sum_{u < t} w1[u] * L2[u]  (both < t and p1 > p2)
-        //   below_2gt1[t] = sum_{u < t} w2[u] * L1[u]  (both < t and p2 > p1)
-        //   below_1eq2[t] = sum_{u < t} w1[u] * w2[u]  (both < t and p1 == p2)
-        //   above_1gt2[t] = sum_{u > t} w1[u] * (L2[u] - L2[t] - w2[t]) (both > t and p1 > p2)
-        // Wait: even simpler, above_1gt2[t] = sum_{u > t} w1[u] * (G2[t] - G2[u] - w2[u])!
-        // Because for u > t, count of v in (t, u) is G2[t] - G2[u] - w2[u] = L2[u] - L2[t+1]!
-        let mut b_1gt2 = vec![0.0f64; nt];
-        let mut b_2gt1 = vec![0.0f64; nt];
-        let mut b_1eq2 = vec![0.0f64; nt];
-        let mut b_0gt2 = vec![0.0f64; nt];
-        let mut b_2gt0 = vec![0.0f64; nt];
-        let mut b_0eq2 = vec![0.0f64; nt];
-        let mut b_0gt1 = vec![0.0f64; nt];
-        let mut b_1gt0 = vec![0.0f64; nt];
-        let mut b_0eq1 = vec![0.0f64; nt];
-        for t in 1..nt {
-            let u = t - 1;
-            b_1gt2[t] = b_1gt2[u] + w1[u] * l2[u];
-            b_2gt1[t] = b_2gt1[u] + w2[u] * l1[u];
-            b_1eq2[t] = b_1eq2[u] + w1[u] * w2[u];
-
-            b_0gt2[t] = b_0gt2[u] + w0[u] * l2[u];
-            b_2gt0[t] = b_2gt0[u] + w2[u] * l0[u];
-            b_0eq2[t] = b_0eq2[u] + w0[u] * w2[u];
-
-            b_0gt1[t] = b_0gt1[u] + w0[u] * l1[u];
-            b_1gt0[t] = b_1gt0[u] + w1[u] * l0[u];
-            b_0eq1[t] = b_0eq1[u] + w0[u] * w1[u];
-        }
-
-        let mut a_1gt2 = vec![0.0f64; nt];
-        let mut a_2gt1 = vec![0.0f64; nt];
-        let mut a_1eq2 = vec![0.0f64; nt];
-        let mut a_0gt2 = vec![0.0f64; nt];
-        let mut a_2gt0 = vec![0.0f64; nt];
-        let mut a_0eq2 = vec![0.0f64; nt];
-        let mut a_0gt1 = vec![0.0f64; nt];
-        let mut a_1gt0 = vec![0.0f64; nt];
-        let mut a_0eq1 = vec![0.0f64; nt];
-        for t in (0..nt.saturating_sub(1)).rev() {
-            let u = t + 1;
-            // Notice: a_1gt2[t] = sum_{v > u} w1[v] * (g2[t] - g2[v] - w2[v])?
-            // Even cleaner backward recurrence:
-            //   a_1gt2[t] = sum_{v > t} w2[v] * g1[v]  (v is the LOWER of the two above t -> p1 > p2 > t!)
-            a_1gt2[t] = a_1gt2[u] + w2[u] * g1[u];
-            a_2gt1[t] = a_2gt1[u] + w1[u] * g2[u];
-            a_1eq2[t] = a_1eq2[u] + w1[u] * w2[u];
-
-            a_0gt2[t] = a_0gt2[u] + w2[u] * g0[u];
-            a_2gt0[t] = a_2gt0[u] + w0[u] * g2[u];
-            a_0eq2[t] = a_0eq2[u] + w0[u] * w2[u];
-
-            a_0gt1[t] = a_0gt1[u] + w1[u] * g0[u];
-            a_1gt0[t] = a_1gt0[u] + w0[u] * g1[u];
-            a_0eq1[t] = a_0eq1[u] + w0[u] * w1[u];
-        }
-
-        // Accumulate exact tier utilities for each player's combos + global ordering probs!
-        let m12 = tot1 * tot2;
-        let m02 = tot0 * tot2;
-        let m01 = tot0 * tot1;
-        global_den += tot0 * tot1 * tot2;
-
-        for t in 0..nt {
-            // Player 0 at tier t: exact joint weights of all 13 orderings!
-            let p_ord0: [f64; NUM_3WAY_OUTCOMES] = [
-                b_1gt2[t],      // 0: 0 > 1 > 2
-                b_2gt1[t],      // 1: 0 > 2 > 1
-                g1[t] * l2[t],  // 2: 1 > 0 > 2
-                a_1gt2[t],      // 3: 1 > 2 > 0
-                g2[t] * l1[t],  // 4: 2 > 0 > 1
-                a_2gt1[t],      // 5: 2 > 1 > 0
-                w1[t] * l2[t],  // 6: (0=1) > 2
-                w2[t] * l1[t],  // 7: (0=2) > 1
-                a_1eq2[t],      // 8: (1=2) > 0
-                b_1eq2[t],      // 9: 0 > (1=2)
-                g1[t] * w2[t],  // 10: 1 > (0=2)
-                g2[t] * w1[t],  // 11: 2 > (0=1)
-                w1[t] * w2[t],  // 12: (0=1=2)
-            ];
-            let mut val0 = 0.0f64;
-            for o in 0..NUM_3WAY_OUTCOMES {
-                val0 += p_ord0[o] * u_p[0][o];
-                global_ord_prob[o] += w0[t] * p_ord0[o];
+                let a = b.c1[idx] as usize;
+                let c = b.c2[idx] as usize;
+                let w0 = n0[cl] as f64;
+                let w1 = n1[cl] as f64;
+                let w2 = n2[cl] as f64;
+                if w0 > 0.0 {
+                    t0.add(a, c, w0);
+                }
+                if w1 > 0.0 {
+                    t1.add(a, c, w1);
+                }
+                if w2 > 0.0 {
+                    t2.add(a, c, w2);
+                }
+                if w1 > 0.0 && w2 > 0.0 {
+                    let p = w1 * w2;
+                    s12_tot += p;
+                    s12_card[a] += p;
+                    s12_card[c] += p;
+                    all12_tot += p;
+                    all12_card[a] += p;
+                    all12_card[c] += p;
+                }
+                if w0 > 0.0 && w2 > 0.0 {
+                    let p = w0 * w2;
+                    s02_tot += p;
+                    s02_card[a] += p;
+                    s02_card[c] += p;
+                    all02_tot += p;
+                    all02_card[a] += p;
+                    all02_card[c] += p;
+                }
+                if w0 > 0.0 && w1 > 0.0 {
+                    let p = w0 * w1;
+                    s01_tot += p;
+                    s01_card[a] += p;
+                    s01_card[c] += p;
+                    all01_tot += p;
+                    all01_card[a] += p;
+                    all01_card[c] += p;
+                }
             }
 
-            // Player 1 at tier t:
-            let p_ord1: [f64; NUM_3WAY_OUTCOMES] = [
-                g0[t] * l2[t],  // 0: 0 > 1 > 2
-                a_0gt2[t],      // 1: 0 > 2 > 1
-                b_0gt2[t],      // 2: 1 > 0 > 2
-                b_2gt0[t],      // 3: 1 > 2 > 0
-                a_2gt0[t],      // 4: 2 > 0 > 1
-                g2[t] * l0[t],  // 5: 2 > 1 > 0
-                w0[t] * l2[t],  // 6: (0=1) > 2
-                a_0eq2[t],      // 7: (0=2) > 1
-                w2[t] * l0[t],  // 8: (1=2) > 0
-                g0[t] * w2[t],  // 9: 0 > (1=2)
-                b_0eq2[t],      // 10: 1 > (0=2)
-                g2[t] * w0[t],  // 11: 2 > (0=1)
-                w0[t] * w2[t],  // 12: (0=1=2)
-            ];
-            let mut val1 = 0.0f64;
-            for o in 0..NUM_3WAY_OUTCOMES {
-                val1 += p_ord1[o] * u_p[1][o];
+            let has_p0 = acc0a.tot != 0.0 || acc0b.tot != 0.0 || acc0c.tot != 0.0 || t1.tot > 1e-18 || t2.tot > 1e-18;
+            let has_p1 = acc1.tot != 0.0 || t0.tot > 1e-18 || t2.tot > 1e-18;
+            let has_p2 = acc2.tot != 0.0 || t0.tot > 1e-18 || t1.tot > 1e-18;
+
+            if has_p0 || has_p1 || has_p2 {
+                for idx in start..end {
+                    let cl = b.classes[idx] as usize;
+                    let a = b.c1[idx] as usize;
+                    let c = b.c2[idx] as usize;
+                    let w0 = n0[cl] as f64;
+
+                    if has_p0 {
+                        if need_bystanders {
+                            let q0_6 = disjoint_product_excluding(&t1, &l2, a, c, None);
+                            let q0_7 = disjoint_product_excluding(&l1, &t2, a, c, None);
+                            let q0_12 =
+                                disjoint_product_excluding(&t1, &t2, a, c, Some((s12_tot, &s12_card)));
+                            let q0_0 = acc0a.query_disjoint(a, c).max(0.0);
+                            let q0_1 = acc0b.query_disjoint(a, c).max(0.0);
+                            let q0_9 = acc0c.query_disjoint(a, c).max(0.0);
+                            b_num[0][cl] += q0_0 * u_p[0][0]
+                                + q0_1 * u_p[0][1]
+                                + q0_9 * u_p[0][9]
+                                + q0_6 * u_p[0][6]
+                                + q0_7 * u_p[0][7]
+                                + q0_12 * u_p[0][12];
+                            if w0 > 0.0 {
+                                b_ord[0] += w0 * q0_0;
+                                b_ord[1] += w0 * q0_1;
+                                b_ord[9] += w0 * q0_9;
+                                b_ord[6] += w0 * q0_6;
+                                b_ord[7] += w0 * q0_7;
+                                b_ord[12] += w0 * q0_12;
+                            }
+                        } else {
+                            let mut sum0 = acc0a.query_disjoint(a, c);
+                            if u_p[0][6] != 0.0 {
+                                sum0 += disjoint_product_excluding(&t1, &l2, a, c, None) * u_p[0][6];
+                            }
+                            if u_p[0][7] != 0.0 {
+                                sum0 += disjoint_product_excluding(&l1, &t2, a, c, None) * u_p[0][7];
+                            }
+                            if u_p[0][12] != 0.0 {
+                                sum0 += disjoint_product_excluding(
+                                    &t1,
+                                    &t2,
+                                    a,
+                                    c,
+                                    Some((s12_tot, &s12_card)),
+                                ) * u_p[0][12];
+                            }
+                            b_num[0][cl] += sum0;
+                        }
+                    }
+
+                    if has_p1 {
+                        let mut sum1 = acc1.query_disjoint(a, c);
+                        if u_p[1][6] != 0.0 {
+                            sum1 += disjoint_product_excluding(&t0, &l2, a, c, None) * u_p[1][6];
+                        }
+                        if u_p[1][8] != 0.0 {
+                            sum1 += disjoint_product_excluding(&l0, &t2, a, c, None) * u_p[1][8];
+                        }
+                        if u_p[1][12] != 0.0 {
+                            sum1 += disjoint_product_excluding(
+                                &t0,
+                                &t2,
+                                a,
+                                c,
+                                Some((s02_tot, &s02_card)),
+                            ) * u_p[1][12];
+                        }
+                        b_num[1][cl] += sum1;
+                    }
+
+                    if has_p2 {
+                        let mut sum2 = acc2.query_disjoint(a, c);
+                        if u_p[2][7] != 0.0 {
+                            sum2 += disjoint_product_excluding(&t0, &l1, a, c, None) * u_p[2][7];
+                        }
+                        if u_p[2][8] != 0.0 {
+                            sum2 += disjoint_product_excluding(&l0, &t1, a, c, None) * u_p[2][8];
+                        }
+                        if u_p[2][12] != 0.0 {
+                            sum2 += disjoint_product_excluding(
+                                &t0,
+                                &t1,
+                                a,
+                                c,
+                                Some((s01_tot, &s01_card)),
+                            ) * u_p[2][12];
+                        }
+                        b_num[2][cl] += sum2;
+                    }
+                }
             }
 
-            // Player 2 at tier t:
-            let p_ord2: [f64; NUM_3WAY_OUTCOMES] = [
-                a_0gt1[t],      // 0: 0 > 1 > 2
-                g0[t] * l1[t],  // 1: 0 > 2 > 1
-                a_1gt0[t],      // 2: 1 > 0 > 2
-                g1[t] * l0[t],  // 3: 1 > 2 > 0
-                b_0gt1[t],      // 4: 2 > 0 > 1
-                b_1gt0[t],      // 5: 2 > 1 > 0
-                a_0eq1[t],      // 6: (0=1) > 2
-                w0[t] * l1[t],  // 7: (0=2) > 1
-                w1[t] * l0[t],  // 8: (1=2) > 0
-                g0[t] * w1[t],  // 9: 0 > (1=2)
-                g1[t] * w0[t],  // 10: 1 > (0=2)
-                b_0eq1[t],      // 11: 2 > (0=1)
-                w0[t] * w1[t],  // 12: (0=1=2)
-            ];
-            let mut val2 = 0.0f64;
-            for o in 0..NUM_3WAY_OUTCOMES {
-                val2 += p_ord2[o] * u_p[2][o];
+            if t0.tot > 0.0 || t1.tot > 0.0 || t2.tot > 0.0 {
+                for idx in start..end {
+                    let cl = b.classes[idx] as usize;
+                    let a = b.c1[idx] as usize;
+                    let c = b.c2[idx] as usize;
+                    let w0 = n0[cl] as f64;
+                    let w1 = n1[cl] as f64;
+                    let w2 = n2[cl] as f64;
+                    if need_bystanders {
+                        if w1 > 0.0 {
+                            acc0a.add_against(a, c, w1, &l2);
+                            acc0c.add_against(a, c, w1, &t2);
+                            acc2.add_against(a, c, w1 * u_p[2][5], &l0);
+                        }
+                        if w2 > 0.0 {
+                            acc0b.add_against(a, c, w2, &l1);
+                            acc1.add_against(a, c, w2 * u_p[1][3], &l0);
+                        }
+                        if w0 > 0.0 {
+                            acc1.add_against(a, c, w0 * u_p[1][2], &l2);
+                            acc1.add_against(a, c, w0 * u_p[1][10], &t2);
+                            acc2.add_against(a, c, w0 * u_p[2][4], &l1);
+                            acc2.add_against(a, c, w0 * u_p[2][11], &t1);
+                        }
+                    } else {
+                        if w1 > 0.0 {
+                            acc0a.add_against(a, c, w1 * u_p[0][0], &l2);
+                            acc0a.add_against(a, c, w1 * u_p[0][9], &t2);
+                            acc2.add_against(a, c, w1 * u_p[2][5], &l0);
+                        }
+                        if w2 > 0.0 {
+                            acc0a.add_against(a, c, w2 * u_p[0][1], &l1);
+                            acc1.add_against(a, c, w2 * u_p[1][3], &l0);
+                        }
+                        if w0 > 0.0 {
+                            acc1.add_against(a, c, w0 * u_p[1][2], &l2);
+                            acc1.add_against(a, c, w0 * u_p[1][10], &t2);
+                            acc2.add_against(a, c, w0 * u_p[2][4], &l1);
+                            acc2.add_against(a, c, w0 * u_p[2][11], &t1);
+                        }
+                    }
+                }
+                for idx in start..end {
+                    let cl = b.classes[idx] as usize;
+                    let a = b.c1[idx] as usize;
+                    let c = b.c2[idx] as usize;
+                    let w0 = n0[cl] as f64;
+                    let w1 = n1[cl] as f64;
+                    let w2 = n2[cl] as f64;
+                    if w0 > 0.0 {
+                        l0.add(a, c, w0);
+                    }
+                    if w1 > 0.0 {
+                        l1.add(a, c, w1);
+                    }
+                    if w2 > 0.0 {
+                        l2.add(a, c, w2);
+                    }
+                    if s12_tot > 0.0 {
+                        s12_card[a] = 0.0;
+                        s12_card[c] = 0.0;
+                    }
+                    if s02_tot > 0.0 {
+                        s02_card[a] = 0.0;
+                        s02_card[c] = 0.0;
+                    }
+                    if s01_tot > 0.0 {
+                        s01_card[a] = 0.0;
+                        s01_card[c] = 0.0;
+                    }
+                }
+                t0.clear_tier(&b.c1, &b.c2, start, end);
+                t1.clear_tier(&b.c1, &b.c2, start, end);
+                t2.clear_tier(&b.c1, &b.c2, start, end);
             }
+        }
 
-            for idx in b.tier_starts[t]..b.tier_starts[t + 1] {
+        // Exact full-board disjoint denominators ONCE per combo (while `l0, l1, l2 == all0, all1, all2`!)
+        let m_combos = b.classes.len();
+        for idx in 0..m_combos {
+            let cl = b.classes[idx] as usize;
+            let a = b.c1[idx] as usize;
+            let c = b.c2[idx] as usize;
+            let d0 = disjoint_product_excluding(&l1, &l2, a, c, Some((all12_tot, &all12_card)));
+            b_den[0][cl] += d0;
+            if need_bystanders {
+                let w0 = n0[cl] as f64;
+                if w0 > 0.0 {
+                    b_gden += w0 * d0;
+                }
+            }
+            b_den[1][cl] +=
+                disjoint_product_excluding(&l0, &l2, a, c, Some((all02_tot, &all02_card)));
+            b_den[2][cl] +=
+                disjoint_product_excluding(&l0, &l1, a, c, Some((all01_tot, &all01_card)));
+        }
+
+        // Reuse the SAME 5 `PairAccum47` buffers for Pass 2 (Backward `t = (0..nt).rev()`)!
+        acc0a.reset();
+        acc0b.reset();
+        acc0c.reset();
+        acc1.reset();
+        acc2.reset();
+        let mut g0 = SingleSet47::zero();
+        let mut g1 = SingleSet47::zero();
+        let mut g2 = SingleSet47::zero();
+
+        for t in (0..nt).rev() {
+            let start = b.tier_starts[t];
+            let end = b.tier_starts[t + 1];
+            for idx in start..end {
                 let cl = b.classes[idx] as usize;
-                acc_num[0][cl] += val0;
-                acc_den[0][cl] += m12;
-                acc_num[1][cl] += val1;
-                acc_den[1][cl] += m02;
-                acc_num[2][cl] += val2;
-                acc_den[2][cl] += m01;
+                let a = b.c1[idx] as usize;
+                let c = b.c2[idx] as usize;
+                let w0 = n0[cl] as f64;
+                let w1 = n1[cl] as f64;
+                let w2 = n2[cl] as f64;
+                if w0 > 0.0 {
+                    t0.add(a, c, w0);
+                    l0.sub_clamped(a, c, w0);
+                }
+                if w1 > 0.0 {
+                    t1.add(a, c, w1);
+                    l1.sub_clamped(a, c, w1);
+                }
+                if w2 > 0.0 {
+                    t2.add(a, c, w2);
+                    l2.sub_clamped(a, c, w2);
+                }
+            }
+
+            let has_p0 = g1.tot > 1e-18 || g2.tot > 1e-18;
+            let has_p1 = g0.tot > 1e-18 || g2.tot > 1e-18;
+            let has_p2 = g0.tot > 1e-18 || g1.tot > 1e-18;
+
+            if has_p0 || has_p1 || has_p2 {
+                for idx in start..end {
+                    let cl = b.classes[idx] as usize;
+                    let a = b.c1[idx] as usize;
+                    let c = b.c2[idx] as usize;
+                    let w0 = n0[cl] as f64;
+
+                    if has_p0 {
+                        if need_bystanders {
+                            let q0_2 = disjoint_product_excluding(&g1, &l2, a, c, None);
+                            let q0_4 = disjoint_product_excluding(&l1, &g2, a, c, None);
+                            let q0_10 = disjoint_product_excluding(&g1, &t2, a, c, None);
+                            let q0_11 = disjoint_product_excluding(&t1, &g2, a, c, None);
+                            let q0_3 = acc0a.query_disjoint(a, c).max(0.0);
+                            let q0_5 = acc0b.query_disjoint(a, c).max(0.0);
+                            let q0_8 = acc0c.query_disjoint(a, c).max(0.0);
+                            b_num[0][cl] += q0_2 * u_p[0][2]
+                                + q0_3 * u_p[0][3]
+                                + q0_4 * u_p[0][4]
+                                + q0_5 * u_p[0][5]
+                                + q0_8 * u_p[0][8]
+                                + q0_10 * u_p[0][10]
+                                + q0_11 * u_p[0][11];
+                            if w0 > 0.0 {
+                                b_ord[2] += w0 * q0_2;
+                                b_ord[3] += w0 * q0_3;
+                                b_ord[4] += w0 * q0_4;
+                                b_ord[5] += w0 * q0_5;
+                                b_ord[8] += w0 * q0_8;
+                                b_ord[10] += w0 * q0_10;
+                                b_ord[11] += w0 * q0_11;
+                            }
+                        } else {
+                            let mut sum0 = acc0a.query_disjoint(a, c);
+                            if u_p[0][2] != 0.0 {
+                                sum0 += disjoint_product_excluding(&g1, &l2, a, c, None) * u_p[0][2];
+                            }
+                            if u_p[0][4] != 0.0 {
+                                sum0 += disjoint_product_excluding(&l1, &g2, a, c, None) * u_p[0][4];
+                            }
+                            if u_p[0][10] != 0.0 {
+                                sum0 += disjoint_product_excluding(&g1, &t2, a, c, None) * u_p[0][10];
+                            }
+                            if u_p[0][11] != 0.0 {
+                                sum0 += disjoint_product_excluding(&t1, &g2, a, c, None) * u_p[0][11];
+                            }
+                            b_num[0][cl] += sum0;
+                        }
+                    }
+
+                    if has_p1 {
+                        let mut sum1 = acc1.query_disjoint(a, c);
+                        if u_p[1][0] != 0.0 {
+                            sum1 += disjoint_product_excluding(&g0, &l2, a, c, None) * u_p[1][0];
+                        }
+                        if u_p[1][5] != 0.0 {
+                            sum1 += disjoint_product_excluding(&l0, &g2, a, c, None) * u_p[1][5];
+                        }
+                        if u_p[1][9] != 0.0 {
+                            sum1 += disjoint_product_excluding(&g0, &t2, a, c, None) * u_p[1][9];
+                        }
+                        if u_p[1][11] != 0.0 {
+                            sum1 += disjoint_product_excluding(&t0, &g2, a, c, None) * u_p[1][11];
+                        }
+                        b_num[1][cl] += sum1;
+                    }
+
+                    if has_p2 {
+                        let mut sum2 = acc2.query_disjoint(a, c);
+                        if u_p[2][1] != 0.0 {
+                            sum2 += disjoint_product_excluding(&g0, &l1, a, c, None) * u_p[2][1];
+                        }
+                        if u_p[2][3] != 0.0 {
+                            sum2 += disjoint_product_excluding(&l0, &g1, a, c, None) * u_p[2][3];
+                        }
+                        if u_p[2][9] != 0.0 {
+                            sum2 += disjoint_product_excluding(&g0, &t1, a, c, None) * u_p[2][9];
+                        }
+                        if u_p[2][10] != 0.0 {
+                            sum2 += disjoint_product_excluding(&t0, &g1, a, c, None) * u_p[2][10];
+                        }
+                        b_num[2][cl] += sum2;
+                    }
+                }
+            }
+
+            if t0.tot > 0.0 || t1.tot > 0.0 || t2.tot > 0.0 {
+                for idx in start..end {
+                    let cl = b.classes[idx] as usize;
+                    let a = b.c1[idx] as usize;
+                    let c = b.c2[idx] as usize;
+                    let w0 = n0[cl] as f64;
+                    let w1 = n1[cl] as f64;
+                    let w2 = n2[cl] as f64;
+                    if need_bystanders {
+                        if w2 > 0.0 {
+                            acc0a.add_against(a, c, w2, &g1);
+                            acc1.add_against(a, c, w2 * u_p[1][1], &g0);
+                        }
+                        if w1 > 0.0 {
+                            acc0b.add_against(a, c, w1, &g2);
+                            acc0c.add_against(a, c, w1, &t2);
+                            acc2.add_against(a, c, w1 * u_p[2][0], &g0);
+                        }
+                        if w0 > 0.0 {
+                            acc1.add_against(a, c, w0 * u_p[1][4], &g2);
+                            acc1.add_against(a, c, w0 * u_p[1][7], &t2);
+                            acc2.add_against(a, c, w0 * u_p[2][2], &g1);
+                            acc2.add_against(a, c, w0 * u_p[2][6], &t1);
+                        }
+                    } else {
+                        if w2 > 0.0 {
+                            acc0a.add_against(a, c, w2 * u_p[0][3], &g1);
+                            acc1.add_against(a, c, w2 * u_p[1][1], &g0);
+                        }
+                        if w1 > 0.0 {
+                            acc0a.add_against(a, c, w1 * u_p[0][5], &g2);
+                            acc0a.add_against(a, c, w1 * u_p[0][8], &t2);
+                            acc2.add_against(a, c, w1 * u_p[2][0], &g0);
+                        }
+                        if w0 > 0.0 {
+                            acc1.add_against(a, c, w0 * u_p[1][4], &g2);
+                            acc1.add_against(a, c, w0 * u_p[1][7], &t2);
+                            acc2.add_against(a, c, w0 * u_p[2][2], &g1);
+                            acc2.add_against(a, c, w0 * u_p[2][6], &t1);
+                        }
+                    }
+                }
+                for idx in start..end {
+                    let cl = b.classes[idx] as usize;
+                    let a = b.c1[idx] as usize;
+                    let c = b.c2[idx] as usize;
+                    let w0 = n0[cl] as f64;
+                    let w1 = n1[cl] as f64;
+                    let w2 = n2[cl] as f64;
+                    if w0 > 0.0 {
+                        g0.add(a, c, w0);
+                    }
+                    if w1 > 0.0 {
+                        g1.add(a, c, w1);
+                    }
+                    if w2 > 0.0 {
+                        g2.add(a, c, w2);
+                    }
+                }
+                t0.clear_tier(&b.c1, &b.c2, start, end);
+                t1.clear_tier(&b.c1, &b.c2, start, end);
+                t2.clear_tier(&b.c1, &b.c2, start, end);
             }
         }
+        (b_num, b_den, b_ord, b_gden)
+    };
+
+    // Never spawn nested rayon tasks when already executing inside a rayon worker (e.g. `eval_mtt_terminals`)!
+    let partials: Vec<_> = if boards.len() >= 8 && rayon::current_thread_index().is_none() {
+        boards.par_iter().map(eval_one_board).collect()
+    } else {
+        boards.iter().map(eval_one_board).collect()
+    };
+
+    let mut acc_num = [[0.0f64; NUM_CLASSES_169]; 3];
+    let mut acc_den = [[0.0f64; NUM_CLASSES_169]; 3];
+    let mut global_ord_prob = [0.0f64; NUM_3WAY_OUTCOMES];
+    let mut global_den = 0.0f64;
+    for (bn, bd, bo, bg) in partials {
+        for k in 0..3 {
+            for c in 0..NUM_CLASSES_169 {
+                acc_num[k][c] += bn[k][c];
+                acc_den[k][c] += bd[k][c];
+            }
+        }
+        for o in 0..NUM_3WAY_OUTCOMES {
+            global_ord_prob[o] += bo[o];
+        }
+        global_den += bg;
     }
 
     let mut u_cond = [[0.0f64; NUM_CLASSES_169]; 3];
@@ -875,6 +1385,53 @@ fn build_icm_tree(
     let n_allin = allin_mask.count_ones() as usize;
     let max_allin = spot.max_allin_players.clamp(2, 3);
 
+    // Skip seats already pre-registered in `allin_mask` (forced all-in by blinds/antes)
+    // BEFORE terminal checks so forced blinds are NEVER dropped from showdown eligibility
+    // (fixes Astra R5 P0-3 & Carbon P1-A)!
+    if seat < n && (allin_mask & (1u16 << seat)) != 0 {
+        return build_icm_tree(
+            nodes,
+            spot,
+            posted,
+            posted_live,
+            indiv_antes,
+            communal_dead,
+            seat + 1,
+            allin_mask,
+            format!("{key}*"),
+        );
+    }
+
+    // If `seat` is the LAST remaining non-all-in player and has already posted live chips
+    // covering every all-in contender (`to_call == 0`, e.g. `[2000,50,1500]` after BTN folds),
+    // do NOT fabricate a bogus `[Fold, Push]` decision — close directly to showdown with `seat`!
+    let rem_non_allin = (seat..n)
+        .filter(|&p| (allin_mask & (1u16 << p)) == 0)
+        .count();
+    let max_allin_live = (0..n)
+        .filter(|&p| (allin_mask & (1u16 << p)) != 0)
+        .map(|p| {
+            spot.stacks[p]
+                .saturating_sub(indiv_antes[p])
+                .saturating_sub(communal_dead[p])
+        })
+        .max()
+        .unwrap_or(0);
+    if seat < n && rem_non_allin == 1 && n_allin > 0 && posted_live[seat] >= max_allin_live {
+        let next_mask = allin_mask | (1u16 << seat);
+        return build_icm_tree(
+            nodes,
+            spot,
+            posted,
+            posted_live,
+            indiv_antes,
+            communal_dead,
+            n,
+            next_mask,
+            key,
+        );
+    }
+
     // Terminal when all seats acted OR max_allin_players reached OR BB is last to act with 0 shovers
     let bb = spot.bb_seat();
     let is_terminal = seat >= n
@@ -889,7 +1446,6 @@ fn build_icm_tree(
                 live.len()
             ));
         }
-        // If BB forced all-in by blind/ante and wasn't already added, include BB when contested
         let start_f64: Vec<f64> = spot.stacks.iter().map(|&s| s as f64).collect();
         if live.is_empty() {
             // Everyone folded to BB: BB wins all posted blinds + antes!
@@ -1049,21 +1605,6 @@ fn build_icm_tree(
         return Ok(id);
     }
 
-    // If this seat is already forced all-in by blinds/antes, skip decision and mark all-in!
-    if posted[seat] >= spot.stacks[seat] {
-        return build_icm_tree(
-            nodes,
-            spot,
-            posted,
-            posted_live,
-            indiv_antes,
-            communal_dead,
-            seat + 1,
-            allin_mask | (1 << seat),
-            format!("{key}*"),
-        );
-    }
-
     let id = nodes.len();
     nodes.push(IcmTreeNode {
         key: key.clone(),
@@ -1153,25 +1694,11 @@ fn eval_icm_terminals(
     vals: &mut [Vec<[f64; NUM_CLASSES_169]>],
 ) {
     let n_players = reaches[0].len();
-    let total_pairs_inv = 1.0 / (1326.0 * 1225.0);
-    let mut class_prob = [0.0f64; NUM_CLASSES_169];
-    for c in 0..NUM_CLASSES_169 {
-        class_prob[c] = class169_combo_count(c) as f64 / 1326.0;
-    }
 
     for (nid, node) in nodes.iter().enumerate() {
         let r_node = &reaches[nid];
         let m_node = &masses[nid];
-        // Precompute product of masses excluding each single seat (and excluding any pair/triple)
-        let prod_excl_1 = |s: usize| -> f64 {
-            let mut p = 1.0f64;
-            for k in 0..n_players {
-                if k != s {
-                    p *= m_node[k];
-                }
-            }
-            p
-        };
+        // Precompute product of masses excluding any pair/triple
         let prod_excl_2 = |a: usize, b: usize| -> f64 {
             let mut p = 1.0f64;
             for k in 0..n_players {
@@ -1189,6 +1716,26 @@ fn eval_icm_terminals(
                 }
             }
             p
+        };
+        // Precompute `m_excl[j][a] = P_52(j reaches & disjoint | self has class a)` for any seat `j`
+        // so ALL terminal types (`Deterministic`, `AllIn2`, `AllIn3`) satisfy the exact Law of Total
+        // Probability (`sum_actions m_excl[j_act][a] == m_excl[j_parent][a]`) for every class `a`!
+        let compute_m_excl = |seat: usize| -> [f64; NUM_CLASSES_169] {
+            let rj = &r_node[seat];
+            let mut out = [0.0f64; NUM_CLASSES_169];
+            for a in 0..NUM_CLASSES_169 {
+                let row = a * NUM_CLASSES_169;
+                let inv_1225_wa = 1.0 / (1225.0 * class169_combo_count(a) as f64);
+                let mut mj = 0.0f64;
+                for b in 0..NUM_CLASSES_169 {
+                    let rb = rj[b];
+                    if rb > 0.0 {
+                        mj += eq_table.pair_weight[row + b] as f64 * rb;
+                    }
+                }
+                out[a] = mj * inv_1225_wa;
+            }
+            out
         };
 
         match &node.kind {
@@ -1232,7 +1779,11 @@ fn eval_icm_terminals(
                 let p0 = *p0;
                 let p1 = *p1;
                 let other_prob = prod_excl_2(p0, p1);
-                if other_prob <= 1e-18 || m_node[p0] <= 1e-18 || m_node[p1] <= 1e-18 {
+                // Zero-own-reach counterfactual preservation (Astra R5 P1-6):
+                // Only zero both players when BOTH active reaches (or an external bystander) vanish;
+                // if only ONE active seat has zero reach, still evaluate that seat's counterfactual
+                // deviation utility against the opponent's live range!
+                if other_prob <= 1e-18 || (m_node[p0] <= 1e-18 && m_node[p1] <= 1e-18) {
                     for s in 0..n_players {
                         vals[nid][s].fill(0.0);
                     }
@@ -1245,101 +1796,116 @@ fn eval_icm_terminals(
                 let du1 = u_p1_wins[p1] - u_p0_wins[p1];
                 let tb1 = u_tie[p1] - 0.5 * (u_p0_wins[p1] + u_p1_wins[p1]);
 
-                // Exact blocker-aware conditional EV per class for p0 and p1 + exact joint outcome
-                // probabilities (p_win0, p_win1, p_tie) for all folded bystanders!
                 let mut joint_mass = 0.0f64;
                 let mut joint_p0_win = 0.0f64;
                 let mut joint_tie = 0.0f64;
 
-                // Normalization: for a fixed combo of p0 in class a, there are 1225 non-blocking
-                // opponent combos in total -> sum_b (pw[a,b] / w_a) == 1225!
-                for a in 0..NUM_CLASSES_169 {
-                    let row = a * NUM_CLASSES_169;
-                    let w_a = class169_combo_count(a) as f64;
-                    let inv_1225_wa = 1.0 / (1225.0 * w_a);
-                    let mut other_a = 1.0f64;
-                    for j in 0..n_players {
-                        if j == p0 || j == p1 {
-                            continue;
-                        }
-                        let rj = &r_node[j];
-                        let mut mj = 0.0f64;
-                        for b in 0..NUM_CLASSES_169 {
-                            let rb = rj[b];
-                            if rb > 0.0 {
-                                mj += eq_table.pair_weight[row + b] as f64 * rb;
-                            }
-                        }
-                        other_a *= mj * inv_1225_wa;
-                    }
-                    let mut sum_u0 = 0.0f64;
-                    let ra = r0[a];
-                    for b in 0..NUM_CLASSES_169 {
-                        let rb = r1[b];
-                        if rb <= 0.0 {
-                            continue;
-                        }
-                        let pw = eq_table.pair_weight[row + b] as f64;
-                        let eq = eq_table.equity[row + b] as f64;
-                        let tp = eq_table.tie_prob_at(a, b) as f64;
-                        let u0 = u_p1_wins[p0] + eq * du0 + tp * tb0;
-                        sum_u0 += pw * rb * u0;
-                        if ra > 0.0 {
-                            let jm = pw * ra * rb;
-                            joint_mass += jm;
-                            joint_p0_win += jm * (eq - 0.5 * tp);
-                            joint_tie += jm * tp;
-                        }
-                    }
-                    vals[nid][p0][a] = other_a * sum_u0 * inv_1225_wa;
-                }
-                for b in 0..NUM_CLASSES_169 {
-                    let row = b * NUM_CLASSES_169;
-                    let w_b = class169_combo_count(b) as f64;
-                    let inv_1225_wb = 1.0 / (1225.0 * w_b);
-                    let mut other_b = 1.0f64;
-                    for j in 0..n_players {
-                        if j == p0 || j == p1 {
-                            continue;
-                        }
-                        let rj = &r_node[j];
-                        let mut mj = 0.0f64;
-                        for a in 0..NUM_CLASSES_169 {
-                            let ra = rj[a];
-                            if ra > 0.0 {
-                                mj += eq_table.pair_weight[row + a] as f64 * ra;
-                            }
-                        }
-                        other_b *= mj * inv_1225_wb;
-                    }
-                    let mut sum_u1 = 0.0f64;
+                if m_node[p1] > 1e-18 {
                     for a in 0..NUM_CLASSES_169 {
-                        let ra = r0[a];
-                        if ra <= 0.0 {
-                            continue;
+                        let row = a * NUM_CLASSES_169;
+                        let w_a = class169_combo_count(a) as f64;
+                        let inv_1225_wa = 1.0 / (1225.0 * w_a);
+                        let mut other_a = 1.0f64;
+                        for j in 0..n_players {
+                            if j == p0 || j == p1 {
+                                continue;
+                            }
+                            let rj = &r_node[j];
+                            let mut mj = 0.0f64;
+                            for b in 0..NUM_CLASSES_169 {
+                                let rb = rj[b];
+                                if rb > 0.0 {
+                                    mj += eq_table.pair_weight[row + b] as f64 * rb;
+                                }
+                            }
+                            other_a *= mj * inv_1225_wa;
                         }
-                        let pw = eq_table.pair_weight[row + a] as f64;
-                        let eq = eq_table.equity[row + a] as f64;
-                        let tp = eq_table.tie_prob_at(b, a) as f64;
-                        let u1 = u_p0_wins[p1] + eq * du1 + tp * tb1;
-                        sum_u1 += pw * ra * u1;
+                        let mut sum_u0 = 0.0f64;
+                        let ra = r0[a];
+                        for b in 0..NUM_CLASSES_169 {
+                            let rb = r1[b];
+                            if rb <= 0.0 {
+                                continue;
+                            }
+                            let pw = eq_table.pair_weight[row + b] as f64;
+                            let eq = eq_table.equity[row + b] as f64;
+                            let tp = eq_table.tie_prob_at(a, b) as f64;
+                            let u0 = u_p1_wins[p0] + eq * du0 + tp * tb0;
+                            sum_u0 += pw * rb * u0;
+                            if ra > 0.0 {
+                                let jm = pw * ra * rb;
+                                joint_mass += jm;
+                                joint_p0_win += jm * (eq - 0.5 * tp);
+                                joint_tie += jm * tp;
+                            }
+                        }
+                        vals[nid][p0][a] = other_a * sum_u0 * inv_1225_wa;
                     }
-                    vals[nid][p1][b] = other_b * sum_u1 * inv_1225_wb;
+                } else {
+                    vals[nid][p0].fill(0.0);
                 }
 
-                // Exact bystander ICM utilities (crucial for Bubble/FT: bystanders care who busts!)
-                let joint_prob = joint_mass * total_pairs_inv;
-                if joint_mass > 1e-18 {
+                if m_node[p0] > 1e-18 {
+                    for b in 0..NUM_CLASSES_169 {
+                        let row = b * NUM_CLASSES_169;
+                        let w_b = class169_combo_count(b) as f64;
+                        let inv_1225_wb = 1.0 / (1225.0 * w_b);
+                        let mut other_b = 1.0f64;
+                        for j in 0..n_players {
+                            if j == p0 || j == p1 {
+                                continue;
+                            }
+                            let rj = &r_node[j];
+                            let mut mj = 0.0f64;
+                            for a in 0..NUM_CLASSES_169 {
+                                let ra = rj[a];
+                                if ra > 0.0 {
+                                    mj += eq_table.pair_weight[row + a] as f64 * ra;
+                                }
+                            }
+                            other_b *= mj * inv_1225_wb;
+                        }
+                        let mut sum_u1 = 0.0f64;
+                        for a in 0..NUM_CLASSES_169 {
+                            let ra = r0[a];
+                            if ra <= 0.0 {
+                                continue;
+                            }
+                            let pw = eq_table.pair_weight[row + a] as f64;
+                            let eq = eq_table.equity[row + a] as f64;
+                            let tp = eq_table.tie_prob_at(b, a) as f64;
+                            let u1 = u_p0_wins[p1] + eq * du1 + tp * tb1;
+                            sum_u1 += pw * ra * u1;
+                        }
+                        vals[nid][p1][b] = other_b * sum_u1 * inv_1225_wb;
+                    }
+                } else {
+                    vals[nid][p1].fill(0.0);
+                }
+
+                // Blocker-consistent bystander ICM utilities (`prod_{j != s} m_excl[j][a]`,
+                // matching `Deterministic` and `AllIn3` so Fold vs Call obeys the exact Law of Total
+                // Probability across all leaf types for every hand class `a`!).
+                if joint_mass > 1e-18 && n_players > 2 {
                     let pw0 = joint_p0_win / joint_mass;
                     let pt = joint_tie / joint_mass;
                     let pw1 = (1.0 - pw0 - pt).max(0.0);
+                    let m_excl: Vec<[f64; NUM_CLASSES_169]> =
+                        (0..n_players).map(compute_m_excl).collect();
                     for s in 0..n_players {
                         if s == p0 || s == p1 {
                             continue;
                         }
-                        let other_s = prod_excl_3(p0, p1, s);
                         let u_s = pw0 * u_p0_wins[s] + pw1 * u_p1_wins[s] + pt * u_tie[s];
-                        vals[nid][s].fill(other_s * joint_prob * u_s);
+                        for a in 0..NUM_CLASSES_169 {
+                            let mut reach_s = 1.0f64;
+                            for j in 0..n_players {
+                                if j != s {
+                                    reach_s *= m_excl[j][a];
+                                }
+                            }
+                            vals[nid][s][a] = reach_s * u_s;
+                        }
                     }
                 } else {
                     for s in 0..n_players {
@@ -1357,61 +1923,64 @@ fn eval_icm_terminals(
             } => {
                 let (p0, p1, p2) = (*p0, *p1, *p2);
                 let other_prob = prod_excl_3(p0, p1, p2);
-                if other_prob <= 1e-18
-                    || m_node[p0] <= 1e-18
-                    || m_node[p1] <= 1e-18
-                    || m_node[p2] <= 1e-18
-                {
+                let n_zero = (m_node[p0] <= 1e-18) as usize
+                    + (m_node[p1] <= 1e-18) as usize
+                    + (m_node[p2] <= 1e-18) as usize;
+                // Zero-own-reach counterfactual preservation (Astra R5 P1-6):
+                // When only ONE of the 3 active seats has zero reach, still evaluate that seat's
+                // counterfactual value against the other two live ranges!
+                if other_prob <= 1e-18 || n_zero >= 2 {
                     for s in 0..n_players {
                         vals[nid][s].fill(0.0);
                     }
                     continue;
                 }
-                let mut n0 = [0.0f32; NUM_CLASSES_169];
-                let mut n1 = [0.0f32; NUM_CLASSES_169];
-                let mut n2 = [0.0f32; NUM_CLASSES_169];
-                for c in 0..NUM_CLASSES_169 {
-                    n0[c] = (r_node[p0][c] / m_node[p0]) as f32;
-                    n1[c] = (r_node[p1][c] / m_node[p1]) as f32;
-                    n2[c] = (r_node[p2][c] / m_node[p2]) as f32;
-                }
+                let norm_or_unif = |seat: usize| -> [f32; NUM_CLASSES_169] {
+                    let mut out = [1.0f32; NUM_CLASSES_169];
+                    if m_node[seat] > 1e-18 {
+                        for c in 0..NUM_CLASSES_169 {
+                            out[c] = (r_node[seat][c] / m_node[seat]) as f32;
+                        }
+                    }
+                    out
+                };
+                let n0 = norm_or_unif(p0);
+                let n1 = norm_or_unif(p1);
+                let n2 = norm_or_unif(p2);
                 let (u_cond, u_byst) =
                     eval_3way_showdown_icm(boards_3way, &n0, &n1, &n2, u_outcomes, p0, p1, p2);
-                // Exact blocker-aware folded-seat probabilities for each active contender
+                // Blocker-consistent reach weighting (`prod_{j != pk} m_excl[j][a]` for BOTH active
+                // contenders and bystanders — identical to `Deterministic` and `AllIn2` so Law of
+                // Total Probability holds to 1e-15 across all leaves while eliminating Ace-blocker
+                // prize-pool drift such as `[2000, 1900, 50, 100]`!).
+                let m_excl: Vec<[f64; NUM_CLASSES_169]> =
+                    (0..n_players).map(compute_m_excl).collect();
                 let active3 = [p0, p1, p2];
                 for (k, &pk) in active3.iter().enumerate() {
-                    let other_act_m = match k {
-                        0 => m_node[p1] * m_node[p2],
-                        1 => m_node[p0] * m_node[p2],
-                        _ => m_node[p0] * m_node[p1],
-                    };
                     for a in 0..NUM_CLASSES_169 {
-                        let row = a * NUM_CLASSES_169;
-                        let inv_1225_wa = 1.0 / (1225.0 * class169_combo_count(a) as f64);
-                        let mut other_a = other_act_m;
+                        let mut reach_k = 1.0f64;
                         for j in 0..n_players {
-                            if j == p0 || j == p1 || j == p2 {
-                                continue;
+                            if j != pk {
+                                reach_k *= m_excl[j][a];
                             }
-                            let rj = &r_node[j];
-                            let mut mj = 0.0f64;
-                            for b in 0..NUM_CLASSES_169 {
-                                let rb = rj[b];
-                                if rb > 0.0 {
-                                    mj += eq_table.pair_weight[row + b] as f64 * rb;
-                                }
-                            }
-                            other_a *= mj * inv_1225_wa;
                         }
-                        vals[nid][pk][a] = other_a * u_cond[k][a];
+                        vals[nid][pk][a] = reach_k * u_cond[k][a];
                     }
                 }
                 for s in 0..n_players {
                     if s == p0 || s == p1 || s == p2 {
                         continue;
                     }
-                    let w_b = prod_excl_1(s);
-                    vals[nid][s].fill(w_b * u_byst[s]);
+                    let us = u_byst[s];
+                    for a in 0..NUM_CLASSES_169 {
+                        let mut reach_s = 1.0f64;
+                        for j in 0..n_players {
+                            if j != s {
+                                reach_s *= m_excl[j][a];
+                            }
+                        }
+                        vals[nid][s][a] = reach_s * us;
+                    }
                 }
             }
         }
@@ -1444,6 +2013,26 @@ pub fn solve_icm_push_fold_with_table(
     let bubble_factors = spot.bubble_factor_matrix()?;
     let total_payout: f64 = spot.payouts.iter().sum();
 
+    // Pre-register ALL seats forced all-in by blinds/antes BEFORE building decisions so
+    // forced blinds can NEVER be dropped from showdown eligibility (Astra R5 P0-3 / Carbon P1-A)!
+    let max_allin = spot.max_allin_players.clamp(2, 3);
+    let mut forced_allin_mask = 0u16;
+    for p in 0..n_players {
+        if posted[p] >= spot.stacks[p] {
+            forced_allin_mask |= 1u16 << p;
+        }
+    }
+    let highest_live = posted_live.iter().copied().max().unwrap_or(0);
+    let unavoidable_root = (0..n_players)
+        .filter(|&p| posted[p] >= spot.stacks[p] || posted_live[p] >= highest_live)
+        .count();
+    if forced_allin_mask.count_ones() as usize > max_allin || unavoidable_root > max_allin {
+        return Err(format!(
+            "icm_preflop supports at most {max_allin} simultaneous showdown contenders (got {} forced / {unavoidable_root} unavoidable seats at root)",
+            forced_allin_mask.count_ones()
+        ));
+    }
+
     let mut nodes = Vec::new();
     build_icm_tree(
         &mut nodes,
@@ -1453,7 +2042,7 @@ pub fn solve_icm_push_fold_with_table(
         &indiv_antes,
         &communal_dead,
         0,
-        0,
+        forced_allin_mask,
         String::new(),
     )?;
     let n_nodes = nodes.len();
@@ -1928,5 +2517,292 @@ mod tests {
             f_utg < f_hj && f_hj < f_co && f_co < f_btn && f_btn < f_sb,
             "Expected strict position monotonicity UTG<HJ<CO<BTN<SB, got {f_utg:.3} {f_hj:.3} {f_co:.3} {f_btn:.3} {f_sb:.3}"
         );
+    }
+
+    #[test]
+    fn forced_allin_blinds_zero_own_reach_cfr_and_exact_3way_card_removal() {
+        let eq = compute_preflop_equity_table(400, 2026_1230);
+
+        // 1. Astra R5 P0-3 & Carbon P1-A: Forced-all-in BB MUST NEVER be excluded from showdown!
+        //    `[2000, 1900, 50, 100]` 50/100 (SB and BB both forced all-in, max_allin=3):
+        //    CO pushing closes immediately to 3-way `{CO(0), SB(2), BB(3)}` (BB included, NOT dropped!).
+        let sp_2forced = IcmPreflopSpot::new(vec![2000, 1900, 50, 100], 50, 100, 0, 0, vec![0.5, 0.3, 0.2]);
+        let (p_tot, p_live, p_ia, p_cd) = sp_2forced.posted_commits_split();
+        let mut nodes = Vec::new();
+        let forced_mask = (0..4usize)
+            .filter(|&i| p_tot[i] >= sp_2forced.stacks[i])
+            .fold(0u16, |m, i| m | (1u16 << i));
+        assert_eq!(forced_mask, 0b1100);
+        build_icm_tree(&mut nodes, &sp_2forced, &p_tot, &p_live, &p_ia, &p_cd, 0, forced_mask, String::new())
+            .unwrap();
+        for nd in &nodes {
+            if let IcmNodeKind::AllIn3 { p0, p1, p2, .. } = &nd.kind {
+                assert!(
+                    [*p0, *p1, *p2].contains(&3) && [*p0, *p1, *p2].contains(&2),
+                    "AllIn3 node {} dropped forced-all-in SB/BB: ({p0},{p1},{p2})",
+                    nd.key
+                );
+            }
+        }
+        // Check BB gets its exact 350-chip win outcome (`[1900, 1900, 0, 350]` when CO pushes and BB wins)!
+        let sol_2f = solve_icm_push_fold_with_table(&sp_2forced, 100, &eq, 19).unwrap();
+        assert!(sol_2f.equilibrium_icm[3] > 0.02, "forced-all-in BB must retain real equity, got {:?}", sol_2f.equilibrium_icm);
+        assert!(
+            !sol_2f.node_index.contains_key("A"),
+            "with SB+BB forced all-in and CO pushing (3 contenders), BTN must NOT get a 4th-contender decision!"
+        );
+
+        // Carbon P1-A Counterexample 2: `[2000, 50, 1500]` 50/100 BBA 50 -> after BTN folds (`F`),
+        // BB already covers SB's 50 live (`to_call == 0`), so NO bogus `[Fold, Push]` decision for BB!
+        let sp_cover = IcmPreflopSpot::new(vec![2000, 50, 1500], 50, 100, 0, 50, vec![0.65, 0.35]);
+        let sol_cov = solve_icm_push_fold_with_table(&sp_cover, 60, &eq, 23).unwrap();
+        assert!(
+            !sol_cov.node_index.contains_key("F*") && !sol_cov.node_index.contains_key("F"),
+            "BB covering forced-all-in SB must close straight to showdown without bogus Fold/Push: {:?}",
+            sol_cov.node_index.keys().collect::<Vec<_>>()
+        );
+
+        // Unavoidable 4-way root rejected cleanly!
+        let sp_4f = IcmPreflopSpot::new(vec![10, 10, 10, 2000], 50, 100, 10, 0, vec![0.5, 0.3, 0.2]);
+        assert!(solve_icm_push_fold_with_table(&sp_4f, 10, &eq, 7).is_err());
+
+        // 2. Astra R5 P1-6: Zero-own-reach counterfactual values MUST remain live in `AllIn2` & `AllIn3`!
+        let aa_cls = (0..NUM_CLASSES_169).find(|&c| class169_label(c) == "AA").unwrap();
+        let node_a2 = IcmTreeNode {
+            key: "A2".to_string(),
+            kind: IcmNodeKind::AllIn2 {
+                p0: 0,
+                p1: 1,
+                u_p0_wins: vec![1.0, 0.0],
+                u_p1_wins: vec![0.0, 1.0],
+                u_tie: vec![0.5, 0.5],
+            },
+            regrets: Vec::new(),
+            strat_sum: Vec::new(),
+        };
+        let reaches_a2 = vec![vec![[1.0f64; NUM_CLASSES_169], [0.0f64; NUM_CLASSES_169]]];
+        let masses_a2 = vec![vec![1.0, 0.0]];
+        let mut vals_a2 = vec![vec![[0.0f64; NUM_CLASSES_169]; 2]];
+        eval_icm_terminals(&[node_a2], &reaches_a2, &masses_a2, &eq, &[], &mut vals_a2);
+        assert!(
+            vals_a2[0][1][aa_cls] > 0.80,
+            "zero-own-reach BB AA counterfactual call EV must NOT be zeroed, got {}",
+            vals_a2[0][1][aa_cls]
+        );
+        assert_eq!(vals_a2[0][0][aa_cls], 0.0, "opponent with zero reach yields 0.0 for p0");
+
+        use std::str::FromStr;
+        let board_no_a = Board::from_str("Ks9d6c3h2s").unwrap();
+        let sb_board = build_sorted_showdown_board(&board_no_a).unwrap();
+        let u3_test: Vec<Vec<f64>> = (0..NUM_3WAY_OUTCOMES)
+            .map(|o| vec![1.0 + o as f64 * 0.1, 2.0 + o as f64 * 0.07, 3.0 + o as f64 * 0.05])
+            .collect();
+        let node_a3 = IcmTreeNode {
+            key: "A3".to_string(),
+            kind: IcmNodeKind::AllIn3 {
+                p0: 0,
+                p1: 1,
+                p2: 2,
+                u_outcomes: u3_test.clone(),
+            },
+            regrets: Vec::new(),
+            strat_sum: Vec::new(),
+        };
+        let reaches_a3 = vec![vec![
+            [1.0f64; NUM_CLASSES_169],
+            [1.0f64; NUM_CLASSES_169],
+            [0.0f64; NUM_CLASSES_169],
+        ]];
+        let masses_a3 = vec![vec![1.0, 1.0, 0.0]];
+        let mut vals_a3 = vec![vec![[0.0f64; NUM_CLASSES_169]; 3]];
+        eval_icm_terminals(
+            &[node_a3],
+            &reaches_a3,
+            &masses_a3,
+            &eq,
+            std::slice::from_ref(&sb_board),
+            &mut vals_a3,
+        );
+        assert!(
+            vals_a3[0][2][aa_cls] > 2.5,
+            "zero-own-reach AllIn3 p2 counterfactual EV must stay live, got {}",
+            vals_a3[0][2][aa_cls]
+        );
+        assert_eq!(vals_a3[0][0][aa_cls], 0.0);
+        assert_eq!(vals_a3[0][1][aa_cls], 0.0);
+
+        // 3. Astra R5 P1-7: Exact 3-way card removal!
+        //    (a) `AA vs AA vs AA` on board with no aces: 0 mutually disjoint triples (NOT 216!)!
+        let mut only_aa = [0.0f32; NUM_CLASSES_169];
+        only_aa[aa_cls] = 1.0;
+        let (u_aa, by_aa) = eval_3way_showdown_icm(
+            std::slice::from_ref(&sb_board),
+            &only_aa,
+            &only_aa,
+            &only_aa,
+            &u3_test,
+            0,
+            1,
+            2,
+        );
+        assert_eq!(u_aa[0][aa_cls], 0.0, "AA vs AA vs AA must have 0 valid disjoint triples!");
+        assert_eq!(u_aa[1][aa_cls], 0.0);
+        assert_eq!(u_aa[2][aa_cls], 0.0);
+        assert!(by_aa.iter().all(|&x| x == 0.0));
+
+        //    (b) Exact < 1e-12 parity against exhaustive O(N^3) brute-force disjoint triple
+        //        enumeration on overlapping premium/broadway ranges!
+        let mut r0 = [0.0f32; NUM_CLASSES_169];
+        let mut r1 = [0.0f32; NUM_CLASSES_169];
+        let mut r2 = [0.0f32; NUM_CLASSES_169];
+        let cls_by_name = |name: &str| {
+            (0..NUM_CLASSES_169).find(|&c| class169_label(c) == name).unwrap()
+        };
+        for (lbl, w0, w1, w2) in [
+            ("AA", 1.0f32, 0.7f32, 0.4f32),
+            ("KK", 0.5, 1.0, 0.6),
+            ("QQ", 0.8, 0.3, 1.0),
+            ("AKs", 0.9, 0.8, 0.5),
+            ("AQs", 0.4, 0.6, 0.9),
+            ("KQs", 0.3, 0.5, 0.7),
+            ("99", 0.6, 0.4, 0.8),
+        ] {
+            let c = cls_by_name(lbl);
+            r0[c] = w0;
+            r1[c] = w1;
+            r2[c] = w2;
+        }
+        let u3_4p: Vec<Vec<f64>> = (0..NUM_3WAY_OUTCOMES)
+            .map(|o| {
+                vec![
+                    0.11 + o as f64 * 0.03,
+                    0.22 + o as f64 * 0.02,
+                    0.33 + o as f64 * 0.015,
+                    0.44 + o as f64 * 0.01,
+                ]
+            })
+            .collect();
+        let (u_fast, by_fast) = eval_3way_showdown_icm(
+            std::slice::from_ref(&sb_board),
+            &r0,
+            &r1,
+            &r2,
+            &u3_4p,
+            0,
+            1,
+            2,
+        );
+        // Also test the 3-player (`need_bystanders == false`) merged-accumulator fast path!
+        let u3_3p: Vec<Vec<f64>> = u3_4p.iter().map(|v| v[..3].to_vec()).collect();
+        let (u_fast_3p, _) = eval_3way_showdown_icm(
+            std::slice::from_ref(&sb_board),
+            &r0,
+            &r1,
+            &r2,
+            &u3_3p,
+            0,
+            1,
+            2,
+        );
+
+        // Brute-force exact O(N^3) over all active combos on `sb_board`:
+        let mut active_combos: Vec<(usize, u8, u8, usize)> = Vec::new(); // (tier, c1, c2, cl)
+        for t in 0..(sb_board.tier_starts.len() - 1) {
+            for idx in sb_board.tier_starts[t]..sb_board.tier_starts[t + 1] {
+                let cl = sb_board.classes[idx] as usize;
+                if r0[cl] > 0.0 || r1[cl] > 0.0 || r2[cl] > 0.0 {
+                    active_combos.push((t, sb_board.c1[idx], sb_board.c2[idx], cl));
+                }
+            }
+        }
+        let mut bf_num = [[0.0f64; NUM_CLASSES_169]; 3];
+        let mut bf_den = [[0.0f64; NUM_CLASSES_169]; 3];
+        let mut bf_ord = [0.0f64; NUM_3WAY_OUTCOMES];
+        let mut bf_gden = 0.0f64;
+        for &(t0, a0, b0, cl0) in &active_combos {
+            let w0 = r0[cl0] as f64;
+            for &(t1, a1, b1, cl1) in &active_combos {
+                if a1 == a0 || a1 == b0 || b1 == a0 || b1 == b0 {
+                    continue;
+                }
+                let w1 = r1[cl1] as f64;
+                for &(t2, a2, b2, cl2) in &active_combos {
+                    if a2 == a0 || a2 == b0 || b2 == a0 || b2 == b0 || a2 == a1 || a2 == b1 || b2 == a1 || b2 == b1 {
+                        continue;
+                    }
+                    let w2 = r2[cl2] as f64;
+                    let ord = match (t0.cmp(&t1), t0.cmp(&t2), t1.cmp(&t2)) {
+                        (std::cmp::Ordering::Greater, std::cmp::Ordering::Greater, std::cmp::Ordering::Greater) => 0,
+                        (std::cmp::Ordering::Greater, std::cmp::Ordering::Greater, std::cmp::Ordering::Less) => 1,
+                        (std::cmp::Ordering::Less, std::cmp::Ordering::Greater, _) => 2,
+                        (std::cmp::Ordering::Less, std::cmp::Ordering::Less, std::cmp::Ordering::Greater) => 3,
+                        (std::cmp::Ordering::Greater, std::cmp::Ordering::Less, _) => 4,
+                        (std::cmp::Ordering::Less, std::cmp::Ordering::Less, std::cmp::Ordering::Less) => 5,
+                        (std::cmp::Ordering::Equal, std::cmp::Ordering::Greater, _) => 6,
+                        (std::cmp::Ordering::Greater, std::cmp::Ordering::Equal, _) => 7,
+                        (std::cmp::Ordering::Less, std::cmp::Ordering::Less, std::cmp::Ordering::Equal) => 8,
+                        (std::cmp::Ordering::Greater, std::cmp::Ordering::Greater, std::cmp::Ordering::Equal) => 9,
+                        (std::cmp::Ordering::Less, std::cmp::Ordering::Equal, _) => 10,
+                        (std::cmp::Ordering::Equal, std::cmp::Ordering::Less, _) => 11,
+                        (std::cmp::Ordering::Equal, std::cmp::Ordering::Equal, std::cmp::Ordering::Equal) => 12,
+                        _ => unreachable!(),
+                    };
+                    if w1 > 0.0 && w2 > 0.0 {
+                        let w12 = w1 * w2;
+                        bf_num[0][cl0] += w12 * u3_4p[ord][0];
+                        bf_den[0][cl0] += w12;
+                    }
+                    if w0 > 0.0 && w2 > 0.0 {
+                        let w02 = w0 * w2;
+                        bf_num[1][cl1] += w02 * u3_4p[ord][1];
+                        bf_den[1][cl1] += w02;
+                    }
+                    if w0 > 0.0 && w1 > 0.0 {
+                        let w01 = w0 * w1;
+                        bf_num[2][cl2] += w01 * u3_4p[ord][2];
+                        bf_den[2][cl2] += w01;
+                    }
+                    if w0 > 0.0 && w1 > 0.0 && w2 > 0.0 {
+                        let w012 = w0 * w1 * w2;
+                        bf_ord[ord] += w012;
+                        bf_gden += w012;
+                    }
+                }
+            }
+        }
+        assert!(bf_gden > 0.0);
+        for k in 0..3 {
+            for c in 0..NUM_CLASSES_169 {
+                if bf_den[k][c] > 1e-12 {
+                    let exp = bf_num[k][c] / bf_den[k][c];
+                    assert!(
+                        (u_fast[k][c] - exp).abs() < 1e-12,
+                        "exact 3-way card-removal mismatch (4p) p={k} cls={} ({}): fast={} vs bf={}",
+                        c,
+                        class169_label(c),
+                        u_fast[k][c],
+                        exp
+                    );
+                    assert!(
+                        (u_fast_3p[k][c] - exp).abs() < 1e-12,
+                        "exact 3-way card-removal mismatch (3p merged) p={k} cls={} ({}): fast={} vs bf={}",
+                        c,
+                        class169_label(c),
+                        u_fast_3p[k][c],
+                        exp
+                    );
+                }
+            }
+        }
+        for s in 0..4 {
+            let exp_by: f64 = (0..NUM_3WAY_OUTCOMES)
+                .map(|o| (bf_ord[o] / bf_gden) * u3_4p[o][s])
+                .sum();
+            assert!(
+                (by_fast[s] - exp_by).abs() < 1e-12,
+                "exact 3-way bystander mismatch seat={s}: fast={} vs bf={exp_by}",
+                by_fast[s]
+            );
+        }
     }
 }

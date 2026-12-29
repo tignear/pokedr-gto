@@ -289,7 +289,7 @@ impl FastRng {
 
 fn build_mtt_6max_leaf_bank(
     pfvn: Option<&crate::preflop_vnet::PreflopFlopAvgNet>,
-) -> Vec<MttReachedFlopLeaf> {
+) -> Result<Vec<MttReachedFlopLeaf>, String> {
     let spots = [
         // 6-max 30BB + 1BB Ante ChipEV
         MttPreflopSpot::new(vec![3000; 6], 50, 100, 0, 100, vec![1.0]),
@@ -322,19 +322,26 @@ fn build_mtt_6max_leaf_bank(
         ),
     ];
     let Some(pvn) = pfvn else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut leaves = Vec::new();
-    for sp in &spots {
-        if let Ok(sol) = solve_mtt_preflop(sp.clone(), pvn, None, 90) {
-            for lf in sol.flop_leaves {
-                if lf.reach_prob >= 0.003 && lf.pot > 0 && lf.oop_stack.min(lf.ip_stack) >= 200 {
-                    leaves.push(lf);
-                }
+    for (spot_idx, sp) in spots.iter().enumerate() {
+        let sol = solve_mtt_preflop(sp.clone(), pvn, None, 90).map_err(|e| {
+            format!(
+                "tourney_dataset MTT leaf bank spot #{spot_idx} (stacks={:?}) failed: {e}",
+                sp.stacks
+            )
+        })?;
+        for lf in sol.flop_leaves {
+            if lf.reach_prob >= 0.003 && lf.pot > 0 && lf.oop_stack.min(lf.ip_stack) >= 200 {
+                leaves.push(lf);
             }
         }
     }
-    leaves
+    if leaves.is_empty() {
+        return Err("tourney_dataset MTT leaf bank harvested 0 leaves".to_string());
+    }
+    Ok(leaves)
 }
 
 enum UtilityRegime {
@@ -1083,7 +1090,7 @@ pub fn generate_tourney_flop_end_dataset(
     log_interval: usize,
 ) -> Result<TourneyDatasetGenStats, String> {
     let started = Instant::now();
-    let mtt_leaves = build_mtt_6max_leaf_bank(cfg.preflop_vnet.as_deref());
+    let mtt_leaves = build_mtt_6max_leaf_bank(cfg.preflop_vnet.as_deref())?;
     println!(
         "tourney-dataset pre-solved {} 6-max MTT flop leaf range pairs in {:.1}s",
         mtt_leaves.len(),

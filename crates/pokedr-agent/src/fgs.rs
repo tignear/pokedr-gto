@@ -234,74 +234,81 @@ pub fn fgs_equities(
         Ok(())
     };
 
-    // Case A: New BB is forced all-in by blinds+ante (`rem_stacks[new_bb] <= 1e-9`).
-    // - If New SB is ALSO forced all-in (`m >= 3 && rem_stacks[new_sb] <= 1e-9`): resolve an exact
-    //   3-way random-hand showdown among `{caller, new_sb, new_bb}` across all 6 strict orderings
-    //   (preserving SB's exact 1/3 main-pot win share & side-pot conservation!).
-    // - Otherwise: resolve exact 50/50 random-hand showdown against covering `caller`, matching
-    //   ONLY `live_posted` (never dead antes!).
-    if rem_stacks[new_bb] <= 1e-9 {
-        if m >= 3 && rem_stacks[new_sb] <= 1e-9 {
-            let caller = (0..new_sb)
-                .max_by(|&a, &b| {
-                    rot_stacks[a]
-                        .partial_cmp(&rot_stacks[b])
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .unwrap_or(0);
-            let target_live = live_posted[new_bb].max(live_posted[new_sb]);
-            let extra = (target_live - live_posted[caller])
-                .max(0.0)
-                .min(rem_stacks[caller]);
-            let mut live_vec = live_posted.clone();
-            live_vec[caller] += extra;
-            let mut rem_vec = rem_stacks.clone();
-            rem_vec[caller] = (rem_vec[caller] - extra).max(0.0);
-            let perms = [
-                [caller, new_sb, new_bb],
-                [caller, new_bb, new_sb],
-                [new_sb, caller, new_bb],
-                [new_sb, new_bb, caller],
-                [new_bb, caller, new_sb],
-                [new_bb, new_sb, caller],
-            ];
-            for perm in &perms {
-                let next_s = settle_fgs_showdown(&rem_vec, &live_vec, perm);
-                add_branch(1.0 / 6.0, &next_s)?;
-            }
-        } else {
-            let caller = if rem_stacks[new_sb] > 0.0 {
+    // Case A/B (unified): Whenever ANY seat (BB, SB, or an ante-only all-in non-blind seat!)
+    // is forced all-in by blinds/antes (`rem_stacks[i] <= 1e-9`), include ALL forced-all-in
+    // seats in the showdown together with the natural covering caller (`new_bb` if alive, else
+    // `new_sb` if alive, else deepest seat with chips behind), matching ONLY `live_posted`!
+    // Fixes Astra R5 P1-2 (`[10, 1000, 160]` ante 10 BBA 50 where ante-only seat 0 stays eligible!).
+    let forced_seats: Vec<usize> = (0..m).filter(|&i| rem_stacks[i] <= 1e-9).collect();
+    if !forced_seats.is_empty() {
+        let mut contenders = forced_seats.clone();
+        let mut live_vec = live_posted.clone();
+        let mut rem_vec = rem_stacks.clone();
+        if forced_seats.len() < m {
+            let caller = if rem_stacks[new_bb] > 1e-9 {
+                new_bb
+            } else if rem_stacks[new_sb] > 1e-9 {
                 new_sb
             } else {
-                (0..new_bb)
+                (0..m)
+                    .filter(|&i| rem_stacks[i] > 1e-9)
                     .max_by(|&a, &b| {
                         rot_stacks[a]
                             .partial_cmp(&rot_stacks[b])
                             .unwrap_or(std::cmp::Ordering::Equal)
                     })
-                    .unwrap_or(new_sb)
+                    .unwrap()
             };
-            let extra = (live_posted[new_bb] - live_posted[caller])
+            contenders.push(caller);
+            let target_live = forced_seats
+                .iter()
+                .map(|&s| live_posted[s])
+                .fold(0.0f64, f64::max);
+            let extra = (target_live - live_posted[caller])
                 .max(0.0)
                 .min(rem_stacks[caller]);
-            let mut live_vec = live_posted.clone();
             live_vec[caller] += extra;
-            let mut rem_vec = rem_stacks.clone();
             rem_vec[caller] = (rem_vec[caller] - extra).max(0.0);
-
-            let s_bb_win = settle_fgs_showdown(&rem_vec, &live_vec, &[new_bb, caller]);
-            let s_caller_win = settle_fgs_showdown(&rem_vec, &live_vec, &[caller, new_bb]);
-            add_branch(0.5, &s_bb_win)?;
-            add_branch(0.5, &s_caller_win)?;
         }
-    } else if rem_stacks[new_sb] <= 1e-9 {
-        // Case B: New SB is forced all-in by `sb + ante` -> New BB already covers and calls.
-        let s_sb_win = settle_fgs_showdown(&rem_stacks, &live_posted, &[new_sb, new_bb]);
-        let s_bb_win = settle_fgs_showdown(&rem_stacks, &live_posted, &[new_bb, new_sb]);
-        add_branch(0.5, &s_sb_win)?;
-        add_branch(0.5, &s_bb_win)?;
+
+        // Exact uniform strict-ranking showdown over `contenders`:
+        // - For `k <= 5` (all 2..5-way forced all-ins): exact enumeration of all `k!` permutations.
+        // - For `k >= 6`: balanced cyclic+reverse deterministic sweep over `2*k` rankings so
+        //   every contender occupies every rank slot equally with exact conservation!
+        let k = contenders.len();
+        if k <= 5 {
+            let mut perms: Vec<Vec<usize>> = Vec::new();
+            fn gen_perms(arr: &mut [usize], start: usize, out: &mut Vec<Vec<usize>>) {
+                if start == arr.len() {
+                    out.push(arr.to_vec());
+                    return;
+                }
+                for i in start..arr.len() {
+                    arr.swap(start, i);
+                    gen_perms(arr, start + 1, out);
+                    arr.swap(start, i);
+                }
+            }
+            let mut buf = contenders;
+            gen_perms(&mut buf, 0, &mut perms);
+            let w = 1.0 / perms.len() as f64;
+            for perm in &perms {
+                let next_s = settle_fgs_showdown(&rem_vec, &live_vec, perm);
+                add_branch(w, &next_s)?;
+            }
+        } else {
+            let w = 1.0 / (2 * k) as f64;
+            for shift in 0..k {
+                let fwd: Vec<usize> = (0..k).map(|i| contenders[(i + shift) % k]).collect();
+                let rev: Vec<usize> = fwd.iter().copied().rev().collect();
+                let next_f = settle_fgs_showdown(&rem_vec, &live_vec, &fwd);
+                let next_r = settle_fgs_showdown(&rem_vec, &live_vec, &rev);
+                add_branch(w, &next_f)?;
+                add_branch(w, &next_r)?;
+            }
+        }
     } else {
-        // Case C: All blinds have chips behind. Compute position-weighted open-steal + BB-defense
+        // Case C: Every seat has chips behind. Compute position-weighted open-steal + BB-defense
         // + BB-walk transition (strictly chip- and payout-conserving across all branches!).
         // Later positions open much more frequently than EP (e.g. UTG ~14%, CO ~27%, BTN ~42%, SB ~50%).
         let mut open_probs = vec![0.0f64; m - 1];
@@ -315,43 +322,62 @@ pub fn fgs_equities(
                 4 => 0.10, // HJ opens
                 _ => 0.06, // EP opens
             };
-            // Cap total opening probability across seats <= 0.85 so BB walk keeps >= 15% mass.
             open_probs[k] = base_p;
             sum_p += base_p;
         }
-        let scale = if sum_p > 0.85 { 0.85 / sum_p } else { 1.0 };
+        let all_can_fold = (0..new_bb).all(|k| live_posted[k] < live_posted[new_bb] - 1e-9);
+        let scale = if !all_can_fold && sum_p > 1e-12 {
+            1.0 / sum_p
+        } else if sum_p > 0.85 {
+            0.85 / sum_p
+        } else {
+            1.0
+        };
         for p in &mut open_probs {
             *p *= scale;
         }
-        let walk_p = (1.0 - open_probs.iter().sum::<f64>()).max(0.0);
+        let walk_p = if all_can_fold {
+            (1.0 - open_probs.iter().sum::<f64>()).max(0.0)
+        } else {
+            0.0
+        };
 
         // Branch 0: Everyone folds -> New BB walks and collects `total_posted_pot`.
-        let mut s_walk = rem_stacks.clone();
-        s_walk[new_bb] += total_posted_pot;
-        add_branch(walk_p, &s_walk)?;
+        if walk_p > 1e-12 {
+            let mut s_walk = rem_stacks.clone();
+            s_walk[new_bb] += total_posted_pot;
+            add_branch(walk_p, &s_walk)?;
+        }
 
-        // Branches 1..m-1: Seat `k` opens -> either BB folds (steal) or BB defends/clashes!
+        // Branches 1..m-1: Seat `k` enters -> steal (ONLY if `k` can legally raise over BB's
+        // already-posted live blind!) or matched clash (fixes Astra R5 P1-2 `[80, 1000]`!).
         for k in 0..(m - 1) {
             let pk = open_probs[k];
             if pk <= 1e-12 {
                 continue;
             }
-            // Steal succeeds (BB folds) with probability 0.58; BB defends/clashes with 0.42.
-            let steal_w = pk * 0.58;
-            let clash_w = pk * 0.42;
+            let max_live_k = live_posted[k] + rem_stacks[k];
+            let max_live_bb = live_posted[new_bb] + rem_stacks[new_bb];
+            let can_raise_over_bb = max_live_k > live_posted[new_bb] + 1e-9;
+            let (steal_w, clash_w) = if can_raise_over_bb {
+                (pk * 0.58, pk * 0.42)
+            } else {
+                // Seat `k` cannot raise over BB's already-posted blind: steal is impossible!
+                (0.0, pk)
+            };
 
-            let mut s_steal = rem_stacks.clone();
-            s_steal[k] += total_posted_pot;
-            add_branch(steal_w, &s_steal)?;
+            if steal_w > 1e-12 {
+                let mut s_steal = rem_stacks.clone();
+                s_steal[k] += total_posted_pot;
+                add_branch(steal_w, &s_steal)?;
+            }
 
             // Clash size: match TOTAL LIVE commitment (accounting for unequal posted blinds
             // `live_posted[k]` vs `live_posted[new_bb]`, e.g. `[1000, 200]` -> BB 150 live matched
             // by SB adding 100, giving BB win 350 and SB rem 850, NOT 300/900!).
-            let max_live_k = live_posted[k] + rem_stacks[k];
-            let max_live_bb = live_posted[new_bb] + rem_stacks[new_bb];
             let eff_max_live = max_live_k.min(max_live_bb);
             let eff_total = rot_stacks[k].min(rot_stacks[new_bb]);
-            let target_live = if eff_total <= 10.0 * bb {
+            let target_live = if eff_total <= 10.0 * bb || !can_raise_over_bb {
                 eff_max_live
             } else {
                 (3.5 * bb)
@@ -638,6 +664,35 @@ mod tests {
             (eq_case_c[0] - exp_bb_c).abs() < 1e-12,
             "Case C [1000,200] must match total live 150 -> BB win 350 (exp={exp_bb_c:.8}, got={:.8})",
             eq_case_c[0]
+        );
+
+        // 7. Astra Round-5 P1-2a: Ante-only forced-all-in non-blind seat MUST remain eligible!
+        //    Input `[160, 10, 1000]` rotates clockwise to `[10 (seat 1), 1000 (seat 2, SB), 160 (seat 0, BB)]`
+        //    with 50/100, indiv ante 10, BBA 50 -> rotated `rem_stacks = [0, 940, 0]`.
+        //    All 3 seats contest the 3-way 6-perm showdown; ante-only seat 0 (orig seat 1) wins 80
+        //    (30 indiv ante + 50 BBA) in 2/6 perms (`expected chips = 80/3 = 26.6667` under WTA [1.0])!
+        let eq_ante_only = fgs_equities(&[160.0, 10.0, 1000.0], &[1.0], 50.0, 100.0, 10.0, 50.0, 1).unwrap();
+        let exp_seat1_wta = (80.0 / 3.0) / 1170.0;
+        assert!(
+            (eq_ante_only[1] - exp_seat1_wta).abs() < 1e-12,
+            "Ante-only all-in seat in rotated [10,1000,160] must win 80/3 expected chips (exp={exp_seat1_wta:.10}, got={:.10})",
+            eq_ante_only[1]
+        );
+        assert!((eq_ante_only.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+
+        // 8. Astra Round-5 P1-2b: Case C impossible steal when SB cannot raise over BB's posted 100!
+        //    Input `[1000, 80]` rotates to `[80 (SB), 1000 (BB)]`, 50/100, no ante -> `max_live_sb = 80 < 100`.
+        //    Steal is IMPOSSIBLE (`steal_w = 0`, `clash_w = 0.30`):
+        //      walk (0.70): [30, 1050]
+        //      clash SB win (0.15): [160, 920] (BB uncalled 20 returned, NEVER 180!)
+        //      clash BB win (0.15): [0, 1080]
+        //    Expected SB (orig seat 1) = (0.70*30 + 0.15*160 + 0.15*0)/1080 = 45/1080!
+        let eq_no_steal = fgs_equities(&[1000.0, 80.0], &[1.0], 50.0, 100.0, 0.0, 0.0, 1).unwrap();
+        let exp_sb_no_steal = (0.70 * 30.0 + 0.15 * 160.0) / 1080.0;
+        assert!(
+            (eq_no_steal[1] - exp_sb_no_steal).abs() < 1e-12,
+            "Case C [80,1000] must disable impossible steal (exp={exp_sb_no_steal:.10}, got={:.10})",
+            eq_no_steal[1]
         );
     }
 }
