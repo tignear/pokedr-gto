@@ -1452,6 +1452,68 @@ impl FlopVnetTerminalCache {
         bb_reach_169: &[f32; NUM_CLASSES_169],
         flop_indices: &[usize],
     ) -> Result<([f32; NUM_CLASSES_169], [f32; NUM_CLASSES_169]), String> {
+        self.eval_flop_terminal_both_ex(
+            flop_root_eval,
+            pot,
+            sb_commit,
+            bb_commit,
+            eff_stack,
+            eff_stack,
+            can_donk,
+            sb_reach_169,
+            bb_reach_169,
+            flop_indices,
+            None,
+        )
+    }
+
+    /// Evaluate BOTH SB (IP) and BB (OOP) 169-class counterfactual values under an explicit
+    /// unified `HuUtilityCurve` (`PDRVN016-ICM` Flop-Root!) across all 1,755 canonical Flops.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_flop_terminal_both_with_hu_curve(
+        &self,
+        flop_root_eval: &dyn LeafValueEvaluator,
+        pot: u32,
+        sb_commit: u32,
+        bb_commit: u32,
+        oop_stack: u32,
+        ip_stack: u32,
+        can_donk: bool,
+        sb_reach_169: &[f32; NUM_CLASSES_169],
+        bb_reach_169: &[f32; NUM_CLASSES_169],
+        flop_indices: &[usize],
+        hu_curve: &pokedr_core::HuUtilityCurve,
+    ) -> Result<([f32; NUM_CLASSES_169], [f32; NUM_CLASSES_169]), String> {
+        self.eval_flop_terminal_both_ex(
+            flop_root_eval,
+            pot,
+            sb_commit,
+            bb_commit,
+            oop_stack,
+            ip_stack,
+            can_donk,
+            sb_reach_169,
+            bb_reach_169,
+            flop_indices,
+            Some(hu_curve),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_flop_terminal_both_ex(
+        &self,
+        flop_root_eval: &dyn LeafValueEvaluator,
+        pot: u32,
+        sb_commit: u32,
+        bb_commit: u32,
+        oop_stack: u32,
+        ip_stack: u32,
+        can_donk: bool,
+        sb_reach_169: &[f32; NUM_CLASSES_169],
+        bb_reach_169: &[f32; NUM_CLASSES_169],
+        flop_indices: &[usize],
+        hu_curve: Option<&pokedr_core::HuUtilityCurve>,
+    ) -> Result<([f32; NUM_CLASSES_169], [f32; NUM_CLASSES_169]), String> {
         let mut oop_reach = [0.0f32; NUM_PRIVATE_COMBOS];
         let mut ip_reach = [0.0f32; NUM_PRIVATE_COMBOS];
         for idx in 0..NUM_PRIVATE_COMBOS {
@@ -1476,8 +1538,8 @@ impl FlopVnetTerminalCache {
                         pot,
                         oop_total_commit: bb_commit,
                         ip_total_commit: sb_commit,
-                        oop_stack: eff_stack,
-                        ip_stack: eff_stack,
+                        oop_stack,
+                        ip_stack,
                         can_donk,
                         rake: pokedr_core::RakeConfig::NONE,
                         update_player: Player::Oop,
@@ -1486,7 +1548,11 @@ impl FlopVnetTerminalCache {
                         oop_reach: &oop_reach,
                         ip_reach: &ip_reach,
                     };
-                    flop_root_eval.evaluate_leaf_both(&ctx, &mut oop_buf, &mut ip_buf)?;
+                    if let Some(hc) = hu_curve.filter(|c| !c.is_chipev) {
+                        flop_root_eval.evaluate_leaf_both_with_hu_curve(&ctx, hc, &mut oop_buf, &mut ip_buf)?;
+                    } else {
+                        flop_root_eval.evaluate_leaf_both(&ctx, &mut oop_buf, &mut ip_buf)?;
+                    }
                     let w = mult as f64;
                     for idx in 0..NUM_PRIVATE_COMBOS {
                         let cl = self.combo_class[idx];

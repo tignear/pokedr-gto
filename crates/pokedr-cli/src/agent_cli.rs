@@ -3371,6 +3371,7 @@ pub fn run_gen_preflop_avg_dataset(
     preflop_bp: Option<PathBuf>,
     samples: usize,
     seed: u64,
+    icm_regimes: bool,
     out_path: PathBuf,
     log_interval: usize,
 ) -> Result<(), String> {
@@ -3387,6 +3388,22 @@ pub fn run_gen_preflop_avg_dataset(
         Some(p) => Some(pokedr_agent::PreflopBlueprint::load_file(&p)?),
         None => None,
     };
+    if icm_regimes {
+        println!(
+            "=== Generating Exact 1,755-Flop-Integrated 6-Regime ICM Preflop Dataset (PDRPFDS2 + .pdrtc2) ===\n  flop_root_vnet={} samples={samples} seed={seed} bp={} out={}",
+            flop_root_vnet.display(),
+            bp.is_some(),
+            out_path.display()
+        );
+        return pokedr_agent::generate_preflop_icm_dataset(
+            eval,
+            bp.as_ref(),
+            samples,
+            seed,
+            &out_path,
+            log_interval,
+        );
+    }
     println!(
         "=== Generating Exact 1,755-Flop-Integrated Preflop Dataset (PDRPFDS2) ===\n  flop_root_vnet={} samples={samples} seed={seed} bp={} out={}",
         flop_root_vnet.display(),
@@ -3489,6 +3506,8 @@ pub fn run_generate_tourney_dataset(
     max_nash_conv_pot: f32,
     selfplay_pbs: Option<PathBuf>,
     preflop_vnet: Option<PathBuf>,
+    flop_end_vnet: Option<PathBuf>,
+    sizing_prior: Option<PathBuf>,
     out: PathBuf,
     out_curve: Option<PathBuf>,
     log_interval: usize,
@@ -3513,6 +3532,27 @@ pub fn run_generate_tourney_dataset(
         }
         None => None,
     };
+    let fe_vnet = match flop_end_vnet {
+        Some(p) => {
+            let (ev, tag) = load_leaf_evaluator_with_tag(&p)?;
+            if tag != 3 {
+                return Err(format!(
+                    "tourney-dataset --flop-end-vnet requires street_tag=3, got {tag}"
+                ));
+            }
+            println!("tourney-dataset Flop-Root mode (tag=30) with flop_end_vnet={}", p.display());
+            Some(ev)
+        }
+        None => None,
+    };
+    let sp_net = match sizing_prior {
+        Some(p) => {
+            let loaded = pokedr_agent::AcmSizingPriorNet::load_file(&p)?;
+            println!("tourney-dataset loaded sizing_prior={}", p.display());
+            Some(Arc::new(loaded))
+        }
+        None => None,
+    };
     let curve_path = out_curve.unwrap_or_else(|| out.with_extension("pdrtc"));
     let cfg = pokedr_agent::TourneyDatasetGenConfig {
         num_trees: trees,
@@ -3523,6 +3563,8 @@ pub fn run_generate_tourney_dataset(
         max_nash_conv_pot,
         selfplay_pbs: sp_bank,
         preflop_vnet: pfvn,
+        flop_end_vnet: fe_vnet,
+        sizing_prior: sp_net,
     };
     let stats = pokedr_agent::generate_tourney_flop_end_dataset(
         &cfg,

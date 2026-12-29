@@ -2354,6 +2354,187 @@ pub fn generate_preflop_flop_avg_dataset(
     Ok(())
 }
 
+/// Generate `num_samples` EXACT 1,755-Flop-integrated general-utility preflop training samples
+/// (`PDRPFDS2` + sibling `.pdrtc2` `HuUtilityCurve` file!) across ALL 6 regimes (6-max MTT ChipEV,
+/// 3..9-max MH-ICM, FGS-1/2, Extreme Satellites, Capped Rake, and PKO/Mystery Bounty) using a
+/// trained `Flop-Root PDRVN016-ICM` evaluator (`street_tag == 30`, `supports_hu_utility_curve() == true`)!
+pub fn generate_preflop_icm_dataset(
+    flop_root_eval: Arc<dyn LeafValueEvaluator>,
+    blueprint: Option<&PreflopBlueprint>,
+    num_samples: usize,
+    seed: u64,
+    out_path: &Path,
+    log_interval: usize,
+) -> Result<(), String> {
+    if !flop_root_eval.supports_hu_utility_curve() {
+        return Err(
+            "generate_preflop_icm_dataset requires a Flop-Root PDRVN016-ICM ValueNet (supports_hu_utility_curve() == true)"
+                .to_string(),
+        );
+    }
+    let started = Instant::now();
+    let eq_table = compute_preflop_equity_table(20_000, 2026_1226);
+    let cache = FlopVnetTerminalCache::new();
+    let all_1755: Vec<usize> = (0..cache.flops.len()).collect();
+
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create dir {}: {e}", parent.display()))?;
+        }
+    }
+    let file = File::create(out_path)
+        .map_err(|e| format!("failed to create {}: {e}", out_path.display()))?;
+    let mut w = BufWriter::new(file);
+    w.write_all(PDRPFDS2_MAGIC)
+        .map_err(|e| format!("write magic failed: {e}"))?;
+    w.write_all(&2u32.to_le_bytes())
+        .map_err(|e| format!("write version failed: {e}"))?;
+    w.write_all(&(num_samples as u64).to_le_bytes())
+        .map_err(|e| format!("write count failed: {e}"))?;
+    write_f32_slice(&mut w, &eq_table.equity)?;
+
+    let mut rng = SplitMix::new(seed);
+    let mut curve_records = Vec::with_capacity(num_samples);
+    let mut written = 0usize;
+    let mut max_hull_err = 0.0f64;
+
+    let sample_mtt_spr = |rng: &mut SplitMix, idx: usize| -> (u32, u32) {
+        let (lo, hi) = match idx % 4 {
+            0 => (0.15f32, 1.50f32),
+            1 => (1.50f32, 5.00f32),
+            2 => (5.00f32, 14.0f32),
+            _ => (14.0f32, 36.0f32),
+        };
+        sample_log_uniform_spr(rng, lo, hi)
+    };
+
+    while written < num_samples {
+        let regime = rng.next_f32();
+        let (pot, eff, can_donk_pf, mut sb_raw, mut bb_raw) = if regime < 0.30 {
+            sample_preflop_tree_spot(&mut rng, blueprint)
+        } else if regime < 0.65 {
+            let (p, e) = sample_mtt_spr(&mut rng, written);
+            let cd = (rng.next_u64() & 1) == 1;
+            let s1 = rng.next_u64() as u32 % 3;
+            let s2 = rng.next_u64() as u32 % 3;
+            (
+                p,
+                e,
+                cd,
+                sample_synthetic_poker_range(&mut rng, s1),
+                sample_synthetic_poker_range(&mut rng, s2),
+            )
+        } else {
+            let (p, e) = sample_mtt_spr(&mut rng, written);
+            let cd = (rng.next_u64() & 1) == 1;
+            let s1 = rng.next_u64() as u32 % 4;
+            let s2 = rng.next_u64() as u32 % 4;
+            let mut r1 = sample_synthetic_poker_range(&mut rng, s1);
+            let mut r2 = sample_synthetic_poker_range(&mut rng, s2);
+            let prems = [12usize, 11, 10, 9, 90, 168];
+            let scale = if rng.next_f32() < 0.50 { 0.0 } else { 0.02 };
+            if rng.next_f32() < 0.5 {
+                for &pc in &prems { r1[pc] *= scale; }
+            } else {
+                for &pc in &prems { r2[pc] *= scale; }
+            }
+            (p, e, cd, r1, r2)
+        };
+        if sb_raw.iter().copied().sum::<f32>() <= 1e-8 { sb_raw.fill(1.0); }
+        if bb_raw.iter().copied().sum::<f32>() <= 1e-8 { bb_raw.fill(1.0); }
+
+        let (sb_norm, _) = normalize_reach_169(&sb_raw);
+        let (bb_norm, _) = normalize_reach_169(&bb_raw);
+        let (eq_sb, eq_bb, m_bb, m_sb, total_mass) =
+            compute_preflop_exact_eq_and_mass(&eq_table.equity, &sb_norm, &bb_norm);
+        if total_mass <= 1e-6 {
+            continue;
+        }
+
+        let pot_eval = 1000u32;
+        let eff_eval = ((eff as f64 / pot.max(1) as f64) * pot_eval as f64)
+            .round()
+            .clamp(50.0, 50_000.0) as u32;
+        let (reg_tag, oop_s, ip_s, hc) =
+            crate::tourney_dataset::sample_hu_curve_regime(rng.next_u64(), pot_eval, eff_eval);
+
+        let (sb_cfv, bb_cfv) = cache.eval_flop_terminal_both_with_hu_curve(
+            flop_root_eval.as_ref(),
+            pot_eval,
+            0,
+            0,
+            oop_s,
+            ip_s,
+            can_donk_pf,
+            &sb_norm,
+            &bb_norm,
+            &all_1755,
+            &hc,
+        )?;
+
+        let umax_o = hc.u_max(true);
+        let umax_i = hc.u_max(false);
+        let mut sb_ev = [0.0f32; NUM_CLASSES_169];
+        let mut bb_ev = [0.0f32; NUM_CLASSES_169];
+        let mut mean_o = 0.0f64;
+        let mut mean_i = 0.0f64;
+        for c in 0..NUM_CLASSES_169 {
+            sb_ev[c] = if m_bb[c] > 1e-12 {
+                let cond = sb_cfv[c] as f64 / m_bb[c] as f64;
+                ((cond - hc.u_fold_ip) / hc.d_eff_ip).clamp(0.0, umax_i) as f32
+            } else {
+                eq_sb[c]
+            };
+            bb_ev[c] = if m_sb[c] > 1e-12 {
+                let cond = bb_cfv[c] as f64 / m_sb[c] as f64;
+                ((cond - hc.u_fold_oop) / hc.d_eff_oop).clamp(0.0, umax_o) as f32
+            } else {
+                eq_bb[c]
+            };
+            mean_i += (sb_norm[c] * m_bb[c] / total_mass) as f64 * sb_ev[c] as f64;
+            mean_o += (bb_norm[c] * m_sb[c] / total_mass) as f64 * bb_ev[c] as f64;
+        }
+        let (po, pi) = hc.project_range_means_to_hull(mean_o, mean_i);
+        let hd = ((mean_o - po).powi(2) + (mean_i - pi).powi(2)).sqrt();
+        if hd > max_hull_err {
+            max_hull_err = hd;
+        }
+
+        w.write_all(&pot_eval.to_le_bytes())
+            .map_err(|e| format!("write pot failed: {e}"))?;
+        w.write_all(&eff_eval.to_le_bytes())
+            .map_err(|e| format!("write eff failed: {e}"))?;
+        let cd_hdr = [if can_donk_pf { 1u8 } else { 0u8 }, 0u8, 0u8, 0u8];
+        w.write_all(&cd_hdr)
+            .map_err(|e| format!("write can_donk failed: {e}"))?;
+        write_f32_slice(&mut w, &sb_norm)?;
+        write_f32_slice(&mut w, &bb_norm)?;
+        write_f32_slice(&mut w, &sb_ev)?;
+        write_f32_slice(&mut w, &bb_ev)?;
+        write_f32_slice(&mut w, &eq_sb)?;
+        write_f32_slice(&mut w, &eq_bb)?;
+        curve_records.push(crate::tourney_dataset::HuTourneyCurveRecord::from_hu_curve(
+            &hc, 0.0, reg_tag,
+        ));
+
+        written += 1;
+        if log_interval > 0 && (written % log_interval == 0 || written == num_samples) {
+            let el = started.elapsed().as_secs_f64();
+            let rate = written as f64 / el.max(1e-6);
+            let eta = (num_samples - written) as f64 / rate.max(1e-6);
+            println!(
+                "preflop_icm_ds {written}/{num_samples} ({:.1}%) elapsed={el:.1}s rate={rate:.2}/s eta={eta:.0}s max_hull_err={max_hull_err:.5}",
+                100.0 * written as f64 / num_samples as f64
+            );
+        }
+    }
+    w.flush().map_err(|e| format!("flush failed: {e}"))?;
+    let tc2_path = out_path.with_extension("pdrtc2");
+    crate::tourney_dataset::write_pdrtc2_file(&tc2_path, 30, &curve_records)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

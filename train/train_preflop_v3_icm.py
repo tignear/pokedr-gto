@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+"""Train `PDRPFVN3-ICM`: 1,755-Flop-Integrated General-Utility Preflop ValueNet (ChipEV + 6-Regime ICM/FGS/Sat/PKO/Rake).
+
+Warm-starts from `PDRPFVN2` (`preflop_flop_avg_v4u.pdrpfvn` or `v5b`) with zero-initialized, bias-free
+`PreflopIcmAdapterV3` (~20K params) and trains jointly on:
+  - ChipEV `PDRPFDS2` replay shards (`--chipev-pfds`) -> preserves exact 200BB ChipEV accuracy
+  - 6-Regime `PDRPFDS2` + `.pdrtc2` shards (`--icm-pfds`, `--icm-curve2`) -> exact 2D `conv(Gamma)` projection!
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import struct
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from model_pfv3 import PreflopIcmV3Net
+from model_v16 import project_conv_gamma_torch
+from train_preflop_vnet import NUM_CLASSES, PDRPFDS2_MAGIC
+from train_v16_tourney import PDRTC2_DTYPE, PDRTC2_MAGIC
+
+
+def load_pdrpfds2(paths: list[Path], device: torch.device):
+    pots, effs, donks, sbs, bbs, y_sbs, y_bbs = [], [], [], [], [], [], []
+    eq_table = None
+    rec_floats = 6 * NUM_CLASSES
+    rec_bytes = 12 + rec_floats * 4
+    for p in paths:
+        raw = p.read_bytes()
+        magic = raw[:8]
+        if magic != PDRPFDS2_MAGIC:
+            raise ValueError(f"Expected PDRPFDS2 in {p}, got {magic!r}")
+        _, count = struct.unpack_from("<IQ", raw, 8)
+        off = 20
+        eq_n = NUM_CLASSES * NUM_CLASSES
+        eq_arr = np.frombuffer(raw, dtype="<f4", count=eq_n, offset=off).copy()
+        if eq_table is None:
+            eq_table = eq_arr
+        off += eq_n * 4
+        dt = np.dtype(
+            [
+                ("pot", "<u4"),
+                ("eff", "<u4"),
+                ("cd", "u1", (4,)),
+                ("sb", "<f4", (NUM_CLASSES,)),
+                ("bb", "<f4", (NUM_CLASSES,)),
+                ("y_sb", "<f4", (NUM_CLASSES,)),
+                ("y_bb", "<f4", (NUM_CLASSES,)),
+                ("eq_sb", "<f4", (NUM_CLASSES,)),
+                ("eq_bb", "<f4", (NUM_CLASSES,)),
+            ]
+        )
+        assert dt.itemsize == rec_bytes
+        arr = np.frombuffer(raw, dtype=dt, count=count, offset=off)
+        pots.append(arr["pot"].astype(np.float32))
+        effs.append(arr["eff"].astype(np.float32))
+        donks.append((arr["cd"][:, 0] > 0).astype(np.float32))
+        sbs.append(arr["sb"].astype(np.float32))
+        bbs.append(arr["bb"].astype(np.float32))
+        y_sbs.append(arr["y_sb"].astype(np.float32))
+        y_bbs.append(arr["y_bb"].astype(np.float32))
+
+    def cat(xs):
+        return torch.from_numpy(np.ascontiguousarray(np.concatenate(xs, axis=0))).to(device)
+
+    return eq_table, (cat(pots), cat(effs), cat(donks), cat(sbs), cat(bbs), cat(y_sbs), cat(y_bbs))
+
+
+def load_pdrtc2_flat(paths: list[Path], device: torch.device):
+    ko, ki, sc, hull, reg = [], [], [], [], []
+    for p in paths:
+        with p.open("rb") as f:
+            magic = f.read(8)
+            if magic != PDRTC2_MAGIC:
+                raise ValueError(f"Bad .pdrtc2 magic in {p}: {magic!r}")
+            _, total = struct.unpack("<IQ", f.read(12))
+        mm = np.memmap(p, dtype=PDRTC2_DTYPE, mode="r", offset=20, shape=(total,))
+        ko.append(np.asarray(mm["kappa_oop"], dtype=np.float32))
+        ki.append(np.asarray(mm["kappa_ip"], dtype=np.float32))
+        sc.append(
+            np.stack(
+                [
+                    np.asarray(mm["alpha_ceil_o"], dtype=np.float32),
+                    np.asarray(mm["alpha_ceil_i"], dtype=np.float32),
+                    np.asarray(mm["delta_ko_raw_o"], dtype=np.float32),
+                    np.asarray(mm["delta_ko_raw_i"], dtype=np.float32),
+                    np.asarray(mm["u_max_o"], dtype=np.float32),
+                    np.asarray(mm["u_max_i"], dtype=np.float32),
+                ],
+                axis=1,
+            )
+        )
+        hull.append(np.asarray(mm["hull_pts"], dtype=np.float32))
+        reg.append(np.asarray(mm["regime_tag"], dtype=np.int64))
+
+    def cat(xs, dt):
+        return torch.from_numpy(np.ascontiguousarray(np.concatenate(xs, axis=0))).to(device=device, dtype=dt)
+
+    return (
+        cat(ko, torch.float32),
+        cat(ki, torch.float32),
+        cat(sc, torch.float32),
+        cat(hull, torch.float32),
+        cat(reg, torch.long),
+    )
+
+
+def weighted_pf_loss(pred_sb, pred_bb, y_sb, y_bb, sb_norm, bb_norm, m_bb, m_sb, total_mass, huber_delta=0.025):
+    inv_tm = 1.0 / total_mass.clamp_min(1e-8).unsqueeze(-1)
+    w_sb = sb_norm * m_bb * inv_tm
+    w_bb = bb_norm * m_sb * inv_tm
+    # Mix range-weighted (70%) + uniform active (30%) so low-reach/0-reach hands stay sharp!
+    u_sb = torch.full_like(w_sb, 1.0 / NUM_CLASSES)
+    u_bb = torch.full_like(w_bb, 1.0 / NUM_CLASSES)
+    wt_sb = 0.70 * w_sb + 0.30 * u_sb
+    wt_bb = 0.70 * w_bb + 0.30 * u_bb
+    l_sb = (wt_sb * F.huber_loss(pred_sb, y_sb, reduction="none", delta=huber_delta)).sum(dim=-1)
+    l_bb = (wt_bb * F.huber_loss(pred_bb, y_bb, reduction="none", delta=huber_delta)).sum(dim=-1)
+    loss = 0.5 * (l_sb + l_bb).mean()
+    mae_per = 0.5 * ((w_sb * (pred_sb - y_sb).abs()).sum(dim=-1) + (w_bb * (pred_bb - y_bb).abs()).sum(dim=-1))
+    return loss, mae_per
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Train PDRPFVN3-ICM general-utility preflop ValueNet")
+    parser.add_argument("--init-pdrpfvn", type=Path, required=True)
+    parser.add_argument("--chipev-pfds", type=Path, nargs="+", required=True)
+    parser.add_argument("--icm-pfds", type=Path, nargs="+", required=True)
+    parser.add_argument("--icm-curve2", type=Path, nargs="+", required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--epochs", type=int, default=40)
+    parser.add_argument("--steps-per-epoch", type=int, default=120)
+    parser.add_argument("--adapter-warmup-epochs", type=int, default=6)
+    parser.add_argument("--batch-size", type=int, default=128)
+    parser.add_argument("--icm-batch-frac", type=float, default=0.70)
+    parser.add_argument("--adapter-lr", type=float, default=1.5e-3)
+    parser.add_argument("--backbone-lr", type=float, default=1.2e-4)
+    parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument("--val-frac", type=float, default=0.10)
+    parser.add_argument("--ema-decay", type=float, default=0.990)
+    parser.add_argument("--seed", type=int, default=20261603)
+    args = parser.parse_args()
+
+    torch.set_num_threads(2)
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    _, ce_all = load_pdrpfds2(args.chipev_pfds, device)
+    _, icm_all = load_pdrpfds2(args.icm_pfds, device)
+    tc_all = load_pdrtc2_flat(args.icm_curve2, device)
+    assert icm_all[0].shape[0] == tc_all[0].shape[0], "ICM pfds vs pdrtc2 count mismatch"
+
+    def split_tuple(tup, vf):
+        n = tup[0].shape[0]
+        vn = max(1, int(n * vf))
+        tn = n - vn
+        return tuple(t[:tn] for t in tup), tuple(t[tn:] for t in tup)
+
+    ce_tr, ce_va = split_tuple(ce_all, args.val_frac)
+    icm_tr, icm_va = split_tuple(icm_all, args.val_frac)
+    tc_tr, tc_va = split_tuple(tc_all, args.val_frac)
+
+    model = PreflopIcmV3Net.load_pdrpfvn2_or_3(args.init_pdrpfvn).to(device)
+    ema_model = copy.deepcopy(model).eval()
+
+    adapter_prefixes = (
+        "g_risk_proj.", "c1_ada_risk.", "dom_risk.", "dec_ada_risk.",
+        "nzs_transfer_sb.", "nzs_transfer_bb.", "ko_head.", "c_ko_raw",
+    )
+    adapter_params, backbone_params = [], []
+    for name, p in model.named_parameters():
+        if name.startswith(adapter_prefixes):
+            adapter_params.append(p)
+        else:
+            backbone_params.append(p)
+    print(
+        f"PDRPFVN3-ICM params: backbone={sum(p.numel() for p in backbone_params):,} "
+        f"adapter={sum(p.numel() for p in adapter_params):,} | "
+        f"ce_tr={ce_tr[0].shape[0]} icm_tr={icm_tr[0].shape[0]} device={device}",
+        flush=True,
+    )
+
+    opt = torch.optim.AdamW(
+        [
+            {"params": adapter_params, "lr": args.adapter_lr, "weight_decay": args.weight_decay},
+            {"params": backbone_params, "lr": args.backbone_lr * 0.2, "weight_decay": args.weight_decay},
+        ]
+    )
+
+    def forward_projected(net: PreflopIcmV3Net, batch_pf, batch_tc=None, mask_p: float = 0.0):
+        pot, eff, donk, sb, bb, y_sb, y_bb = batch_pf
+        if batch_tc is None:
+            psb, pbb, m_bb, m_sb, tm, spr = net.forward_v3(pot, eff, donk, sb, bb, own_reach_mask_prob=mask_p)
+            umax = 1.0 + spr
+            # OOP = BB, IP = SB!
+            pbb_p, psb_p = project_conv_gamma_torch(pbb, psb, bb * m_sb, sb * m_bb, tm, umax, umax, hull_pts=None)
+        else:
+            ko, ki, sc, hull, _ = batch_tc
+            psb, pbb, m_bb, m_sb, tm, spr = net.forward_v3(
+                pot, eff, donk, sb, bb,
+                kappa_oop_14=ko, kappa_ip_14=ki,
+                alpha_ceil_o=sc[:, 0], alpha_ceil_i=sc[:, 1],
+                delta_ko_raw_o=sc[:, 2], delta_ko_raw_i=sc[:, 3],
+                own_reach_mask_prob=mask_p,
+            )
+            pbb_p, psb_p = project_conv_gamma_torch(
+                pbb, psb, bb * m_sb, sb * m_bb, tm, sc[:, 4], sc[:, 5], hull_pts=hull
+            )
+        return psb_p, pbb_p, y_sb, y_bb, sb, bb, m_bb, m_sb, tm
+
+    @torch.no_grad()
+    def evaluate(net: PreflopIcmV3Net):
+        net.eval()
+        # ChipEV val
+        ce_mae = []
+        for s in range(0, ce_va[0].shape[0], 256):
+            sl = tuple(t[s : s + 256] for t in ce_va)
+            out = forward_projected(net, sl, None, 0.0)
+            _, mp = weighted_pf_loss(*out)
+            ce_mae.append(mp)
+        ce_v = float(torch.cat(ce_mae).mean().item())
+        # ICM 6-regime val
+        icm_mae, regs = [], []
+        for s in range(0, icm_va[0].shape[0], 256):
+            sl = tuple(t[s : s + 256] for t in icm_va)
+            tl = tuple(t[s : s + 256] for t in tc_va)
+            out = forward_projected(net, sl, tl, 0.0)
+            _, mp = weighted_pf_loss(*out)
+            icm_mae.append(mp)
+            regs.append(tl[4])
+        mp_all = torch.cat(icm_mae).cpu().numpy()
+        rg_all = torch.cat(regs).cpu().numpy()
+        names = {0: "ce", 1: "icm", 2: "fgs", 3: "sat", 4: "rake", 5: "pko"}
+        per_reg = {nm: float(mp_all[rg_all == k].mean()) for k, nm in names.items() if (rg_all == k).any()}
+        return ce_v, float(mp_all.mean()), per_reg
+
+    b_ce, b_icm, b_reg = evaluate(ema_model)
+    print(f"ep=  0 (V2 zero-init) | ce_val={b_ce:.5f} | icm_val={b_icm:.5f} " + " ".join(f"{k}={v:.4f}" for k, v in b_reg.items()), flush=True)
+
+    best_score = float("inf")
+    t0 = time.monotonic()
+    bsz_i = max(16, int(round(args.batch_size * args.icm_batch_frac)))
+    bsz_c = max(16, args.batch_size - bsz_i)
+    n_ce = ce_tr[0].shape[0]
+    n_icm = icm_tr[0].shape[0]
+
+    for ep in range(1, args.epochs + 1):
+        if ep <= args.adapter_warmup_epochs:
+            am = float(ep) / float(max(args.adapter_warmup_epochs, 1))
+            bm = 0.15 * am
+        else:
+            prog = float(ep - args.adapter_warmup_epochs) / float(max(args.epochs - args.adapter_warmup_epochs, 1))
+            am = bm = float(0.05 + 0.95 * 0.5 * (1.0 + np.cos(np.pi * prog)))
+        opt.param_groups[0]["lr"] = args.adapter_lr * am
+        opt.param_groups[1]["lr"] = args.backbone_lr * bm
+        model.train()
+        tr_l = 0.0
+        for _ in range(args.steps_per_epoch):
+            ic = torch.randint(0, n_ce, (bsz_c,), device=device)
+            ii = torch.randint(0, n_icm, (bsz_i,), device=device)
+            opt.zero_grad(set_to_none=True)
+            out_c = forward_projected(model, tuple(t.index_select(0, ic) for t in ce_tr), None, 0.08)
+            out_i = forward_projected(
+                model,
+                tuple(t.index_select(0, ii) for t in icm_tr),
+                tuple(t.index_select(0, ii) for t in tc_tr),
+                0.08,
+            )
+            lc, _ = weighted_pf_loss(*out_c)
+            li, _ = weighted_pf_loss(*out_i)
+            loss = 0.72 * li + 0.28 * lc
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+            opt.step()
+            with torch.no_grad():
+                for pe, pc in zip(ema_model.parameters(), model.parameters()):
+                    pe.mul_(args.ema_decay).add_(pc, alpha=1.0 - args.ema_decay)
+            tr_l += float(loss.item())
+
+        ce_v, icm_v, reg_d = evaluate(ema_model)
+        ce_drift = max(0.0, ce_v - b_ce - 0.0003)
+        score = icm_v + 0.35 * ce_v + 4.0 * ce_drift
+        mark = ""
+        if score < best_score:
+            best_score = score
+            ema_model.export_pdrpfvn3(args.out)
+            mark = " *BEST*"
+        if ep == 1 or ep % 5 == 0 or ep == args.epochs or mark:
+            rs = " ".join(f"{k}={v:.4f}" for k, v in reg_d.items())
+            print(
+                f"ep={ep:3d} ({time.monotonic()-t0:5.1f}s) | tr={tr_l/args.steps_per_epoch:.5f} "
+                f"| ce_val={ce_v:.5f} | icm_val={icm_v:.5f} {rs}{mark}",
+                flush=True,
+            )
+
+    print(f"Done! Best PDRPFVN3-ICM exported to {args.out} (score={best_score:.5f})", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

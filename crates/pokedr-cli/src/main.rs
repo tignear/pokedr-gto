@@ -472,7 +472,11 @@ enum Command {
         selfplay_pbs: Option<PathBuf>,
         #[arg(long, help = "Optional PDRPFVN2 (.pdrpfvn) to pre-solve realistic 6-max MTT preflop leaf ranges")]
         preflop_vnet: Option<PathBuf>,
-        #[arg(long, help = "Output Flop-End .pdrds path")]
+        #[arg(long, help = "Optional Flop-End PDRVN016-ICM (.pdrvn, tag=3) to generate fast 1-street 6-regime Flop-Root (tag=30) dataset")]
+        flop_end_vnet: Option<PathBuf>,
+        #[arg(long, help = "Optional PDRCR002-ICM Flop Critic (.pdrcr2) paired with --flop-end-vnet")]
+        sizing_prior: Option<PathBuf>,
+        #[arg(long, help = "Output .pdrds path")]
         out: PathBuf,
         #[arg(long, help = "Output companion .pdrtc curve path (defaults to replacing extension with .pdrtc)")]
         out_curve: Option<PathBuf>,
@@ -620,6 +624,8 @@ enum Command {
         samples: usize,
         #[arg(long, default_value_t = 42)]
         seed: u64,
+        #[arg(long, default_value_t = false, help = "Generate 6-regime ICM/FGS/Satellite/PKO/Rake 1,755-Flop targets (.pdrpfds + .pdrtc2) using Flop-Root PDRVN016-ICM")]
+        icm_regimes: bool,
         #[arg(long, help = "Output .pdrpfds dataset path")]
         out: PathBuf,
         #[arg(long, default_value_t = 25)]
@@ -1347,6 +1353,8 @@ fn main() -> Result<(), String> {
             max_nash_conv_pot,
             selfplay_pbs,
             preflop_vnet,
+            flop_end_vnet,
+            sizing_prior,
             out,
             out_curve,
             log_interval,
@@ -1360,6 +1368,8 @@ fn main() -> Result<(), String> {
                 max_nash_conv_pot,
                 selfplay_pbs,
                 preflop_vnet,
+                flop_end_vnet,
+                sizing_prior,
                 out,
                 out_curve,
                 log_interval,
@@ -1513,6 +1523,7 @@ fn main() -> Result<(), String> {
             preflop_bp,
             samples,
             seed,
+            icm_regimes,
             out,
             log_interval,
         } => {
@@ -1521,6 +1532,7 @@ fn main() -> Result<(), String> {
                 preflop_bp,
                 samples,
                 seed,
+                icm_regimes,
                 out,
                 log_interval,
             )?;

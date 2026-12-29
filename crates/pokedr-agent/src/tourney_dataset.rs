@@ -243,8 +243,13 @@ pub struct TourneyDatasetGenConfig {
     pub min_chance_reach_frac: f32,
     pub max_nash_conv_pot: f32,
     pub selfplay_pbs: Option<Arc<Vec<PbsRecord>>>,
-    /// Optional `PDRPFVN2` path to pre-solve realistic Stage-3 6-max MTT preflop ranges at startup.
+    /// Optional `PDRPFVN2/3` path to pre-solve realistic Stage-3 6-max MTT preflop ranges at startup.
     pub preflop_vnet: Option<Arc<crate::preflop_vnet::PreflopFlopAvgNet>>,
+    /// Optional `Flop-End PDRVN016-ICM` evaluator: when `Some`, solves fast 1-street `BeforeChance(Flop)`
+    /// across all 6 regimes and emits `street_tag = 30` Flop-Root `.pdrds` + `.pdrtc` + `.pdrtc2`!
+    pub flop_end_vnet: Option<Arc<dyn pokedr_core::LeafValueEvaluator>>,
+    /// Optional `PDRCR002-ICM` Flop Critic to select realistic continuous Flop plans when `flop_end_vnet` is set!
+    pub sizing_prior: Option<Arc<crate::sizing_prior::AcmSizingPriorNet>>,
 }
 
 #[derive(Debug, Clone)]
@@ -506,6 +511,40 @@ fn sample_utility_regime(
         (4, eff_stack, eff_stack, UtilityRegime::Rake(rake))
     } else {
         (0, eff_stack, eff_stack, UtilityRegime::ChipEv)
+    }
+}
+
+/// Sample a unified 6-regime `HuUtilityCurve` (ChipEV / 3..9-max ICM / FGS-1..2 / Extreme Satellite /
+/// Capped Rake / PKO Mystery Bounty) for preflop `PDRPFDS3` generation!
+pub(crate) fn sample_hu_curve_regime(
+    seed: u64,
+    pot: u32,
+    eff_stack: u32,
+) -> (u32, u32, u32, HuUtilityCurve) {
+    let mut rng = FastRng::new(seed);
+    let (tag, oop_s, ip_s, regime) = sample_utility_regime(&mut rng, pot, eff_stack);
+    let hc = match regime {
+        UtilityRegime::ChipEv => HuUtilityCurve::chipev(pot, eff_stack, 0, 0),
+        UtilityRegime::Icm(icm) => HuUtilityCurve::from_icm(&icm, pot, oop_s, ip_s),
+        UtilityRegime::Rake(rake) => HuUtilityCurve::from_rake(rake, pot, oop_s, ip_s, 0, 0),
+    };
+    (tag, oop_s, ip_s, hc)
+}
+
+/// Sample a full 6-regime tournament utility config (`Option<IcmConfig>` + `RakeConfig`)
+/// covering 3..9-max MH-ICM, FGS-1/2, Extreme 4..10-player Satellites, PKO/Mystery Bounty,
+/// Capped Rake, and ChipEV — used by `gen-critic-data` (`PDRCRD02-ICM`)!
+pub(crate) fn sample_tourney_icm_or_rake(
+    seed: u64,
+    pot: u32,
+    eff_stack: u32,
+) -> (u32, u32, Option<IcmConfig>, RakeConfig) {
+    let mut rng = FastRng::new(seed);
+    let (_tag, oop_s, ip_s, regime) = sample_utility_regime(&mut rng, pot, eff_stack);
+    match regime {
+        UtilityRegime::ChipEv => (oop_s, ip_s, None, RakeConfig::NONE),
+        UtilityRegime::Icm(icm) => (oop_s, ip_s, Some(icm), RakeConfig::NONE),
+        UtilityRegime::Rake(rake) => (oop_s, ip_s, None, rake),
     }
 }
 
@@ -801,15 +840,102 @@ fn solve_single_tourney_tree(
         can_donk,
         player: Player::Oop,
     };
-    let tree = TreeBuilder::new(TreeTemplate {
+    let is_flop_root_mode = cfg.flop_end_vnet.is_some();
+    let depth_limit = if is_flop_root_mode {
+        DepthLimit::BeforeChance(Street::Flop)
+    } else {
+        DepthLimit::None
+    };
+    let mut tb = TreeBuilder::new(TreeTemplate {
         action_abstraction: abs,
         chance_expansion: ChanceExpansion::Isomorphic,
     })
-    .map_err(|e| format!("tourney TreeBuilder::new failed: {e:?}"))?
-    .build_from_state(root_state, oop_range.clone(), ip_range.clone(), DepthLimit::None)
-    .map_err(|e| format!("tourney tree build failed: {e:?}"))?;
+    .map_err(|e| format!("tourney TreeBuilder::new failed: {e:?}"))?;
+    if is_flop_root_mode {
+        if let Some(cr) = cfg.sizing_prior.as_deref() {
+            let icm_opt = match &regime {
+                UtilityRegime::Icm(icm) => Some(icm),
+                _ => None,
+            };
+            let rake_v = match &regime {
+                UtilityRegime::Rake(r) => *r,
+                _ => RakeConfig::NONE,
+            };
+            if let (Ok(po), Ok(pi)) = (
+                cr.propose_flop_plan(
+                    &root_state,
+                    &oop_range,
+                    &ip_range,
+                    Player::Oop,
+                    icm_opt,
+                    rake_v,
+                    1,
+                ),
+                cr.propose_flop_plan(
+                    &root_state,
+                    &oop_range,
+                    &ip_range,
+                    Player::Ip,
+                    icm_opt,
+                    rake_v,
+                    1,
+                ),
+            ) {
+                let mut oop_raises = po.hero_flop_raises;
+                let mut ip_raises = pi.hero_flop_raises;
+                let ensure_micro =
+                    |bets: &[BetSizeSpec], opp_raises: &mut Vec<RaiseSizeSpec>| {
+                        let has_small = bets
+                            .iter()
+                            .any(|b| matches!(*b, BetSizeSpec::PotFraction(f) if f <= 0.35));
+                        if has_small
+                            && !opp_raises.iter().any(|r| {
+                                matches!(*r, RaiseSizeSpec::PotFraction(f) if f >= 1.35)
+                            })
+                        {
+                            opp_raises.push(RaiseSizeSpec::PotFraction(1.50));
+                        }
+                    };
+                ensure_micro(&po.hero_flop_bets, &mut ip_raises);
+                ensure_micro(&pi.hero_flop_bets, &mut oop_raises);
+                tb = tb
+                    .with_player_street_bets(
+                        Street::Flop,
+                        Player::Oop,
+                        po.hero_flop_bets,
+                        po.hero_apply_on_donk,
+                    )
+                    .with_player_street_raises(Street::Flop, Player::Oop, oop_raises)
+                    .with_player_street_max_raises(
+                        Street::Flop,
+                        Player::Oop,
+                        po.hero_max_raises.max(1),
+                    )
+                    .with_player_street_bets(
+                        Street::Flop,
+                        Player::Ip,
+                        pi.hero_flop_bets,
+                        pi.hero_apply_on_donk,
+                    )
+                    .with_player_street_raises(Street::Flop, Player::Ip, ip_raises)
+                    .with_player_street_max_raises(
+                        Street::Flop,
+                        Player::Ip,
+                        pi.hero_max_raises.max(1),
+                    );
+            }
+        }
+    }
+    let tree = tb
+        .build_from_state(root_state, oop_range.clone(), ip_range.clone(), depth_limit)
+        .map_err(|e| format!("tourney tree build failed: {e:?}"))?;
 
-    let mut solver = NodeLocalCfrSolver::new(tree, oop_range, ip_range)?;
+    let mut solver = NodeLocalCfrSolver::new_with_leaf_evaluator(
+        tree,
+        oop_range,
+        ip_range,
+        cfg.flop_end_vnet.clone(),
+    )?;
     match &regime {
         UtilityRegime::ChipEv => {}
         UtilityRegime::Icm(icm) => solver.set_icm(icm.clone())?,
@@ -827,19 +953,53 @@ fn solve_single_tourney_tree(
 
     // Strict non-zero-sum equilibrium convergence filter!
     let exp = solver.exploitability(0)?;
-    let root_curve = match &regime {
-        UtilityRegime::ChipEv => LeafUtilityCurve::chipev(pot, eff_stack, 0, 0),
-        UtilityRegime::Icm(icm) => LeafUtilityCurve::from_icm(icm, pot, oop_stack, ip_stack),
-        UtilityRegime::Rake(rake) => {
-            LeafUtilityCurve::from_rake(*rake, pot, oop_stack, ip_stack, 0, 0)
-        }
+    let (root_curve, root_hu) = match &regime {
+        UtilityRegime::ChipEv => (
+            LeafUtilityCurve::chipev(pot, eff_stack, 0, 0),
+            HuUtilityCurve::chipev(pot, eff_stack, 0, 0),
+        ),
+        UtilityRegime::Icm(icm) => (
+            LeafUtilityCurve::from_icm(icm, pot, oop_stack, ip_stack),
+            HuUtilityCurve::from_icm(icm, pot, oop_stack, ip_stack),
+        ),
+        UtilityRegime::Rake(rake) => (
+            LeafUtilityCurve::from_rake(*rake, pot, oop_stack, ip_stack, 0, 0),
+            HuUtilityCurve::from_rake(*rake, pot, oop_stack, ip_stack, 0, 0),
+        ),
     };
     // Normalize NashConv by average marginal pot utility `(d_o + d_i)/2` so Satellite locked seats
     // & ChipEV spots are filtered on the exact same dimensionless pot-fraction threshold!
-    let avg_d_pot = 0.5 * (root_curve.delta_u_pot_oop + root_curve.delta_u_pot_ip);
+    let avg_d_pot = 0.5 * (root_hu.d_eff_oop + root_hu.d_eff_ip);
     let nash_conv_pot = (exp.nash_conv_chips as f64 / avg_d_pot.max(1e-6)) as f32;
     if !nash_conv_pot.is_finite() || nash_conv_pot > cfg.max_nash_conv_pot {
         return Ok(None);
+    }
+
+    if is_flop_root_mode {
+        let (oop_cfv_raw, ip_cfv_raw) = solver.root_cfv()?;
+        let oop_r: Vec<f32> = solver.oop_combos().iter().map(|c| c.weight).collect();
+        let ip_r: Vec<f32> = solver.ip_combos().iter().map(|c| c.weight).collect();
+        let mut emitted = Vec::with_capacity(1);
+        if let Some(triple) = pack_tourney_node_sample(
+            &board,
+            pot,
+            oop_stack,
+            ip_stack,
+            can_donk,
+            &root_curve,
+            &root_hu,
+            solver.oop_combos(),
+            solver.ip_combos(),
+            &oop_r,
+            &ip_r,
+            &oop_cfv_raw,
+            &ip_cfv_raw,
+            nash_conv_pot,
+            regime_tag,
+        ) {
+            emitted.push(triple);
+        }
+        return Ok(Some((emitted, nash_conv_pot)));
     }
 
     let chance_nodes = solver.flop_chance_nodes_cfv(cfg.min_chance_reach_frac)?;
@@ -978,10 +1138,11 @@ pub fn generate_tourney_flop_end_dataset(
         }
     }
 
-    write_pdrds_file(&out_pdrds, 3, &samples)?;
-    write_pdrtc_file(&out_pdrtc, 3, &curves)?;
+    let street_tag = if cfg.flop_end_vnet.is_some() { 30u32 } else { 3u32 };
+    write_pdrds_file(&out_pdrds, street_tag, &samples)?;
+    write_pdrtc_file(&out_pdrtc, street_tag, &curves)?;
     let out_pdrtc2 = out_pdrtc.as_ref().with_extension("pdrtc2");
-    write_pdrtc2_file(&out_pdrtc2, 3, &hu_curves)?;
+    write_pdrtc2_file(&out_pdrtc2, street_tag, &hu_curves)?;
 
     Ok(TourneyDatasetGenStats {
         trees_attempted: cfg.num_trees,
@@ -1008,6 +1169,8 @@ mod tests {
             max_nash_conv_pot: 0.10,
             selfplay_pbs: None,
             preflop_vnet: None,
+            flop_end_vnet: None,
+            sizing_prior: None,
         };
         let tmp_ds = std::env::temp_dir().join("test_tourney_ds.pdrds");
         let tmp_tc = std::env::temp_dir().join("test_tourney_ds.pdrtc");

@@ -2753,12 +2753,18 @@ pub fn generate_plan_critic_dataset(
                 sample_preflop_ranges(&mut rng, preflop_bp.as_deref(), &board);
             let pot = 1000u32;
             let u_fmt = rng.next_f32();
-            let (oop_s, ip_s, icm_opt, rake) = if supports_curve && u_fmt < 0.25 {
+            let supports_hu = flop_vnet.supports_hu_utility_curve();
+            let (oop_s, ip_s, icm_opt, rake) = if supports_hu && u_fmt < 0.58 {
+                // Full 6-regime PDRVN016-ICM coverage (3..9-max ICM, FGS-1/2, Extreme Satellites, PKO, Rake)!
+                spr = (1.1f32.ln() + rng.next_f32() * (8.5f32.ln() - 1.1f32.ln())).exp();
+                let eff = ((pot as f32) * spr).round().max(200.0) as u32;
+                crate::tourney_dataset::sample_tourney_icm_or_rake(rng.next_u64(), pot, eff)
+            } else if supports_curve && !supports_hu && u_fmt < 0.25 {
                 spr = (1.2f32.ln() + rng.next_f32() * (7.5f32.ln() - 1.2f32.ln())).exp();
                 let eff = ((pot as f32) * spr).round().max(200.0) as u32;
                 let (os, is, icm) = sample_tourney_icm(&mut rng, pot, eff);
                 (os, is, icm, RakeConfig::NONE)
-            } else if supports_curve && u_fmt < 0.35 {
+            } else if supports_curve && !supports_hu && u_fmt < 0.35 {
                 let eff = ((pot as f32) * spr).round().max(200.0) as u32;
                 (
                     eff,
@@ -2867,7 +2873,12 @@ pub fn generate_plan_critic_dataset(
             let pot = 1000u32;
             let mut spr = (1.0f32.ln() + rng.next_f32() * (14.0f32.ln() - 1.0f32.ln())).exp();
             let u_fmt = rng.next_f32();
-            let (oop_s, ip_s, icm_opt, rake) = if u_fmt < 0.25 {
+            let supports_hu = flop_vnet.supports_hu_utility_curve();
+            let (oop_s, ip_s, icm_opt, rake) = if supports_hu && u_fmt < 0.55 {
+                spr = (1.0f32.ln() + rng.next_f32() * (7.5f32.ln() - 1.0f32.ln())).exp();
+                let eff = ((pot as f32) * spr).round().max(200.0) as u32;
+                crate::tourney_dataset::sample_tourney_icm_or_rake(rng.next_u64(), pot, eff)
+            } else if u_fmt < 0.25 {
                 spr = (1.0f32.ln() + rng.next_f32() * (6.0f32.ln() - 1.0f32.ln())).exp();
                 let eff = ((pot as f32) * spr).round().max(200.0) as u32;
                 let (os, is, icm) = sample_tourney_icm(&mut rng, pot, eff);

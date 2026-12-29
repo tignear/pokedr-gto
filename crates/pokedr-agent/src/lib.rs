@@ -86,7 +86,8 @@ pub use preflop_solver::{
 pub use preflop_vnet::{
     PDRPFDS_MAGIC, PDRPFDS2_MAGIC, PDRPFQ_MAGIC, PDRPFQ2_MAGIC, PDRPFVN_MAGIC, PDRPFVN2_MAGIC,
     PF_CLASS_DIM, PF_GLOBAL_DIM, PF2_GLOBAL_DIM, PreflopFlopAvgNet,
-    compute_preflop_exact_eq_and_mass, generate_preflop_flop_avg_dataset, normalize_reach_169,
+    compute_preflop_exact_eq_and_mass, generate_preflop_flop_avg_dataset,
+    generate_preflop_icm_dataset, normalize_reach_169,
     preflop_pair_weights_169,
 };
 pub use state::{
