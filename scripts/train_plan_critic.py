@@ -72,6 +72,38 @@ def load_pdrcrd(
     return is_v2, states, streets, vc_flags, cands, scores, valid
 
 
+def load_pdrcrd_many(
+    paths: list[Path],
+) -> tuple[bool, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    parts = [load_pdrcrd(p) for p in paths]
+    is_v2 = parts[0][0]
+    feat_dim = parts[0][1].shape[1]
+    cand_dim = parts[0][4].shape[2]
+    max_c = max(p[4].shape[1] for p in parts)
+    for idx, p in enumerate(parts):
+        if p[0] != is_v2 or p[1].shape[1] != feat_dim or p[4].shape[2] != cand_dim:
+            raise ValueError(f"incompatible critic shard {paths[idx]}")
+    states = np.concatenate([p[1] for p in parts], axis=0)
+    streets = np.concatenate([p[2] for p in parts], axis=0)
+    vc_flags = np.concatenate([p[3] for p in parts], axis=0)
+    shard_ids = np.concatenate(
+        [np.full(len(p[1]), i, dtype=np.int64) for i, p in enumerate(parts)], axis=0
+    )
+    n_tot = len(states)
+    cands = np.zeros((n_tot, max_c, cand_dim), dtype=np.float32)
+    scores = np.zeros((n_tot, max_c), dtype=np.float32)
+    valid = np.zeros((n_tot, max_c), dtype=np.bool_)
+    cur = 0
+    for p in parts:
+        k = len(p[1])
+        m = p[4].shape[1]
+        cands[cur : cur + k, :m] = p[4]
+        scores[cur : cur + k, :m] = p[5]
+        valid[cur : cur + k, :m] = p[6]
+        cur += k
+    return is_v2, states, streets, vc_flags, cands, scores, valid, shard_ids
+
+
 class PlanCriticNet(nn.Module):
     def __init__(
         self,
@@ -209,7 +241,7 @@ def export_pdrcr(
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Train Two-Tower Plan Critic Q_theta(s, T_H) (PDRCR001/PDRCR002)")
-    ap.add_argument("--data", type=Path, required=True)
+    ap.add_argument("--data", type=Path, nargs="+", required=True)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--street", choices=["all", "flop", "turn"], default="all")
     ap.add_argument("--h1", type=int, default=160)
@@ -234,23 +266,24 @@ def main() -> None:
         if args.device == "auto"
         else torch.device(args.device)
     )
-    is_v2, states, streets, vc_flags, cands, scores, valid = load_pdrcrd(args.data)
+    is_v2, states, streets, vc_flags, cands, scores, valid, shard_ids = load_pdrcrd_many(args.data)
     if args.street == "flop":
         keep = streets < 0.5
-        states, streets, vc_flags, cands, scores, valid = (
-            states[keep], streets[keep], vc_flags[keep], cands[keep], scores[keep], valid[keep]
+        states, streets, vc_flags, cands, scores, valid, shard_ids = (
+            states[keep], streets[keep], vc_flags[keep], cands[keep], scores[keep], valid[keep], shard_ids[keep]
         )
     elif args.street == "turn":
         keep = streets >= 0.5
-        states, streets, vc_flags, cands, scores, valid = (
-            states[keep], streets[keep], vc_flags[keep], cands[keep], scores[keep], valid[keep]
+        states, streets, vc_flags, cands, scores, valid, shard_ids = (
+            states[keep], streets[keep], vc_flags[keep], cands[keep], scores[keep], valid[keep], shard_ids[keep]
         )
     n, feat_dim = states.shape
     cand_dim = cands.shape[2]
     fmt_lbl = "PDRCR002" if is_v2 else "PDRCR001"
+    data_lbl = "+".join(p.name for p in args.data)
     print(
         f"Loaded {n} {fmt_lbl} critic groups (street={args.street}, {int(valid.sum())} cand rows, "
-        f"state_dim={feat_dim}, cand_dim={cand_dim}, max_M={cands.shape[1]}, tau={args.tau}) from {args.data}"
+        f"state_dim={feat_dim}, cand_dim={cand_dim}, max_M={cands.shape[1]}, tau={args.tau}) from {data_lbl}"
     )
 
     n_pairs = n // 2
@@ -275,6 +308,7 @@ def main() -> None:
     v_va = torch.from_numpy(valid[val_idx]).to(dev)
     vc_va = torch.from_numpy(vc_flags[val_idx]).to(dev)
     st_va = torch.from_numpy(streets[val_idx]).to(dev)
+    sh_va = torch.from_numpy(shard_ids[val_idx]).to(dev)
 
     model = PlanCriticNet(
         feat_dim,
@@ -334,6 +368,17 @@ def main() -> None:
                     f"  [VAL {fmt_lbl} {st_name}] n={int(sel.sum())} top1={100*sm['top1']:5.1f}% "
                     f"regret={sm['regret_mpot']:5.2f} mPot rel_mae={sm['rel_mae_mpot']:5.2f} mPot"
                 )
+        if len(args.data) > 1:
+            for si, sp in enumerate(args.data):
+                sel = sh_va == si
+                if sel.any():
+                    _, sm = critic_loss(
+                        q_va[sel], vc_l_va[sel], y_va[sel], v_va[sel], vc_va[sel], tau=args.tau
+                    )
+                    print(
+                        f"  [VAL SHARD {sp.name}] n={int(sel.sum())} top1={100*sm['top1']:5.1f}% "
+                        f"regret={sm['regret_mpot']:5.2f} mPot rel_mae={sm['rel_mae_mpot']:5.2f} mPot"
+                    )
     args.out.parent.mkdir(parents=True, exist_ok=True)
     export_pdrcr(model, mean, inv_std, args.out, is_v2=is_v2)
     print(f"Exported {fmt_lbl} ({args.out.stat().st_size} bytes) -> {args.out}")

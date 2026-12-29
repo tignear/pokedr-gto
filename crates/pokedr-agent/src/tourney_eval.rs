@@ -2449,14 +2449,14 @@ pub fn run_layer6_ood_icm_falsification_gates(
         );
     }
 
-    // --- G7: OOD Continuous Sizing (PDRCR002-ICM) vs Static Base1 on 49x48 Rich Continuous Oracle ---
+    // --- G7: OOD Continuous Sizing (PDRCR002-ICM) vs Static Base0 (50%) & Base1 (33%/75%) on 49x48 Rich Continuous Oracle ---
     if let Some(ref sp) = sizing_prior {
-        println!("\n--- [G7] OOD Continuous Sizing (PDRCR002-ICM) vs Static Base1 on 49x48 Rich Continuous Oracle ---");
+        println!("\n--- [G7] OOD Continuous Sizing (PDRCR002-ICM) vs Base0 (50%) & Base1 (33%/75%) on 49x48 Rich Continuous Oracle ---");
         println!(
-            "{:<24} | {:>7} | {:>10} {:>10} {:>10} | {:<28} | {:<28}",
-            "OOD_Spot", "OrcNC%", "Base1_NLBR", "V16_StNLBR", "V16+CrNLBR", "OOP_CriticPlan", "IP_CriticPlan"
+            "{:<24} | {:>7} | {:>9} {:>9} {:>9} {:>9} {:>10} | {:<24} | {:<20}",
+            "OOD_Spot", "OrcNC%", "B0_V14", "B0_V16", "B1_V14", "B1_V16", "V16+CrNLBR", "OOP_CriticPlan", "IP_CriticPlan"
         );
-        println!("{}", "-".repeat(126));
+        println!("{}", "-".repeat(144));
         for s in [&ood_spots[1], &ood_spots[3]] {
             let board = Board::from_str(s.board)?;
             let oop = RangeSpec::from_str(s.oop_range)?.without_board_conflicts(&board);
@@ -2540,13 +2540,55 @@ pub fn run_layer6_ood_icm_falsification_gates(
             let orc_nc = 100.0 * (oracle.exploitability(0)?.nash_conv_chips as f64 / avg_d_pot.max(1e-6));
             let saved = oracle.snapshot_flop_decision_nodes();
 
-            let mut base_abs = ActionAbstraction::postflop_solver_basic();
-            base_abs.flop = StreetTemplate {
+            // Print Exact 49x48 Zero-ValueNet Rich Continuous Oracle action breakdown (Tier-1 Ground Truth!)
+            let fmt_node_dist = |nid: usize, reach: &[f32]| -> Result<String, String> {
+                let snap = oracle.strategy_at_node(nid)?;
+                let acts = oracle.actions_at_node(nid);
+                let n_c = snap.combos;
+                let r_sum: f64 = reach.iter().map(|&x| x as f64).sum::<f64>().max(1e-12);
+                let mut parts = Vec::with_capacity(acts.len());
+                for (ai, a) in acts.iter().enumerate() {
+                    let off = ai * n_c;
+                    let mut f = 0.0f64;
+                    for c in 0..n_c {
+                        f += (reach[c] as f64 / r_sum) * (snap.action_major[off + c] as f64);
+                    }
+                    let lbl = match *a {
+                        ActionKind::Check => "Chk".to_string(),
+                        ActionKind::Bet { amount } => format!("{:.0}%p", 100.0 * amount as f64 / s.pot as f64),
+                        ActionKind::AllIn { .. } => "AI".to_string(),
+                        _ => format!("{a:?}"),
+                    };
+                    parts.push(format!("{lbl}={:.1}%", 100.0 * f));
+                }
+                Ok(parts.join(" "))
+            };
+            let (ro_g7, _) = oracle.reach_at_node(0)?;
+            let oop_orc_dist = fmt_node_dist(0, &ro_g7)?;
+            let chk_idx = oracle
+                .actions_at_node(0)
+                .iter()
+                .position(|a| matches!(a, ActionKind::Check))
+                .unwrap_or(0);
+            let ip_chk_nid = oracle.child_at_node(0, chk_idx).unwrap_or(0);
+            let (_, ri_g7) = oracle.reach_at_node(ip_chk_nid)?;
+            let ip_orc_dist = fmt_node_dist(ip_chk_nid, &ri_g7)?;
+
+            let mut base0_abs = ActionAbstraction::postflop_solver_basic();
+            base0_abs.flop = StreetTemplate {
                 first_bet_sizes: vec![BetSizeSpec::PotFraction(0.50)],
                 donk_bet_sizes: vec![BetSizeSpec::PotFraction(0.50)],
             };
-            base_abs.raise.raise_sizes = vec![RaiseSizeSpec::PotFraction(1.00)];
-            base_abs.raise.max_raises_per_street = 1;
+            base0_abs.raise.raise_sizes = vec![RaiseSizeSpec::PotFraction(1.00)];
+            base0_abs.raise.max_raises_per_street = 1;
+
+            let mut base1_abs = ActionAbstraction::postflop_solver_basic();
+            base1_abs.flop = StreetTemplate {
+                first_bet_sizes: vec![BetSizeSpec::PotFraction(0.33), BetSizeSpec::PotFraction(0.75)],
+                donk_bet_sizes: vec![BetSizeSpec::PotFraction(0.33), BetSizeSpec::PotFraction(0.75)],
+            };
+            base1_abs.raise.raise_sizes = vec![RaiseSizeSpec::PotFraction(1.00)];
+            base1_abs.raise.max_raises_per_street = 1;
 
             let mut eval_tb = |tb_oop: TreeBuilder,
                                tb_ip: TreeBuilder,
@@ -2586,41 +2628,57 @@ pub fn run_layer6_ood_icm_falsification_gates(
                 let ag_o = run_side(tb_oop)?;
                 let ag_i = run_side(tb_ip)?;
                 oracle.restore_flop_decision_nodes(&saved);
-                oracle.overwrite_flop_strategy_from(&ag_o, Some(Player::Oop))?;
+                oracle.overwrite_flop_strategy_embedded_from(&ag_o, Player::Oop)?;
                 let eo = oracle.exploitability(0)?;
                 oracle.restore_flop_decision_nodes(&saved);
-                oracle.overwrite_flop_strategy_from(&ag_i, Some(Player::Ip))?;
+                oracle.overwrite_flop_strategy_embedded_from(&ag_i, Player::Ip)?;
                 let ei = oracle.exploitability(0)?;
                 oracle.restore_flop_decision_nodes(&saved);
                 Ok(100.0 * (0.5 * (eo.ip_gain as f64 + ei.oop_gain as f64) / avg_d_pot.max(1e-6)))
             };
 
-            let base_tmpl = TreeTemplate {
-                action_abstraction: base_abs,
+            let base0_tmpl = TreeTemplate {
+                action_abstraction: base0_abs,
+                chance_expansion: ChanceExpansion::Isomorphic,
+            };
+            let base1_tmpl = TreeTemplate {
+                action_abstraction: base1_abs,
                 chance_expansion: ChanceExpansion::Isomorphic,
             };
             let spr = s.oop_stack.min(s.ip_stack) as f32 / s.pot.max(1) as f32;
-            let base_v14 = eval_tb(
-                TreeBuilder::new(base_tmpl.clone()).map_err(|e| format!("{e:?}"))?,
-                TreeBuilder::new(base_tmpl.clone()).map_err(|e| format!("{e:?}"))?,
+            let b0_v14 = eval_tb(
+                TreeBuilder::new(base0_tmpl.clone()).map_err(|e| format!("{e:?}"))?,
+                TreeBuilder::new(base0_tmpl.clone()).map_err(|e| format!("{e:?}"))?,
                 Arc::clone(&v14_eval),
                 false,
             )?;
-            let base_v16 = eval_tb(
-                TreeBuilder::new(base_tmpl.clone()).map_err(|e| format!("{e:?}"))?,
-                TreeBuilder::new(base_tmpl.clone()).map_err(|e| format!("{e:?}"))?,
+            let b0_v16 = eval_tb(
+                TreeBuilder::new(base0_tmpl.clone()).map_err(|e| format!("{e:?}"))?,
+                TreeBuilder::new(base0_tmpl.clone()).map_err(|e| format!("{e:?}"))?,
+                Arc::clone(&v16_eval),
+                true,
+            )?;
+            let b1_v14 = eval_tb(
+                TreeBuilder::new(base1_tmpl.clone()).map_err(|e| format!("{e:?}"))?,
+                TreeBuilder::new(base1_tmpl.clone()).map_err(|e| format!("{e:?}"))?,
+                Arc::clone(&v14_eval),
+                false,
+            )?;
+            let b1_v16 = eval_tb(
+                TreeBuilder::new(base1_tmpl.clone()).map_err(|e| format!("{e:?}"))?,
+                TreeBuilder::new(base1_tmpl).map_err(|e| format!("{e:?}"))?,
                 Arc::clone(&v16_eval),
                 true,
             )?;
             let cr_v16 = eval_tb(
                 po.apply_to_tree_builder_with_min_raises(
-                    TreeBuilder::new(base_tmpl.clone()).map_err(|e| format!("{e:?}"))?,
+                    TreeBuilder::new(base0_tmpl.clone()).map_err(|e| format!("{e:?}"))?,
                     spr,
                     None,
                     1,
                 ),
                 pi.apply_to_tree_builder_with_min_raises(
-                    TreeBuilder::new(base_tmpl).map_err(|e| format!("{e:?}"))?,
+                    TreeBuilder::new(base0_tmpl).map_err(|e| format!("{e:?}"))?,
                     spr,
                     None,
                     1,
@@ -2629,9 +2687,11 @@ pub fn run_layer6_ood_icm_falsification_gates(
                 true,
             )?;
             println!(
-                "{:<24} | {:>6.2}% | {:>9.2}% {:>9.2}% {:>9.2}% | {:<28} | {:<28}",
-                s.name, orc_nc, base_v14, base_v16, cr_v16, po.name, pi.name
+                "{:<24} | {:>6.2}% | {:>8.2}% {:>8.2}% {:>8.2}% {:>8.2}% {:>9.2}% | {:<24} | {:<20}",
+                s.name, orc_nc, b0_v14, b0_v16, b1_v14, b1_v16, cr_v16, po.name, pi.name
             );
+            println!("    [Tier-1 Exact 49x48 Rich Oracle OOP Root ] {oop_orc_dist}");
+            println!("    [Tier-1 Exact 49x48 Rich Oracle IP vsChk ] {ip_orc_dist}");
         }
     }
 
