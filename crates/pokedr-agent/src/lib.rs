@@ -34,10 +34,12 @@ pub use dataset::{
 };
 pub use selfplay::{SelfPlayConfig, SelfPlayPbsBank, collect_selfplay_pbs};
 pub use sizing_prior::{
-    AcmSizingPriorNet, CAND_FEAT_DIM, MlpSizingPriorModel, PDRCR_MAGIC, PDRCRD_MAGIC, PDRSP_MAGIC,
-    PDRSP2_MAGIC, PDRSPD_MAGIC, PlanCriticModel, SIZING_PRIOR_FEAT_DIM, SIZING_PRIOR_OUT_DIM,
-    SIZING_PRIOR_V2_OUT_DIM, SizingPriorRecord, encode_candidate_plan_features,
-    encode_plan_targets, extract_sizing_prior_features, generate_plan_critic_dataset,
+    AcmSizingPriorNet, CAND_FEAT_DIM, CRITIC_V2_CAND_DIM, CRITIC_V2_STATE_DIM, MlpSizingPriorModel,
+    PDRCR_MAGIC, PDRCR2_MAGIC, PDRCRD_MAGIC, PDRCRD2_MAGIC, PDRSP_MAGIC, PDRSP2_MAGIC,
+    PDRSPD_MAGIC, PlanCriticModel, SIZING_PRIOR_FEAT_DIM, SIZING_PRIOR_OUT_DIM,
+    SIZING_PRIOR_V2_OUT_DIM, SizingPriorRecord, build_curve_for_state, build_flop_critic_menu_v2,
+    encode_candidate_plan_features, encode_critic_v2_candidate_features, encode_plan_targets,
+    extract_critic_v2_state_features, extract_sizing_prior_features, generate_plan_critic_dataset,
     generate_sizing_prior_dataset,
 };
 pub use equity_features::{

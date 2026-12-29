@@ -1052,14 +1052,16 @@ fn solve_single_sample_with_harvest(
         },
         variant: RealCfrVariant::DcfrPlus {
             alpha: 1.5,
-            gamma: if exact_low_spr_flop_root { 3.5 } else { 2.0 },
+            gamma: 3.5,
         },
         average_strategy: RealCfrAverageStrategy::ReachWeighted,
     };
     solver.run_with_progress(cfr_config, |_| {})?;
 
     let (oop_cfv_raw, ip_cfv_raw) = solver.root_cfv()?;
-    let d_oop_ev_dlog1p_spr = if cfg.sobolev_tree && leaf_eval.is_none() {
+    // A5 fix: disable fixed-pot-fraction Envelope-Theorem Sobolev gradient when SPR-dependent
+    // continuous `--sizing-prior` trees are active!
+    let d_oop_ev_dlog1p_spr = if cfg.sobolev_tree && leaf_eval.is_none() && cfg.sizing_prior.is_none() {
         solver.stack_scaling_sobolev_gradient()?.d_oop_ev_dlog1p_spr as f32
     } else {
         f32::NAN
@@ -2068,7 +2070,8 @@ fn solve_single_exact_flop_tree(
     solver.run_with_progress(cfr_cfg, |_| {})?;
 
     let (root_oop_cfv, root_ip_cfv) = solver.root_cfv()?;
-    let root_sobolev = if cfg.sobolev_tree {
+    let allow_sobolev = cfg.sobolev_tree && cfg.sizing_prior.is_none();
+    let root_sobolev = if allow_sobolev {
         solver.stack_scaling_sobolev_gradient()?.d_oop_ev_dlog1p_spr as f32
     } else {
         f32::NAN
@@ -2096,7 +2099,7 @@ fn solve_single_exact_flop_tree(
     let mut end_samples = Vec::with_capacity(chance_nodes.len());
     for cn in chance_nodes {
         let eff = cn.oop_stack.min(cn.ip_stack);
-        let cn_sobolev = if cfg.sobolev_tree {
+        let cn_sobolev = if allow_sobolev {
             cn.d_oop_ev_dlog1p_spr
         } else {
             f32::NAN

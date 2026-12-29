@@ -278,6 +278,22 @@ impl LeafProbeContext {
         }
     }
 
+    /// Strictly per-player affine-invariant pot utility scale `d_actor = |u_actor(win_pot) - u_actor(lose_pot)|`.
+    /// Prevents locked-stack / asymmetric-ICM scale distortion (`d_O != d_I`) in `solve_2action_leaf_vnet_probe`.
+    pub fn actor_pot_utility_scale(&self, actor: Player) -> f32 {
+        if let Some(ref icm) = self.icm {
+            let p = self.root_pot as f64;
+            let (u_ow, u_il) = icm.terminal_utilities(icm.oop_root_stack + p, icm.ip_root_stack);
+            let (u_ol, u_iw) = icm.terminal_utilities(icm.oop_root_stack, icm.ip_root_stack + p);
+            match actor {
+                Player::Oop => (u_ow - u_ol).abs().max(1e-9),
+                Player::Ip => (u_iw - u_il).abs().max(1e-9),
+            }
+        } else {
+            (self.root_pot as f32).max(1.0)
+        }
+    }
+
     pub fn rake_kink_bet(&self, cur_pot: u32, stack: u32, min_bet: u32) -> Option<u32> {
         if !self.rake.is_raked() || !self.rake.cap.is_finite() {
             return None;
@@ -1336,7 +1352,8 @@ pub fn solve_2action_leaf_vnet_probe(
     let g_off = (gain_sum / (ctx.legal_z_root as f64)) as f32;
 
     // Astra's (1 + 2b/P) Pot-Amplification Anti-Goodhart LCB Penalty (`0.0` on exact AllIn!)
-    let pot_scale = ctx.pot_utility_scale();
+    // Strictly per-player affine-invariant (`d_actor`, NOT `0.5*(|d_O|+|d_I|)`!).
+    let pot_scale = ctx.actor_pot_utility_scale(actor);
     let penalty = if is_allin || rem_call == 0 {
         0.0
     } else {

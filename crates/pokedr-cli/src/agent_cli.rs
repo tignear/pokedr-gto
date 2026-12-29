@@ -132,6 +132,20 @@ pub fn build_agent_config(
             ));
         }
     }
+    if let Ok(sp_path) = std::env::var("POKEDR_FLOP_SIZING_PRIOR") {
+        if !sp_path.is_empty() && sp_path != "none" {
+            cfg.flop_sizing_prior_net = Some(Arc::new(
+                pokedr_agent::AcmSizingPriorNet::load_file(&sp_path)?,
+            ));
+        }
+    }
+    if let Ok(sp_path) = std::env::var("POKEDR_TURN_SIZING_PRIOR") {
+        if !sp_path.is_empty() && sp_path != "none" {
+            cfg.turn_sizing_prior_net = Some(Arc::new(
+                pokedr_agent::AcmSizingPriorNet::load_file(&sp_path)?,
+            ));
+        }
+    }
     if matches!(
         std::env::var("POKEDR_SIZING_PRIOR_ALL_FORMATS").ok().as_deref(),
         Some("1") | Some("true")
@@ -1566,10 +1580,10 @@ pub fn run_duplicate_arena(
         );
     }
     let sg = pokedr_agent::subgame::snapshot_safe_gadget_stats();
-    if sg.eligible > 0 || sg.active > 0 || sg.failed > 0 {
+    if sg.eligible > 0 || sg.active > 0 || sg.failed > 0 || sg.unconfigured > 0 {
         println!(
-            "arena_safe_gadget eligible={} active={} failed={}",
-            sg.eligible, sg.active, sg.failed
+            "arena_safe_gadget eligible={} active={} failed={} unconfigured={}",
+            sg.eligible, sg.active, sg.failed, sg.unconfigured
         );
     }
     Ok(())

@@ -15,18 +15,21 @@ use std::time::Duration;
 static SAFE_GADGET_ELIGIBLE: AtomicU64 = AtomicU64::new(0);
 static SAFE_GADGET_ACTIVE: AtomicU64 = AtomicU64::new(0);
 static SAFE_GADGET_FAILED: AtomicU64 = AtomicU64::new(0);
+static SAFE_GADGET_UNCONFIGURED: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SafeGadgetStats {
     pub eligible: u64,
     pub active: u64,
     pub failed: u64,
+    pub unconfigured: u64,
 }
 
 pub fn reset_safe_gadget_stats() {
     SAFE_GADGET_ELIGIBLE.store(0, Ordering::Relaxed);
     SAFE_GADGET_ACTIVE.store(0, Ordering::Relaxed);
     SAFE_GADGET_FAILED.store(0, Ordering::Relaxed);
+    SAFE_GADGET_UNCONFIGURED.store(0, Ordering::Relaxed);
 }
 
 pub fn snapshot_safe_gadget_stats() -> SafeGadgetStats {
@@ -34,6 +37,7 @@ pub fn snapshot_safe_gadget_stats() -> SafeGadgetStats {
         eligible: SAFE_GADGET_ELIGIBLE.load(Ordering::Relaxed),
         active: SAFE_GADGET_ACTIVE.load(Ordering::Relaxed),
         failed: SAFE_GADGET_FAILED.load(Ordering::Relaxed),
+        unconfigured: SAFE_GADGET_UNCONFIGURED.load(Ordering::Relaxed),
     }
 }
 
@@ -144,9 +148,13 @@ pub struct SubgameConfig {
     pub enable_turn_game_plan: bool,
     /// Hyperparameters for Pass 1 Turn Game-Plan optimization (`K`, fixed `scout_iterations`, `kappa_leaf`).
     pub turn_game_plan_config: crate::turn_game_plan::TurnGamePlanConfig,
-    /// Optional Phase 3B Mode C Distilled `ACM-DO` Continuous Sizing-Prior MLP (`.pdrsp1`)
+    /// Optional Phase 3B Mode C Distilled `ACM-DO` Continuous Sizing-Prior / Plan Critic
     /// replacing online Pass-1 scouting (`~300ms Flop / ~60ms Turn`) with `< 0.15ms` inference!
     pub sizing_prior_net: Option<Arc<crate::sizing_prior::AcmSizingPriorNet>>,
+    /// Optional dedicated Flop Mode C Plan Critic (overrides `sizing_prior_net` on Flop).
+    pub flop_sizing_prior_net: Option<Arc<crate::sizing_prior::AcmSizingPriorNet>>,
+    /// Optional dedicated Turn Mode C Plan Critic (overrides `sizing_prior_net` on Turn).
+    pub turn_sizing_prior_net: Option<Arc<crate::sizing_prior::AcmSizingPriorNet>>,
     /// When true (default), automatically falls back from Mode C Sizing-Prior to full online
     /// Mode B `ACM-DO` on non-ChipEV (ICM / Capped Rake) utility kinks!
     pub sizing_prior_fallback_non_chipev: bool,
@@ -208,6 +216,8 @@ impl SubgameConfig {
                 enable_turn_game_plan: false,
                 turn_game_plan_config: crate::turn_game_plan::TurnGamePlanConfig::default(),
                 sizing_prior_net: None,
+                flop_sizing_prior_net: None,
+                turn_sizing_prior_net: None,
                 sizing_prior_fallback_non_chipev: true,
             },
             AgentMode::Match => Self {
@@ -252,6 +262,8 @@ impl SubgameConfig {
                 enable_turn_game_plan: false,
                 turn_game_plan_config: crate::turn_game_plan::TurnGamePlanConfig::default(),
                 sizing_prior_net: None,
+                flop_sizing_prior_net: None,
+                turn_sizing_prior_net: None,
                 sizing_prior_fallback_non_chipev: true,
             },
         }
@@ -990,7 +1002,35 @@ pub fn solve_postflop_subgame_with_constraint_and_deadline(
         config,
         override_iterations,
         safe_alt_by_combo1326,
+        None,
         false,
+        deadline,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn solve_postflop_subgame_with_plan_and_deadline(
+    state: &HunlState,
+    belief: &BeliefState,
+    hero_seat: Option<Seat>,
+    hero_hand: Option<(Card, Card)>,
+    config: &SubgameConfig,
+    override_iterations: Option<u32>,
+    safe_alt_by_combo1326: Option<(Player, &[f32])>,
+    precomputed_flop_plan: Option<&crate::game_plan::FlopGamePlan>,
+    compute_exploitability: bool,
+    deadline: Option<std::time::Instant>,
+) -> Result<SolvedSubgameRoot, String> {
+    solve_postflop_subgame_inner(
+        state,
+        belief,
+        hero_seat,
+        hero_hand,
+        config,
+        override_iterations,
+        safe_alt_by_combo1326,
+        precomputed_flop_plan,
+        compute_exploitability,
         deadline,
     )
 }
@@ -1012,6 +1052,7 @@ pub fn solve_postflop_subgame_diagnostic(
         hero_hand,
         config,
         override_iterations,
+        None,
         None,
         true,
         None,
@@ -1036,6 +1077,7 @@ pub fn solve_postflop_subgame_diagnostic_with_constraint(
         config,
         override_iterations,
         safe_alt_by_combo1326,
+        None,
         true,
         None,
     )
@@ -1050,6 +1092,7 @@ fn solve_postflop_subgame_inner(
     config: &SubgameConfig,
     override_iterations: Option<u32>,
     safe_alt_by_combo1326: Option<(Player, &[f32])>,
+    precomputed_flop_plan: Option<&crate::game_plan::FlopGamePlan>,
     compute_exploitability: bool,
     deadline: Option<std::time::Instant>,
 ) -> Result<SolvedSubgameRoot, String> {
@@ -1147,8 +1190,15 @@ fn solve_postflop_subgame_inner(
     };
     let (root_pot, root_oop_stack, root_ip_stack) =
         (pub_state.pot, pub_state.oop_stack, pub_state.ip_stack);
-    let (tree, _) = TreeBuilder::new(template)
-        .map_err(|e| format!("TreeBuilder::new failed: {e:?}"))?
+    let mut tb = TreeBuilder::new(template)
+        .map_err(|e| format!("TreeBuilder::new failed: {e:?}"))?;
+    // A1 fix: preserve Hero's FlopGamePlan inside mid-street Flop safe fallback resolves!
+    if street == Street::Flop && depth_limit == DepthLimit::BeforeChance(Street::Flop) {
+        if let Some(plan) = precomputed_flop_plan {
+            tb = plan.apply_to_tree_builder_with_observed(tb, spr, None, None, None, min_raises);
+        }
+    }
+    let (tree, _) = tb
         .build_from_state_with_forced_path(
             pub_state,
             oop_range.clone(),
@@ -1696,6 +1746,104 @@ pub fn solve_street_anchored_subgame_with_plan_and_deadline(
     };
     let mut tb = TreeBuilder::new(template)
         .map_err(|e| format!("TreeBuilder::new failed: {e:?}"))?;
+    // A3 fix: parse observed first Villain non-AllIn Raise fraction from `forced_path`
+    // (exact inverse of `TreeBuilder` `RaiseSizeSpec::PotFraction`) so off-grid Villain
+    // check-raises / 3-bets snap-replace cleanly without spawning twin ghost branches!
+    let extract_obs_vil_raise = |vil_p: Player| -> Option<f32> {
+        let mut pot = pub_state.pot;
+        let mut oop_c = 0u32;
+        let mut ip_c = 0u32;
+        let mut oop_s = pub_state.oop_stack;
+        let mut ip_s = pub_state.ip_stack;
+        let mut actor = pub_state.player;
+        for &act in &forced_path {
+            match act {
+                ActionKind::Check => {
+                    actor = actor.other();
+                }
+                ActionKind::Bet { amount } => {
+                    let amt = match actor {
+                        Player::Oop => {
+                            let a = amount.min(oop_s);
+                            oop_c += a;
+                            oop_s -= a;
+                            a
+                        }
+                        Player::Ip => {
+                            let a = amount.min(ip_s);
+                            ip_c += a;
+                            ip_s -= a;
+                            a
+                        }
+                    };
+                    pot += amt;
+                    actor = actor.other();
+                }
+                ActionKind::Raise { to } => {
+                    let (ac, oc, st) = match actor {
+                        Player::Oop => (oop_c, ip_c, oop_s),
+                        Player::Ip => (ip_c, oop_c, ip_s),
+                    };
+                    let to_call = oc.saturating_sub(ac);
+                    let pot_after_call = pot + to_call.min(st);
+                    if actor == vil_p && to > oc && pot_after_call > 0 {
+                        return Some((to - oc) as f32 / pot_after_call as f32);
+                    }
+                    let added = to.saturating_sub(ac).min(st);
+                    match actor {
+                        Player::Oop => {
+                            oop_c += added;
+                            oop_s -= added;
+                        }
+                        Player::Ip => {
+                            ip_c += added;
+                            ip_s -= added;
+                        }
+                    }
+                    pot += added;
+                    actor = actor.other();
+                }
+                ActionKind::Call { .. } => {
+                    let added = match actor {
+                        Player::Oop => {
+                            let a = ip_c.saturating_sub(oop_c).min(oop_s);
+                            oop_c += a;
+                            oop_s -= a;
+                            a
+                        }
+                        Player::Ip => {
+                            let a = oop_c.saturating_sub(ip_c).min(ip_s);
+                            ip_c += a;
+                            ip_s -= a;
+                            a
+                        }
+                    };
+                    pot += added;
+                    actor = actor.other();
+                }
+                ActionKind::AllIn { to } => {
+                    let added = match actor {
+                        Player::Oop => {
+                            let a = to.saturating_sub(oop_c).min(oop_s);
+                            oop_c += a;
+                            oop_s -= a;
+                            a
+                        }
+                        Player::Ip => {
+                            let a = to.saturating_sub(ip_c).min(ip_s);
+                            ip_c += a;
+                            ip_s -= a;
+                            a
+                        }
+                    };
+                    pot += added;
+                    actor = actor.other();
+                }
+                ActionKind::Fold => break,
+            }
+        }
+        None
+    };
     if let (true, Some(plan)) = (is_flop_before_chance, precomputed_flop_plan) {
         // Strictly frequency-free Asymmetric Minimax Flop Game-Plan:
         // Applies Hero's optimized Flop plan `T_H*` against Villain's fixed high-deterrence grid
@@ -1722,19 +1870,20 @@ pub fn solve_street_anchored_subgame_with_plan_and_deadline(
         let obs_vil_bet = obs_first_bet
             .filter(|(p, _, _)| *p == vil_p)
             .map(|(_, f, d)| (f, d));
+        let obs_vil_raise = extract_obs_vil_raise(vil_p);
         tb = plan.apply_to_tree_builder_with_observed(
             tb,
             spr,
             obs_hero_bet,
             obs_vil_bet,
-            None,
+            obs_vil_raise,
             needed_raises,
         );
     } else if let (Street::Turn, Some(tplan)) = (street, precomputed_turn_plan) {
         // Phase 3A Mode B Live Turn Continuous Sizing + Micro-Turn-Lead Game-Plan:
         // Applies Hero's continuous Turn plan `T_H*` (including `0.12P–0.35P` Micro-Turn-Lead
         // when `can_donk == true`) against Villain's fixed high-deterrence Turn grid `T_V^det+`,
-        // preserving exact MDF Snap-Replace on observed Turn bets!
+        // preserving exact MDF Snap-Replace on observed Turn bets/raises!
         let vil_p = tplan.hero.other();
         let obs_first_bet: Option<(Player, f32, bool)> = match forced_path.first() {
             Some(ActionKind::Bet { amount }) => Some((
@@ -1758,12 +1907,13 @@ pub fn solve_street_anchored_subgame_with_plan_and_deadline(
         let obs_vil_bet = obs_first_bet
             .filter(|(p, _, _)| *p == vil_p)
             .map(|(_, f, d)| (f, d));
+        let obs_vil_raise = extract_obs_vil_raise(vil_p);
         tb = tplan.apply_to_tree_builder_with_observed(
             tb,
             spr,
             obs_hero_bet,
             obs_vil_bet,
-            None,
+            obs_vil_raise,
             needed_raises,
         );
     } else if use_hero_flop_sizing || use_thick_flop {
@@ -2153,7 +2303,7 @@ pub fn solve_street_anchored_subgame_with_plan_and_deadline(
                     SAFE_GADGET_FAILED.fetch_add(1, Ordering::Relaxed);
                 }
             } else if street != Street::Flop {
-                SAFE_GADGET_FAILED.fetch_add(1, Ordering::Relaxed);
+                SAFE_GADGET_UNCONFIGURED.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -2399,11 +2549,21 @@ pub fn solve_street_anchored_subgame_with_plan_and_deadline(
     }
 
     // Extract exact parent-solve Villain conditional BR-CFV (`u_parent_br[1326]`) whenever an
-    // observed action arrives at a low-reach branch (`< 0.5%` River, `< 1.5%` Flop/Turn), so the
-    // fallback solver enforces exact Moravcik (2016) Maxmargin Safe Nested Re-Solving instead of
-    // ghost-branch pooling (which collapses to a single random combo on off-tree Flop/Turn shoves!).
+    // observed action arrives at a low-reach branch (`< 0.5%` River, `< 25%` Flop facing raise,
+    // `< 1.5%` other Flop/Turn — strictly synchronized with `agent.rs` A1 fix!), so the fallback
+    // solver ALWAYS enforces exact Moravcik (2016) Maxmargin Safe Nested Re-Solving!
     let parent_safe_br_u1326 = if !street_actions.is_empty() {
-        let min_reach = if street == Street::River { 0.005 } else { 0.015 };
+        let min_reach = if street == Street::River {
+            0.005
+        } else if street == Street::Flop
+            && step_states
+                .get(street_actions.len())
+                .is_some_and(|st| st.raises_this_street >= 1 && st.to_call() > 0)
+        {
+            0.25
+        } else {
+            0.015
+        };
         let low_target = path_steps
             .get(street_actions.len())
             .is_none_or(|st| st.opp_reach_mass < min_reach);

@@ -76,7 +76,9 @@ impl Default for TurnGamePlanConfig {
             scout_target_combos: 28,
             scout_iterations: 20,
             kappa_leaf: 0.00025,
-            max_raises: 2,
+            // A2 fix: default live Turn max_raises = 1 (matching benchmark/oracle & preventing
+            // 3x-6x exact 48-River tree blowup under live wall-clock budgets!).
+            max_raises: 1,
         }
     }
 }
@@ -1207,6 +1209,36 @@ pub fn plan_turn_game_tree_with_evals(
     cfg: TurnGamePlanConfig,
     add_contrastive_for_critic: bool,
 ) -> Result<(TurnGamePlan, Vec<EvaluatedPlanCandidate>), String> {
+    plan_turn_game_tree_with_menu(
+        pub_state,
+        oop_range,
+        ip_range,
+        hero,
+        leaf_eval,
+        icm,
+        rake,
+        cfg,
+        add_contrastive_for_critic,
+        None,
+    )
+}
+
+/// Same as [`plan_turn_game_tree_with_evals`], optionally evaluating an explicit Critic menu
+/// `extra_menu` on the exact same canonicalized compact ranges & `T_V^det+` (eliminating
+/// train/test candidate menu OOD for `PDRCR002`!).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_turn_game_tree_with_menu(
+    pub_state: &PublicState,
+    oop_range: &RangeSpec,
+    ip_range: &RangeSpec,
+    hero: Player,
+    leaf_eval: Option<Arc<dyn LeafValueEvaluator>>,
+    icm: Option<&IcmConfig>,
+    rake: RakeConfig,
+    cfg: TurnGamePlanConfig,
+    add_contrastive_for_critic: bool,
+    extra_menu: Option<&[(String, Vec<BetSizeSpec>, bool, Vec<RaiseSizeSpec>)]>,
+) -> Result<(TurnGamePlan, Vec<EvaluatedPlanCandidate>), String> {
     if pub_state.street != Street::Turn || pub_state.board.cards().len() != 4 {
         return Err(format!(
             "plan_turn_game_tree requires Street::Turn with 4 board cards (got {:?}, len={})",
@@ -1973,6 +2005,21 @@ pub fn plan_turn_game_tree_with_evals(
             push_unique_cand(&mut candidate_plans, &pre_solved, c);
         }
     }
+    if let Some(menu_items) = extra_menu {
+        for (nm, bets, on_donk, raises) in menu_items {
+            push_unique_cand(
+                &mut candidate_plans,
+                &pre_solved,
+                TurnCandidateSpec {
+                    name: nm.clone(),
+                    hero_bets: bets.clone(),
+                    hero_apply_on_donk: *on_donk,
+                    hero_raises: raises.clone(),
+                    hero_max_raises: cfg.max_raises,
+                },
+            );
+        }
+    }
 
     // 2. Parallel exact Bilevel Verification of all 2-5 continuous Turn candidates!
     let par_solved: Result<Vec<(TurnCandidateSpec, NodeLocalCfrSolver, f32, usize, f32)>, String> =
@@ -2037,29 +2084,46 @@ pub fn plan_turn_game_tree_with_evals(
         .into_iter()
         .map(|(c, _, ev, lf, sc)| (c, ev, lf, sc))
         .collect();
+    // B4 fix: re-evaluate ALL `has_small_turn_bet` candidates under `T_V^det+` in parallel!
     if added_vil_counter.is_some() && !ranked.is_empty() {
-        let top_cand = ranked[0].0.clone();
-        let (_, ev_new, lf_new, sc_new) = build_and_solve_turn_candidate(
-            &canon_pub_state,
-            &comp_oop,
-            &comp_ip,
-            &tmpl,
-            spr,
-            hero,
-            &top_cand,
-            &vil_bets,
-            &vil_donks,
-            &final_vil_raises,
-            scout_max_raises,
-            cfg.scout_iterations,
-            pot_scale,
-            cfg.kappa_leaf,
-            is_neural,
-            Arc::clone(&leaf_eval_for_scout),
-            icm,
-            rake,
-        )?;
-        ranked[0] = (top_cand, ev_new, lf_new, sc_new);
+        let small_indices: Vec<usize> = ranked
+            .iter()
+            .enumerate()
+            .filter(|(_, (c, _, _, _))| has_small_turn_bet(&c.hero_bets))
+            .map(|(i, _)| i)
+            .collect();
+        let reevals: Result<Vec<(usize, f32, usize, f32)>, String> = small_indices
+            .into_par_iter()
+            .map(|idx| {
+                let cand = &ranked[idx].0;
+                let (_, ev_new, lf_new, sc_new) = build_and_solve_turn_candidate(
+                    &canon_pub_state,
+                    &comp_oop,
+                    &comp_ip,
+                    &tmpl,
+                    spr,
+                    hero,
+                    cand,
+                    &vil_bets,
+                    &vil_donks,
+                    &final_vil_raises,
+                    scout_max_raises,
+                    cfg.scout_iterations,
+                    pot_scale,
+                    cfg.kappa_leaf,
+                    is_neural,
+                    Arc::clone(&leaf_eval_for_scout),
+                    icm,
+                    rake,
+                )?;
+                Ok((idx, ev_new, lf_new, sc_new))
+            })
+            .collect();
+        for (idx, ev_new, lf_new, sc_new) in reevals? {
+            ranked[idx].1 = ev_new;
+            ranked[idx].2 = lf_new;
+            ranked[idx].3 = sc_new;
+        }
         ranked.sort_by(|a, b| {
             b.3.total_cmp(&a.3)
                 .then_with(|| a.2.cmp(&b.2))

@@ -9,7 +9,7 @@ use crate::preflop_solver::{
 use crate::state::{HandOutcome, HandStreet, HunlAction, HunlState, Seat, parse_slumbot_action_string};
 use crate::subgame::{
     AgentMode, SolvedStreetTree, SolvedSubgameRoot, SubgameConfig, TurnRiverBridge,
-    solve_postflop_subgame_with_constraint, solve_postflop_subgame_with_constraint_and_deadline,
+    solve_postflop_subgame_with_constraint, solve_postflop_subgame_with_plan_and_deadline,
     solve_street_anchored_subgame_with_plan_and_deadline,
 };
 use pokedr_core::{Card, ComboWeight};
@@ -295,13 +295,16 @@ impl HunlAgent {
         } else {
             None
         };
-        let use_mode_c_prior = self.config.sizing_prior_net.is_some()
+        let active_flop_prior = self
+            .config
+            .flop_sizing_prior_net
+            .as_ref()
+            .or(self.config.sizing_prior_net.as_ref());
+        let use_mode_c_prior = active_flop_prior.is_some()
             && (!self.config.sizing_prior_fallback_non_chipev
                 || (self.config.icm.is_none() && !self.config.rake.is_raked()));
         let plan = if use_mode_c_prior {
-            self.config
-                .sizing_prior_net
-                .as_ref()
+            active_flop_prior
                 .unwrap()
                 .propose_flop_plan(
                     &pub_st,
@@ -401,13 +404,16 @@ impl HunlAgent {
         } else {
             None
         };
-        let use_mode_c_prior = self.config.sizing_prior_net.is_some()
+        let active_turn_prior = self
+            .config
+            .turn_sizing_prior_net
+            .as_ref()
+            .or(self.config.sizing_prior_net.as_ref());
+        let use_mode_c_prior = active_turn_prior.is_some()
             && (!self.config.sizing_prior_fallback_non_chipev
                 || (self.config.icm.is_none() && !self.config.rake.is_raked()));
         let plan = if use_mode_c_prior {
-            self.config
-                .sizing_prior_net
-                .as_ref()
+            active_turn_prior
                 .unwrap()
                 .propose_turn_plan(
                     &pub_st,
@@ -957,7 +963,7 @@ impl HunlAgent {
                     step_deadline,
                 )?;
                 if !compute_exploitability {
-                    self.street_tree_cache.insert(cache_key, st.clone());
+                    self.street_tree_cache.insert(cache_key.clone(), st.clone());
                 }
                 st
             };
@@ -1079,35 +1085,48 @@ impl HunlAgent {
                             });
                         dl.max(min_fb)
                     });
-                    let fb = if compute_exploitability {
-                        crate::subgame::solve_postflop_subgame_diagnostic_with_constraint(
-                            &end_state,
-                            fb_belief,
-                            hero_seat,
-                            hero_hand,
-                            &self.config,
-                            None,
-                            fb_safe_slice,
-                        )?
+                    let fb_flop_plan = if end_state.street == HandStreet::Flop {
+                        hero_seat.and_then(|hs| {
+                            let gp_key = FlopGamePlanCacheKey {
+                                board_cards: board_key.clone(),
+                                street_start_prefix: cache_key
+                                    .street_start_prefix
+                                    .trim_end_matches('/')
+                                    .to_string(),
+                                hero_seat: hs,
+                            };
+                            self.flop_game_plan_cache.get(&gp_key).cloned()
+                        })
                     } else {
-                        solve_postflop_subgame_with_constraint_and_deadline(
-                            &end_state,
-                            fb_belief,
-                            hero_seat,
-                            hero_hand,
-                            &self.config,
-                            None,
-                            fb_safe_slice,
-                            fb_deadline,
-                        )?
+                        None
                     };
+                    let fb = solve_postflop_subgame_with_plan_and_deadline(
+                        &end_state,
+                        fb_belief,
+                        hero_seat,
+                        hero_hand,
+                        &self.config,
+                        None,
+                        fb_safe_slice,
+                        fb_flop_plan.as_ref(),
+                        compute_exploitability,
+                        if compute_exploitability { None } else { fb_deadline },
+                    )?;
                     return Ok((end_state, Some(fb)));
                 }
             }
 
             if state.street == HandStreet::Turn {
-                if let Some(bridge) = solved_tree.turn_river_bridge.clone() {
-                    prev_turn_bridge = Some((street_actions.clone(), bridge));
+                let turn_ok = solved_tree
+                    .path_steps
+                    .get(street_actions.len())
+                    .is_none_or(|st| street_actions.is_empty() || st.opp_reach_mass >= 0.015);
+                if turn_ok {
+                    if let Some(bridge) = solved_tree.turn_river_bridge.clone() {
+                        prev_turn_bridge = Some((street_actions.clone(), bridge));
+                    }
+                } else {
+                    prev_turn_bridge = None;
                 }
             }
             state = end_state;

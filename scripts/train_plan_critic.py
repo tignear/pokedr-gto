@@ -22,15 +22,21 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 PDRCRD_MAGIC = b"PDRCRD01"
+PDRCRD2_MAGIC = b"PDRCRD02"
 PDRCR_MAGIC = b"PDRCR001"
+PDRCR2_MAGIC = b"PDRCR002"
 
 
 def load_pdrcrd(
     path: Path,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[bool, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     raw = path.read_bytes()
-    if raw[:8] != PDRCRD_MAGIC:
-        raise ValueError(f"bad magic {raw[:8]!r}, expected {PDRCRD_MAGIC!r}")
+    if raw[:8] == PDRCRD_MAGIC:
+        is_v2 = False
+    elif raw[:8] == PDRCRD2_MAGIC:
+        is_v2 = True
+    else:
+        raise ValueError(f"bad magic {raw[:8]!r}, expected {PDRCRD_MAGIC!r} or {PDRCRD2_MAGIC!r}")
     n_groups, feat_dim, cand_dim = struct.unpack_from("<III", raw, 8)
     off = 20
     states = np.zeros((n_groups, feat_dim), dtype=np.float32)
@@ -63,7 +69,7 @@ def load_pdrcrd(
         cands[g, :nc] = cands_list[g]
         scores[g, :nc] = scores_list[g]
         valid[g, :nc] = True
-    return states, streets, vc_flags, cands, scores, valid
+    return is_v2, states, streets, vc_flags, cands, scores, valid
 
 
 class PlanCriticNet(nn.Module):
@@ -77,6 +83,7 @@ class PlanCriticNet(nn.Module):
         cand_h: int,
         inter_h: int,
         dropout: float,
+        use_diff_interaction: bool = True,
     ) -> None:
         super().__init__()
         self.s_fc1 = nn.Linear(in_dim, h1)
@@ -90,6 +97,7 @@ class PlanCriticNet(nn.Module):
         self.drop = nn.Dropout(dropout)
         self.h1 = h1
         self.h2 = h2
+        self.use_diff_interaction = use_diff_interaction
 
     def forward(self, states: torch.Tensor, cands: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         z1 = self.drop(F.silu(self.s_fc1(states)))
@@ -101,7 +109,11 @@ class PlanCriticNet(nn.Module):
 
         hc = F.silu(self.c_fc2(F.silu(self.c_fc1(cands))))  # [B, M, D]
         hs_exp = hs.unsqueeze(1).expand_as(hc)
-        inter_in = torch.cat([hs_exp * hc, hc], dim=-1)  # [B, M, 2D]
+        if self.use_diff_interaction:
+            # B2 fix: no unconditioned `hc` bypass!
+            inter_in = torch.cat([hs_exp * hc, hs_exp - hc], dim=-1)  # [B, M, 2D]
+        else:
+            inter_in = torch.cat([hs_exp * hc, hc], dim=-1)  # [B, M, 2D]
         q = self.i_out(F.silu(self.i_fc1(inter_in))).squeeze(-1)  # [B, M]
         return q, vc_logit
 
@@ -154,7 +166,13 @@ def critic_loss(
     }
 
 
-def export_pdrcr(model: PlanCriticNet, mean: np.ndarray, inv_std: np.ndarray, out_path: Path) -> None:
+def export_pdrcr(
+    model: PlanCriticNet,
+    mean: np.ndarray,
+    inv_std: np.ndarray,
+    out_path: Path,
+    is_v2: bool,
+) -> None:
     in_dim = model.s_fc1.in_features
     cand_dim = model.c_fc1.in_features
     h1 = model.s_fc1.out_features
@@ -162,8 +180,9 @@ def export_pdrcr(model: PlanCriticNet, mean: np.ndarray, inv_std: np.ndarray, ou
     embed_dim = model.s_fc3.out_features
     cand_h = model.c_fc1.out_features
     inter_h = model.i_fc1.out_features
+    magic = PDRCR2_MAGIC if is_v2 else PDRCR_MAGIC
     with out_path.open("wb") as f:
-        f.write(PDRCR_MAGIC)
+        f.write(magic)
         f.write(struct.pack("<IIIIIII", in_dim, cand_dim, h1, h2, embed_dim, cand_h, inter_h))
         for arr in [
             mean,
@@ -189,17 +208,18 @@ def export_pdrcr(model: PlanCriticNet, mean: np.ndarray, inv_std: np.ndarray, ou
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Train Phase 3B v3 Two-Tower Plan Critic Q_theta(s, T_H)")
+    ap = argparse.ArgumentParser(description="Train Two-Tower Plan Critic Q_theta(s, T_H) (PDRCR001/PDRCR002)")
     ap.add_argument("--data", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
-    ap.add_argument("--h1", type=int, default=128)
-    ap.add_argument("--h2", type=int, default=128)
+    ap.add_argument("--street", choices=["all", "flop", "turn"], default="all")
+    ap.add_argument("--h1", type=int, default=160)
+    ap.add_argument("--h2", type=int, default=160)
     ap.add_argument("--embed-dim", type=int, default=64)
     ap.add_argument("--cand-h", type=int, default=64)
     ap.add_argument("--inter-h", type=int, default=64)
     ap.add_argument("--dropout", type=float, default=0.15)
     ap.add_argument("--tau", type=float, default=0.0025)
-    ap.add_argument("--epochs", type=int, default=80)
+    ap.add_argument("--epochs", type=int, default=100)
     ap.add_argument("--batch-size", type=int, default=128)
     ap.add_argument("--lr", type=float, default=1.5e-3)
     ap.add_argument("--wd", type=float, default=1e-3)
@@ -214,10 +234,24 @@ def main() -> None:
         if args.device == "auto"
         else torch.device(args.device)
     )
-    states, streets, vc_flags, cands, scores, valid = load_pdrcrd(args.data)
+    is_v2, states, streets, vc_flags, cands, scores, valid = load_pdrcrd(args.data)
+    if args.street == "flop":
+        keep = streets < 0.5
+        states, streets, vc_flags, cands, scores, valid = (
+            states[keep], streets[keep], vc_flags[keep], cands[keep], scores[keep], valid[keep]
+        )
+    elif args.street == "turn":
+        keep = streets >= 0.5
+        states, streets, vc_flags, cands, scores, valid = (
+            states[keep], streets[keep], vc_flags[keep], cands[keep], scores[keep], valid[keep]
+        )
     n, feat_dim = states.shape
     cand_dim = cands.shape[2]
-    print(f"Loaded {n} critic groups ({int(valid.sum())} candidate rows, max_M={cands.shape[1]}) from {args.data}")
+    fmt_lbl = "PDRCR002" if is_v2 else "PDRCR001"
+    print(
+        f"Loaded {n} {fmt_lbl} critic groups (street={args.street}, {int(valid.sum())} cand rows, "
+        f"state_dim={feat_dim}, cand_dim={cand_dim}, max_M={cands.shape[1]}, tau={args.tau}) from {args.data}"
+    )
 
     n_pairs = n // 2
     perm = np.random.permutation(n_pairs)
@@ -243,7 +277,15 @@ def main() -> None:
     st_va = torch.from_numpy(streets[val_idx]).to(dev)
 
     model = PlanCriticNet(
-        feat_dim, cand_dim, args.h1, args.h2, args.embed_dim, args.cand_h, args.inter_h, args.dropout
+        feat_dim,
+        cand_dim,
+        args.h1,
+        args.h2,
+        args.embed_dim,
+        args.cand_h,
+        args.inter_h,
+        args.dropout,
+        use_diff_interaction=is_v2,
     ).to(dev)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.wd)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs, eta_min=1e-5)
@@ -272,7 +314,7 @@ def main() -> None:
             best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
         if ep % 10 == 0 or ep == 1 or ep == args.epochs:
             print(
-                f"  [v3-Critic] ep={ep:3d} val_loss={vm['loss']:.4f} "
+                f"  [{fmt_lbl} {args.street}] ep={ep:3d} val_loss={vm['loss']:.4f} "
                 f"top1={100*vm['top1']:5.1f}% regret={vm['regret_mpot']:5.2f} mPot "
                 f"rel_mae={vm['rel_mae_mpot']:5.2f} mPot"
             )
@@ -289,12 +331,12 @@ def main() -> None:
                     q_va[sel], vc_l_va[sel], y_va[sel], v_va[sel], vc_va[sel], tau=args.tau
                 )
                 print(
-                    f"  [VAL v3-Critic {st_name}] n={int(sel.sum())} top1={100*sm['top1']:5.1f}% "
+                    f"  [VAL {fmt_lbl} {st_name}] n={int(sel.sum())} top1={100*sm['top1']:5.1f}% "
                     f"regret={sm['regret_mpot']:5.2f} mPot rel_mae={sm['rel_mae_mpot']:5.2f} mPot"
                 )
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    export_pdrcr(model, mean, inv_std, args.out)
-    print(f"Exported PDRCR001 ({args.out.stat().st_size} bytes) -> {args.out}")
+    export_pdrcr(model, mean, inv_std, args.out, is_v2=is_v2)
+    print(f"Exported {fmt_lbl} ({args.out.stat().st_size} bytes) -> {args.out}")
 
 
 if __name__ == "__main__":

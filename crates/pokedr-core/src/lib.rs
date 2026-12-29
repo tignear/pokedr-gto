@@ -21,7 +21,10 @@ pub use full_game::{
     HuPostflopBoundaryGroup, HuPreflopActionTemplate, HuPreflopPlan, RepresentativePostflopPlan,
     plan_hu_full_game,
 };
-pub use icm::{IcmConfig, KAPPA_DIM, LeafUtilityCurve, malmuth_harville_equities, project_tourney_cons};
+pub use icm::{
+    HU_CURVE_KNOTS, HuUtilityCurve, IcmConfig, KAPPA_CR_DIM, KAPPA_DIM, KAPPA_V16_DIM,
+    LeafUtilityCurve, malmuth_harville_equities, project_tourney_cons,
+};
 pub use isomorphism::{
     ChanceClass, ChanceClassMember, ComboSwap, FutureBoardIsomorphismReport,
     FutureBoardIsomorphismSurvey, NextCardIsomorphism, SuitPermutation, TerminalBoardClass,

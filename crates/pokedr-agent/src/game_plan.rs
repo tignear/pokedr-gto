@@ -170,12 +170,11 @@ impl FlopGamePlan {
         let mut vil_bets = self.villain_flop_bets.clone();
         let mut vil_donks = self.villain_donk_bets.clone();
         if let Some((f_obs, is_donk)) = observed_villain_bet {
-            let target_vec = if is_donk && !vil_donks.is_empty() {
-                &mut vil_donks
+            if is_donk && !vil_donks.is_empty() {
+                snap_replace_mdf_ex(&mut vil_donks, f_obs, spr, 0.65);
             } else {
-                &mut vil_bets
-            };
-            snap_replace_mdf(target_vec, f_obs, spr);
+                snap_replace_mdf(&mut vil_bets, f_obs, spr);
+            }
         }
         if vil == Player::Oop && !vil_donks.is_empty() {
             // Apply Villain donk grid when `can_donk == true`, and regular grid when `!can_donk`
@@ -641,7 +640,7 @@ pub fn villain_deterrence_grid(
         ]
     };
     let vil_donks = if hero == Player::Ip && can_donk {
-        vec![BetSizeSpec::PotFraction(0.33)]
+        vec![BetSizeSpec::PotFraction(0.25), BetSizeSpec::PotFraction(0.67)]
     } else {
         Vec::new()
     };
@@ -1295,8 +1294,8 @@ fn build_and_solve_plan_candidate(
     let hero_ev = solver.raw_player_strategy_ev_at_root(hero)?;
     let hero_ev_pot = hero_ev / pot_scale;
     // Gentle Astra (1 + 2b/P) overbet Anti-Goodhart regularization in Bilevel scoring:
-    // zero penalty for bets <= 1.0P and exact AllIn; guards against OOD neural leaf amplification
-    // on large non-AllIn Flop overbets (`b > 1.0P`).
+    // zero penalty for bets/raises <= 1.0P and exact AllIn; guards against OOD neural leaf
+    // amplification on large non-AllIn Flop overbets AND over-raises (B2 fix!).
     let max_non_ai_bet = cand
         .hero_bets
         .iter()
@@ -1305,7 +1304,16 @@ fn build_and_solve_plan_candidate(
             _ => None,
         })
         .fold(0.0f32, f32::max);
-    let overbet_lcb_pen = 0.0012 * (max_non_ai_bet - 1.0).max(0.0);
+    let max_non_ai_raise = cand
+        .hero_raises
+        .iter()
+        .filter_map(|r| match *r {
+            RaiseSizeSpec::PotFraction(f) | RaiseSizeSpec::StreetPotFraction(f) => Some(f),
+            _ => None,
+        })
+        .fold(0.0f32, f32::max);
+    let overbet_lcb_pen = 0.0012 * (max_non_ai_bet - 1.0).max(0.0)
+        + 0.0008 * (max_non_ai_raise - 1.0).max(0.0);
     let score = hero_ev_pot - kappa_leaf * (n_leaves as f32) - overbet_lcb_pen;
     Ok((solver, hero_ev_pot, n_leaves, score))
 }
@@ -1480,6 +1488,36 @@ pub fn plan_flop_game_tree_v2_with_evals(
     rake: RakeConfig,
     cfg: GamePlanConfig,
     add_contrastive_for_critic: bool,
+) -> Result<(FlopGamePlan, Vec<EvaluatedPlanCandidate>), String> {
+    plan_flop_game_tree_v2_with_menu(
+        pub_state,
+        oop_range,
+        ip_range,
+        hero,
+        leaf_eval,
+        icm,
+        rake,
+        cfg,
+        add_contrastive_for_critic,
+        None,
+    )
+}
+
+/// Same as [`plan_flop_game_tree_v2_with_evals`], optionally evaluating an explicit Critic menu
+/// `extra_menu` on the exact same canonicalized compact ranges & `T_V^det+` (eliminating
+/// train/test candidate menu OOD for `PDRCR002`!).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_flop_game_tree_v2_with_menu(
+    pub_state: &PublicState,
+    oop_range: &RangeSpec,
+    ip_range: &RangeSpec,
+    hero: Player,
+    leaf_eval: Arc<dyn LeafValueEvaluator>,
+    icm: Option<&IcmConfig>,
+    rake: RakeConfig,
+    cfg: GamePlanConfig,
+    add_contrastive_for_critic: bool,
+    extra_menu: Option<&[(String, Vec<BetSizeSpec>, bool, Vec<RaiseSizeSpec>)]>,
 ) -> Result<(FlopGamePlan, Vec<EvaluatedPlanCandidate>), String> {
     let t0 = Instant::now();
     let eff_stack = pub_state.oop_stack.min(pub_state.ip_stack);
@@ -2076,6 +2114,21 @@ pub fn plan_flop_game_tree_v2_with_evals(
             push_unique_cand(&mut candidate_plans, &pre_solved, c);
         }
     }
+    if let Some(menu_items) = extra_menu {
+        for (nm, bets, on_donk, raises) in menu_items {
+            push_unique_cand(
+                &mut candidate_plans,
+                &pre_solved,
+                CandidatePlanSpec {
+                    name: nm.clone(),
+                    hero_bets: bets.clone(),
+                    hero_apply_on_donk: *on_donk,
+                    hero_raises: raises.clone(),
+                    hero_max_raises: cfg.max_raises,
+                },
+            );
+        }
+    }
 
     // 2. Single parallel exact Bilevel Verification of the 2-5 continuous ACM-DO candidates!
     let par_solved: Result<Vec<(CandidatePlanSpec, NodeLocalCfrSolver, f32, usize, f32)>, String> =
@@ -2142,28 +2195,47 @@ pub fn plan_flop_game_tree_v2_with_evals(
         .into_iter()
         .map(|(c, _, ev, lf, sc)| (c, ev, lf, sc))
         .collect();
+    // B4 fix: whenever `+V` Villain counter-check triggers, re-evaluate ALL `has_small_bet`
+    // candidates under `T_V^det+` in parallel so no unpenalized small-bet candidate jumps
+    // ahead of `#1` (fixing both live Mode B ranking AND Critic training labels!).
     if added_vil_counter.is_some() && !ranked.is_empty() {
-        let top_cand = ranked[0].0.clone();
-        let (_, ev_new, lf_new, sc_new) = build_and_solve_plan_candidate(
-            &canon_pub_state,
-            &comp_oop,
-            &comp_ip,
-            &tmpl,
-            spr,
-            hero,
-            &top_cand,
-            &vil_bets,
-            &vil_donks,
-            &final_vil_raises,
-            scout_max_raises,
-            cfg.scout_iterations,
-            pot_scale,
-            cfg.kappa_leaf,
-            Arc::clone(&leaf_eval),
-            icm,
-            rake,
-        )?;
-        ranked[0] = (top_cand, ev_new, lf_new, sc_new);
+        let small_indices: Vec<usize> = ranked
+            .iter()
+            .enumerate()
+            .filter(|(_, (c, _, _, _))| has_small_bet(&c.hero_bets))
+            .map(|(i, _)| i)
+            .collect();
+        let reevals: Result<Vec<(usize, f32, usize, f32)>, String> = small_indices
+            .into_par_iter()
+            .map(|idx| {
+                let cand = &ranked[idx].0;
+                let (_, ev_new, lf_new, sc_new) = build_and_solve_plan_candidate(
+                    &canon_pub_state,
+                    &comp_oop,
+                    &comp_ip,
+                    &tmpl,
+                    spr,
+                    hero,
+                    cand,
+                    &vil_bets,
+                    &vil_donks,
+                    &final_vil_raises,
+                    scout_max_raises,
+                    cfg.scout_iterations,
+                    pot_scale,
+                    cfg.kappa_leaf,
+                    Arc::clone(&leaf_eval),
+                    icm,
+                    rake,
+                )?;
+                Ok((idx, ev_new, lf_new, sc_new))
+            })
+            .collect();
+        for (idx, ev_new, lf_new, sc_new) in reevals? {
+            ranked[idx].1 = ev_new;
+            ranked[idx].2 = lf_new;
+            ranked[idx].3 = sc_new;
+        }
         ranked.sort_by(|a, b| {
             b.3.total_cmp(&a.3)
                 .then_with(|| a.2.cmp(&b.2))

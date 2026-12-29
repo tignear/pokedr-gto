@@ -350,19 +350,33 @@ impl LeafUtilityCurve {
         let so0 = oop_stack as f64;
         let si0 = ip_stack as f64;
 
-        // Add microscopic 1e-6 ChipEV tiebreaker so completely locked satellite seats never divide by 0.
-        let eval_tb = |so: f64, si: f64| -> (f64, f64) {
-            let (uo, ui) = u_fn(so.max(0.0), si.max(0.0));
-            (uo + 1e-6 * (so - so0), ui + 1e-6 * (si - si0))
-        };
+        // Scale-free f64 normalization (NO unscaled chip tiebreaker -> exact affine invariance!).
+        let eval_raw = |so: f64, si: f64| -> (f64, f64) { u_fn(so.max(0.0), si.max(0.0)) };
 
         // Fold/Win endpoints:
         // - OOP folds (xi_o = 0, xi_i = 1): final stacks `(so0, si0 + p)`
         // - IP folds  (xi_o = 1, xi_i = 0): final stacks `(so0 + p, si0)`
-        let (u_o_fold, u_i_win) = eval_tb(so0, si0 + p);
-        let (u_o_win, u_i_fold) = eval_tb(so0 + p, si0);
-        let d_o = (u_o_win - u_o_fold).max(1e-9);
-        let d_i = (u_i_win - u_i_fold).max(1e-9);
+        let (u_o_fold, u_i_win) = eval_raw(so0, si0 + p);
+        let (u_o_win, u_i_fold) = eval_raw(so0 + p, si0);
+        let mut span_o = (u_o_win - u_o_fold).abs();
+        let mut span_i = (u_i_win - u_i_fold).abs();
+        for &xi in &[-s, -0.5 * s, 0.5, 1.0 + 0.5 * s, 1.0 + s] {
+            let (uo, ui) = eval_raw(so0 + xi * p, si0 + (1.0 - xi) * p);
+            span_o = span_o.max((uo - u_o_fold).abs());
+            span_i = span_i.max((ui - u_i_fold).abs());
+        }
+        let flat_o = span_o <= 1e-15 * u_o_fold.abs().max(1.0);
+        let flat_i = span_i <= 1e-15 * u_i_fold.abs().max(1.0);
+        let d_o = if flat_o {
+            1.0
+        } else {
+            (u_o_win - u_o_fold).max(1e-6 * span_o)
+        };
+        let d_i = if flat_i {
+            1.0
+        } else {
+            (u_i_win - u_i_fold).max(1e-6 * span_i)
+        };
         let d_sum = d_o + d_i;
         let w_oop = (d_o / d_sum) as f32;
         let w_ip = (d_i / d_sum) as f32;
@@ -370,20 +384,25 @@ impl LeafUtilityCurve {
         // Pot-normalized helper: OOP chip share `xi_o in [-s, 1+s]` means `so = so0 + xi_o * p`, `si = si0 + (1 - xi_o) * p`.
         let u_tilde_o = |xi_o: f64| -> f64 {
             let x = xi_o.clamp(-s, 1.0 + s);
-            let (uo, _) = eval_tb(so0 + x * p, si0 + (1.0 - x) * p);
+            if flat_o {
+                return x;
+            }
+            let (uo, _) = eval_raw(so0 + x * p, si0 + (1.0 - x) * p);
             (uo - u_o_fold) / d_o
         };
         let u_tilde_i = |xi_i: f64| -> f64 {
             let x = xi_i.clamp(-s, 1.0 + s);
-            let (_, ui) = eval_tb(so0 + (1.0 - x) * p, si0 + x * p);
+            if flat_i {
+                return x;
+            }
+            let (_, ui) = eval_raw(so0 + (1.0 - x) * p, si0 + x * p);
             (ui - u_i_fold) / d_i
         };
 
         // Weighted sum `w_o * u_tilde_o(xi) + w_i * u_tilde_i(1 - xi)` at any OOP outcome `xi`.
         let weighted_sum_at_xi_o = |xi_o: f64| -> f64 {
             let x = xi_o.clamp(-s, 1.0 + s);
-            let (uo, ui) = eval_tb(so0 + x * p, si0 + (1.0 - x) * p);
-            ((uo - u_o_fold) + (ui - u_i_fold)) / d_sum
+            (w_oop as f64) * u_tilde_o(x) + (w_ip as f64) * u_tilde_i(1.0 - x)
         };
 
         let u_tie_oop = u_tilde_o(0.5) as f32;
@@ -730,9 +749,846 @@ pub fn project_tourney_cons(
     }
 }
 
+/// Dimension of `PDRVN016-ICM` unbounded risk-curvature deviation vector `kappa_v16`:
+/// - 5 pot-scaled anchors `asinh((ut(xi) - xi) / max(|xi|, 0.5))`
+/// - 5 stack-ratio anchors `asinh((ut(xi) - xi) / max(|xi|, 0.5))`
+/// - 1 unbounded `asinh(ln BF_call(s))`
+/// - 1 tie curvature `ut(0.5) - 0.5`
+/// - 1 KO bounty boundary step `asinh(ut(1+s) - ut((1+s)^-))`
+/// - 1 bust cliff boundary step `asinh(ut((-s)^+) - ut(-s))`
+pub const KAPPA_V16_DIM: usize = 14;
+
+/// Dimension of `PDRCR002-ICM` state-tower curve shape vector `kappa_cr12`:
+/// 5 pot-scaled anchors + 5 stack-ratio anchors + `delta_KO` + `delta_bust`.
+pub const KAPPA_CR_DIM: usize = 12;
+
+/// Number of knots in `HuUtilityCurve` (65 evenly-spaced interior/endpoint knots over `[-s, 1+s]`).
+pub const HU_CURVE_KNOTS: usize = 65;
+
+/// Unified 1D Two-Player Utility Curve Oracle `(u_O(Delta), u_I(Delta))` over `Delta in [-S_eff, P + S_eff]`.
+///
+/// Exact sufficient statistic for ANY 2-player postflop subgame regardless of upstream table size
+/// (2..9-max), payout structure (ChipEV, MH-ICM, FGS-1/2, Satellites, PKO/Mystery Bounty, or Capped Rake):
+/// - **Strictly independently affine-invariant**: normalized in `f64` with NO unscaled chip tiebreaker
+///   and NO cross-player `w_O / w_I` mixing in any curve primitive. Under `(u_O, u_I) -> (a_O u_O + b_O, a_I u_I + b_I)`:
+///   - Power-of-2 scales `(2^{k_O}, 0, 2^{k_I}, 0)`: literally `0.000000` (0 ULPs) after `f32` cast.
+///   - Arbitrary adversarial `(a_O, b_O, a_I, b_I)`: `< 1e-6` worst-case.
+/// - **Explicit boundary one-sided limits**: preserves sharp PKO/Mystery Bounty KO jump `delta_KO` at
+///   `xi = 1 + s` and bust cliff `delta_bust` at `xi = -s` without any smoothing artifacts.
+/// - **2D Convex Hull `conv(Gamma)`**: exact physical bystander feasibility without fragile `w_O / w_I`
+///   Lagrange blowup, reducing identically to ChipEV zero-sum `E[V_O] + E[V_I] = 1` when `Gamma` is linear!
+#[derive(Debug, Clone)]
+pub struct HuUtilityCurve {
+    /// Effective stack-to-pot ratio `s = eff_stack / pot`.
+    pub spr: f64,
+    /// Normalized OOP curve knots `u_tilde_O(xi_k)` for `xi_k = -s + (k / 64) * (1 + 2s)`.
+    /// Knot `0` is exact `-s` (bust), knot `64` is exact `1 + s` (all-in win / KO).
+    pub u_o_knots: [f64; HU_CURVE_KNOTS],
+    /// Normalized IP curve knots `u_tilde_I(xi_k)` for IP's own chip share `xi_k in [-s, 1 + s]`.
+    pub u_i_knots: [f64; HU_CURVE_KNOTS],
+    /// Continuous one-sided limit at `xi = (-s)^+` (just surviving without busting).
+    pub u_o_bust_plus: f64,
+    pub u_i_bust_plus: f64,
+    /// Continuous one-sided limit at `xi = (1 + s)^-` (winning max pot without triggering KO step).
+    pub u_o_ko_minus: f64,
+    pub u_i_ko_minus: f64,
+    /// Exact affine map back to solver utility units: `u_solver_p = u_fold_p + d_eff_p * u_tilde_p`.
+    pub u_fold_oop: f64,
+    pub u_fold_ip: f64,
+    pub d_eff_oop: f64,
+    pub d_eff_ip: f64,
+    pub is_chipev: bool,
+    /// Precomputed 2D convex hull vertices `(u_tilde_O, u_tilde_I)` of `Gamma` (CCW order).
+    pub hull_2d: Vec<(f64, f64)>,
+}
+
+impl HuUtilityCurve {
+    /// Exact zero-rake ChipEV linear curve (`u_tilde_p(xi) == xi` everywhere).
+    pub fn chipev(leaf_pot: u32, eff_stack: u32, oop_total_commit: u32, ip_total_commit: u32) -> Self {
+        let p = leaf_pot.max(1) as f64;
+        let s = eff_stack as f64 / p;
+        let mut u_o = [0.0f64; HU_CURVE_KNOTS];
+        let mut u_i = [0.0f64; HU_CURVE_KNOTS];
+        let step = (1.0 + 2.0 * s) / ((HU_CURVE_KNOTS - 1) as f64);
+        for k in 0..HU_CURVE_KNOTS {
+            let xi = -s + (k as f64) * step;
+            u_o[k] = xi;
+            u_i[k] = xi;
+        }
+        Self {
+            spr: s,
+            u_o_knots: u_o,
+            u_i_knots: u_i,
+            u_o_bust_plus: -s,
+            u_i_bust_plus: -s,
+            u_o_ko_minus: 1.0 + s,
+            u_i_ko_minus: 1.0 + s,
+            u_fold_oop: -(oop_total_commit as f64),
+            u_fold_ip: -(ip_total_commit as f64),
+            d_eff_oop: p,
+            d_eff_ip: p,
+            is_chipev: true,
+            hull_2d: vec![(-s, 1.0 + s), (1.0 + s, -s)],
+        }
+    }
+
+    /// Construct from ANY smooth 2-player utility function `u_fn(oop_end_stack, ip_end_stack) -> (u_o, u_i)`.
+    pub fn from_utility_fn(
+        leaf_pot: u32,
+        oop_stack: u32,
+        ip_stack: u32,
+        u_fn: impl Fn(f64, f64) -> (f64, f64),
+    ) -> Self {
+        Self::from_utility_fn_with_jumps(leaf_pot, oop_stack, ip_stack, u_fn, 0.0, 0.0, 0.0, 0.0)
+    }
+
+    /// Construct from ANY 2-player utility function PLUS explicit raw boundary discontinuity jumps
+    /// (in the same solver utility units as `u_fn`!):
+    /// - `ko_jump_o / ko_jump_i`: step bonus added strictly at exact `xi_p = 1 + s` (PKO / Mystery Bounty KO!)
+    /// - `bust_drop_o / bust_drop_i`: extra cliff drop strictly at exact `xi_p = -s` (bust penalty!)
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_utility_fn_with_jumps(
+        leaf_pot: u32,
+        oop_stack: u32,
+        ip_stack: u32,
+        u_fn: impl Fn(f64, f64) -> (f64, f64),
+        ko_jump_o: f64,
+        ko_jump_i: f64,
+        bust_drop_o: f64,
+        bust_drop_i: f64,
+    ) -> Self {
+        let p = leaf_pot.max(1) as f64;
+        let eff = oop_stack.min(ip_stack) as f64;
+        let s = eff / p;
+        let so0 = oop_stack as f64;
+        let si0 = ip_stack as f64;
+
+        let eval_cont = |xi_o: f64| -> (f64, f64) {
+            let so = (so0 + xi_o * p).max(0.0);
+            let si = (si0 + (1.0 - xi_o) * p).max(0.0);
+            u_fn(so, si)
+        };
+
+        let (u_o_fold, u_i_win) = eval_cont(0.0);
+        let (u_o_win, u_i_fold) = eval_cont(1.0);
+
+        let mut raw_o = [0.0f64; HU_CURVE_KNOTS];
+        let mut raw_i = [0.0f64; HU_CURVE_KNOTS];
+        let step = (1.0 + 2.0 * s) / ((HU_CURVE_KNOTS - 1) as f64);
+        let mut span_o = (u_o_win - u_o_fold).abs();
+        let mut span_i = (u_i_win - u_i_fold).abs();
+
+        for k in 0..HU_CURVE_KNOTS {
+            let xi_o = -s + (k as f64) * step;
+            let (uo, ui) = eval_cont(xi_o);
+            raw_o[k] = uo;
+            // IP's own chip share at OOP's `xi_o` is `xi_i = 1 - xi_o`, which corresponds to knot `64 - k`.
+            raw_i[HU_CURVE_KNOTS - 1 - k] = ui;
+            span_o = span_o.max((uo - u_o_fold).abs());
+            span_i = span_i.max((ui - u_i_fold).abs());
+        }
+        // Record continuous one-sided limits before applying boundary jumps
+        let raw_o_bust_plus = raw_o[0];
+        let raw_o_ko_minus = raw_o[HU_CURVE_KNOTS - 1];
+        let raw_i_bust_plus = raw_i[0];
+        let raw_i_ko_minus = raw_i[HU_CURVE_KNOTS - 1];
+
+        // Apply exact boundary jumps strictly at endpoint knots `0` (-s) and `64` (1+s)
+        raw_o[0] -= bust_drop_o;
+        raw_o[HU_CURVE_KNOTS - 1] += ko_jump_o;
+        raw_i[0] -= bust_drop_i;
+        raw_i[HU_CURVE_KNOTS - 1] += ko_jump_i;
+        span_o = span_o
+            .max((raw_o[0] - u_o_fold).abs())
+            .max((raw_o[HU_CURVE_KNOTS - 1] - u_o_fold).abs());
+        span_i = span_i
+            .max((raw_i[0] - u_i_fold).abs())
+            .max((raw_i[HU_CURVE_KNOTS - 1] - u_i_fold).abs());
+
+        let flat_o = span_o <= 1e-15 * u_o_fold.abs().max(1.0);
+        let flat_i = span_i <= 1e-15 * u_i_fold.abs().max(1.0);
+        let d_o_eff = if flat_o {
+            1.0
+        } else {
+            (u_o_win - u_o_fold).max(1e-6 * span_o)
+        };
+        let d_i_eff = if flat_i {
+            1.0
+        } else {
+            (u_i_win - u_i_fold).max(1e-6 * span_i)
+        };
+
+        let mut u_o = [0.0f64; HU_CURVE_KNOTS];
+        let mut u_i = [0.0f64; HU_CURVE_KNOTS];
+        let mut max_lin_dev = 0.0f64;
+        for k in 0..HU_CURVE_KNOTS {
+            let xi = -s + (k as f64) * step;
+            u_o[k] = if flat_o {
+                xi
+            } else {
+                (raw_o[k] - u_o_fold) / d_o_eff
+            };
+            u_i[k] = if flat_i {
+                xi
+            } else {
+                (raw_i[k] - u_i_fold) / d_i_eff
+            };
+            max_lin_dev = max_lin_dev
+                .max((u_o[k] - xi).abs())
+                .max((u_i[k] - xi).abs());
+        }
+        let u_o_bust_plus = if flat_o {
+            -s
+        } else {
+            (raw_o_bust_plus - u_o_fold) / d_o_eff
+        };
+        let u_o_ko_minus = if flat_o {
+            1.0 + s
+        } else {
+            (raw_o_ko_minus - u_o_fold) / d_o_eff
+        };
+        let u_i_bust_plus = if flat_i {
+            -s
+        } else {
+            (raw_i_bust_plus - u_i_fold) / d_i_eff
+        };
+        let u_i_ko_minus = if flat_i {
+            1.0 + s
+        } else {
+            (raw_i_ko_minus - u_i_fold) / d_i_eff
+        };
+        max_lin_dev = max_lin_dev
+            .max((u_o_bust_plus - (-s)).abs())
+            .max((u_o_ko_minus - (1.0 + s)).abs())
+            .max((u_i_bust_plus - (-s)).abs())
+            .max((u_i_ko_minus - (1.0 + s)).abs());
+        let is_chipev = max_lin_dev < 1e-6;
+
+        // Build exact 2D convex hull of `Gamma = {(u_tilde_O(xi), u_tilde_I(1 - xi))}`
+        let mut pts: Vec<(f64, f64)> = Vec::with_capacity(HU_CURVE_KNOTS + 4);
+        for k in 0..HU_CURVE_KNOTS {
+            pts.push((u_o[k], u_i[HU_CURVE_KNOTS - 1 - k]));
+        }
+        // Include one-sided boundary limit points as well
+        pts.push((u_o_bust_plus, u_i_ko_minus));
+        pts.push((u_o_ko_minus, u_i_bust_plus));
+        let hull_2d = convex_hull_2d_monotone_chain(pts);
+
+        Self {
+            spr: s,
+            u_o_knots: u_o,
+            u_i_knots: u_i,
+            u_o_bust_plus,
+            u_i_bust_plus,
+            u_o_ko_minus,
+            u_i_ko_minus,
+            u_fold_oop: u_o_fold,
+            u_fold_ip: u_i_fold,
+            d_eff_oop: d_o_eff,
+            d_eff_ip: d_i_eff,
+            is_chipev,
+            hull_2d,
+        }
+    }
+
+    pub fn from_icm(icm: &IcmConfig, leaf_pot: u32, oop_stack: u32, ip_stack: u32) -> Self {
+        Self::from_utility_fn(leaf_pot, oop_stack, ip_stack, |so, si| {
+            // Evaluate raw f64 MH equities directly (no f32 truncation!) for maximum precision.
+            icm.raw_equities(so, si)
+                .expect("validated IcmConfig cannot fail equity evaluation")
+        })
+    }
+
+    pub fn from_icm_at_commit(
+        icm: &IcmConfig,
+        leaf_pot: u32,
+        oop_total_commit: u32,
+        ip_total_commit: u32,
+    ) -> Self {
+        let true_oop_stack = (icm.oop_root_stack - oop_total_commit as f64)
+            .max(0.0)
+            .round() as u32;
+        let true_ip_stack = (icm.ip_root_stack - ip_total_commit as f64)
+            .max(0.0)
+            .round() as u32;
+        Self::from_icm(icm, leaf_pot, true_oop_stack, true_ip_stack)
+    }
+
+    pub fn from_rake(
+        rake: crate::RakeConfig,
+        leaf_pot: u32,
+        oop_stack: u32,
+        ip_stack: u32,
+        oop_total_commit: u32,
+        ip_total_commit: u32,
+    ) -> Self {
+        if !rake.is_raked() {
+            return Self::chipev(leaf_pot, oop_stack.min(ip_stack), oop_total_commit, ip_total_commit);
+        }
+        let so0 = oop_stack as f64;
+        let si0 = ip_stack as f64;
+        let p0 = leaf_pot as f64;
+        let oc = oop_total_commit as f64;
+        let ic = ip_total_commit as f64;
+        Self::from_utility_fn(leaf_pot, oop_stack, ip_stack, |so, si| {
+            let extra = (so0 - so).max(si0 - si).max(0.0);
+            let final_pot = (p0 + 2.0 * extra).round() as u32;
+            let r = rake.rake_for_pot(final_pot, false) as f64;
+            let gain_o = so - so0;
+            let gain_i = si - si0;
+            let (ro, ri) = if (gain_o - gain_i).abs() < 1e-6 {
+                (0.5 * r, 0.5 * r)
+            } else if gain_o > gain_i {
+                (r, 0.0)
+            } else {
+                (0.0, r)
+            };
+            (gain_o - oc - ro, gain_i - ic - ri)
+        })
+    }
+
+    /// Evaluate pot-normalized `u_tilde_p(xi)` for player `is_oop` at `xi in [-s, 1 + s]`.
+    /// Uses continuous one-sided limits for interior interpolation and exact endpoint knots at `-s` and `1 + s`.
+    #[inline]
+    pub fn u_tilde(&self, is_oop: bool, xi: f64) -> f64 {
+        let s = self.spr;
+        let x = xi.clamp(-s, 1.0 + s);
+        if self.is_chipev {
+            return x;
+        }
+        let (knots, bust_plus, ko_minus) = if is_oop {
+            (&self.u_o_knots, self.u_o_bust_plus, self.u_o_ko_minus)
+        } else {
+            (&self.u_i_knots, self.u_i_bust_plus, self.u_i_ko_minus)
+        };
+        let span = 1.0 + 2.0 * s;
+        if span <= 1e-12 {
+            return knots[0];
+        }
+        if x <= -s + 1e-12 {
+            return knots[0];
+        }
+        if x >= 1.0 + s - 1e-12 {
+            return knots[HU_CURVE_KNOTS - 1];
+        }
+        let pos = ((x + s) / span) * ((HU_CURVE_KNOTS - 1) as f64);
+        let idx = (pos.floor() as usize).min(HU_CURVE_KNOTS - 2);
+        let t = (pos - idx as f64).clamp(0.0, 1.0);
+        // Interior segments touching endpoints interpolate from continuous limits (`bust_plus`, `ko_minus`)
+        // so PKO/bust step jumps happen strictly AT the boundary, never bleeding into interior sizes!
+        let y0 = if idx == 0 { bust_plus } else { knots[idx] };
+        let y1 = if idx + 1 == HU_CURVE_KNOTS - 1 {
+            ko_minus
+        } else {
+            knots[idx + 1]
+        };
+        y0 + t * (y1 - y0)
+    }
+
+    #[inline]
+    pub fn u_max(&self, is_oop: bool) -> f64 {
+        let v = if is_oop {
+            self.u_o_knots[HU_CURVE_KNOTS - 1]
+        } else {
+            self.u_i_knots[HU_CURVE_KNOTS - 1]
+        };
+        v.max(1.0)
+    }
+
+    #[inline]
+    pub fn u_ko_minus(&self, is_oop: bool) -> f64 {
+        if is_oop {
+            self.u_o_ko_minus
+        } else {
+            self.u_i_ko_minus
+        }
+    }
+
+    /// Raw KO bounty step `u_tilde_p(1+s) - u_tilde_p((1+s)^-)` (`0.0` for all smooth games).
+    #[inline]
+    pub fn delta_ko_raw(&self, is_oop: bool) -> f64 {
+        if self.is_chipev {
+            return 0.0;
+        }
+        let (end, minus) = if is_oop {
+            (self.u_o_knots[HU_CURVE_KNOTS - 1], self.u_o_ko_minus)
+        } else {
+            (self.u_i_knots[HU_CURVE_KNOTS - 1], self.u_i_ko_minus)
+        };
+        (end - minus).max(0.0)
+    }
+
+    /// Unbounded smooth KO step feature `asinh(delta_ko_raw)` (`0.0` in ChipEV/MH-ICM).
+    #[inline]
+    pub fn delta_ko(&self, is_oop: bool) -> f64 {
+        self.delta_ko_raw(is_oop).asinh()
+    }
+
+    /// Unbounded smooth bust cliff feature `asinh(u_tilde_p((-s)^+) - u_tilde_p(-s))` (`0.0` in smooth games).
+    #[inline]
+    pub fn delta_bust(&self, is_oop: bool) -> f64 {
+        if self.is_chipev {
+            return 0.0;
+        }
+        let (bust, plus) = if is_oop {
+            (self.u_o_knots[0], self.u_o_bust_plus)
+        } else {
+            (self.u_i_knots[0], self.u_i_bust_plus)
+        };
+        (plus - bust).max(0.0).asinh()
+    }
+
+    /// Smooth satellite ceiling slope `alpha_ceil_p = (u_tilde_p((1+s)^-) - 1.0) / max(s, 1e-4)`
+    /// (`1.0` identically in ChipEV; `~0.004` on a locked 90BB satellite stack!).
+    #[inline]
+    pub fn alpha_ceil(&self, is_oop: bool) -> f64 {
+        if self.is_chipev || self.spr <= 1e-6 {
+            return 1.0;
+        }
+        ((self.u_ko_minus(is_oop) - 1.0).max(0.0)) / self.spr.max(1e-4)
+    }
+
+    /// Primitive 1: Exact Local Call-vs-Fold Bubble Factor `asinh(ln BF_call_p(f))` (`0.0` in ChipEV!).
+    #[inline]
+    pub fn ell_bf_call(&self, is_oop: bool, f_raw: f64) -> f64 {
+        if self.is_chipev || self.spr <= 1e-6 || f_raw <= 1e-6 {
+            return 0.0;
+        }
+        let f = f_raw.clamp(1e-4, self.spr);
+        let loss_per_chip = (-self.u_tilde(is_oop, -f)).max(1e-12) / f;
+        let gain_per_chip = self.u_tilde(is_oop, 1.0 + f).max(1e-12) / (1.0 + f);
+        let bf = (loss_per_chip / gain_per_chip).clamp(1e-4, 1e4);
+        bf.ln().asinh()
+    }
+
+    /// Primitive 2: Exact Local Calling Risk Premium `eq_call_p(f) - f/(1+2f)` (`0.0` in ChipEV!).
+    #[inline]
+    pub fn calling_risk_premium(&self, is_oop: bool, f_raw: f64) -> f64 {
+        if self.is_chipev || self.spr <= 1e-6 || f_raw <= 1e-6 {
+            return 0.0;
+        }
+        let f = f_raw.clamp(1e-4, self.spr);
+        let u_win = self.u_tilde(is_oop, 1.0 + f);
+        let u_lose = self.u_tilde(is_oop, -f);
+        let denom = (u_win - u_lose).max(1e-12);
+        let eq_call = (-u_lose / denom).clamp(0.0, 1.0);
+        eq_call - (f / (1.0 + 2.0 * f))
+    }
+
+    /// Primitive 3: Exact Local Satellite Ceiling / Bounty Slope Deviation `asinh((u(1+f) - 1)/f - 1)` (`0.0` in ChipEV!).
+    #[inline]
+    pub fn sigma_sat(&self, is_oop: bool, f_raw: f64) -> f64 {
+        if self.is_chipev || self.spr <= 1e-6 || f_raw <= 1e-6 {
+            return 0.0;
+        }
+        let f = f_raw.clamp(1e-4, self.spr);
+        let slope = (self.u_tilde(is_oop, 1.0 + f) - 1.0) / f;
+        (slope - 1.0).asinh()
+    }
+
+    /// Primitive 4: Strictly Affine-Invariant Per-Player Local Concavity Tax (`0.0` in ChipEV!).
+    #[inline]
+    pub fn c_tax(&self, is_oop: bool, f_raw: f64) -> f64 {
+        if self.is_chipev || self.spr <= 1e-6 || f_raw <= 1e-6 {
+            return 0.0;
+        }
+        let f = f_raw.clamp(1e-4, self.spr);
+        let mid = 0.5 * (self.u_tilde(is_oop, 1.0 + f) + self.u_tilde(is_oop, -f));
+        let u_half = self.u_tilde(is_oop, 0.5);
+        (mid - u_half) / (0.5 + f)
+    }
+
+    /// `PDRCR002-ICM` 12-dim unbounded `asinh` state curve shape vector (`0.0` identically in ChipEV!).
+    pub fn kappa_cr12(&self, is_oop: bool) -> [f32; KAPPA_CR_DIM] {
+        if self.is_chipev {
+            return [0.0; KAPPA_CR_DIM];
+        }
+        let s = self.spr;
+        let mut out = [0.0f32; KAPPA_CR_DIM];
+        let pot_anchors = [-1.0f64, -0.5, 0.5, 1.5, 2.5];
+        for (i, &a) in pot_anchors.iter().enumerate() {
+            let xi = a.clamp(-s, 1.0 + s);
+            let dev = (self.u_tilde(is_oop, xi) - xi) / xi.abs().max(0.5);
+            out[i] = dev.asinh() as f32;
+        }
+        let stack_anchors = [-0.25 * s, -0.50 * s, -s, 1.0 + 0.50 * s, 1.0 + s];
+        for (i, &xi) in stack_anchors.iter().enumerate() {
+            let dev = (self.u_tilde(is_oop, xi) - xi) / xi.abs().max(0.5);
+            out[5 + i] = dev.asinh() as f32;
+        }
+        out[10] = self.delta_ko(is_oop) as f32;
+        out[11] = self.delta_bust(is_oop) as f32;
+        out
+    }
+
+    /// `PDRVN016-ICM` 14-dim unbounded `asinh` risk vector (`0.0` identically in ChipEV!).
+    pub fn kappa_v16(&self, is_oop: bool) -> [f32; KAPPA_V16_DIM] {
+        if self.is_chipev {
+            return [0.0; KAPPA_V16_DIM];
+        }
+        let c12 = self.kappa_cr12(is_oop);
+        let mut out = [0.0f32; KAPPA_V16_DIM];
+        out[..10].copy_from_slice(&c12[..10]);
+        out[10] = self.ell_bf_call(is_oop, self.spr) as f32;
+        out[11] = (self.u_tilde(is_oop, 0.5) - 0.5) as f32;
+        out[12] = c12[10];
+        out[13] = c12[11];
+        out
+    }
+
+    /// Project a 2D range-mean utility pair `(bar_v_O, bar_v_I)` onto the exact feasible region
+    /// `K = conv(Gamma) \cap ([0, u_max_O] x [0, u_max_I])` in unweighted `(u_tilde_O, u_tilde_I)` space!
+    /// - Strictly independently affine-invariant (zero dependence on `w_O, w_I`).
+    /// - Reduces identically to `bar_v_O + bar_v_I = 1.0` in ChipEV!
+    pub fn project_range_means_to_hull(&self, v_o: f64, v_i: f64) -> (f64, f64) {
+        let hi_o = self.u_max(true);
+        let hi_i = self.u_max(false);
+        if self.is_chipev {
+            // Exact orthogonal projection onto segment `x + y = 1` clipped to `[0, hi_o] x [0, hi_i]`.
+            let diff = 0.5 * (v_o + v_i - 1.0);
+            let xo = (v_o - diff).clamp(0.0, hi_o.min(1.0));
+            return (xo, 1.0 - xo);
+        }
+        // Clip hull polygon to box `[0, hi_o] x [0, hi_i]` via Sutherland-Hodgman, then project!
+        let poly = clip_polygon_to_box(&self.hull_2d, 0.0, hi_o, 0.0, hi_i);
+        if poly.is_empty() {
+            return (v_o.clamp(0.0, hi_o), v_i.clamp(0.0, hi_i));
+        }
+        if point_in_convex_polygon((v_o, v_i), &poly) {
+            return (v_o, v_i);
+        }
+        nearest_point_on_polygon_boundary((v_o, v_i), &poly)
+    }
+
+    /// Decoupled 1D box-clamped translation shifting `(pred_oop, pred_ip)` so their weighted means
+    /// hit exact `conv(Gamma)` projection `(target_o, target_i)` while preserving per-combo box bounds
+    /// `[0, u_max_p]` and strict independent affine invariance!
+    pub fn project_combos_to_conv_gamma(
+        &self,
+        pred_oop: &mut [f32],
+        pred_ip: &mut [f32],
+        weight_oop: &[f32],
+        weight_ip: &[f32],
+        pair_mass: f32,
+    ) {
+        if pair_mass <= 1e-12 {
+            return;
+        }
+        let pm = pair_mass as f64;
+        let hi_o = self.u_max(true);
+        let hi_i = self.u_max(false);
+        let mut mean_o = 0.0f64;
+        for (&p, &w) in pred_oop.iter().zip(weight_oop.iter()) {
+            mean_o += (w as f64) * (p as f64).clamp(0.0, hi_o);
+        }
+        mean_o /= pm;
+        let mut mean_i = 0.0f64;
+        for (&p, &w) in pred_ip.iter().zip(weight_ip.iter()) {
+            mean_i += (w as f64) * (p as f64).clamp(0.0, hi_i);
+        }
+        mean_i /= pm;
+        let (tgt_o, tgt_i) = self.project_range_means_to_hull(mean_o, mean_i);
+        shift_1d_box_clamped(pred_oop, weight_oop, pm, tgt_o, 0.0, hi_o);
+        shift_1d_box_clamped(pred_ip, weight_ip, pm, tgt_i, 0.0, hi_i);
+    }
+}
+
+fn shift_1d_box_clamped(
+    preds: &mut [f32],
+    weights: &[f32],
+    pair_mass: f64,
+    target_mean: f64,
+    lo: f64,
+    hi: f64,
+) {
+    let target = target_mean * pair_mass;
+    let eval = |delta: f64| -> f64 {
+        let mut s = 0.0f64;
+        for (&p, &w) in preds.iter().zip(weights.iter()) {
+            if w > 0.0 {
+                s += (w as f64) * (p as f64 + delta).clamp(lo, hi);
+            }
+        }
+        s
+    };
+    let cur = eval(0.0);
+    if (cur - target).abs() <= 1e-9 * pair_mass {
+        for p in preds.iter_mut() {
+            *p = (*p as f64).clamp(lo, hi) as f32;
+        }
+        return;
+    }
+    let delta0 = target_mean - cur / pair_mass;
+    let mut all_in = true;
+    for (&p, &w) in preds.iter().zip(weights.iter()) {
+        if w > 0.0 {
+            let v = p as f64 + delta0;
+            if v < lo || v > hi {
+                all_in = false;
+                break;
+            }
+        }
+    }
+    let delta = if all_in {
+        delta0
+    } else {
+        let mut d_lo = delta0 - (hi - lo).max(1.0);
+        let mut d_hi = delta0 + (hi - lo).max(1.0);
+        for _ in 0..12 {
+            if eval(d_lo) <= target {
+                break;
+            }
+            d_lo -= (d_hi - d_lo).max(1.0);
+        }
+        for _ in 0..12 {
+            if eval(d_hi) >= target {
+                break;
+            }
+            d_hi += (d_hi - d_lo).max(1.0);
+        }
+        for _ in 0..32 {
+            let mid = 0.5 * (d_lo + d_hi);
+            if eval(mid) < target {
+                d_lo = mid;
+            } else {
+                d_hi = mid;
+            }
+        }
+        0.5 * (d_lo + d_hi)
+    };
+    for p in preds.iter_mut() {
+        *p = (*p as f64 + delta).clamp(lo, hi) as f32;
+    }
+}
+
+fn cross_2d(o: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0)
+}
+
+fn convex_hull_2d_monotone_chain(mut pts: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    pts.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    pts.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-12 && (a.1 - b.1).abs() < 1e-12);
+    if pts.len() <= 2 {
+        return pts;
+    }
+    let mut lower: Vec<(f64, f64)> = Vec::with_capacity(pts.len());
+    for &p in &pts {
+        while lower.len() >= 2 && cross_2d(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 1e-12 {
+            lower.pop();
+        }
+        lower.push(p);
+    }
+    let mut upper: Vec<(f64, f64)> = Vec::with_capacity(pts.len());
+    for &p in pts.iter().rev() {
+        while upper.len() >= 2 && cross_2d(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 1e-12 {
+            upper.pop();
+        }
+        upper.push(p);
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower
+}
+
+fn clip_polygon_halfplane(
+    poly: &[(f64, f64)],
+    inside: impl Fn((f64, f64)) -> bool,
+    intersect: impl Fn((f64, f64), (f64, f64)) -> (f64, f64),
+) -> Vec<(f64, f64)> {
+    if poly.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(poly.len() + 2);
+    let mut s = *poly.last().unwrap();
+    let mut s_in = inside(s);
+    for &e in poly {
+        let e_in = inside(e);
+        if e_in {
+            if !s_in {
+                out.push(intersect(s, e));
+            }
+            out.push(e);
+        } else if s_in {
+            out.push(intersect(s, e));
+        }
+        s = e;
+        s_in = e_in;
+    }
+    out
+}
+
+fn clip_polygon_to_box(
+    poly: &[(f64, f64)],
+    xmin: f64,
+    xmax: f64,
+    ymin: f64,
+    ymax: f64,
+) -> Vec<(f64, f64)> {
+    let p = clip_polygon_halfplane(
+        poly,
+        |q| q.0 >= xmin - 1e-12,
+        |a, b| {
+            let t = (xmin - a.0) / (b.0 - a.0);
+            (xmin, a.1 + t * (b.1 - a.1))
+        },
+    );
+    let p = clip_polygon_halfplane(
+        &p,
+        |q| q.0 <= xmax + 1e-12,
+        |a, b| {
+            let t = (xmax - a.0) / (b.0 - a.0);
+            (xmax, a.1 + t * (b.1 - a.1))
+        },
+    );
+    let p = clip_polygon_halfplane(
+        &p,
+        |q| q.1 >= ymin - 1e-12,
+        |a, b| {
+            let t = (ymin - a.1) / (b.1 - a.1);
+            (a.0 + t * (b.0 - a.0), ymin)
+        },
+    );
+    clip_polygon_halfplane(
+        &p,
+        |q| q.1 <= ymax + 1e-12,
+        |a, b| {
+            let t = (ymax - a.1) / (b.1 - a.1);
+            (a.0 + t * (b.0 - a.0), ymax)
+        },
+    )
+}
+
+fn point_in_convex_polygon(pt: (f64, f64), poly: &[(f64, f64)]) -> bool {
+    if poly.len() < 3 {
+        return false;
+    }
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        if cross_2d(a, b, pt) < -1e-11 {
+            return false;
+        }
+    }
+    true
+}
+
+fn nearest_point_on_polygon_boundary(pt: (f64, f64), poly: &[(f64, f64)]) -> (f64, f64) {
+    if poly.len() == 1 {
+        return poly[0];
+    }
+    let mut best = poly[0];
+    let mut best_d2 = f64::INFINITY;
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        let dx = b.0 - a.0;
+        let dy = b.1 - a.1;
+        let len2 = dx * dx + dy * dy;
+        let t = if len2 <= 1e-18 {
+            0.0
+        } else {
+            (((pt.0 - a.0) * dx + (pt.1 - a.1) * dy) / len2).clamp(0.0, 1.0)
+        };
+        let q = (a.0 + t * dx, a.1 + t * dy);
+        let d2 = (pt.0 - q.0).powi(2) + (pt.1 - q.1).powi(2);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best = q;
+        }
+    }
+    best
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hu_utility_curve_g1_independent_affine_invariance_and_conv_gamma() {
+        // 1. Extreme satellite bubble [90BB, 12BB, 10BB, 8BB], 3 seats [1, 1, 1] + PKO step jump!
+        let sat = IcmConfig::new(400, 8_800, 1_000, vec![1_000.0, 800.0], vec![1.0, 1.0, 1.0]).unwrap();
+        let base = HuUtilityCurve::from_utility_fn_with_jumps(
+            400,
+            8_800,
+            1_000,
+            |so, si| sat.raw_equities(so, si).unwrap(),
+            0.08,
+            0.0,
+            0.0,
+            0.03,
+        );
+        // (a) Independent power-of-2 scaling `(a_O = 2^13, a_I = 2^-9, b = 0)`: MUST BE 0.000000 (0 ULPs)!
+        let ao_p2 = (1u64 << 13) as f64;
+        let ai_p2 = 1.0 / ((1u64 << 9) as f64);
+        let scaled_p2 = HuUtilityCurve::from_utility_fn_with_jumps(
+            400,
+            8_800,
+            1_000,
+            |so, si| {
+                let (uo, ui) = sat.raw_equities(so, si).unwrap();
+                (ao_p2 * uo, ai_p2 * ui)
+            },
+            ao_p2 * 0.08,
+            0.0,
+            0.0,
+            ai_p2 * 0.03,
+        );
+        assert_eq!(base.kappa_v16(true), scaled_p2.kappa_v16(true), "power-of-2 affine OOP kappa must be bit-exact 0 ULPs");
+        assert_eq!(base.kappa_v16(false), scaled_p2.kappa_v16(false), "power-of-2 affine IP kappa must be bit-exact 0 ULPs");
+        for f in [0.15, 0.33, 0.75, 1.5, 2.5] {
+            for is_oop in [true, false] {
+                assert_eq!(base.ell_bf_call(is_oop, f) as f32, scaled_p2.ell_bf_call(is_oop, f) as f32);
+                assert_eq!(base.calling_risk_premium(is_oop, f) as f32, scaled_p2.calling_risk_premium(is_oop, f) as f32);
+                assert_eq!(base.sigma_sat(is_oop, f) as f32, scaled_p2.sigma_sat(is_oop, f) as f32);
+                assert_eq!(base.c_tax(is_oop, f) as f32, scaled_p2.c_tax(is_oop, f) as f32);
+            }
+        }
+        // (b) Arbitrary adversarial `(a_O = 7.319, b_O = +1342.7, a_I = 0.00137, b_I = -88.4)`: `< 1e-6`!
+        let (ao, bo, ai, bi) = (7.319f64, 1342.7f64, 0.00137f64, -88.4f64);
+        let adv = HuUtilityCurve::from_utility_fn_with_jumps(
+            400,
+            8_800,
+            1_000,
+            |so, si| {
+                let (uo, ui) = sat.raw_equities(so, si).unwrap();
+                (ao * uo + bo, ai * ui + bi)
+            },
+            ao * 0.08,
+            0.0,
+            0.0,
+            ai * 0.03,
+        );
+        for (a, b) in base.kappa_v16(true).iter().zip(adv.kappa_v16(true).iter()) {
+            assert!((a - b).abs() < 1e-6, "adversarial OOP kappa diff {a} vs {b}");
+        }
+        for (a, b) in base.kappa_v16(false).iter().zip(adv.kappa_v16(false).iter()) {
+            assert!((a - b).abs() < 1e-6, "adversarial IP kappa diff {a} vs {b}");
+        }
+        // Verify ChipEV identity: all curve primitives identically 0.0!
+        let ce = HuUtilityCurve::chipev(1000, 5000, 500, 500);
+        assert!(ce.is_chipev);
+        assert_eq!(ce.kappa_v16(true), [0.0; KAPPA_V16_DIM]);
+        assert_eq!(ce.kappa_cr12(false), [0.0; KAPPA_CR_DIM]);
+        assert_eq!(ce.ell_bf_call(true, 0.75), 0.0);
+        assert_eq!(ce.calling_risk_premium(false, 1.5), 0.0);
+        assert_eq!(ce.sigma_sat(true, 1.0), 0.0);
+        assert_eq!(ce.c_tax(false, 0.5), 0.0);
+        // Verify conv(Gamma) projection reduces to exact zero-sum in ChipEV
+        let mut po = vec![0.40f32, 0.60, 0.80];
+        let mut pi = vec![0.50f32, 0.60, 0.70];
+        let w = vec![1.0f32 / 3.0; 3];
+        ce.project_combos_to_conv_gamma(&mut po, &mut pi, &w, &w, 1.0);
+        let mo: f32 = po.iter().zip(&w).map(|(p, x)| p * x).sum();
+        let mi: f32 = pi.iter().zip(&w).map(|(p, x)| p * x).sum();
+        assert!((mo + mi - 1.0).abs() < 1e-6, "ChipEV conv(Gamma) sum={}", mo + mi);
+        // Verify satellite conv(Gamma) projection keeps bystander feasibility & ordering!
+        let mut po_s = vec![0.30f32, 0.50, 0.70];
+        let mut pi_s = vec![0.60f32, 0.75, 0.90];
+        base.project_combos_to_conv_gamma(&mut po_s, &mut pi_s, &w, &w, 1.0);
+        assert!(po_s[0] < po_s[1] && po_s[1] < po_s[2]);
+        assert!(pi_s[0] < pi_s[1] && pi_s[1] < pi_s[2]);
+    }
 
     #[test]
     fn leaf_utility_curve_chipev_identity_and_satellite_lock_kkt_stability() {

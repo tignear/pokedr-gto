@@ -22,19 +22,19 @@ use crate::equity_features::{
 };
 use crate::game_plan::{
     EvaluatedPlanCandidate, FlopGamePlan, GamePlanConfig, plan_flop_game_tree_v2,
-    plan_flop_game_tree_v2_with_evals, villain_deterrence_grid,
+    plan_flop_game_tree_v2_with_menu, villain_deterrence_grid,
 };
 use crate::preflop_solver::PreflopBlueprint;
 use crate::state::{HunlAction, HunlState, Seat};
 use crate::turn_game_plan::{
-    TurnGamePlan, TurnGamePlanConfig, plan_turn_game_tree, plan_turn_game_tree_with_evals,
+    TurnGamePlan, TurnGamePlanConfig, plan_turn_game_tree, plan_turn_game_tree_with_menu,
     turn_villain_deterrence_grid,
 };
 use pokedr_core::acm_do::canonicalize_board_and_ranges;
 use pokedr_core::acm_do_leaf::geometric_nstreet_bet;
 use pokedr_core::{
-    BetSizeSpec, Board, Card, ComboWeight, IcmConfig, LeafValueEvaluator, Player, PublicState,
-    RaiseSizeSpec, RakeConfig, RangeSpec, Street,
+    BetSizeSpec, Board, Card, ComboWeight, HuUtilityCurve, IcmConfig, KAPPA_CR_DIM,
+    LeafValueEvaluator, Player, PublicState, RaiseSizeSpec, RakeConfig, RangeSpec, Street,
 };
 use rayon::prelude::*;
 use std::fs::File;
@@ -47,13 +47,31 @@ use std::time::Instant;
 pub const PDRSP_MAGIC: &[u8; 8] = b"PDRSP001";
 pub const PDRSP2_MAGIC: &[u8; 8] = b"PDRSP002";
 pub const PDRCR_MAGIC: &[u8; 8] = b"PDRCR001";
+pub const PDRCR2_MAGIC: &[u8; 8] = b"PDRCR002";
 pub const PDRSPD_MAGIC: &[u8; 8] = b"PDRSPD01";
 pub const PDRCRD_MAGIC: &[u8; 8] = b"PDRCRD01";
+pub const PDRCRD2_MAGIC: &[u8; 8] = b"PDRCRD02";
 
 pub const SIZING_PRIOR_FEAT_DIM: usize = 84;
 pub const SIZING_PRIOR_OUT_DIM: usize = 10;
 pub const SIZING_PRIOR_V2_OUT_DIM: usize = 14;
 pub const CAND_FEAT_DIM: usize = 16;
+
+/// `PDRCR002` (v3.1 / ICM-ready) State Tower feature dim (`122`):
+/// - `[0..78]`: canonicalized public range/equity/joint4x4/SPR/geo features
+/// - `[78..88]`: 10-dim board texture & role-ordered flush-draw geometry (B3 fix!)
+/// - `[88]`: `has_non_chipev_curve`
+/// - `[89..95]`: Hero/Villain 3-anchor local log-BF `ell_BF_call` at `{0.25, 0.75, s}`
+/// - `[95..98]`: scale-free rake flags (`is_raked`, `kink_xi`, `cap_in_range` — NO `ln(pot/1000)`!)
+/// - `[98..122]`: Hero/Villain 12-dim unbounded `asinh` curve shape `kappa_cr12` + KO/bust steps
+pub const CRITIC_V2_STATE_DIM: usize = 122;
+
+/// `PDRCR002` (v3.1 / ICM-ready) Candidate Tower feature dim (`38`):
+/// - `[0..16]`: permutation-invariant plan geometry (`AllIn` mapped to exact `spr`)
+/// - `[16..18]`: plan action count & estimated leaf complexity
+/// - `[18..38]`: 20-dim strictly independently affine-invariant local-BF curve primitives
+///   (identically `0.0` in zero-rake ChipEV!)
+pub const CRITIC_V2_CAND_DIM: usize = 38;
 
 #[derive(Debug, Clone, Copy)]
 pub struct SizingPriorRecord {
@@ -62,27 +80,464 @@ pub struct SizingPriorRecord {
     pub mask: [f32; SIZING_PRIOR_OUT_DIM],
 }
 
+/// Chip-conserving exact all-in Bubble Factor (fixes dropped `pot_f` bug in v3!).
 #[inline]
 fn exact_bubble_factor(icm: &IcmConfig, pot: u32, oop_stack: u32, ip_stack: u32, p: Player) -> f32 {
-    let eff = oop_stack.min(ip_stack) as f64;
-    let pot_f = pot as f64;
-    let (u_o_fold, u_i_fold) = icm.terminal_utilities(icm.oop_root_stack, icm.ip_root_stack);
-    let (u_o_win, u_i_lose) =
-        icm.terminal_utilities(icm.oop_root_stack + pot_f + eff, icm.ip_root_stack - eff);
-    let (u_o_lose, u_i_win) =
-        icm.terminal_utilities(icm.oop_root_stack - eff, icm.ip_root_stack + pot_f + eff);
-    match p {
-        Player::Oop => {
-            let loss = (u_o_fold - u_o_lose).max(1e-9);
-            let gain = (u_o_win - u_o_fold).max(1e-9);
-            (loss / gain).clamp(0.8, 8.0) as f32
-        }
-        Player::Ip => {
-            let loss = (u_i_fold - u_i_lose).max(1e-9);
-            let gain = (u_i_win - u_i_fold).max(1e-9);
-            (loss / gain).clamp(0.8, 8.0) as f32
+    let curve = HuUtilityCurve::from_icm(icm, pot, oop_stack, ip_stack);
+    let is_oop = p == Player::Oop;
+    let ell = curve.ell_bf_call(is_oop, curve.spr);
+    ell.sinh().exp().clamp(0.25, 20.0) as f32
+}
+
+/// Build the unified `HuUtilityCurve` for a public postflop state (ChipEV, ICM, or Capped Rake).
+#[inline]
+pub fn build_curve_for_state(
+    pub_state: &PublicState,
+    icm: Option<&IcmConfig>,
+    rake: RakeConfig,
+) -> HuUtilityCurve {
+    if let Some(icm_cfg) = icm {
+        HuUtilityCurve::from_icm(
+            icm_cfg,
+            pub_state.pot.max(1),
+            pub_state.oop_stack,
+            pub_state.ip_stack,
+        )
+    } else if rake.is_raked() {
+        HuUtilityCurve::from_rake(
+            rake,
+            pub_state.pot.max(1),
+            pub_state.oop_stack,
+            pub_state.ip_stack,
+            0,
+            0,
+        )
+    } else {
+        HuUtilityCurve::chipev(
+            pub_state.pot.max(1),
+            pub_state.oop_stack.min(pub_state.ip_stack),
+            0,
+            0,
+        )
+    }
+}
+
+/// Extract `122` strictly public, suit-invariant, pot-scale-invariant, independently
+/// affine-utility-invariant state features for `PDRCR002` (v3.1 / ICM-ready Plan Critic)!
+#[allow(clippy::too_many_arguments)]
+pub fn extract_critic_v2_state_features(
+    pub_state: &PublicState,
+    oop_range: &RangeSpec,
+    ip_range: &RangeSpec,
+    hero: Player,
+    curve: &HuUtilityCurve,
+    rake: RakeConfig,
+) -> Result<[f32; CRITIC_V2_STATE_DIM], String> {
+    let blen = pub_state.board.cards().len();
+    if blen != 3 && blen != 4 {
+        return Err(format!(
+            "extract_critic_v2_state_features requires 3-card Flop or 4-card Turn board (got {blen})"
+        ));
+    }
+    let (canon_board, canon_oop, canon_ip) =
+        canonicalize_board_and_ranges(&pub_state.board, oop_range, ip_range)?;
+    let oop_combos = canon_oop.combos();
+    let ip_combos = canon_ip.combos();
+
+    let mut oop_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+    let mut ip_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+    let mut oop_reach = Vec::with_capacity(oop_combos.len());
+    let mut ip_reach = Vec::with_capacity(ip_combos.len());
+    let mut o_sum = 0.0f64;
+    let mut i_sum = 0.0f64;
+    for cw in oop_combos {
+        if !canon_board.contains(cw.first) && !canon_board.contains(cw.second) && cw.weight > 0.0 {
+            o_sum += cw.weight as f64;
         }
     }
+    for cw in ip_combos {
+        if !canon_board.contains(cw.first) && !canon_board.contains(cw.second) && cw.weight > 0.0 {
+            i_sum += cw.weight as f64;
+        }
+    }
+    if o_sum <= 1e-12 || i_sum <= 1e-12 {
+        return Ok([0.0f32; CRITIC_V2_STATE_DIM]);
+    }
+    for cw in oop_combos {
+        let w = if !canon_board.contains(cw.first)
+            && !canon_board.contains(cw.second)
+            && cw.weight > 0.0
+        {
+            (cw.weight as f64 / o_sum) as f32
+        } else {
+            0.0
+        };
+        oop_reach.push(w);
+        if w > 0.0 {
+            if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                oop_norm[idx] = w;
+            }
+        }
+    }
+    for cw in ip_combos {
+        let w = if !canon_board.contains(cw.first)
+            && !canon_board.contains(cw.second)
+            && cw.weight > 0.0
+        {
+            (cw.weight as f64 / i_sum) as f32
+        } else {
+            0.0
+        };
+        ip_reach.push(w);
+        if w > 0.0 {
+            if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                ip_norm[idx] = w;
+            }
+        }
+    }
+
+    let eff_stack = pub_state.oop_stack.min(pub_state.ip_stack);
+    let pot = pub_state.pot.max(1);
+    let eq_feat = compute_exact_equity_features_for_combos_ex(
+        &canon_board,
+        &oop_norm,
+        &ip_norm,
+        Some((oop_combos, ip_combos)),
+        true,
+    )?;
+    let oop_stats = OpponentRemovalStats::from_range(oop_combos, &oop_norm, &eq_feat.eq_oop);
+    let ip_stats = OpponentRemovalStats::from_range(ip_combos, &ip_norm, &eq_feat.eq_ip);
+    let (g_in, pm) = encode_eqv2_global(
+        blen,
+        pot,
+        eff_stack,
+        oop_combos,
+        ip_combos,
+        &oop_norm,
+        &ip_norm,
+        &eq_feat,
+        &oop_stats,
+        &ip_stats,
+    );
+
+    let mut feat = [0.0f32; CRITIC_V2_STATE_DIM];
+    feat[..EQV2_GLOBAL_DIM].copy_from_slice(&g_in);
+    feat[52] = if blen == 4 { 1.0 } else { 0.0 };
+    feat[53] = if pub_state.can_donk { 1.0 } else { 0.0 };
+    feat[54] = if hero == Player::Ip { 1.0 } else { 0.0 };
+
+    let mut ip_q_tot = [0.0f64; 4];
+    let mut ip_q_card = [[0.0f64; 52]; 4];
+    let mut ip_by_idx_q = vec![(0u8, 0.0f64); NUM_PRIVATE_COMBOS];
+    for (j, cw) in ip_combos.iter().enumerate() {
+        let w = ip_reach[j] as f64;
+        if w <= 0.0 {
+            continue;
+        }
+        if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+            let eq = eq_feat.eq_ip[idx].clamp(0.0, 0.9999);
+            let q = ((eq * 4.0) as usize).min(3);
+            ip_q_tot[q] += w;
+            ip_q_card[q][cw.first.index()] += w;
+            ip_q_card[q][cw.second.index()] += w;
+            ip_by_idx_q[idx] = (q as u8, w);
+        }
+    }
+    let mut jn4 = [0.0f64; 16];
+    let inv_pm = 1.0 / (pm as f64).max(1e-9);
+    for (i, cw) in oop_combos.iter().enumerate() {
+        let w = oop_reach[i] as f64;
+        if w <= 0.0 {
+            continue;
+        }
+        if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+            let eq = eq_feat.eq_oop[idx].clamp(0.0, 0.9999);
+            let qo = ((eq * 4.0) as usize).min(3);
+            let (same_q, same_w) = ip_by_idx_q[idx];
+            for qi in 0..4 {
+                let mut m_qi = ip_q_tot[qi]
+                    - ip_q_card[qi][cw.first.index()]
+                    - ip_q_card[qi][cw.second.index()];
+                if same_w > 0.0 && same_q as usize == qi {
+                    m_qi += same_w;
+                }
+                if m_qi > 0.0 {
+                    jn4[qo * 4 + qi] += w * m_qi;
+                }
+            }
+        }
+    }
+    for k in 0..16 {
+        feat[55 + k] = (jn4[k] * inv_pm) as f32;
+    }
+
+    let spr = (eff_stack as f64 / pot as f64).max(0.0);
+    let anchors = [0.5f64, 1.5, 3.5, 8.0, 18.0, 40.0];
+    for (k, &c) in anchors.iter().enumerate() {
+        feat[71 + k] = (spr / (spr + c)) as f32;
+    }
+    // Scale-free continuous geometric bet fraction (0.0 pot rounding dependence -> exact pot-scale invariance!)
+    let streets_left = if blen == 4 { 2.0f64 } else { 3.0f64 };
+    let geo_frac = (0.5 * ((1.0 + 2.0 * spr).powf(1.0 / streets_left) - 1.0))
+        .clamp(0.0, spr.min(4.0));
+    feat[77] = (1.0 + geo_frac).ln().min(2.5) as f32;
+
+    // [78..88]: 10-dim Board Texture & Role-Ordered Flush-Draw Geometry (B3 fix!)
+    let bcards = canon_board.cards();
+    let mut b_scnt = [0u8; 4];
+    let mut b_rcnt = [0u8; 13];
+    let mut branks = Vec::with_capacity(blen);
+    for c in bcards {
+        b_scnt[c.suit.index()] += 1;
+        b_rcnt[c.rank as usize] += 1;
+        branks.push(c.rank as u8);
+    }
+    branks.sort_unstable_by(|a, b| b.cmp(a));
+    let max_sc = *b_scnt.iter().max().unwrap_or(&0);
+    let max_rc = *b_rcnt.iter().max().unwrap_or(&0);
+    feat[78] = if max_sc >= 3 { 1.0 } else { 0.0 }; // is_monotone / 3+ flush
+    feat[79] = if max_sc == 2 { 1.0 } else { 0.0 }; // is_twotone
+    feat[80] = if max_rc >= 2 { 1.0 } else { 0.0 }; // is_paired
+    feat[81] = if max_rc >= 3 { 1.0 } else { 0.0 }; // is_trips_or_quads
+
+    let has_flush_or_fd = |c1: Card, c2: Card| -> bool {
+        let s1 = c1.suit.index();
+        let s2 = c2.suit.index();
+        for s in 0..4 {
+            if b_scnt[s] >= 2 {
+                let h = (s1 == s) as u8 + (s2 == s) as u8;
+                if h >= 1 && b_scnt[s] + h >= 4 {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    let mut oop_fd = 0.0f64;
+    for (i, cw) in oop_combos.iter().enumerate() {
+        let w = oop_reach[i] as f64;
+        if w > 0.0 && has_flush_or_fd(cw.first, cw.second) {
+            oop_fd += w;
+        }
+    }
+    let mut ip_fd = 0.0f64;
+    for (j, cw) in ip_combos.iter().enumerate() {
+        let w = ip_reach[j] as f64;
+        if w > 0.0 && has_flush_or_fd(cw.first, cw.second) {
+            ip_fd += w;
+        }
+    }
+    let (hero_fd, vil_fd) = if hero == Player::Oop {
+        (oop_fd, ip_fd)
+    } else {
+        (ip_fd, oop_fd)
+    };
+    feat[82] = hero_fd as f32;
+    feat[83] = vil_fd as f32;
+    feat[84] = (hero_fd - vil_fd) as f32;
+    feat[85] = (branks[0] as f32) / 12.0;
+    feat[86] = (branks[1] as f32) / 12.0;
+    feat[87] = ((branks[0] - branks[blen - 1]) as f32) / 12.0;
+
+    // [88..95]: Unified HuUtilityCurve local log-BF anchors (ALL identically 0.0 in ChipEV!)
+    let hero_is_oop = hero == Player::Oop;
+    if !curve.is_chipev {
+        feat[88] = 1.0;
+        let f1 = 0.25f64.min(curve.spr);
+        let f2 = 0.75f64.min(curve.spr);
+        let f3 = curve.spr;
+        feat[89] = curve.ell_bf_call(hero_is_oop, f1) as f32;
+        feat[90] = curve.ell_bf_call(hero_is_oop, f2) as f32;
+        feat[91] = curve.ell_bf_call(hero_is_oop, f3) as f32;
+        feat[92] = curve.ell_bf_call(!hero_is_oop, f1) as f32;
+        feat[93] = curve.ell_bf_call(!hero_is_oop, f2) as f32;
+        feat[94] = curve.ell_bf_call(!hero_is_oop, f3) as f32;
+    }
+
+    // [95..98]: Scale-free rake flags ONLY (dropped dead `ln(pot/1000)/4` -> bit-exact pot-scale invariance!)
+    if rake.is_raked() {
+        feat[95] = 1.0;
+        if rake.cap.is_finite() && rake.rate > 0.0 {
+            let cap_pot = (rake.cap as f64) / (rake.rate as f64);
+            let kink_frac = ((cap_pot - pot as f64) * 0.5 / pot as f64).max(0.0);
+            if kink_frac > 0.05 && kink_frac < spr {
+                feat[96] = (1.0 + kink_frac).ln().min(2.5) as f32;
+                feat[97] = 1.0;
+            }
+        }
+    }
+
+    // [98..122]: Hero/Villain 12-dim unbounded `asinh` curve shape `kappa_cr12` (0.0 in ChipEV!)
+    if !curve.is_chipev {
+        let kh = curve.kappa_cr12(hero_is_oop);
+        let kv = curve.kappa_cr12(!hero_is_oop);
+        feat[98..98 + KAPPA_CR_DIM].copy_from_slice(&kh);
+        feat[98 + KAPPA_CR_DIM..98 + 2 * KAPPA_CR_DIM].copy_from_slice(&kv);
+    }
+
+    Ok(feat)
+}
+
+/// Encode Hero candidate action plan into `38`-dim strictly independently affine-invariant
+/// continuous + local-BF curve feature vector for `PDRCR002`!
+#[allow(clippy::too_many_arguments)]
+pub fn encode_critic_v2_candidate_features(
+    hero_bets: &[BetSizeSpec],
+    hero_raises: &[RaiseSizeSpec],
+    apply_on_donk: bool,
+    hero: Player,
+    spr: f32,
+    geo_xi: f32,
+    kink_xi: f32,
+    curve: &HuUtilityCurve,
+) -> [f32; CRITIC_V2_CAND_DIM] {
+    let mut c = [0.0f32; CRITIC_V2_CAND_DIM];
+    let mut non_ai: Vec<f32> = Vec::with_capacity(4);
+    let mut all_fracs: Vec<f64> = Vec::with_capacity(4);
+    let mut has_ai = false;
+    let s_f64 = (spr as f64).max(0.05);
+    for &b in hero_bets {
+        match b {
+            BetSizeSpec::AllIn => {
+                has_ai = true;
+                all_fracs.push(s_f64);
+            }
+            BetSizeSpec::PotFraction(f) => {
+                let fc = f.clamp(0.10, 4.0);
+                non_ai.push(fc);
+                all_fracs.push((fc as f64).min(s_f64));
+            }
+            BetSizeSpec::Geometric {
+                max_pot_fraction, ..
+            } => {
+                let fc = max_pot_fraction.min(spr).clamp(0.10, 4.0);
+                non_ai.push(fc);
+                all_fracs.push((fc as f64).min(s_f64));
+            }
+        }
+    }
+    all_fracs.sort_by(|a, b| a.total_cmp(b));
+    let xis: Vec<f32> = all_fracs.iter().map(|&f| (1.0 + f).ln().min(3.5) as f32).collect();
+
+    c[0] = (non_ai.len() as f32) / 3.0;
+    c[1] = if has_ai { 1.0 } else { 0.0 };
+    c[2] = if hero_bets.is_empty() { 1.0 } else { 0.0 };
+    c[3] = if all_fracs.iter().any(|&f| f <= 0.25) { 1.0 } else { 0.0 };
+    c[4] = if all_fracs.iter().any(|&f| f > 0.25 && f <= 0.55) { 1.0 } else { 0.0 };
+    c[5] = if all_fracs.iter().any(|&f| f > 0.55 && f <= 1.15) { 1.0 } else { 0.0 };
+    c[6] = if has_ai || all_fracs.iter().any(|&f| f > 1.15) { 1.0 } else { 0.0 };
+
+    if !xis.is_empty() {
+        let xi_min = xis[0];
+        let xi_max = *xis.last().unwrap();
+        let xi_mid = if xis.len() >= 3 {
+            xis[1]
+        } else {
+            0.5 * (xi_min + xi_max)
+        };
+        c[7] = xi_min;
+        c[8] = xi_max;
+        c[9] = xi_mid;
+        c[10] = (xi_max - xi_min).max(0.0);
+        c[11] = xis
+            .iter()
+            .map(|&x| (x - geo_xi).abs())
+            .fold(2.0f32, f32::min)
+            .min(2.0);
+        c[12] = if kink_xi > 0.01 {
+            xis.iter()
+                .map(|&x| (x - kink_xi).abs())
+                .fold(2.0f32, f32::min)
+                .min(2.0)
+        } else {
+            1.0
+        };
+    } else {
+        c[11] = 2.0;
+        c[12] = 1.0;
+    }
+
+    let r1_opt = hero_raises.iter().find_map(|&r| match r {
+        RaiseSizeSpec::PotFraction(f) | RaiseSizeSpec::StreetPotFraction(f) => Some(f as f64),
+        RaiseSizeSpec::AllIn => Some(s_f64),
+        _ => None,
+    });
+    let r1 = r1_opt.unwrap_or(0.85) as f32;
+    c[13] = (1.0 + r1.clamp(0.40, 3.0)).ln();
+    c[14] = (hero_bets.len() as f32) / 4.0;
+    c[15] = if apply_on_donk { 1.0 } else { 0.0 };
+
+    // [16..18]: Tree complexity proxies (B6 fix!)
+    let n_hero_acts = hero_bets.len() + hero_raises.len();
+    let est_leaves = 4.0 + 3.0 * (hero_bets.len() as f32) + 2.0 * (hero_raises.len() as f32);
+    c[16] = (n_hero_acts as f32) / 6.0;
+    c[17] = est_leaves / 20.0;
+
+    // [18..38]: 20-dim Strictly Independently Affine-Invariant Local-BF Curve Primitives!
+    // Identically 0.0 in zero-rake ChipEV -> exact warm-start & zero noise on 200BB Cash!
+    if !curve.is_chipev {
+        let h_oop = hero == Player::Oop;
+        let v_oop = !h_oop;
+        if !all_fracs.is_empty() {
+            let f_min = all_fracs[0];
+            let f_max = *all_fracs.last().unwrap();
+            let bf_h_min = curve.ell_bf_call(h_oop, f_min);
+            let bf_v_min = curve.ell_bf_call(v_oop, f_min);
+            let rp_v_min = curve.calling_risk_premium(v_oop, f_min);
+            let ct_h_min = curve.c_tax(h_oop, f_min);
+
+            let bf_h_max = curve.ell_bf_call(h_oop, f_max);
+            let bf_v_max = curve.ell_bf_call(v_oop, f_max);
+            let rp_v_max = curve.calling_risk_premium(v_oop, f_max);
+            let sat_h_max = curve.sigma_sat(h_oop, f_max);
+            let ct_h_max = curve.c_tax(h_oop, f_max);
+
+            let mut peak_coercion = f64::NEG_INFINITY;
+            for &f in &all_fracs {
+                let adv = curve.calling_risk_premium(v_oop, f)
+                    - curve.calling_risk_premium(h_oop, f);
+                if adv > peak_coercion {
+                    peak_coercion = adv;
+                }
+            }
+            if !peak_coercion.is_finite() {
+                peak_coercion = 0.0;
+            }
+            let reaches_ai = if has_ai || f_max >= s_f64 * 0.999 {
+                1.0
+            } else {
+                0.0
+            };
+
+            c[18] = bf_h_min as f32;
+            c[19] = bf_v_min as f32;
+            c[20] = rp_v_min as f32;
+            c[21] = ct_h_min as f32;
+
+            c[22] = bf_h_max as f32;
+            c[23] = bf_v_max as f32;
+            c[24] = rp_v_max as f32;
+            c[25] = sat_h_max as f32;
+            c[26] = ct_h_max as f32;
+
+            c[27] = (bf_v_max - bf_v_min) as f32;
+            c[28] = (bf_h_max - bf_h_min) as f32;
+            c[29] = (rp_v_max - rp_v_min) as f32;
+            c[30] = peak_coercion as f32;
+
+            c[31] = curve.c_tax(v_oop, f_max) as f32;
+            c[32] = (reaches_ai * curve.delta_ko(h_oop)) as f32;
+            c[33] = (reaches_ai * curve.delta_bust(h_oop)) as f32;
+        }
+        if let Some(fr) = r1_opt {
+            let fr_c = fr.clamp(0.10, s_f64);
+            c[34] = curve.ell_bf_call(h_oop, fr_c) as f32;
+            c[35] = curve.ell_bf_call(v_oop, fr_c) as f32;
+            c[36] = curve.calling_risk_premium(v_oop, fr_c) as f32;
+            c[37] = curve.sigma_sat(h_oop, fr_c) as f32;
+        }
+    }
+    c
 }
 
 /// Extract `84` strictly public, suit-invariant, private-hand-blind features for both
@@ -436,7 +891,7 @@ pub struct MlpSizingPriorModel {
     pub head_b: Vec<f32>,
 }
 
-/// Phase 3B v3 Two-Tower Candidate-Scoring Critic `Q_theta(s, T_H)` (`PDRCR001`).
+/// Phase 3B v3 / v3.1 Two-Tower Candidate-Scoring Critic `Q_theta(s, T_H)` (`PDRCR001` | `PDRCR002`).
 #[derive(Debug, Clone)]
 pub struct PlanCriticModel {
     pub in_dim: usize,
@@ -446,6 +901,8 @@ pub struct PlanCriticModel {
     pub embed_dim: usize,
     pub cand_h: usize,
     pub inter_h: usize,
+    /// `false` for legacy `PDRCR001` (`cat([hs*hc, hc])`); `true` for `PDRCR002` (`cat([hs*hc, hs-hc])`, B2 fix!).
+    pub use_diff_interaction: bool,
     pub feat_mean: Vec<f32>,
     pub feat_inv_std: Vec<f32>,
     pub s_fc1_w: Vec<f32>,
@@ -466,12 +923,13 @@ pub struct PlanCriticModel {
     pub i_out_b: f32,
 }
 
-/// Unified Mode C Sizing-Prior / Critic network (`PDRSP001` v1 | `PDRSP002` v2 | `PDRCR001` v3).
+/// Unified Mode C Sizing-Prior / Critic network (`PDRSP001` | `PDRSP002` | `PDRCR001` | `PDRCR002`).
 #[derive(Debug, Clone)]
 pub enum AcmSizingPriorNet {
     V1(MlpSizingPriorModel),
     V2(MlpSizingPriorModel),
     V3Critic(PlanCriticModel),
+    V31Critic(PlanCriticModel),
 }
 
 fn read_u32_le<R: Read>(r: &mut R) -> Result<u32, String> {
@@ -628,7 +1086,12 @@ impl MlpSizingPriorModel {
 }
 
 impl PlanCriticModel {
-    fn load_body<R: Read>(r: &mut R) -> Result<Self, String> {
+    fn load_body<R: Read>(
+        r: &mut R,
+        expected_in: usize,
+        expected_cand: usize,
+        use_diff_interaction: bool,
+    ) -> Result<Self, String> {
         let in_dim = read_u32_le(r)? as usize;
         let cand_dim = read_u32_le(r)? as usize;
         let h1 = read_u32_le(r)? as usize;
@@ -636,8 +1099,8 @@ impl PlanCriticModel {
         let embed_dim = read_u32_le(r)? as usize;
         let cand_h = read_u32_le(r)? as usize;
         let inter_h = read_u32_le(r)? as usize;
-        if in_dim != SIZING_PRIOR_FEAT_DIM
-            || cand_dim != CAND_FEAT_DIM
+        if in_dim != expected_in
+            || cand_dim != expected_cand
             || h1 == 0
             || h2 == 0
             || embed_dim == 0
@@ -645,7 +1108,7 @@ impl PlanCriticModel {
             || inter_h == 0
         {
             return Err(format!(
-                "invalid PlanCriticModel dims in={in_dim} cand={cand_dim} h=({h1},{h2},{embed_dim},{cand_h},{inter_h})"
+                "invalid PlanCriticModel dims in={in_dim} (exp {expected_in}) cand={cand_dim} (exp {expected_cand}) h=({h1},{h2},{embed_dim},{cand_h},{inter_h})"
             ));
         }
         let feat_mean = read_f32_vec_le(r, in_dim)?;
@@ -674,6 +1137,7 @@ impl PlanCriticModel {
             embed_dim,
             cand_h,
             inter_h,
+            use_diff_interaction,
             feat_mean,
             feat_inv_std,
             s_fc1_w,
@@ -695,8 +1159,8 @@ impl PlanCriticModel {
         })
     }
 
-    fn save<W: Write>(&self, w: &mut W) -> Result<(), String> {
-        w.write_all(PDRCR_MAGIC)
+    fn save_with_magic<W: Write>(&self, w: &mut W, magic: &[u8; 8]) -> Result<(), String> {
+        w.write_all(magic)
             .map_err(|e| format!("write magic: {e}"))?;
         write_u32_le(w, self.in_dim as u32)?;
         write_u32_le(w, self.cand_dim as u32)?;
@@ -727,9 +1191,10 @@ impl PlanCriticModel {
     }
 
     /// Encode state ONCE (`~0.015 ms`) -> `(h_s[embed_dim], p_vil_counter)`.
-    pub fn encode_state(&self, feat: &[f32; SIZING_PRIOR_FEAT_DIM]) -> (Vec<f32>, f32) {
-        let mut x = [0.0f32; SIZING_PRIOR_FEAT_DIM];
-        for i in 0..SIZING_PRIOR_FEAT_DIM {
+    pub fn encode_state(&self, feat: &[f32]) -> (Vec<f32>, f32) {
+        debug_assert_eq!(feat.len(), self.in_dim);
+        let mut x = vec![0.0f32; self.in_dim];
+        for i in 0..self.in_dim {
             x[i] = ((feat[i] - self.feat_mean[i]) * self.feat_inv_std[i]).clamp(-8.0, 8.0);
         }
         let mut z1 = vec![0.0f32; self.h1];
@@ -768,7 +1233,8 @@ impl PlanCriticModel {
     }
 
     /// Score one candidate action plan against pre-encoded state `hs` (`~0.003 ms`).
-    pub fn score_candidate(&self, hs: &[f32], cand: &[f32; CAND_FEAT_DIM]) -> f32 {
+    pub fn score_candidate(&self, hs: &[f32], cand: &[f32]) -> f32 {
+        debug_assert_eq!(cand.len(), self.cand_dim);
         let mut c1 = vec![0.0f32; self.cand_h];
         for o in 0..self.cand_h {
             let row = &self.c_fc1_w[o * self.cand_dim..(o + 1) * self.cand_dim];
@@ -789,9 +1255,17 @@ impl PlanCriticModel {
         }
         let d = self.embed_dim;
         let mut inter_in = vec![0.0f32; 2 * d];
-        for j in 0..d {
-            inter_in[j] = hs[j] * hc[j];
-            inter_in[d + j] = hc[j];
+        if self.use_diff_interaction {
+            // B2 fix: remove unconditioned `hc` bypass so candidate cannot win regardless of state!
+            for j in 0..d {
+                inter_in[j] = hs[j] * hc[j];
+                inter_in[d + j] = hs[j] - hc[j];
+            }
+        } else {
+            for j in 0..d {
+                inter_in[j] = hs[j] * hc[j];
+                inter_in[d + j] = hc[j];
+            }
         }
         let mut q = self.i_out_b;
         for o in 0..self.inter_h {
@@ -804,6 +1278,136 @@ impl PlanCriticModel {
         }
         q
     }
+}
+
+/// Build the upgraded `PDRCR002` Flop candidate menu `M_Flop(s)` (fixes B1 missing overbet pairs,
+/// `Donk1.00`, `XR1.55`, AND adds ICM satellite/coercer/PKO plans when `curve` triggers!).
+pub fn build_flop_critic_menu_v2(
+    spr: f32,
+    hero: Player,
+    can_donk: bool,
+    geo_frac: f32,
+    kink_frac: Option<f32>,
+    curve: &HuUtilityCurve,
+) -> Vec<(String, Vec<BetSizeSpec>, bool, Vec<RaiseSizeSpec>)> {
+    let h_oop = hero == Player::Oop;
+    let is_coercer = !curve.is_chipev
+        && (curve.ell_bf_call(!h_oop, curve.spr) - curve.ell_bf_call(h_oop, curve.spr) > 0.55
+            || curve.delta_ko(h_oop) > 0.25);
+    let is_sat_cliff = !curve.is_chipev
+        && (curve.ell_bf_call(!h_oop, curve.spr) - curve.ell_bf_call(!h_oop, 0.25f64.min(curve.spr))
+            > 0.35
+            || curve.sigma_sat(h_oop, 0.5f64.min(curve.spr)) < -0.45);
+    let allow_ai = spr <= 6.5 || (is_coercer && spr <= 10.0);
+    let std_r = |rf: f32| -> Vec<RaiseSizeSpec> {
+        let mut v = vec![RaiseSizeSpec::PotFraction(rf)];
+        if spr <= 4.5 || (is_coercer && spr <= 7.5) {
+            v.push(RaiseSizeSpec::AllIn);
+        }
+        v
+    };
+    let mut out = Vec::new();
+    if hero == Player::Oop && can_donk {
+        for rf in [0.50f32, 0.85, 1.25, 1.55] {
+            out.push((
+                format!("OOP-Q:NoDonk+XR{rf:.2}"),
+                Vec::new(),
+                true,
+                std_r(rf),
+            ));
+        }
+        for df in [0.18f32, 0.28, 0.45, 0.70, 1.00] {
+            if df < spr * 0.92 {
+                for rf in [0.55f32, 0.85, 1.25] {
+                    out.push((
+                        format!("OOP-Q:Donk{df:.2}+XR{rf:.2}"),
+                        vec![BetSizeSpec::PotFraction(df)],
+                        true,
+                        std_r(rf),
+                    ));
+                }
+            }
+        }
+        if is_sat_cliff && 0.12 < spr * 0.92 {
+            out.push((
+                "OOP-Q:Donk0.12+XR0.85".into(),
+                vec![BetSizeSpec::PotFraction(0.12)],
+                true,
+                std_r(0.85),
+            ));
+        }
+        return out;
+    }
+
+    let tag = if hero == Player::Ip { "IP-Q" } else { "OOP-Q" };
+    let r85 = std_r(0.85);
+    let mut push_bets = |bets: Vec<BetSizeSpec>| {
+        let cb = dedup_bets(bets, spr);
+        if cb.is_empty() {
+            return;
+        }
+        let lbl = cb.iter().map(|&b| fmt_bet(b)).collect::<Vec<_>>().join(",");
+        let name = format!("{tag}:{}S({lbl})", cb.len());
+        if !out.iter().any(|(n, _, _, _)| n == &name) {
+            out.push((name, cb, false, r85.clone()));
+        }
+    };
+
+    if is_sat_cliff && 0.12 < spr * 0.92 {
+        push_bets(vec![BetSizeSpec::PotFraction(0.12)]);
+    }
+    for f in [0.18f32, 0.25, 0.35, 0.50, 0.67, 0.95, 1.35, 1.60] {
+        if f < spr * 0.92 {
+            push_bets(vec![BetSizeSpec::PotFraction(f)]);
+        }
+    }
+    let g3 = geo_frac.clamp(0.18, 1.65);
+    if g3 < spr * 0.92 {
+        push_bets(vec![BetSizeSpec::PotFraction(g3)]);
+    }
+    if let Some(kf) = kink_frac {
+        let kc = kf.clamp(0.18, 1.65);
+        if kc < spr * 0.92 {
+            push_bets(vec![BetSizeSpec::PotFraction(kc)]);
+        }
+    }
+    if allow_ai {
+        push_bets(vec![BetSizeSpec::AllIn]);
+    }
+
+    // 2-size polarized pairs (B1 fix: adds (0.48,1.65), (0.67,1.50), (0.75,1.60), (g3,1.65*g3)!)
+    let g3_hi = (1.65 * g3).min(1.65);
+    for (a, b) in [
+        (0.18f32, 0.75f32),
+        (0.18, 1.35),
+        (0.25, 0.75),
+        (0.25, g3.max(0.65)),
+        (0.25, 1.35),
+        (0.33, 1.00),
+        (0.33, 1.50),
+        (0.48, 1.65),
+        (0.50, 1.35),
+        (0.67, 1.50),
+        (0.75, 1.60),
+        (g3.min(0.95), g3_hi),
+    ] {
+        if a < b * 0.85 && b < spr * 0.92 {
+            push_bets(vec![BetSizeSpec::PotFraction(a), BetSizeSpec::PotFraction(b)]);
+        }
+    }
+    if allow_ai {
+        let ai_pairs: &[f32] = if is_sat_cliff {
+            &[0.12, 0.20, 0.35, 0.55]
+        } else {
+            &[0.18, 0.28, 0.55]
+        };
+        for &a in ai_pairs {
+            if a < spr * 0.75 {
+                push_bets(vec![BetSizeSpec::PotFraction(a), BetSizeSpec::AllIn]);
+            }
+        }
+    }
+    out
 }
 
 /// Build the rich continuous-anchored Flop candidate menu `M_Flop(s)` (~15-22 plans) for v3 Critic.
@@ -1089,7 +1693,19 @@ impl AcmSizingPriorNet {
                 SIZING_PRIOR_V2_OUT_DIM,
             )?))
         } else if &magic == PDRCR_MAGIC {
-            Ok(Self::V3Critic(PlanCriticModel::load_body(&mut r)?))
+            Ok(Self::V3Critic(PlanCriticModel::load_body(
+                &mut r,
+                SIZING_PRIOR_FEAT_DIM,
+                CAND_FEAT_DIM,
+                false,
+            )?))
+        } else if &magic == PDRCR2_MAGIC {
+            Ok(Self::V31Critic(PlanCriticModel::load_body(
+                &mut r,
+                CRITIC_V2_STATE_DIM,
+                CRITIC_V2_CAND_DIM,
+                true,
+            )?))
         } else {
             Err(format!("unknown AcmSizingPriorNet magic {magic:?}"))
         }
@@ -1103,7 +1719,8 @@ impl AcmSizingPriorNet {
         match self {
             Self::V1(m) => m.save_with_magic(&mut w, PDRSP_MAGIC)?,
             Self::V2(m) => m.save_with_magic(&mut w, PDRSP2_MAGIC)?,
-            Self::V3Critic(c) => c.save(&mut w)?,
+            Self::V3Critic(c) => c.save_with_magic(&mut w, PDRCR_MAGIC)?,
+            Self::V31Critic(c) => c.save_with_magic(&mut w, PDRCR2_MAGIC)?,
         }
         w.flush().map_err(|e| format!("flush: {e}"))?;
         Ok(())
@@ -1123,8 +1740,6 @@ impl AcmSizingPriorNet {
         let t0 = Instant::now();
         let eff_stack = pub_state.oop_stack.min(pub_state.ip_stack);
         let spr = eff_stack as f32 / pub_state.pot.max(1) as f32;
-        let feat = extract_sizing_prior_features(pub_state, oop_range, ip_range, hero, icm, rake)?;
-
         let (vil_bets, vil_donks, mut vil_raises, _) =
             villain_deterrence_grid(spr, hero, pub_state.can_donk);
         let is_oop_donk = hero == Player::Oop && pub_state.can_donk;
@@ -1133,7 +1748,45 @@ impl AcmSizingPriorNet {
         };
 
         let (mut name, hero_bets, hero_raises, p_vc) = match self {
+            Self::V31Critic(critic) => {
+                let curve = build_curve_for_state(pub_state, icm, rake);
+                let feat2 = extract_critic_v2_state_features(
+                    pub_state, oop_range, ip_range, hero, &curve, rake,
+                )?;
+                let (hs, p_vc) = critic.encode_state(&feat2);
+                let geo_xi = feat2[77];
+                let kink_xi = feat2[96];
+                let geo_frac = (geo_xi.exp() - 1.0).max(0.18);
+                let kink_frac = if kink_xi > 0.01 {
+                    Some(kink_xi.exp() - 1.0)
+                } else {
+                    None
+                };
+                let menu = build_flop_critic_menu_v2(
+                    spr,
+                    hero,
+                    pub_state.can_donk,
+                    geo_frac,
+                    kink_frac,
+                    &curve,
+                );
+                let mut best_idx = 0usize;
+                let mut best_q = f32::NEG_INFINITY;
+                for (idx, (_, bets, on_donk, raises)) in menu.iter().enumerate() {
+                    let cf = encode_critic_v2_candidate_features(
+                        bets, raises, *on_donk, hero, spr, geo_xi, kink_xi, &curve,
+                    );
+                    let q = critic.score_candidate(&hs, &cf);
+                    if q > best_q {
+                        best_q = q;
+                        best_idx = idx;
+                    }
+                }
+                let (nm, hb, _, hr) = menu.into_iter().nth(best_idx).unwrap();
+                (nm, hb, hr, p_vc)
+            }
             Self::V1(m) => {
+                let feat = extract_sizing_prior_features(pub_state, oop_range, ip_range, hero, icm, rake)?;
                 let out = m.forward_vec(&feat);
                 let p_ai = sigmoid(out[4]);
                 let p_vc = sigmoid(out[9]);
@@ -1190,6 +1843,7 @@ impl AcmSizingPriorNet {
             }
             Self::V2(m) => {
                 // Topology-Conditioned Monotone-Gap Head (`14` outputs, ZERO k=1/2/3 interference!)
+                let feat = extract_sizing_prior_features(pub_state, oop_range, ip_range, hero, icm, rake)?;
                 let out = m.forward_vec(&feat);
                 let p_ai = sigmoid(out[4]);
                 let p_vc = sigmoid(out[12]);
@@ -1247,6 +1901,7 @@ impl AcmSizingPriorNet {
                 }
             }
             Self::V3Critic(critic) => {
+                let feat = extract_sizing_prior_features(pub_state, oop_range, ip_range, hero, icm, rake)?;
                 let (hs, p_vc) = critic.encode_state(&feat);
                 let geo_xi = feat[77];
                 let kink_xi = feat[82];
@@ -1320,7 +1975,6 @@ impl AcmSizingPriorNet {
         let t0 = Instant::now();
         let eff_stack = pub_state.oop_stack.min(pub_state.ip_stack);
         let spr = eff_stack as f32 / pub_state.pot.max(1) as f32;
-        let feat = extract_sizing_prior_features(pub_state, oop_range, ip_range, hero, icm, rake)?;
 
         let (vil_bets, vil_donks, mut vil_raises, _) =
             turn_villain_deterrence_grid(spr, hero, pub_state.can_donk);
@@ -1330,7 +1984,38 @@ impl AcmSizingPriorNet {
         };
 
         let (mut name, hero_bets, hero_raises, p_vc) = match self {
+            Self::V31Critic(critic) => {
+                let curve = build_curve_for_state(pub_state, icm, rake);
+                let feat2 = extract_critic_v2_state_features(
+                    pub_state, oop_range, ip_range, hero, &curve, rake,
+                )?;
+                let (hs, p_vc) = critic.encode_state(&feat2);
+                let geo_xi = feat2[77];
+                let kink_xi = feat2[96];
+                let geo_frac = (geo_xi.exp() - 1.0).max(0.15);
+                let kink_frac = if kink_xi > 0.01 {
+                    Some(kink_xi.exp() - 1.0)
+                } else {
+                    None
+                };
+                let menu = build_turn_critic_menu(spr, hero, pub_state.can_donk, geo_frac, kink_frac);
+                let mut best_idx = 0usize;
+                let mut best_q = f32::NEG_INFINITY;
+                for (idx, (_, bets, on_donk, raises)) in menu.iter().enumerate() {
+                    let cf = encode_critic_v2_candidate_features(
+                        bets, raises, *on_donk, hero, spr, geo_xi, kink_xi, &curve,
+                    );
+                    let q = critic.score_candidate(&hs, &cf);
+                    if q > best_q {
+                        best_q = q;
+                        best_idx = idx;
+                    }
+                }
+                let (nm, hb, _, hr) = menu.into_iter().nth(best_idx).unwrap();
+                (nm, hb, hr, p_vc)
+            }
             Self::V1(m) => {
+                let feat = extract_sizing_prior_features(pub_state, oop_range, ip_range, hero, icm, rake)?;
                 let out = m.forward_vec(&feat);
                 let p_ai = sigmoid(out[4]);
                 let p_vc = sigmoid(out[9]);
@@ -1399,6 +2084,7 @@ impl AcmSizingPriorNet {
             }
             Self::V2(m) => {
                 // Topology-Conditioned Monotone-Gap Head (`14` outputs, ZERO k=1/2/3 interference!)
+                let feat = extract_sizing_prior_features(pub_state, oop_range, ip_range, hero, icm, rake)?;
                 let out = m.forward_vec(&feat);
                 let p_ai = sigmoid(out[4]);
                 let p_vc = sigmoid(out[12]);
@@ -1480,6 +2166,7 @@ impl AcmSizingPriorNet {
                 }
             }
             Self::V3Critic(critic) => {
+                let feat = extract_sizing_prior_features(pub_state, oop_range, ip_range, hero, icm, rake)?;
                 let (hs, p_vc) = critic.encode_state(&feat);
                 let geo_xi = feat[77];
                 let kink_xi = feat[82];
@@ -1663,12 +2350,12 @@ fn sample_preflop_ranges(
 ) -> (RangeSpec, RangeSpec, f32, bool) {
     let u = rng.next_f32();
     let (line, lo_spr, hi_spr, can_donk): (&[HunlAction], f32, f32, bool) = if u < 0.42 {
-        (&[HunlAction::BetTo(250), HunlAction::Call], 6.0, 40.0, true)
+        (&[HunlAction::BetTo(250), HunlAction::Call], 6.0, 55.0, true)
     } else if u < 0.72 {
         (
             &[HunlAction::BetTo(250), HunlAction::BetTo(900), HunlAction::Call],
             2.5,
-            14.0,
+            16.0,
             false,
         )
     } else if u < 0.88 {
@@ -1680,11 +2367,11 @@ fn sample_preflop_ranges(
                 HunlAction::Call,
             ],
             1.0,
-            5.5,
+            6.5,
             true,
         )
     } else {
-        (&[HunlAction::Call, HunlAction::Check], 10.0, 45.0, false)
+        (&[HunlAction::Call, HunlAction::Check], 10.0, 65.0, false)
     };
     let mut st = HunlState::new_slumbot_hand();
     let mut belief = BeliefState::uniform();
@@ -1941,15 +2628,16 @@ pub fn generate_sizing_prior_dataset(
 }
 
 struct CriticSpotGroup {
-    state_feat: [f32; SIZING_PRIOR_FEAT_DIM],
+    state_feat: [f32; CRITIC_V2_STATE_DIM],
     street_is_turn: f32,
     vil_counter_flag: f32,
-    cands: Vec<([f32; CAND_FEAT_DIM], f32, f32)>, // (cand_feat, ev_pot, bilevel_score)
+    cands: Vec<([f32; CRITIC_V2_CAND_DIM], f32, f32)>, // (cand_feat, ev_pot, bilevel_score)
 }
 
-/// Generate Phase 3B v3 Candidate-Scoring Critic dataset (`PDRCRD01`) containing ALL Mode B
-/// evaluated candidates PLUS diverse contrastive negative candidates (~7-10 plans per spot ->
-/// ~50,000+ labeled `(state, plan, ev_pot, score)` tuples across ChipEV, ICM, and Capped Rake!).
+/// Generate `PDRCRD02` (v3.1 / ICM-ready) Candidate-Scoring Critic dataset evaluating the EXACT
+/// inference menu (`build_flop_critic_menu_v2` / `build_turn_critic_menu`) + Mode B continuous
+/// discoveries on matched compact ranges (`K=48, it=24` Flop; `K=28, it=20` Turn) with full `+V`
+/// re-evaluation across ALL small-bet plans and asymmetric ICM / Satellite / ChipEV / Rake spots!
 #[allow(clippy::too_many_arguments)]
 pub fn generate_plan_critic_dataset(
     flop_vnet: Arc<dyn LeafValueEvaluator>,
@@ -1961,34 +2649,94 @@ pub fn generate_plan_critic_dataset(
 ) -> Result<(), String> {
     let started = Instant::now();
     let supports_curve = flop_vnet.supports_utility_curve();
-    let flop_gp_cfg = GamePlanConfig::default();
-    let turn_gp_cfg = TurnGamePlanConfig::default();
+    let flop_gp_cfg = GamePlanConfig {
+        scout_target_combos: 48,
+        scout_iterations: 24,
+        kappa_leaf: 0.0012,
+        max_raises: 2,
+    };
+    let turn_gp_cfg = TurnGamePlanConfig {
+        scout_target_combos: 28,
+        scout_iterations: 20,
+        kappa_leaf: 0.00025,
+        max_raises: 1,
+    };
     let done_flop = AtomicUsize::new(0);
     let done_turn = AtomicUsize::new(0);
 
     let encode_evals = |evals: &[EvaluatedPlanCandidate],
+                        hero: Player,
                         spr: f32,
-                        feat: &[f32; SIZING_PRIOR_FEAT_DIM]|
-     -> Vec<([f32; CAND_FEAT_DIM], f32, f32)> {
+                        feat: &[f32; CRITIC_V2_STATE_DIM],
+                        curve: &HuUtilityCurve|
+     -> Vec<([f32; CRITIC_V2_CAND_DIM], f32, f32)> {
         let geo_xi = feat[77];
-        let kink_xi = feat[82];
+        let kink_xi = feat[96];
         evals
             .iter()
             .map(|e| {
                 (
-                    encode_candidate_plan_features(
+                    encode_critic_v2_candidate_features(
                         &e.hero_bets,
                         &e.hero_raises,
                         e.hero_apply_on_donk,
+                        hero,
                         spr,
                         geo_xi,
                         kink_xi,
+                        curve,
                     ),
                     e.ev_pot,
                     e.score,
                 )
             })
             .collect()
+    };
+
+    let sample_tourney_icm = |rng: &mut SplitMix, pot: u32, eff: u32| -> (u32, u32, Option<IcmConfig>) {
+        let regime = rng.next_f32();
+        let (oop_s, ip_s) = if regime < 0.35 {
+            // Equal-ish stacks
+            (eff, eff)
+        } else if regime < 0.68 {
+            // Asymmetric big-stack coercer vs covered hostage (`1.5x–4.5x`)
+            let mult = 1.5 + 3.0 * rng.next_f32();
+            let big = ((eff as f32) * mult).round() as u32;
+            if rng.next_f32() < 0.5 {
+                (big, eff)
+            } else {
+                (eff, big)
+            }
+        } else {
+            // Extreme satellite / FT stack disparity (`2.5x–6.0x`)
+            let mult = 2.5 + 3.5 * rng.next_f32();
+            let big = ((eff as f32) * mult).round() as u32;
+            if rng.next_f32() < 0.5 {
+                (big, eff)
+            } else {
+                (eff, big)
+            }
+        };
+        let payouts = if regime >= 0.68 {
+            // Flat satellite bubble (4-left, 3 equal seats!)
+            vec![1.0, 1.0, 1.0]
+        } else if regime >= 0.45 {
+            // Steep 4-max bubble (3 paid)
+            vec![50.0, 30.0, 20.0]
+        } else {
+            // 5-max FT bubble (3 paid, 2 bystanders)
+            vec![50.0, 30.0, 20.0]
+        };
+        let s3 = (eff as f64) * (0.4 + 1.6 * rng.next_f32() as f64);
+        let s4 = (eff as f64) * (0.5 + 2.2 * rng.next_f32() as f64);
+        let others = if regime < 0.45 {
+            let s5 = (eff as f64) * (0.3 + 1.2 * rng.next_f32() as f64);
+            vec![s3, s4, s5]
+        } else {
+            vec![s3, s4]
+        };
+        let icm = IcmConfig::new(pot, oop_s, ip_s, others, payouts).ok();
+        (oop_s, ip_s, icm)
     };
 
     let mut groups: Vec<CriticSpotGroup> = Vec::with_capacity((num_flop_spots + num_turn_spots) * 2);
@@ -2005,15 +2753,16 @@ pub fn generate_plan_critic_dataset(
                 sample_preflop_ranges(&mut rng, preflop_bp.as_deref(), &board);
             let pot = 1000u32;
             let u_fmt = rng.next_f32();
-            let (icm_opt, rake) = if supports_curve && u_fmt < 0.22 {
-                spr = (1.2f32.ln() + rng.next_f32() * (7.0f32.ln() - 1.2f32.ln())).exp();
-                let eff = ((pot as f32) * spr).round() as u32;
-                let s3 = (eff as f64) * (0.4 + 1.4 * rng.next_f32() as f64);
-                let s4 = (eff as f64) * (0.6 + 2.0 * rng.next_f32() as f64);
-                let icm = IcmConfig::new(pot, eff, eff, vec![s3, s4], vec![50.0, 30.0, 20.0]).ok();
-                (icm, RakeConfig::NONE)
-            } else if supports_curve && u_fmt < 0.32 {
+            let (oop_s, ip_s, icm_opt, rake) = if supports_curve && u_fmt < 0.25 {
+                spr = (1.2f32.ln() + rng.next_f32() * (7.5f32.ln() - 1.2f32.ln())).exp();
+                let eff = ((pot as f32) * spr).round().max(200.0) as u32;
+                let (os, is, icm) = sample_tourney_icm(&mut rng, pot, eff);
+                (os, is, icm, RakeConfig::NONE)
+            } else if supports_curve && u_fmt < 0.35 {
+                let eff = ((pot as f32) * spr).round().max(200.0) as u32;
                 (
+                    eff,
+                    eff,
                     None,
                     RakeConfig {
                         rate: 0.05,
@@ -2022,15 +2771,15 @@ pub fn generate_plan_critic_dataset(
                     },
                 )
             } else {
-                (None, RakeConfig::NONE)
+                let eff = ((pot as f32) * spr).round().max(200.0) as u32;
+                (eff, eff, None, RakeConfig::NONE)
             };
-            let eff = ((pot as f32) * spr).round().max(200.0) as u32;
             let pub_st = PublicState {
                 street: Street::Flop,
                 board,
                 pot,
-                oop_stack: eff,
-                ip_stack: eff,
+                oop_stack: oop_s,
+                ip_stack: ip_s,
                 oop_street_commit: 0,
                 ip_street_commit: 0,
                 last_raise_size: 0,
@@ -2039,18 +2788,33 @@ pub fn generate_plan_critic_dataset(
                 can_donk,
                 player: Player::Oop,
             };
+            let curve = build_curve_for_state(&pub_st, icm_opt.as_ref(), rake);
+            let eff_spr = (oop_s.min(ip_s) as f32) / (pot as f32);
             let mut local = Vec::with_capacity(2);
             for hero in [Player::Oop, Player::Ip] {
-                if let (Ok(feat), Ok((plan, evals))) = (
-                    extract_sizing_prior_features(
-                        &pub_st,
-                        &oop_r,
-                        &ip_r,
+                if let Ok(feat) = extract_critic_v2_state_features(
+                    &pub_st,
+                    &oop_r,
+                    &ip_r,
+                    hero,
+                    &curve,
+                    rake,
+                ) {
+                    let geo_frac = (feat[77].exp() - 1.0).max(0.18);
+                    let kink_frac = if feat[96] > 0.01 {
+                        Some(feat[96].exp() - 1.0)
+                    } else {
+                        None
+                    };
+                    let menu = build_flop_critic_menu_v2(
+                        eff_spr,
                         hero,
-                        icm_opt.as_ref(),
-                        rake,
-                    ),
-                    plan_flop_game_tree_v2_with_evals(
+                        pub_st.can_donk,
+                        geo_frac,
+                        kink_frac,
+                        &curve,
+                    );
+                    if let Ok((plan, evals)) = plan_flop_game_tree_v2_with_menu(
                         &pub_st,
                         &oop_r,
                         &ip_r,
@@ -2059,23 +2823,24 @@ pub fn generate_plan_critic_dataset(
                         icm_opt.as_ref(),
                         rake,
                         flop_gp_cfg,
-                        true,
-                    ),
-                ) {
-                    if evals.len() >= 2 {
-                        local.push(CriticSpotGroup {
-                            state_feat: feat,
-                            street_is_turn: 0.0,
-                            vil_counter_flag: if plan.name.contains("+V") { 1.0 } else { 0.0 },
-                            cands: encode_evals(&evals, spr, &feat),
-                        });
+                        false,
+                        Some(&menu),
+                    ) {
+                        if evals.len() >= 2 {
+                            local.push(CriticSpotGroup {
+                                state_feat: feat,
+                                street_is_turn: 0.0,
+                                vil_counter_flag: if plan.name.contains("+V") { 1.0 } else { 0.0 },
+                                cands: encode_evals(&evals, hero, eff_spr, &feat, &curve),
+                            });
+                        }
                     }
                 }
             }
             let c = done_flop.fetch_add(1, Ordering::Relaxed) + 1;
             if c % 100 == 0 || c == num_flop_spots {
                 eprintln!(
-                    "  [gen-critic-data] Flop {c}/{num_flop_spots} elapsed={:.1}s",
+                    "  [gen-critic-data-v2] Flop {c}/{num_flop_spots} elapsed={:.1}s",
                     started.elapsed().as_secs_f64()
                 );
             }
@@ -2102,15 +2867,16 @@ pub fn generate_plan_critic_dataset(
             let pot = 1000u32;
             let mut spr = (1.0f32.ln() + rng.next_f32() * (14.0f32.ln() - 1.0f32.ln())).exp();
             let u_fmt = rng.next_f32();
-            let (icm_opt, rake) = if u_fmt < 0.22 {
-                spr = (1.0f32.ln() + rng.next_f32() * (5.5f32.ln() - 1.0f32.ln())).exp();
-                let eff = ((pot as f32) * spr).round() as u32;
-                let s3 = (eff as f64) * (0.4 + 1.4 * rng.next_f32() as f64);
-                let s4 = (eff as f64) * (0.6 + 2.0 * rng.next_f32() as f64);
-                let icm = IcmConfig::new(pot, eff, eff, vec![s3, s4], vec![50.0, 30.0, 20.0]).ok();
-                (icm, RakeConfig::NONE)
-            } else if u_fmt < 0.32 {
+            let (oop_s, ip_s, icm_opt, rake) = if u_fmt < 0.25 {
+                spr = (1.0f32.ln() + rng.next_f32() * (6.0f32.ln() - 1.0f32.ln())).exp();
+                let eff = ((pot as f32) * spr).round().max(200.0) as u32;
+                let (os, is, icm) = sample_tourney_icm(&mut rng, pot, eff);
+                (os, is, icm, RakeConfig::NONE)
+            } else if u_fmt < 0.35 {
+                let eff = ((pot as f32) * spr).round().max(200.0) as u32;
                 (
+                    eff,
+                    eff,
                     None,
                     RakeConfig {
                         rate: 0.05,
@@ -2119,15 +2885,15 @@ pub fn generate_plan_critic_dataset(
                     },
                 )
             } else {
-                (None, RakeConfig::NONE)
+                let eff = ((pot as f32) * spr).round().max(200.0) as u32;
+                (eff, eff, None, RakeConfig::NONE)
             };
-            let eff = ((pot as f32) * spr).round().max(200.0) as u32;
             let pub_st = PublicState {
                 street: Street::Turn,
                 board,
                 pot,
-                oop_stack: eff,
-                ip_stack: eff,
+                oop_stack: oop_s,
+                ip_stack: ip_s,
                 oop_street_commit: 0,
                 ip_street_commit: 0,
                 last_raise_size: 0,
@@ -2136,18 +2902,32 @@ pub fn generate_plan_critic_dataset(
                 can_donk,
                 player: Player::Oop,
             };
+            let curve = build_curve_for_state(&pub_st, icm_opt.as_ref(), rake);
+            let eff_spr = (oop_s.min(ip_s) as f32) / (pot as f32);
             let mut local = Vec::with_capacity(2);
             for hero in [Player::Oop, Player::Ip] {
-                if let (Ok(feat), Ok((plan, evals))) = (
-                    extract_sizing_prior_features(
-                        &pub_st,
-                        &oop_r,
-                        &ip_r,
+                if let Ok(feat) = extract_critic_v2_state_features(
+                    &pub_st,
+                    &oop_r,
+                    &ip_r,
+                    hero,
+                    &curve,
+                    rake,
+                ) {
+                    let geo_frac = (feat[77].exp() - 1.0).max(0.15);
+                    let kink_frac = if feat[96] > 0.01 {
+                        Some(feat[96].exp() - 1.0)
+                    } else {
+                        None
+                    };
+                    let menu = build_turn_critic_menu(
+                        eff_spr,
                         hero,
-                        icm_opt.as_ref(),
-                        rake,
-                    ),
-                    plan_turn_game_tree_with_evals(
+                        pub_st.can_donk,
+                        geo_frac,
+                        kink_frac,
+                    );
+                    if let Ok((plan, evals)) = plan_turn_game_tree_with_menu(
                         &pub_st,
                         &oop_r,
                         &ip_r,
@@ -2156,23 +2936,24 @@ pub fn generate_plan_critic_dataset(
                         icm_opt.as_ref(),
                         rake,
                         turn_gp_cfg,
-                        true,
-                    ),
-                ) {
-                    if evals.len() >= 2 {
-                        local.push(CriticSpotGroup {
-                            state_feat: feat,
-                            street_is_turn: 1.0,
-                            vil_counter_flag: if plan.name.contains("+V") { 1.0 } else { 0.0 },
-                            cands: encode_evals(&evals, spr, &feat),
-                        });
+                        false,
+                        Some(&menu),
+                    ) {
+                        if evals.len() >= 2 {
+                            local.push(CriticSpotGroup {
+                                state_feat: feat,
+                                street_is_turn: 1.0,
+                                vil_counter_flag: if plan.name.contains("+V") { 1.0 } else { 0.0 },
+                                cands: encode_evals(&evals, hero, eff_spr, &feat, &curve),
+                            });
+                        }
                     }
                 }
             }
             let c = done_turn.fetch_add(1, Ordering::Relaxed) + 1;
             if c % 100 == 0 || c == num_turn_spots {
                 eprintln!(
-                    "  [gen-critic-data] Turn {c}/{num_turn_spots} elapsed={:.1}s",
+                    "  [gen-critic-data-v2] Turn {c}/{num_turn_spots} elapsed={:.1}s",
                     started.elapsed().as_secs_f64()
                 );
             }
@@ -2186,11 +2967,11 @@ pub fn generate_plan_critic_dataset(
         File::create(out_path.as_ref())
             .map_err(|e| format!("create critic dataset {}: {e}", out_path.as_ref().display()))?,
     );
-    w.write_all(PDRCRD_MAGIC)
+    w.write_all(PDRCRD2_MAGIC)
         .map_err(|e| format!("write magic: {e}"))?;
     write_u32_le(&mut w, groups.len() as u32)?;
-    write_u32_le(&mut w, SIZING_PRIOR_FEAT_DIM as u32)?;
-    write_u32_le(&mut w, CAND_FEAT_DIM as u32)?;
+    write_u32_le(&mut w, CRITIC_V2_STATE_DIM as u32)?;
+    write_u32_le(&mut w, CRITIC_V2_CAND_DIM as u32)?;
     for g in &groups {
         write_f32_slice_le(&mut w, &g.state_feat)?;
         write_f32_slice_le(&mut w, &[g.street_is_turn, g.vil_counter_flag])?;
@@ -2202,7 +2983,7 @@ pub fn generate_plan_critic_dataset(
     }
     w.flush().map_err(|e| format!("flush critic dataset: {e}"))?;
     println!(
-        "Wrote {} critic spot groups ({} evaluated candidate plans, avg {:.1}/spot) to {} in {:.1}s",
+        "Wrote {} PDRCRD02 critic spot groups ({} evaluated candidate plans, avg {:.1}/spot) to {} in {:.1}s",
         groups.len(),
         total_cands,
         total_cands as f64 / groups.len().max(1) as f64,
@@ -2257,6 +3038,7 @@ mod tests {
             embed_dim,
             cand_h,
             inter_h,
+            use_diff_interaction: false,
             feat_mean: vec![0.0; in_dim],
             feat_inv_std: vec![1.0; in_dim],
             s_fc1_w: mk_w(h1 * in_dim, 11),
@@ -2276,6 +3058,245 @@ mod tests {
             i_out_w: mk_w(inter_h, 24),
             i_out_b: 0.0,
         })
+    }
+
+    fn dummy_v31_critic() -> AcmSizingPriorNet {
+        let (in_dim, cand_dim, h1, h2, embed_dim, cand_h, inter_h) = (
+            CRITIC_V2_STATE_DIM,
+            CRITIC_V2_CAND_DIM,
+            32,
+            32,
+            16,
+            16,
+            16,
+        );
+        AcmSizingPriorNet::V31Critic(PlanCriticModel {
+            in_dim,
+            cand_dim,
+            h1,
+            h2,
+            embed_dim,
+            cand_h,
+            inter_h,
+            use_diff_interaction: true,
+            feat_mean: vec![0.0; in_dim],
+            feat_inv_std: vec![1.0; in_dim],
+            s_fc1_w: mk_w(h1 * in_dim, 31),
+            s_fc1_b: mk_w(h1, 32),
+            s_fc2_w: mk_w(h2 * h1, 33),
+            s_fc2_b: mk_w(h2, 34),
+            s_fc3_w: mk_w(embed_dim * h2, 35),
+            s_fc3_b: mk_w(embed_dim, 36),
+            vc_head_w: mk_w(embed_dim, 37),
+            vc_head_b: -0.3,
+            c_fc1_w: mk_w(cand_h * cand_dim, 38),
+            c_fc1_b: mk_w(cand_h, 39),
+            c_fc2_w: mk_w(embed_dim * cand_h, 40),
+            c_fc2_b: mk_w(embed_dim, 41),
+            i_fc1_w: mk_w(inter_h * (2 * embed_dim), 42),
+            i_fc1_b: mk_w(inter_h, 43),
+            i_out_w: mk_w(inter_h, 44),
+            i_out_b: 0.0,
+        })
+    }
+
+    #[test]
+    fn pdrcr002_bit_exact_suit_pot_scale_and_independent_affine_invariance() {
+        let net = dummy_v31_critic();
+        let AcmSizingPriorNet::V31Critic(ref model) = net else {
+            unreachable!();
+        };
+        // 1. Save/load bit-exact roundtrip
+        let tmp = std::env::temp_dir().join("pokedr_test_pdrcr002.bin");
+        net.save_file(&tmp).expect("save pdrcr002");
+        let loaded = AcmSizingPriorNet::load_file(&tmp).expect("load pdrcr002");
+        let _ = std::fs::remove_file(&tmp);
+        let AcmSizingPriorNet::V31Critic(ref m2) = loaded else {
+            panic!("expected V31Critic");
+        };
+        let f_probe = [0.15f32; CRITIC_V2_STATE_DIM];
+        let c_probe = [0.25f32; CRITIC_V2_CAND_DIM];
+        let (h1, v1) = model.encode_state(&f_probe);
+        let (h2, v2) = m2.encode_state(&f_probe);
+        assert_eq!(v1.to_bits(), v2.to_bits());
+        assert_eq!(
+            model.score_candidate(&h1, &c_probe).to_bits(),
+            m2.score_candidate(&h2, &c_probe).to_bits()
+        );
+
+        let oop_s = "AA,KK,QQ,JJ,TT,99,88,77,AKs,AQs,AJs,KQs,KJs,QJs,JTs,T9s,98s,87s";
+        let ip_s = "AA,KK,QQ,JJ,TT,99,AKs,AQs,AJs,ATs,KQs,KJs,QJs,AKo,AQo,KQo";
+
+        // 2. Bit-exact suit symmetry (Flop & Turn, monotone + two-tone + paired!)
+        for (b1s, b2s, street, can_donk) in [
+            ("Ks9s3s", "Kd9d3d", Street::Flop, true),
+            ("Jh4d3d", "Js4c3c", Street::Flop, true),
+            ("9s7d4c6h", "9h7c4s6d", Street::Turn, true),
+        ] {
+            let b1 = Board::from_str(b1s).unwrap();
+            let b2 = Board::from_str(b2s).unwrap();
+            let o1 = RangeSpec::from_str(oop_s).unwrap().without_board_conflicts(&b1);
+            let i1 = RangeSpec::from_str(ip_s).unwrap().without_board_conflicts(&b1);
+            let o2 = RangeSpec::from_str(oop_s).unwrap().without_board_conflicts(&b2);
+            let i2 = RangeSpec::from_str(ip_s).unwrap().without_board_conflicts(&b2);
+            let st1 = PublicState {
+                street,
+                board: b1,
+                pot: 1000,
+                oop_stack: 5000,
+                ip_stack: 5000,
+                oop_street_commit: 0,
+                ip_street_commit: 0,
+                last_raise_size: 0,
+                raises_this_street: 0,
+                checks_this_street: 0,
+                can_donk,
+                player: Player::Oop,
+            };
+            let mut st2 = st1.clone();
+            st2.board = b2;
+            for hero in [Player::Oop, Player::Ip] {
+                if street == Street::Flop {
+                    let p1 = net.propose_flop_plan(&st1, &o1, &i1, hero, None, RakeConfig::NONE, 2).unwrap();
+                    let p2 = net.propose_flop_plan(&st2, &o2, &i2, hero, None, RakeConfig::NONE, 2).unwrap();
+                    assert_eq!(p1.name, p2.name);
+                    assert_eq!(p1.hero_flop_bets, p2.hero_flop_bets);
+                } else {
+                    let p1 = net.propose_turn_plan(&st1, &o1, &i1, hero, None, RakeConfig::NONE, 1).unwrap();
+                    let p2 = net.propose_turn_plan(&st2, &o2, &i2, hero, None, RakeConfig::NONE, 1).unwrap();
+                    assert_eq!(p1.name, p2.name);
+                    assert_eq!(p1.hero_turn_bets, p2.hero_turn_bets);
+                }
+            }
+        }
+
+        // 3. Bit-exact POT-SCALE invariance (pot=500 vs pot=1000 vs pot=4000 at fixed SPR=4.0!)
+        let bf = Board::from_str("Ks9s3s").unwrap();
+        let oop = RangeSpec::from_str(oop_s).unwrap().without_board_conflicts(&bf);
+        let ip = RangeSpec::from_str(ip_s).unwrap().without_board_conflicts(&bf);
+        let mk_st = |pot: u32| PublicState {
+            street: Street::Flop,
+            board: bf.clone(),
+            pot,
+            oop_stack: pot * 4,
+            ip_stack: pot * 4,
+            oop_street_commit: 0,
+            ip_street_commit: 0,
+            last_raise_size: 0,
+            raises_this_street: 0,
+            checks_this_street: 0,
+            can_donk: true,
+            player: Player::Oop,
+        };
+        let f500 = extract_critic_v2_state_features(
+            &mk_st(500),
+            &oop,
+            &ip,
+            Player::Ip,
+            &HuUtilityCurve::chipev(500, 2000, 0, 0),
+            RakeConfig::NONE,
+        )
+        .unwrap();
+        let f4000 = extract_critic_v2_state_features(
+            &mk_st(4000),
+            &oop,
+            &ip,
+            Player::Ip,
+            &HuUtilityCurve::chipev(4000, 16000, 0, 0),
+            RakeConfig::NONE,
+        )
+        .unwrap();
+        assert_eq!(f500, f4000, "PDRCR002 state features must be BIT-EXACT pot-scale invariant!");
+        // Verify monotone flush-draw features are actually populated (B3 fix!)
+        assert_eq!(f500[78], 1.0, "Ks9s3s must have is_monotone == 1.0");
+        assert!(f500[82] > 0.10 && f500[83] > 0.10, "Ks9s3s must have nonzero FD mass");
+
+        // 4. Bit-exact G1 Independent Power-of-2 & Adversarial Affine Utility Invariance on Satellite+PKO!
+        let sat = IcmConfig::new(400, 8_800, 1_000, vec![1_000.0, 800.0], vec![1.0, 1.0, 1.0]).unwrap();
+        let st_sat = PublicState {
+            street: Street::Flop,
+            board: bf.clone(),
+            pot: 400,
+            oop_stack: 8_800,
+            ip_stack: 1_000,
+            oop_street_commit: 0,
+            ip_street_commit: 0,
+            last_raise_size: 0,
+            raises_this_street: 0,
+            checks_this_street: 0,
+            can_donk: true,
+            player: Player::Oop,
+        };
+        let c_base = HuUtilityCurve::from_utility_fn_with_jumps(
+            400, 8_800, 1_000,
+            |so, si| sat.raw_equities(so, si).unwrap(),
+            0.06, 0.0, 0.0, 0.02,
+        );
+        let (ao_p2, ai_p2) = ((1u64 << 13) as f64, 1.0 / ((1u64 << 9) as f64));
+        let c_p2 = HuUtilityCurve::from_utility_fn_with_jumps(
+            400, 8_800, 1_000,
+            |so, si| { let (uo, ui) = sat.raw_equities(so, si).unwrap(); (ao_p2 * uo, ai_p2 * ui) },
+            ao_p2 * 0.06, 0.0, 0.0, ai_p2 * 0.02,
+        );
+        let (ao, bo, ai, bi) = (7.319f64, 1342.7f64, 0.00137f64, -88.4f64);
+        let c_adv = HuUtilityCurve::from_utility_fn_with_jumps(
+            400, 8_800, 1_000,
+            |so, si| { let (uo, ui) = sat.raw_equities(so, si).unwrap(); (ao * uo + bo, ai * ui + bi) },
+            ao * 0.06, 0.0, 0.0, ai * 0.02,
+        );
+        let sb = extract_critic_v2_state_features(&st_sat, &oop, &ip, Player::Oop, &c_base, RakeConfig::NONE).unwrap();
+        let sp = extract_critic_v2_state_features(&st_sat, &oop, &ip, Player::Oop, &c_p2, RakeConfig::NONE).unwrap();
+        let sa = extract_critic_v2_state_features(&st_sat, &oop, &ip, Player::Oop, &c_adv, RakeConfig::NONE).unwrap();
+        assert_eq!(sb, sp, "G1 power-of-2 state features must be BIT-EXACT 0 ULPs!");
+        for (x, y) in sb.iter().zip(sa.iter()) {
+            assert!((x - y).abs() < 1e-6, "G1 adversarial state diff {x} vs {y}");
+        }
+        let cb = encode_critic_v2_candidate_features(
+            &[BetSizeSpec::PotFraction(0.20), BetSizeSpec::AllIn],
+            &[RaiseSizeSpec::PotFraction(0.85)],
+            true,
+            Player::Oop,
+            2.5,
+            sb[77],
+            0.0,
+            &c_base,
+        );
+        let cp = encode_critic_v2_candidate_features(
+            &[BetSizeSpec::PotFraction(0.20), BetSizeSpec::AllIn],
+            &[RaiseSizeSpec::PotFraction(0.85)],
+            true,
+            Player::Oop,
+            2.5,
+            sp[77],
+            0.0,
+            &c_p2,
+        );
+        let ca = encode_critic_v2_candidate_features(
+            &[BetSizeSpec::PotFraction(0.20), BetSizeSpec::AllIn],
+            &[RaiseSizeSpec::PotFraction(0.85)],
+            true,
+            Player::Oop,
+            2.5,
+            sa[77],
+            0.0,
+            &c_adv,
+        );
+        assert_eq!(cb, cp, "G1 power-of-2 candidate features must be BIT-EXACT 0 ULPs!");
+        for (x, y) in cb.iter().zip(ca.iter()) {
+            assert!((x - y).abs() < 1e-6, "G1 adversarial candidate diff {x} vs {y}");
+        }
+        let (hb, _) = model.encode_state(&sb);
+        let (hp, _) = model.encode_state(&sp);
+        let (ha, _) = model.encode_state(&sa);
+        assert_eq!(
+            model.score_candidate(&hb, &cb).to_bits(),
+            model.score_candidate(&hp, &cp).to_bits(),
+            "G1 power-of-2 Q_theta must be BIT-EXACT 0 ULPs!"
+        );
+        assert!(
+            (model.score_candidate(&hb, &cb) - model.score_candidate(&ha, &ca)).abs() < 1e-6,
+            "G1 adversarial Q_theta diff too large!"
+        );
     }
 
     #[test]
