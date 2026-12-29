@@ -165,12 +165,24 @@ def load_pdrtc2_shards(
 def load_pdrtie_shards(
     pdrtie_paths: list[Path],
     pdrds_paths: list[Path],
+    expected_street_tag: int,
     val_frac: float,
     exact_val_frac: float,
     device: torch.device,
     allow_legacy_no_tie: bool = False,
 ):
-    """Load companion `.pdrtie` (`PDRTIE01`) exact `p_tie_oop / p_tie_ip` sidecars aligned with `.pdrds`."""
+    """Load companion `.pdrtie` (`PDRTIE01`) exact `p_tie_oop / p_tie_ip` sidecars aligned with `.pdrds`.
+
+    Validates magic, exact `street_tag == expected_street_tag`, exact record count, exact file size,
+    and rejects mixed legacy/present `.pdrtie` shard lists.
+    """
+    present = [tp.exists() for tp in pdrtie_paths]
+    if any(present) and not all(present):
+        missing = [str(tp) for tp, ok in zip(pdrtie_paths, present) if not ok]
+        raise ValueError(
+            f"mixed .pdrtie shards rejected (some present, some missing: {missing}); "
+            "re-run `pokedr-cli enrich-dataset` for all shards"
+        )
     pt_o_tr, pt_i_tr, pt_o_va, pt_i_va = [], [], [], []
     any_missing = False
     for shard_idx, (tie_path, ds_path) in enumerate(zip(pdrtie_paths, pdrds_paths)):
@@ -190,9 +202,20 @@ def load_pdrtie_shards(
                 magic = f.read(8)
                 if magic != PDRTIE_MAGIC:
                     raise ValueError(f"bad .pdrtie magic in {tie_path}: {magic!r}")
-                _, total = struct.unpack("<IQ", f.read(12))
+                tie_street_tag, total = struct.unpack("<IQ", f.read(12))
+                if tie_street_tag != expected_street_tag:
+                    raise ValueError(
+                        f"street_tag mismatch in {tie_path}: got {tie_street_tag}, "
+                        f"expected {expected_street_tag} (matching {ds_path})"
+                    )
                 if total != ds_total:
                     raise ValueError(f"count mismatch {tie_path} ({total}) vs {ds_path} ({ds_total})")
+            expected_bytes = 20 + int(total) * 2 * NUM_COMBOS * 4
+            actual_bytes = tie_path.stat().st_size
+            if actual_bytes != expected_bytes:
+                raise ValueError(
+                    f"truncated/corrupt .pdrtie {tie_path}: size={actual_bytes} != expected {expected_bytes}"
+                )
             mm = np.memmap(tie_path, dtype="<f4", mode="r", offset=20, shape=(total, 2, NUM_COMBOS))
             pto = np.asarray(mm[:, 0, :], dtype=np.float32)
             pti = np.asarray(mm[:, 1, :], dtype=np.float32)
@@ -344,6 +367,7 @@ def main() -> int:
     tie_tr, tie_va, tie_active = load_pdrtie_shards(
         tie_paths,
         args.tourney_dataset,
+        t_street,
         args.val_frac,
         args.val_frac,
         device,

@@ -321,6 +321,8 @@ enum Command {
         turn_game_plan: bool,
         #[arg(long, default_value_t = false, help = "Enable Mode B Live Turn Continuous Sizing + Micro-Turn-Lead Game-Plan for villain")]
         villain_turn_game_plan: bool,
+        #[arg(long, help = "Optional explicit frozen-pilot pair count for Independent Pilot-Split Student-t Q-AIVAT CI (default: auto ~20% clamped [8,200] when pairs >= 24)")]
+        pilot_pairs: Option<usize>,
     },
     #[command(about = "Evaluate subgame exploitability (BB/100) and leak-audit metrics across 14 benchmark spots + preflop")]
     EvalExploitability {
@@ -1205,6 +1207,7 @@ fn main() -> Result<(), String> {
             villain_flop_game_plan,
             turn_game_plan,
             villain_turn_game_plan,
+            pilot_pairs,
         } => {
             agent_cli::run_duplicate_arena(
                 pairs,
@@ -1228,6 +1231,7 @@ fn main() -> Result<(), String> {
                 villain_flop_game_plan,
                 turn_game_plan,
                 villain_turn_game_plan,
+                pilot_pairs,
             )?;
         }
         Command::EvalExploitability {

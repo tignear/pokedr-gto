@@ -73,6 +73,9 @@ struct FlopGamePlanCacheKey {
     board_cards: Vec<u8>,
     street_start_prefix: String,
     hero_seat: Seat,
+    /// Isolates hypothetical LBR probe game-plan caches (`true`) from live Hero caches (`false`)
+    /// while ensuring cold-cache Flop low-reach probes still retrieve their computed plan!
+    is_probe: bool,
 }
 
 /// Minimum fraction of opponent's street-start reach mass required to trust the in-tree
@@ -313,14 +316,14 @@ impl HunlAgent {
         Some(purified_policy_matrix_1326(solved, st, 0.05))
     }
 
-    /// Inspect the number of cached Flop Game Plans in the current hand (for unit tests / telemetry).
+    /// Inspect the number of cached live Flop Game Plans in the current hand (excludes probes).
     pub fn cached_flop_game_plan_count(&self) -> usize {
-        self.flop_game_plan_cache.len()
+        self.flop_game_plan_cache.keys().filter(|k| !k.is_probe).count()
     }
 
-    /// Inspect the number of cached Turn Game Plans in the current hand (for unit tests / telemetry).
+    /// Inspect the number of cached live Turn Game Plans in the current hand (excludes probes).
     pub fn cached_turn_game_plan_count(&self) -> usize {
-        self.turn_game_plan_cache.len()
+        self.turn_game_plan_cache.keys().filter(|k| !k.is_probe).count()
     }
 
     /// Retrieve or compute (once per Flop root `(board, street_start_prefix, hero_seat)`) the
@@ -333,7 +336,7 @@ impl HunlAgent {
         board_key: &[u8],
         street_start_prefix: &str,
         hero_seat: Option<Seat>,
-        insert_cache: bool,
+        is_probe: bool,
     ) -> Result<(Option<crate::game_plan::FlopGamePlan>, u64), String> {
         if !self.config.enable_flop_game_plan
             || state.street != HandStreet::Flop
@@ -351,13 +354,25 @@ impl HunlAgent {
             return Ok((None, 0));
         }
         let norm_prefix = street_start_prefix.trim_end_matches('/').to_string();
+        let live_key = FlopGamePlanCacheKey {
+            board_cards: board_key.to_vec(),
+            street_start_prefix: norm_prefix.clone(),
+            hero_seat: hs,
+            is_probe: false,
+        };
+        if let Some(hit) = self.flop_game_plan_cache.get(&live_key) {
+            return Ok((Some(hit.clone()), 0));
+        }
         let gp_key = FlopGamePlanCacheKey {
             board_cards: board_key.to_vec(),
             street_start_prefix: norm_prefix,
             hero_seat: hs,
+            is_probe,
         };
-        if let Some(hit) = self.flop_game_plan_cache.get(&gp_key) {
-            return Ok((Some(hit.clone()), 0));
+        if is_probe {
+            if let Some(hit) = self.flop_game_plan_cache.get(&gp_key) {
+                return Ok((Some(hit.clone()), 0));
+            }
         }
         let pub_st = state.to_postflop_public_state()?;
         let min_rel_gp = if self.config.max_range_combos_flop.is_none() {
@@ -419,9 +434,7 @@ impl HunlAgent {
             )?
         };
         let fresh_scout_ms = plan.scout_ms.round() as u64;
-        if insert_cache {
-            self.flop_game_plan_cache.insert(gp_key, plan.clone());
-        }
+        self.flop_game_plan_cache.insert(gp_key, plan.clone());
         Ok((Some(plan), fresh_scout_ms))
     }
 
@@ -436,7 +449,7 @@ impl HunlAgent {
         board_key: &[u8],
         street_start_prefix: &str,
         hero_seat: Option<Seat>,
-        insert_cache: bool,
+        is_probe: bool,
     ) -> Result<(Option<crate::turn_game_plan::TurnGamePlan>, u64), String> {
         if !self.config.enable_turn_game_plan || state.street != HandStreet::Turn {
             return Ok((None, 0));
@@ -445,13 +458,25 @@ impl HunlAgent {
             return Ok((None, 0));
         };
         let norm_prefix = street_start_prefix.trim_end_matches('/').to_string();
+        let live_key = FlopGamePlanCacheKey {
+            board_cards: board_key.to_vec(),
+            street_start_prefix: norm_prefix.clone(),
+            hero_seat: hs,
+            is_probe: false,
+        };
+        if let Some(hit) = self.turn_game_plan_cache.get(&live_key) {
+            return Ok((Some(hit.clone()), 0));
+        }
         let gp_key = FlopGamePlanCacheKey {
             board_cards: board_key.to_vec(),
             street_start_prefix: norm_prefix,
             hero_seat: hs,
+            is_probe,
         };
-        if let Some(hit) = self.turn_game_plan_cache.get(&gp_key) {
-            return Ok((Some(hit.clone()), 0));
+        if is_probe {
+            if let Some(hit) = self.turn_game_plan_cache.get(&gp_key) {
+                return Ok((Some(hit.clone()), 0));
+            }
         }
         let pub_st = state.to_postflop_public_state()?;
         let min_rel_gp = if self.config.max_range_combos_turn.is_none() {
@@ -527,9 +552,7 @@ impl HunlAgent {
             )?
         };
         let fresh_scout_ms = plan.scout_ms.round() as u64;
-        if insert_cache {
-            self.turn_game_plan_cache.insert(gp_key, plan.clone());
-        }
+        self.turn_game_plan_cache.insert(gp_key, plan.clone());
         Ok((Some(plan), fresh_scout_ms))
     }
 
@@ -1062,7 +1085,7 @@ impl HunlAgent {
                     &board_key,
                     &prefix,
                     hero_seat,
-                    !is_probe,
+                    is_probe,
                 )?;
                 let (precomputed_turn_plan, fresh_turn_ms) = self.get_or_compute_turn_game_plan(
                     &state,
@@ -1070,7 +1093,7 @@ impl HunlAgent {
                     &board_key,
                     &prefix,
                     hero_seat,
-                    !is_probe,
+                    is_probe,
                 )?;
                 let st = solve_street_anchored_subgame_with_plan_and_deadline(
                     &state,
@@ -1210,15 +1233,29 @@ impl HunlAgent {
                     });
                     let fb_flop_plan = if end_state.street == HandStreet::Flop {
                         hero_seat.and_then(|hs| {
-                            let gp_key = FlopGamePlanCacheKey {
+                            let norm_p = cache_key
+                                .street_start_prefix
+                                .trim_end_matches('/')
+                                .to_string();
+                            let live_key = FlopGamePlanCacheKey {
                                 board_cards: board_key.clone(),
-                                street_start_prefix: cache_key
-                                    .street_start_prefix
-                                    .trim_end_matches('/')
-                                    .to_string(),
+                                street_start_prefix: norm_p.clone(),
                                 hero_seat: hs,
+                                is_probe: false,
                             };
-                            self.flop_game_plan_cache.get(&gp_key).cloned()
+                            self.flop_game_plan_cache.get(&live_key).cloned().or_else(|| {
+                                if is_probe {
+                                    let probe_key = FlopGamePlanCacheKey {
+                                        board_cards: board_key.clone(),
+                                        street_start_prefix: norm_p,
+                                        hero_seat: hs,
+                                        is_probe: true,
+                                    };
+                                    self.flop_game_plan_cache.get(&probe_key).cloned()
+                                } else {
+                                    None
+                                }
+                            })
                         })
                     } else {
                         None
@@ -1314,7 +1351,7 @@ impl HunlAgent {
                     &board_key,
                     &prefix,
                     hero_seat,
-                    !is_probe,
+                    is_probe,
                 )?;
                 let (precomputed_turn_plan, fresh_turn_ms) = self.get_or_compute_turn_game_plan(
                     &state,
@@ -1322,7 +1359,7 @@ impl HunlAgent {
                     &board_key,
                     &prefix,
                     hero_seat,
-                    !is_probe,
+                    is_probe,
                 )?;
                 let st = solve_street_anchored_subgame_with_plan_and_deadline(
                     &state,
@@ -1350,7 +1387,7 @@ impl HunlAgent {
                 &board_key,
                 &prefix,
                 hero_seat,
-                !is_probe,
+                is_probe,
             )?;
             let (precomputed_turn_plan, fresh_turn_ms) = self.get_or_compute_turn_game_plan(
                 &state,
@@ -1358,7 +1395,7 @@ impl HunlAgent {
                 &board_key,
                 &prefix,
                 hero_seat,
-                !is_probe,
+                is_probe,
             )?;
             solve_street_anchored_subgame_with_plan_and_deadline(
                 &state,
@@ -2185,8 +2222,8 @@ mod tests {
             .filter(|k| k.solve_purpose == 1 || k.solve_purpose == 2)
             .cloned()
             .collect();
-        let live_fp_before = agent.flop_game_plan_cache.len();
-        let live_tp_before = agent.turn_game_plan_cache.len();
+        let live_fp_before = agent.cached_flop_game_plan_count();
+        let live_tp_before = agent.cached_turn_game_plan_count();
         let live_exec_before = agent.executed_hero_policy.len();
         assert!(!live_keys_before.is_empty());
 
@@ -2201,8 +2238,8 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(live_keys_before, live_keys_after, "seat-aware probe mutated live street_tree_cache!");
-        assert_eq!(live_fp_before, agent.flop_game_plan_cache.len(), "probe mutated flop_game_plan_cache!");
-        assert_eq!(live_tp_before, agent.turn_game_plan_cache.len(), "probe mutated turn_game_plan_cache!");
+        assert_eq!(live_fp_before, agent.cached_flop_game_plan_count(), "probe mutated live flop_game_plan_cache!");
+        assert_eq!(live_tp_before, agent.cached_turn_game_plan_count(), "probe mutated live turn_game_plan_cache!");
         assert_eq!(live_exec_before, agent.executed_hero_policy.len(), "probe mutated executed_hero_policy!");
         assert!(
             agent.street_tree_cache.keys().any(|k| k.solve_purpose == 3),
@@ -2247,6 +2284,64 @@ mod tests {
             checked += 1;
         }
         assert_eq!(checked, 1081, "must verify all C(47,2)=1081 legal non-board combos");
+
+        // Astra Round-3 Finding 6b: Cold-cache Flop low-reach probe must use the EXACT same
+        // FlopGamePlan as live execution (`is_probe=true` cache entry) while keeping live
+        // `is_probe=false` cache completely untouched!
+        let mut cfg_fp = SubgameConfig::for_mode(AgentMode::FastEval);
+        cfg_fp.flop_depth_limit = pokedr_core::DepthLimit::BeforeChance(pokedr_core::Street::Flop);
+        cfg_fp.flop_leaf_evaluator = Some(std::sync::Arc::new(
+            crate::value_net::ValueNetLeafEvaluator::new_v2(
+                crate::value_net::EquitySetValueNetModel::neutral_test_model(3),
+            ),
+        ));
+        cfg_fp.enable_flop_game_plan = true;
+        cfg_fp.max_range_combos_flop = Some(32);
+        cfg_fp.flop_iterations = 8;
+        cfg_fp.flop_budget_ms = 60_000;
+        cfg_fp.decision_budget_ms = 60_000;
+        cfg_fp.flop_game_plan_config = crate::game_plan::GamePlanConfig {
+            scout_target_combos: 20,
+            scout_iterations: 6,
+            kappa_leaf: 0.0012,
+            max_raises: 2,
+        };
+        let flop3 = vec![
+            Card::from_str("Qs").unwrap(),
+            Card::from_str("8d").unwrap(),
+            Card::from_str("3c").unwrap(),
+        ];
+        let mut ag_probe = HunlAgent::with_config(cfg_fp.clone(), 42);
+        let mut ag_live = HunlAgent::with_config(cfg_fp, 42);
+        // Cold-cache off-tree huge shove (`b9000` -> forces low-reach mid-street fallback!)
+        let (acts_p, mat_p) = ag_probe
+            .query_public_strategy_1326_for_seat("b250c/b9000", &flop3, Seat::Sb)
+            .unwrap();
+        assert_eq!(
+            ag_probe.cached_flop_game_plan_count(),
+            0,
+            "cold-cache Flop probe must NEVER insert into live flop_game_plan_cache!"
+        );
+        assert!(
+            ag_probe.flop_game_plan_cache.keys().any(|k| k.is_probe),
+            "cold-cache Flop probe must populate isolated probe game-plan entry for fallback parity!"
+        );
+        let hand_sb = (Card::from_str("As").unwrap(), Card::from_str("Ah").unwrap());
+        let dec_l = ag_live
+            .act_slumbot(1, hand_sb, &flop3, "b250c/b9000", Some("cold_fp_h1"))
+            .unwrap();
+        let (acts_l, mat_l) = ag_live.last_executed_public_strategy_1326().unwrap();
+        let _ = dec_l;
+        assert_eq!(acts_p, acts_l, "cold-cache Flop low-reach probe actions must match live execution!");
+        let max_diff = mat_p
+            .iter()
+            .zip(mat_l.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-5,
+            "cold-cache Flop low-reach probe policy must match live execution bit-for-bit, got max_diff={max_diff:.2e}"
+        );
     }
 
     #[test]

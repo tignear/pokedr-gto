@@ -5664,6 +5664,7 @@ impl EquityGridDominanceModel {
             eq_side,
             t_side,
             spr_val,
+            None,
             out_preds,
             out_dpreds,
             None,
@@ -5680,6 +5681,7 @@ impl EquityGridDominanceModel {
         eq_side: &[f32],
         t_side: &[f32],
         spr_val: f32,
+        tie_baseline: Option<(&[f32], f32)>,
         out_preds: &mut [f32],
         mut out_dpreds: Option<&mut [f32]>,
         ko_head: Option<&LinearWeights>,
@@ -5803,15 +5805,22 @@ impl EquityGridDominanceModel {
             for b in 0..count {
                 let k = start + b;
                 let eqv = eq_side[k];
-                let mut v_acc = eqv + nl_val[b];
+                // Match `train/model_v16.py` evaluation order:
+                //   u0 = eqv + p_tie * (u_tie - 0.5)
+                //   v_eqr = u0 + sum_m(phi[m] * base[m]) + nl_val
+                let u0 = match tie_baseline {
+                    Some((p_tie, shift)) if shift != 0.0 => eqv + p_tie[k] * shift,
+                    _ => eqv,
+                };
+                let mut lin_acc = 0.0f32;
                 let mut dv_acc = nl_der[b];
                 let t_row = &t_side[k * m_cnt..(k + 1) * m_cnt];
                 for m in 0..m_cnt {
                     let base = t_row[m] + eqv * alpha[m][b] + beta[m][b];
-                    v_acc += phi[m] * base;
+                    lin_acc += phi[m] * base;
                     dv_acc += dphi_dw[m] * base;
                 }
-                out_preds[k] = v_acc;
+                out_preds[k] = (u0 + lin_acc) + nl_val[b];
                 if let Some(dp) = out_dpreds.as_deref_mut() {
                     dp[k] = dv_acc;
                 }
@@ -8393,11 +8402,18 @@ impl ValueNetLeafEvaluator {
                                 .as_ref()
                                 .is_some_and(|(hc, _, _, _, _)| hc.delta_ko_raw(false) > 0.0);
                             let ko_head_opt = risk_v16.as_ref().map(|(_, ta16, _, _, _)| &ta16.ko_head);
+                            let tie_base_o = risk_v16.as_ref().map(|(hc, _, _, _, _)| {
+                                (g5.p_tie_o.as_slice(), (hc.u_tilde(true, 0.5) - 0.5) as f32)
+                            });
+                            let tie_base_i = risk_v16.as_ref().map(|(hc, _, _, _, _)| {
+                                (g5.p_tie_i.as_slice(), (hc.u_tilde(false, 0.5) - 0.5) as f32)
+                            });
                             model.forward_smooth_eqr_head_ex_into(
                                 &g5.c_oop,
                                 &g5.eq_o,
                                 &g5.t_oop,
                                 spr_v,
+                                tie_base_o,
                                 oop_deltas,
                                 None,
                                 if want_ko_o { ko_head_opt } else { None },
@@ -8410,6 +8426,7 @@ impl ValueNetLeafEvaluator {
                                 &g5.eq_i,
                                 &g5.t_ip,
                                 spr_v,
+                                tie_base_i,
                                 ip_deltas,
                                 None,
                                 if want_ko_i { ko_head_opt } else { None },
@@ -8436,12 +8453,11 @@ impl ValueNetLeafEvaluator {
                                     None,
                                 );
                             }
-                            // PDRVN016 Exact `SPR = 0` tie baseline (`u0_p = eq_p + p_tie_p * (u_tie_p - 0.5)`)
-                            // + Exact-ChipEV-Identity Smooth Ceiling Warp + Coupled PKO Step Head!
-                            // Matches `train/model_v16.py` bit-for-bit (`0.0` shift in ChipEV where `u_tie == 0.5`).
+                            // PDRVN016 Exact-ChipEV-Identity Smooth Ceiling Warp + Coupled PKO Step Head!
+                            // (The `SPR = 0` tie baseline `u0_p = eq_p + p_tie_p * (u_tie_p - 0.5)` is
+                            // already applied inside `forward_smooth_eqr_head_ex_into` BEFORE linear/NL
+                            // residuals and GameHead, matching `train/model_v16.py` evaluation order!)
                             if let Some((hc, ta16, _, _, _)) = &risk_v16 {
-                                let tie_shift_o = (hc.u_tilde(true, 0.5) - 0.5) as f32;
-                                let tie_shift_i = (hc.u_tilde(false, 0.5) - 0.5) as f32;
                                 let ac_o = hc.alpha_ceil(true) as f32;
                                 let ac_i = hc.alpha_ceil(false) as f32;
                                 let dko_o = hc.delta_ko_raw(true) as f32;
@@ -8453,7 +8469,7 @@ impl ValueNetLeafEvaluator {
                                 } + 0.1;
                                 let s_ko = spr_v / (spr_v + c_ko);
                                 for k in 0..n_oop {
-                                    let x = oop_deltas[k] + g5.p_tie_o[k] * tie_shift_o;
+                                    let x = oop_deltas[k];
                                     let z = 20.0 * (x - 1.0);
                                     let sp = if z > 20.0 { z } else { z.exp().ln_1p() } * 0.05;
                                     let mut v = x + (ac_o - 1.0) * sp;
@@ -8463,7 +8479,7 @@ impl ValueNetLeafEvaluator {
                                     oop_deltas[k] = v;
                                 }
                                 for k in 0..n_ip {
-                                    let x = ip_deltas[k] + g5.p_tie_i[k] * tie_shift_i;
+                                    let x = ip_deltas[k];
                                     let z = 20.0 * (x - 1.0);
                                     let sp = if z > 20.0 { z } else { z.exp().ln_1p() } * 0.05;
                                     let mut v = x + (ac_i - 1.0) * sp;
@@ -9644,12 +9660,15 @@ fn fast_rsqrt_f32(x: f32) -> f32 {
 
 #[inline(always)]
 fn fast_exp_neg(v: f32) -> f32 {
-    // Fast branchless auto-vectorizable exp(-v) (max rel err < 2e-4 across [-40, 40]).
+    // Fast branchless degree-5 Chebyshev minimax exp(-v) (`max rel err < 1.1e-7` on `[-80, 80]`).
     let x = (-v).clamp(-80.0, 80.0);
     let t = x * std::f32::consts::LOG2_E;
     let fi = t.floor();
     let f = t - fi;
-    let p = 1.0 + f * (0.693_147_2 + f * (0.240_226_5 + f * 0.055_504_1));
+    let p = 0.999_999_9
+        + f * (0.693_154_5
+            + f * (0.240_141_82
+                + f * (0.055_860_337 + f * (0.008_949_59 + f * 0.001_893_754))));
     let bits = ((fi as i32 + 127) as u32) << 23;
     p * f32::from_bits(bits)
 }
@@ -9672,9 +9691,12 @@ unsafe fn silu_batch16_avx512f(xs: &mut [[f32; 16]]) {
         let v_log2e = _mm512_set1_ps(std::f32::consts::LOG2_E);
         let v_one = _mm512_set1_ps(1.0);
         let v_two = _mm512_set1_ps(2.0);
-        let v_c1 = _mm512_set1_ps(0.693_147_2);
-        let v_c2 = _mm512_set1_ps(0.240_226_5);
-        let v_c3 = _mm512_set1_ps(0.055_504_1);
+        let v_c0 = _mm512_set1_ps(0.999_999_9);
+        let v_c1 = _mm512_set1_ps(0.693_154_5);
+        let v_c2 = _mm512_set1_ps(0.240_141_82);
+        let v_c3 = _mm512_set1_ps(0.055_860_337);
+        let v_c4 = _mm512_set1_ps(0.008_949_59);
+        let v_c5 = _mm512_set1_ps(0.001_893_754);
         let v_127 = _mm512_set1_epi32(127);
         let v_zero = _mm512_setzero_ps();
         for row in xs.iter_mut() {
@@ -9684,9 +9706,11 @@ unsafe fn silu_batch16_avx512f(xs: &mut [[f32; 16]]) {
             let t = _mm512_mul_ps(x, v_log2e);
             let fi = _mm512_roundscale_ps::<0x09>(t); // floor, no exceptions
             let f = _mm512_sub_ps(t, fi);
-            let p = _mm512_fmadd_ps(f, v_c3, v_c2);
+            let p = _mm512_fmadd_ps(f, v_c5, v_c4);
+            let p = _mm512_fmadd_ps(f, p, v_c3);
+            let p = _mm512_fmadd_ps(f, p, v_c2);
             let p = _mm512_fmadd_ps(f, p, v_c1);
-            let p = _mm512_fmadd_ps(f, p, v_one);
+            let p = _mm512_fmadd_ps(f, p, v_c0);
             let exp_bits =
                 _mm512_slli_epi32::<23>(_mm512_add_epi32(_mm512_cvttps_epi32(fi), v_127));
             let exp_neg = _mm512_mul_ps(p, _mm512_castsi512_ps(exp_bits));
@@ -9708,9 +9732,12 @@ unsafe fn silu_batch16_avx2(xs: &mut [[f32; 16]]) {
         let v_log2e = _mm256_set1_ps(std::f32::consts::LOG2_E);
         let v_one = _mm256_set1_ps(1.0);
         let v_two = _mm256_set1_ps(2.0);
-        let v_c1 = _mm256_set1_ps(0.693_147_2);
-        let v_c2 = _mm256_set1_ps(0.240_226_5);
-        let v_c3 = _mm256_set1_ps(0.055_504_1);
+        let v_c0 = _mm256_set1_ps(0.999_999_9);
+        let v_c1 = _mm256_set1_ps(0.693_154_5);
+        let v_c2 = _mm256_set1_ps(0.240_141_82);
+        let v_c3 = _mm256_set1_ps(0.055_860_337);
+        let v_c4 = _mm256_set1_ps(0.008_949_59);
+        let v_c5 = _mm256_set1_ps(0.001_893_754);
         let v_127 = _mm256_set1_epi32(127);
         let v_zero = _mm256_setzero_ps();
         for row in xs.iter_mut() {
@@ -9722,9 +9749,11 @@ unsafe fn silu_batch16_avx2(xs: &mut [[f32; 16]]) {
                 let t = _mm256_mul_ps(x, v_log2e);
                 let fi = _mm256_floor_ps(t);
                 let f = _mm256_sub_ps(t, fi);
-                let p = _mm256_fmadd_ps(f, v_c3, v_c2);
+                let p = _mm256_fmadd_ps(f, v_c5, v_c4);
+                let p = _mm256_fmadd_ps(f, p, v_c3);
+                let p = _mm256_fmadd_ps(f, p, v_c2);
                 let p = _mm256_fmadd_ps(f, p, v_c1);
-                let p = _mm256_fmadd_ps(f, p, v_one);
+                let p = _mm256_fmadd_ps(f, p, v_c0);
                 let exp_bits =
                     _mm256_slli_epi32::<23>(_mm256_add_epi32(_mm256_cvttps_epi32(fi), v_127));
                 let exp_neg = _mm256_mul_ps(p, _mm256_castsi256_ps(exp_bits));
@@ -14960,8 +14989,9 @@ mod tests {
 
     #[test]
     fn pdrvn16_pytorch_rust_bit_parity_gate() {
-        // Optional fixture-driven exact PyTorch <-> Rust parity test for a NON-ZERO random-adapter
-        // PDRVN016 model across ChipEV, 5-max Bubble ICM, Extreme Satellite, and PKO Mystery Bounty!
+        // Fixture-driven cross-language PyTorch <-> Rust numerical parity gate (tolerance < 1e-5)
+        // for a NON-ZERO random-adapter PDRVN016 model across ChipEV, 5-max Bubble ICM,
+        // positive-SPR nonzero-p_tie Satellite / ICM chop boards, and PKO Mystery Bounty!
         let Ok(fixture_dir) = std::env::var("POKEDR_V16_PARITY_DIR") else {
             return;
         };
@@ -14974,6 +15004,8 @@ mod tests {
 
         let mut f = File::open(dir.join("v16_parity.bin")).unwrap();
         let n_cases = read_u32(&mut f).unwrap() as usize;
+        assert!(n_cases >= 4, "parity fixture must contain >= 4 cases, got {n_cases}");
+        let mut saw_pos_spr_nonzero_tie_concave = false;
         for ci in 0..n_cases {
             let mut b_bytes = [0u8; 6];
             f.read_exact(&mut b_bytes).unwrap();
@@ -15065,14 +15097,38 @@ mod tests {
                 ip_card[ip_combos[k].first.index()] += v;
                 ip_card[ip_combos[k].second.index()] += v;
             }
-            let mut max_v_err = 0.0f32;
+            let eq_check = crate::equity_features::compute_exact_equity_features(
+                &board,
+                &oop_norm,
+                &ip_norm,
+            )
+            .unwrap();
+            let max_p_tie = eq_check
+                .p_tie_oop
+                .iter()
+                .chain(eq_check.p_tie_ip.iter())
+                .copied()
+                .fold(0.0f32, f32::max);
+            let spr = oop_stack.min(ip_stack) as f64 / pot.max(1) as f64;
+            let tie_shift_o = hc.u_tilde(true, 0.5) - 0.5;
+            let tie_shift_i = hc.u_tilde(false, 0.5) - 0.5;
+            if spr > 0.1 && max_p_tie > 0.05 && (tie_shift_o.abs() > 0.02 || tie_shift_i.abs() > 0.02) {
+                saw_pos_spr_nonzero_tie_concave = true;
+            }
+            let mut max_o_err = 0.0f32;
+            let mut max_o_info = (0usize, 0.0f32, 0.0f32);
+            let mut max_i_err = 0.0f32;
             for (k, &idx) in oop_idx_list.iter().enumerate() {
                 let cw = oop_combos[k];
                 let m_ip = (1.0 - ip_card[cw.first.index()] - ip_card[cw.second.index()] + ip_norm[idx]).max(0.0);
                 let opp_mass = ip_sum * m_ip;
                 if opp_mass > 1e-4 {
                     let rs_u = ((out_o[k] as f64 / opp_mass as f64 - hc.u_fold_oop) / hc.d_eff_oop) as f32;
-                    max_v_err = max_v_err.max((rs_u - pt_po[idx]).abs());
+                    let e = (rs_u - pt_po[idx]).abs();
+                    if e > max_o_err {
+                        max_o_err = e;
+                        max_o_info = (idx, rs_u, pt_po[idx]);
+                    }
                 }
             }
             for (k, &idx) in ip_idx_list.iter().enumerate() {
@@ -15081,17 +15137,218 @@ mod tests {
                 let opp_mass = oop_sum * m_oop;
                 if opp_mass > 1e-4 {
                     let rs_u = ((out_i[k] as f64 / opp_mass as f64 - hc.u_fold_ip) / hc.d_eff_ip) as f32;
-                    max_v_err = max_v_err.max((rs_u - pt_pi[idx]).abs());
+                    max_i_err = max_i_err.max((rs_u - pt_pi[idx]).abs());
                 }
             }
+            let max_v_err = max_o_err.max(max_i_err);
             println!(
-                "PDRVN016 E2E parity case {ci} ({b_str}, chipev={}, pko=({:.2},{:.2}), ac=({:.3},{:.3})): max_u_err={max_v_err:.2e}",
-                hc.is_chipev, pko_o, pko_i, hc.alpha_ceil(true), hc.alpha_ceil(false)
+                "PDRVN016 E2E parity case {ci} ({b_str}, spr={spr:.2}, chipev={}, pko=({:.2},{:.2}), ac=({:.3},{:.3}), u_tie=({:.3},{:.3}), max_p_tie={max_p_tie:.3}): max_o_err={max_o_err:.2e} (idx={} rs={:.6} pt={:.6} d_eff={:.6}) max_i_err={max_i_err:.2e}",
+                hc.is_chipev, pko_o, pko_i, hc.alpha_ceil(true), hc.alpha_ceil(false), hc.u_tilde(true, 0.5), hc.u_tilde(false, 0.5),
+                max_o_info.0, max_o_info.1, max_o_info.2, hc.d_eff_oop
             );
             assert!(
-                max_v_err < 1e-3,
-                "case {ci}: PDRVN016 Rust<->PyTorch parity mismatch: max_u_err={max_v_err:.2e}"
+                max_v_err < 1e-5,
+                "case {ci}: PDRVN016 Rust<->PyTorch numerical parity mismatch (tol 1e-5): max_u_err={max_v_err:.2e}"
             );
         }
+        assert!(
+            saw_pos_spr_nonzero_tie_concave,
+            "Parity fixture MUST include at least one positive-SPR (SPR > 0.1), nonzero-p_tie (> 0.05), concave-ICM/Sat (|u_tie-0.5| > 0.02) case!"
+        );
+    }
+
+    #[test]
+    fn pdrvn16_export_parity_inputs() {
+        // Env-gated fixture input exporter for cross-language PyTorch (`train/gen_v16_parity_fixture.py`)
+        // <-> Rust (`pdrvn16_pytorch_rust_bit_parity_gate`) verification across positive-SPR ChipEV,
+        // 5-max Bubble ICM, High-Tie positive-SPR Satellites (`7s7h7d`, `AsKsQs`), and PKO Mystery Bounty!
+        let Ok(out_dir_str) = std::env::var("POKEDR_V16_EXPORT_INPUTS_DIR") else {
+            return;
+        };
+        use pokedr_core::{Board, IcmConfig, RangeSpec};
+        use std::io::Write;
+        use std::str::FromStr;
+
+        let out_dir = Path::new(&out_dir_str);
+        std::fs::create_dir_all(out_dir).unwrap();
+        let mut f = File::create(out_dir.join("v16_inputs.bin")).unwrap();
+
+        struct CaseSpec {
+            board: &'static str,
+            pot: u32,
+            oop_stack: u32,
+            ip_stack: u32,
+            can_donk: bool,
+            pko_o: f64,
+            pko_i: f64,
+            other: Vec<f64>,
+            payouts: Vec<f64>,
+            oop_range: &'static str,
+            ip_range: &'static str,
+            reg_tag: u32,
+        }
+        let specs = vec![
+            CaseSpec {
+                board: "As7d2c",
+                pot: 1000,
+                oop_stack: 4500,
+                ip_stack: 4500,
+                can_donk: true,
+                pko_o: 0.0,
+                pko_i: 0.0,
+                other: vec![],
+                payouts: vec![1.0],
+                oop_range: "77+,ATs+,KTs+,QJs,JTs,AJo+,KQo",
+                ip_range: "55+,A8s+,K9s+,Q9s+,JTs,T9s,98s,ATo+,KJo+",
+                reg_tag: 0,
+            },
+            CaseSpec {
+                board: "KhQd7s",
+                pot: 1200,
+                oop_stack: 3000,
+                ip_stack: 4200,
+                can_donk: false,
+                pko_o: 0.0,
+                pko_i: 0.0,
+                other: vec![5500.0, 1800.0, 900.0],
+                payouts: vec![0.50, 0.30, 0.20],
+                oop_range: "66+,A9s+,KTs+,QTs+,JTs,T9s,ATo+,KQo",
+                ip_range: "44+,A7s+,K9s+,Q9s+,JTs,T9s,98s,87s,A9o+,KTo+",
+                reg_tag: 1,
+            },
+            CaseSpec {
+                // Positive-SPR (`SPR = 1.5`) trip board `7s7h7d` -> huge `p_tie` + concave flat satellite!
+                board: "7s7h7d",
+                pot: 1000,
+                oop_stack: 1500,
+                ip_stack: 1500,
+                can_donk: true,
+                pko_o: 0.0,
+                pko_i: 0.0,
+                other: vec![2800.0, 2600.0, 600.0],
+                payouts: vec![1.0, 1.0, 1.0, 1.0],
+                oop_range: "88+,A9s+,KTs+,QJs,ATo+,KQo",
+                ip_range: "88+,A9s+,KTs+,QJs,ATo+,KQo",
+                reg_tag: 3,
+            },
+            CaseSpec {
+                // Positive-SPR (`SPR = 2.0`) monotone royal chop board `AsKsQs` + concave flat satellite!
+                board: "AsKsQs",
+                pot: 1000,
+                oop_stack: 2000,
+                ip_stack: 2400,
+                can_donk: false,
+                pko_o: 0.0,
+                pko_i: 0.0,
+                other: vec![4000.0, 1000.0, 400.0],
+                payouts: vec![1.0, 1.0, 1.0, 1.0],
+                oop_range: "99+,ATo+,KTo+,QTo+,JTo,ATs+,KTs+,QTs+,JTs",
+                ip_range: "99+,ATo+,KTo+,QTo+,JTo,ATs+,KTs+,QTs+,JTs",
+                reg_tag: 3,
+            },
+            CaseSpec {
+                // PKO Mystery Bounty (`SPR = 2.25`, asymmetric covering vs covered!)
+                board: "Ts7h4s",
+                pot: 800,
+                oop_stack: 5400,
+                ip_stack: 1800,
+                can_donk: true,
+                pko_o: 0.25,
+                pko_i: 0.08,
+                other: vec![4200.0, 2800.0, 1200.0],
+                payouts: vec![0.50, 0.30, 0.20],
+                oop_range: "55+,A8s+,K9s+,Q9s+,JTs,T9s,98s,87s,ATo+,KJo+",
+                ip_range: "66+,A9s+,KTs+,QTs+,JTs,T9s,AJo+,KQo",
+                reg_tag: 5,
+            },
+        ];
+
+        f.write_all(&(specs.len() as u32).to_le_bytes()).unwrap();
+        let write_f32s = |w: &mut File, xs: &[f32]| {
+            for &x in xs {
+                w.write_all(&x.to_le_bytes()).unwrap();
+            }
+        };
+        for sp in &specs {
+            let board = Board::from_str(sp.board).unwrap();
+            let oop_spec = RangeSpec::from_str(sp.oop_range).unwrap();
+            let ip_spec = RangeSpec::from_str(sp.ip_range).unwrap();
+            let mut oop_r = [0.0f32; NUM_PRIVATE_COMBOS];
+            let mut ip_r = [0.0f32; NUM_PRIVATE_COMBOS];
+            for cw in oop_spec.combos() {
+                if !board.contains(cw.first) && !board.contains(cw.second) {
+                    if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                        oop_r[idx] = cw.weight;
+                    }
+                }
+            }
+            for cw in ip_spec.combos() {
+                if !board.contains(cw.first) && !board.contains(cw.second) {
+                    if let Some(idx) = combo_index_1326(cw.first, cw.second) {
+                        ip_r[idx] = cw.weight;
+                    }
+                }
+            }
+            let oop_sum: f32 = oop_r.iter().sum();
+            let ip_sum: f32 = ip_r.iter().sum();
+            let mut oop_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+            let mut ip_norm = [0.0f32; NUM_PRIVATE_COMBOS];
+            for i in 0..NUM_PRIVATE_COMBOS {
+                oop_norm[i] = oop_r[i] / oop_sum;
+                ip_norm[i] = ip_r[i] / ip_sum;
+            }
+            let eq = crate::equity_features::compute_exact_equity_features(&board, &oop_norm, &ip_norm)
+                .unwrap();
+            let mut icm = IcmConfig::new(
+                sp.pot,
+                sp.oop_stack,
+                sp.ip_stack,
+                sp.other.clone(),
+                sp.payouts.clone(),
+            )
+            .unwrap();
+            if sp.pko_o > 0.0 || sp.pko_i > 0.0 {
+                icm = icm.with_pko_bounties(sp.pot, sp.pko_o, sp.pko_i).unwrap();
+            }
+            let hc = HuUtilityCurve::from_icm(&icm, sp.pot, sp.oop_stack, sp.ip_stack);
+            let rec = crate::tourney_dataset::HuTourneyCurveRecord::from_hu_curve(&hc, 0.0, sp.reg_tag);
+
+            let b_cards = board.cards();
+            let mut b_u8 = [52u8; 6];
+            b_u8[0] = b_cards.len() as u8;
+            for (k, c) in b_cards.iter().enumerate() {
+                b_u8[1 + k] = c.index() as u8;
+            }
+            f.write_all(sp.board.as_bytes()).unwrap();
+            f.write_all(&b_u8).unwrap();
+            f.write_all(&sp.pot.to_le_bytes()).unwrap();
+            f.write_all(&sp.oop_stack.to_le_bytes()).unwrap();
+            f.write_all(&sp.ip_stack.to_le_bytes()).unwrap();
+            f.write_all(&(if sp.can_donk { 1u32 } else { 0u32 }).to_le_bytes()).unwrap();
+            f.write_all(&(sp.pko_o as f32).to_le_bytes()).unwrap();
+            f.write_all(&(sp.pko_i as f32).to_le_bytes()).unwrap();
+            f.write_all(&(sp.other.len() as u32).to_le_bytes()).unwrap();
+            for &x in &sp.other {
+                f.write_all(&(x as f32).to_le_bytes()).unwrap();
+            }
+            f.write_all(&(sp.payouts.len() as u32).to_le_bytes()).unwrap();
+            for &x in &sp.payouts {
+                f.write_all(&(x as f32).to_le_bytes()).unwrap();
+            }
+            write_f32s(&mut f, &oop_r);
+            write_f32s(&mut f, &ip_r);
+            write_f32s(&mut f, &eq.eq_oop);
+            write_f32s(&mut f, &eq.eq_ip);
+            write_f32s(&mut f, &eq.std_oop);
+            write_f32s(&mut f, &eq.std_ip);
+            write_f32s(&mut f, &eq.nut_oop);
+            write_f32s(&mut f, &eq.nut_ip);
+            write_f32s(&mut f, &eq.eq6_oop);
+            write_f32s(&mut f, &eq.eq6_ip);
+            write_f32s(&mut f, &eq.p_tie_oop);
+            write_f32s(&mut f, &eq.p_tie_ip);
+            rec.write_le(&mut f).unwrap();
+        }
+        f.flush().unwrap();
     }
 }

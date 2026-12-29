@@ -4120,12 +4120,39 @@ impl NodeLocalCfrSolver {
         let mut scratch = NodeLocalScratch::new(self);
         let mut action_major = vec![0.0; combos * actions];
         let mut terminal_evals = 0usize;
+        let track_own = self.leaf_evaluator.is_some() && actions > 1;
+        let mut strategies = Vec::new();
+        let mut denominators = Vec::new();
+        let mut child_own = Vec::new();
+        if track_own {
+            average_strategies_action_major_into(
+                &node.strategy_sum,
+                combos,
+                actions,
+                &mut strategies,
+                &mut denominators,
+            );
+            child_own.resize(own_reach.len(), 0.0);
+        }
         for action in 0..actions {
             scratch.side_cache.entries.clear();
+            let eval_own = if track_own {
+                strategy_reach_action_major_into(
+                    &mut child_own,
+                    own_reach,
+                    &strategies,
+                    combos,
+                    actions,
+                    action,
+                );
+                child_own.as_slice()
+            } else {
+                own_reach
+            };
             terminal_evals += self.evaluate_side_into(
                 node.children[action],
                 player,
-                own_reach,
+                eval_own,
                 opponent_reach,
                 NodeLocalEvaluationMode::Profile,
                 &mut action_major[action * combos..(action + 1) * combos],
@@ -8670,6 +8697,147 @@ mod tests {
         );
         assert!(action_ev.terminal_evals > 0);
         assert!(action_ev.action_major.iter().all(|value| value.is_finite()));
+    }
+
+    #[derive(Debug)]
+    struct RangeDependentActionCheckLeafEvaluator {
+        observed_p_a_bits: std::sync::Mutex<Vec<f32>>,
+    }
+
+    impl LeafValueEvaluator for RangeDependentActionCheckLeafEvaluator {
+        fn evaluate_leaf(&self, ctx: &LeafEvalContext<'_>, out: &mut [f32]) -> Result<(), String> {
+            let sum_oop: f32 = ctx.oop_reach.iter().copied().sum();
+            let p_a = if sum_oop > 0.0 {
+                ctx.oop_reach[0] / sum_oop
+            } else {
+                0.0
+            };
+            self.observed_p_a_bits.lock().unwrap().push(p_a);
+            let payoff = match ctx.update_player {
+                Player::Oop => 1000.0 * p_a,
+                Player::Ip => -1000.0 * p_a,
+            };
+            let (own_combos, opp_combos, opp_reach) = match ctx.update_player {
+                Player::Oop => (ctx.oop_combos, ctx.ip_combos, ctx.ip_reach),
+                Player::Ip => (ctx.ip_combos, ctx.oop_combos, ctx.oop_reach),
+            };
+            out.fill(0.0);
+            for (i, own) in own_combos.iter().enumerate() {
+                let mut opp_w = 0.0f32;
+                for (j, opp) in opp_combos.iter().enumerate() {
+                    let r = opp_reach[j];
+                    if r == 0.0
+                        || own.first == opp.first
+                        || own.first == opp.second
+                        || own.second == opp.first
+                        || own.second == opp.second
+                    {
+                        continue;
+                    }
+                    opp_w += r;
+                }
+                out[i] = opp_w * payoff;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn node_local_action_ev_conditions_own_reach_for_range_dependent_leaf_evaluator() {
+        // Gate R3-7.1: When a depth-limited tree uses a range-dependent learned leaf evaluator,
+        // `action_ev_at_node` MUST condition `own_reach` on each action `a` via the average
+        // strategy `sigma(h, a)` (matching `evaluate_side_into`!).
+        // Equal-weight hands A (AcAd) and B (KcKd) with sigma(Check|A)=0.9, sigma(Check|B)=0.1
+        // MUST present P(A|Check) = 0.9 to the leaf evaluator (NOT unconditioned P(A) = 0.5)!
+        let board = Board::from_str("As7h2c").unwrap();
+        let oop_range = exact_range(&["AcAd", "KcKd"]);
+        let ip_range = exact_range(&["QcQd"]);
+        let tree = TreeBuilder::new(TreeTemplate {
+            action_abstraction: two_street_bet_fold_abstraction(),
+            chance_expansion: ChanceExpansion::Enumerate,
+        })
+        .unwrap()
+        .build_with_depth_limit(
+            Spot {
+                board,
+                pot: 200,
+                effective_stack: 900,
+                oop_range: oop_range.clone(),
+                ip_range: ip_range.clone(),
+                first_player: Player::Oop,
+            },
+            crate::tree::DepthLimit::BeforeChance(Street::Flop),
+        )
+        .unwrap();
+        let eval = Arc::new(RangeDependentActionCheckLeafEvaluator {
+            observed_p_a_bits: std::sync::Mutex::new(Vec::new()),
+        });
+        let solver =
+            NodeLocalCfrSolver::new_with_leaf_evaluator(tree, oop_range, ip_range, Some(eval.clone()))
+                .unwrap();
+        // Set exact root strategy_sum for OOP (2 combos x 2 actions: 0=Check, 1=Bet):
+        // A (combo 0): 0.9 Check, 0.1 Bet -> P(A | Check) = 0.9, P(A | Bet) = 0.1
+        // B (combo 1): 0.1 Check, 0.9 Bet
+        {
+            let root = solver.nodes[0].get_mut();
+            assert_eq!(root.strategy_sum.len(), 4);
+            // Layout in strategy_sum is action-major? Verify via strategy_at_node!
+            root.strategy_sum = vec![0.9, 0.1, 0.1, 0.9];
+        }
+        let strat = solver.strategy_at_node(0).unwrap();
+        assert_eq!(strat.actions, 2);
+        assert_eq!(strat.combos, 2);
+        assert!((strat.action_major[0] - 0.9).abs() < 1e-6, "sigma(Check|A) must be 0.9, got {:?}", strat.action_major);
+        assert!((strat.action_major[1] - 0.1).abs() < 1e-6, "sigma(Check|B) must be 0.1, got {:?}", strat.action_major);
+
+        // Also make IP check 100% after OOP Check (and call 100% after OOP Bet) so leaves are reached cleanly.
+        let check_child = solver.nodes[0].get().children[0];
+        let bet_child = solver.nodes[0].get().children[1];
+        if let NodeLocalKind::Decision { actions, .. } = solver.nodes[check_child].get().kind {
+            solver.nodes[check_child].get_mut().strategy_sum = vec![1.0; actions];
+            solver.nodes[check_child].get_mut().strategy_sum[0] = 10.0;
+            for a in 1..actions {
+                solver.nodes[check_child].get_mut().strategy_sum[a] = 0.0;
+            }
+        }
+        if let NodeLocalKind::Decision { actions, .. } = solver.nodes[bet_child].get().kind {
+            // Action 0=Fold, 1=Call in two_street_bet_fold_abstraction -> force 100% Call!
+            solver.nodes[bet_child].get_mut().strategy_sum = vec![0.0; actions];
+            if actions > 1 {
+                solver.nodes[bet_child].get_mut().strategy_sum[1] = 10.0;
+            } else {
+                solver.nodes[bet_child].get_mut().strategy_sum[0] = 10.0;
+            }
+        }
+
+        eval.observed_p_a_bits.lock().unwrap().clear();
+        let aev = solver.action_ev_at_node(0).unwrap();
+        let obs = eval.observed_p_a_bits.lock().unwrap().clone();
+        assert!(
+            obs.iter().any(|&p| (p - 0.9).abs() < 1e-5),
+            "action_ev_at_node(0) MUST pass conditioned P(A|Check)=0.9 to leaf evaluator (NOT 0.5!), observed={obs:?}"
+        );
+        assert!(
+            obs.iter().all(|&p| (p - 0.5).abs() > 1e-3),
+            "action_ev_at_node(0) must NEVER pass unconditioned P(A)=0.5, observed={obs:?}"
+        );
+        assert!(
+            (aev.action_major[0] - 900.0).abs() < 1e-3 && (aev.action_major[1] - 900.0).abs() < 1e-3,
+            "Check EV must reflect P(A|Check)=0.9 -> 900.0, got {:?}",
+            aev.action_major
+        );
+
+        // Consistency identity: sum_a sigma(a|c) * action_ev[a][c] == private_values_at_node[c] / opp_w[c]
+        let priv_vals = solver.private_values_at_node(0).unwrap();
+        for c in 0..2 {
+            let mixed_q = strat.action_major[0 * 2 + c] * aev.action_major[0 * 2 + c]
+                + strat.action_major[1 * 2 + c] * aev.action_major[1 * 2 + c];
+            assert!(
+                (mixed_q - priv_vals.oop_values[c]).abs() < 1e-3,
+                "combo {c}: sigma-weighted action_ev ({mixed_q}) != private_values ({})",
+                priv_vals.oop_values[c]
+            );
+        }
     }
 
     #[test]

@@ -236,7 +236,73 @@ pub fn settle_side_pots_with_dead_antes(
     levels.sort_unstable();
     levels.dedup();
 
+    // Check if every non-folded showdown contender has positive live commitment.
+    // When an ante-only all-in player has `live_commits[p] == 0 && live_tier[p] != MAX`,
+    // dead antes MUST be settled first with that player eligible (never merged into a live
+    // tier that excludes `live_commits == 0`!).
+    let all_live_have_bet = !rank_groups.is_empty()
+        && rank_groups
+            .iter()
+            .flat_map(|g| g.iter())
+            .all(|&p| live_commits[p] > 0);
     let mut dead_awarded = false;
+    if dead_pot > 0.0 && !all_live_have_bet {
+        let n_dead_posters = dead_commits.iter().filter(|&&c| c > 0).count();
+        if n_dead_posters == 1 {
+            // Single-poster dead ante (Big Blind Ante): dead money belongs to ALL non-folded players.
+            if !rank_groups.is_empty() && !rank_groups[0].is_empty() {
+                let top = rank_groups[0];
+                let share = dead_pot / top.len() as f64;
+                for &w in top {
+                    final_stacks[w] += share;
+                }
+            }
+        } else {
+            // Per-player ante: slice dead commitments into layered ante pots so an ante-only
+            // all-in player is eligible for every ante layer up to their posted ante!
+            let mut d_levels: Vec<u32> = dead_commits.iter().copied().filter(|&c| c > 0).collect();
+            d_levels.sort_unstable();
+            d_levels.dedup();
+            let mut d_prev = 0u32;
+            for dlvl in d_levels {
+                let delta = dlvl - d_prev;
+                if delta == 0 {
+                    continue;
+                }
+                let mut d_layer = 0.0f64;
+                let mut best_t = usize::MAX;
+                let mut elig = Vec::new();
+                for p in 0..n {
+                    if dead_commits[p] >= dlvl {
+                        d_layer += delta as f64;
+                        if live_tier[p] != usize::MAX {
+                            elig.push(p);
+                            if live_tier[p] < best_t {
+                                best_t = live_tier[p];
+                            }
+                        }
+                    }
+                }
+                if !elig.is_empty() {
+                    let winners: Vec<usize> =
+                        elig.into_iter().filter(|&p| live_tier[p] == best_t).collect();
+                    let share = d_layer / winners.len() as f64;
+                    for w in winners {
+                        final_stacks[w] += share;
+                    }
+                } else if !rank_groups.is_empty() && !rank_groups[0].is_empty() {
+                    let top = rank_groups[0];
+                    let share = d_layer / top.len() as f64;
+                    for &w in top {
+                        final_stacks[w] += share;
+                    }
+                }
+                d_prev = dlvl;
+            }
+        }
+        dead_awarded = true;
+    }
+
     let mut prev = 0u32;
     for lvl in levels {
         let delta = lvl - prev;
@@ -1600,6 +1666,24 @@ mod tests {
         );
         let eq_sum: f64 = sol_bub.equilibrium_icm.iter().sum();
         assert!((eq_sum - 1.0).abs() < 2e-3, "3-max ICM sum={eq_sum}");
+
+        // Astra Round-3 Finding 3.2: ante-only all-in player (`live=0, dead=10`) MUST stay
+        // eligible for the main ante pot (`[10,500,500]` -> `[30,590,390]`, NOT `[0,620,390]`)!
+        let fs_ante_allin = settle_side_pots_with_dead_antes(
+            &[10, 500, 500],
+            &[0, 100, 100],
+            &[10, 10, 10],
+            &[&[0], &[1], &[2]],
+        );
+        assert_eq!(fs_ante_allin, vec![30.0, 590.0, 390.0]);
+        // Short-ante all-in (`dead=[5,10,10]`): player 0 wins 15 (3x5), player 1 wins 10+200=210!
+        let fs_short_ante = settle_side_pots_with_dead_antes(
+            &[5, 500, 500],
+            &[0, 100, 100],
+            &[5, 10, 10],
+            &[&[0], &[1], &[2]],
+        );
+        assert_eq!(fs_short_ante, vec![15.0, 600.0, 390.0]);
 
         // Bubble Factor of Medium stack (BB, seat 2) vs Big stack (BTN, seat 0) is ~2.89!
         assert!(

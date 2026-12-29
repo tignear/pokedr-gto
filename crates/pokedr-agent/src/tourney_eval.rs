@@ -996,8 +996,9 @@ pub fn run_layer4a_duplicate_ev_arena(
 }
 
 /// Exact terminal / Malmuth-Harville ICM prize-equity vector for 3-max SNGs.
-/// Uses TDA Rule 23 equal split when multiple players bust simultaneously with equal starting
-/// stacks (eliminating arbitrary seat-order or action-order tie-breaks!).
+/// Uses the standard simultaneous-elimination tie-split rule: when multiple players bust on the
+/// same hand, they are ranked by descending hand-start stack (`st_before`), splitting combined
+/// payout places equally ONLY when starting stacks are tied (zero seat-order bias!).
 pub(crate) fn sng_icm_vec_exact(
     st_after: [u32; 3],
     st_before: [u32; 3],
@@ -1255,6 +1256,25 @@ pub(crate) fn allin_martingale_cv_exact(
     ]
 }
 
+/// Exact blind-rotation rule matching `fgs.rs:92-106` and official Poker TDA HU transition rules:
+/// Filter `act_order` to surviving seats `surv` and rotate left by 1 (`next_btn = surv[1 % len]`).
+/// Guarantees:
+/// - `3 -> 3`: normal clockwise rotation `[BTN, SB, BB] -> [SB, BB, BTN]`
+/// - `3 -> 2`: old BB NEVER posts consecutive big blinds (old BB becomes HU BTN/SB; survivor becomes BB)
+/// - `2 -> 2`: strict 50/50 HU button/BB alternation!
+pub(crate) fn next_sng_button_seat(act_order: &[usize], stacks: &[u32; 3]) -> Option<usize> {
+    let surv: Vec<usize> = act_order
+        .iter()
+        .copied()
+        .filter(|&s| stacks[s] > 0)
+        .collect();
+    if surv.len() >= 2 {
+        Some(surv[1 % surv.len()])
+    } else {
+        surv.first().copied()
+    }
+}
+
 /// ============================================================================
 /// LAYER 4B: Seat-Permuted 3-Max Hyper-Turbo SNG Duplicate Arena
 /// ============================================================================
@@ -1290,8 +1310,9 @@ pub fn run_layer4b_3max_hyper_sng_arena(
     let pvn = Arc::new(PreflopFlopAvgNet::load_file(pfvn_path)?);
     let payouts = [0.65f64, 0.35];
 
-    // Shared cache of 3-max & 2-max preflop solutions with 0.5BB resolution below 8BB
-    // (preserving dying 0.5-1.5BB stacks!) and 1BB buckets above 8BB.
+    // Exact unquantized preflop solution cache keyed by `(exact_stacks, bb, use_icm)`:
+    // Zero stack quantization guarantees the solved preflop tree matches actual legal call/raise/
+    // all-in topology 100% identically across every short-stack boundary (fixes Astra R3 P0!).
     let pf_cache: Arc<Mutex<HashMap<(Vec<u32>, u32, bool), Arc<crate::mtt_preflop::MttPreflopSolution>>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
@@ -1301,34 +1322,23 @@ pub fn run_layer4b_3max_hyper_sng_arena(
                   pvn_ref: &PreflopFlopAvgNet,
                   cache: &Mutex<HashMap<(Vec<u32>, u32, bool), Arc<crate::mtt_preflop::MttPreflopSolution>>>|
      -> Result<Arc<crate::mtt_preflop::MttPreflopSolution>, String> {
-        let q_half: Vec<u32> = stacks
-            .iter()
-            .map(|&s| {
-                let half_bbs = ((2.0 * s as f64) / bb as f64).round() as u32;
-                if half_bbs <= 16 {
-                    half_bbs.clamp(1, 16)
-                } else {
-                    ((half_bbs + 1) / 2 * 2).clamp(16, 90)
-                }
-            })
-            .collect();
-        let key = (q_half.clone(), bb, use_icm);
+        let exact_stacks = stacks.to_vec();
+        let key = (exact_stacks.clone(), bb, use_icm);
         if let Some(hit) = cache.lock().unwrap().get(&key) {
             return Ok(Arc::clone(hit));
         }
-        let q_stacks: Vec<u32> = q_half.iter().map(|&hb| (hb * bb / 2).max(bb / 2)).collect();
-        let pays = if use_icm && q_stacks.len() == 3 {
+        let pays = if use_icm && exact_stacks.len() == 3 {
             vec![0.65, 0.35]
         } else {
             vec![1.0]
         };
-        let mut spot = MttPreflopSpot::new(q_stacks, bb / 2, bb, 0, bb / 2, pays);
+        let mut spot = MttPreflopSpot::new(exact_stacks, bb / 2, bb, 0, bb / 2, pays);
         if use_icm && stacks.len() == 3 {
             spot.fgs_depth = 1;
         }
         let sol = Arc::new(solve_mtt_preflop(spot, pvn_ref, None, 100)?);
         let mut g = cache.lock().unwrap();
-        if g.len() > 2048 {
+        if g.len() > 4096 {
             g.clear();
         }
         g.insert(key, Arc::clone(&sol));
@@ -1480,12 +1490,6 @@ pub fn run_layer4b_3max_hyper_sng_arena(
                             if alive_cnt <= 1 {
                                 break;
                             }
-                            let can_act = (0..n_live)
-                                .filter(|&i| !folded[i] && !allin[i] && (!acted[i] || live_commits[i] < highest))
-                                .count();
-                            if can_act == 0 {
-                                break;
-                            }
                             let mut found = false;
                             for _ in 0..n_live {
                                 if !folded[cur] && !allin[cur] && (!acted[cur] || live_commits[cur] < highest) {
@@ -1497,38 +1501,42 @@ pub fn run_layer4b_3max_hyper_sng_arena(
                             if !found {
                                 break;
                             }
+                            // Exact `mtt_preflop::build_mtt_tree` closing condition: if <= 1 non-all-in
+                            // seat remains and has already matched `highest`, betting is closed!
+                            let non_allin_alive = (0..n_live)
+                                .filter(|&i| !folded[i] && !allin[i])
+                                .count();
+                            if non_allin_alive <= 1 && live_commits[cur] >= highest {
+                                break;
+                            }
                             let seat_id = act_order[cur];
                             let sol = if is_tourney_seat(seat_id) { &sol_t } else { &sol_c };
-                            // Validate cached decision seat matches `cur` before consuming its distribution!
-                            let raw_chosen = if let Some(dec) = sol.decision(&key).filter(|d| d.seat == cur) {
-                                let c169 = class169_from_cards(hole[cur].0, hole[cur].1);
-                                let mut r = act_rng.next_f32();
-                                let mut picked_idx = 0usize;
-                                for (ai, _act) in dec.actions.iter().enumerate() {
-                                    let p = dec.action_probs[ai * NUM_CLASSES_169 + c169];
-                                    if r <= p || ai + 1 == dec.actions.len() {
-                                        picked_idx = ai;
-                                        break;
-                                    }
-                                    r -= p;
+                            // Exact unquantized tree must ALWAYS contain the decision for `cur`!
+                            // Hard error on any unexpected missing node (NEVER silently fold AA!).
+                            let dec = sol
+                                .decision(&key)
+                                .filter(|d| d.seat == cur)
+                                .ok_or_else(|| {
+                                    format!(
+                                        "Layer 4B missing exact preflop decision at key={key:?} cur={cur} stacks={ord_stacks:?} bb={bb}"
+                                    )
+                                })?;
+                            let c169 = class169_from_cards(hole[cur].0, hole[cur].1);
+                            let mut r = act_rng.next_f32();
+                            let mut picked_idx = 0usize;
+                            for (ai, _act) in dec.actions.iter().enumerate() {
+                                let p = dec.action_probs[ai * NUM_CLASSES_169 + c169];
+                                if r <= p || ai + 1 == dec.actions.len() {
+                                    picked_idx = ai;
+                                    break;
                                 }
-                                for c in 0..NUM_CLASSES_169 {
-                                    seat_reach_169[cur][c] *=
-                                        dec.action_probs[picked_idx * NUM_CLASSES_169 + c].max(0.0);
-                                }
-                                dec.actions[picked_idx]
-                            } else if live_commits[cur] < highest {
-                                MttPreflopAction::Fold
-                            } else {
-                                MttPreflopAction::Check
-                            };
-                            // Legal action topology guard (protects against quantization boundary drift)
-                            let chosen = match raw_chosen {
-                                MttPreflopAction::Check if live_commits[cur] < highest => MttPreflopAction::Fold,
-                                MttPreflopAction::Fold if live_commits[cur] >= highest => MttPreflopAction::Check,
-                                MttPreflopAction::Call if live_commits[cur] >= highest => MttPreflopAction::Check,
-                                other => other,
-                            };
+                                r -= p;
+                            }
+                            for c in 0..NUM_CLASSES_169 {
+                                seat_reach_169[cur][c] *=
+                                    dec.action_probs[picked_idx * NUM_CLASSES_169 + c].max(0.0);
+                            }
+                            let chosen = dec.actions[picked_idx];
                             let tag = chosen.short_tag();
                             if key.is_empty() {
                                 key = tag;
@@ -1553,7 +1561,6 @@ pub fn run_layer4b_3max_hyper_sng_arena(
                                     acted[cur] = true;
                                 }
                                 MttPreflopAction::AllIn(_) => {
-                                    // Always execute ACTUAL remaining stack so quantization never leaves orphan chips!
                                     live_commits[cur] += rem_cur;
                                     if live_commits[cur] > highest {
                                         highest = live_commits[cur];
@@ -1570,12 +1577,10 @@ pub fn run_layer4b_3max_hyper_sng_arena(
                                 | MttPreflopAction::FourBet(to) => {
                                     let add = to.saturating_sub(live_commits[cur]).min(rem_cur);
                                     live_commits[cur] += add;
-                                    if live_commits[cur] > highest {
-                                        highest = live_commits[cur];
-                                        last_raiser = Some(cur);
-                                        for a in &mut acted {
-                                            *a = false;
-                                        }
+                                    highest = highest.max(live_commits[cur]);
+                                    last_raiser = Some(cur);
+                                    for a in &mut acted {
+                                        *a = false;
                                     }
                                     if live_commits[cur] + dead_antes[cur] >= ord_stacks[cur] {
                                         allin[cur] = true;
@@ -1887,18 +1892,15 @@ pub fn run_layer4b_3max_hyper_sng_arena(
                         for (_, sid) in newly_busted {
                             bust_order.push(sid);
                         }
-                        // True button rotation: advance to next ALIVE seat (strict 50/50 alternation in HU!)
-                        for step in 1..=3 {
-                            let cand = (btn + step) % 3;
-                            if stacks[cand] > 0 {
-                                btn = cand;
-                                break;
-                            }
+                        // Exact blind rotation matching `fgs.rs:92-106` & Poker TDA HU transition rules
+                        // (prevents consecutive big blinds on 3-max -> HU bust and alternates 50/50 in HU!).
+                        if let Some(next_b) = next_sng_button_seat(&act_order, &stacks) {
+                            btn = next_b;
                         }
                     }
 
                     // Exact terminal payout using final hand's `last_stacks_before` & `last_bust_before`
-                    // so TDA Rule 23 simultaneous-bust equal splits match `phi_real` bit-identically!
+                    // so simultaneous-elimination tie-splits match `phi_real` bit-identically!
                     let prizes = sng_icm_vec_exact(
                         stacks,
                         last_stacks_before,
@@ -2199,15 +2201,12 @@ fn icm_lbr_action(
             }
         }
         for act in cands {
-            let HunlAction::BetTo(to) = act else { continue };
+            let HunlAction::BetTo(_to) = act else { continue };
             let mut child_st = state.clone();
             if child_st.apply_action(act).is_err() || child_st.outcome != HandOutcome::Ongoing {
                 continue;
             }
             let (def_acts, def_probs) = defender_response_fn(act)?;
-            let add_lbr = (to as f64 - cur_comm).clamp(0.0, lbr_rem);
-            let lbr_after_bet = lbr_rem - add_lbr;
-            let pot_after_bet = pot + add_lbr;
 
             // Compute total unblocked defender weight and per-action conditional continuing ranges!
             let mut total_w = 0.0f64;
@@ -2240,38 +2239,51 @@ fn icm_lbr_action(
                 if p_branch <= 1e-6 {
                     continue;
                 }
-                let branch_ev = match d_act {
-                    HunlAction::Fold => eval_lbr_ev(lbr_rem + pot, def_rem),
-                    HunlAction::Call | HunlAction::Check => {
-                        let add_def = (to as f64 - opp_comm).clamp(0.0, def_rem);
-                        let def_after = def_rem - add_def;
-                        let pot_after = pot_after_bet + add_def;
-                        let (ew, et, el) =
-                            eval_hand_equity_vs_range(lbr_cards, b_cards, &act_ranges[ai], rng);
-                        ew * eval_lbr_ev(lbr_after_bet + pot_after, def_after)
-                            + et * eval_lbr_ev(
-                                lbr_after_bet + 0.5 * pot_after,
-                                def_after + 0.5 * pot_after,
-                            )
-                            + el * eval_lbr_ev(lbr_after_bet, def_after + pot_after)
+                // Route EVERY continuation payoff through canonical `HunlState::apply_action` so
+                // uncalled-excess chip refunds match live execution bit-for-bit (Astra R3 Finding 6)!
+                let d_clamped = child_st.clamp_action(d_act);
+                let branch_ev = match d_clamped {
+                    HunlAction::Fold => {
+                        let mut f_st = child_st.clone();
+                        f_st.apply_action(HunlAction::Fold)?;
+                        eval_lbr_ev(
+                            f_st.stack(lbr_seat) as f64 + f_st.pot as f64,
+                            f_st.stack(lbr_seat.other()) as f64,
+                        )
                     }
-                    HunlAction::BetTo(r_to) => {
-                        // 2-step Lookahead vs Defender Raise: optimal max(Fold, Call) strictly against raising range!
-                        let add_def_r = (r_to as f64 - opp_comm).clamp(0.0, def_rem);
-                        let def_after_r = def_rem - add_def_r;
-                        let pot_after_r = pot_after_bet + add_def_r;
-                        let ev_fold_r = eval_lbr_ev(lbr_after_bet, def_after_r + pot_after_r);
-                        let call_r = (r_to as f64 - to as f64).clamp(0.0, lbr_after_bet);
-                        let lbr_after_rc = lbr_after_bet - call_r;
-                        let pot_after_rc = pot_after_r + call_r;
+                    HunlAction::Call | HunlAction::Check => {
+                        let mut c_st = child_st.clone();
+                        c_st.apply_action(d_clamped)?;
+                        let lbr_c = c_st.stack(lbr_seat) as f64;
+                        let def_c = c_st.stack(lbr_seat.other()) as f64;
+                        let pot_c = c_st.pot as f64;
                         let (ew, et, el) =
                             eval_hand_equity_vs_range(lbr_cards, b_cards, &act_ranges[ai], rng);
-                        let ev_call_r = ew * eval_lbr_ev(lbr_after_rc + pot_after_rc, def_after_r)
-                            + et * eval_lbr_ev(
-                                lbr_after_rc + 0.5 * pot_after_rc,
-                                def_after_r + 0.5 * pot_after_rc,
-                            )
-                            + el * eval_lbr_ev(lbr_after_rc, def_after_r + pot_after_rc);
+                        ew * eval_lbr_ev(lbr_c + pot_c, def_c)
+                            + et * eval_lbr_ev(lbr_c + 0.5 * pot_c, def_c + 0.5 * pot_c)
+                            + el * eval_lbr_ev(lbr_c, def_c + pot_c)
+                    }
+                    HunlAction::BetTo(_) => {
+                        // 2-step Lookahead vs Defender Raise: optimal max(Fold, Call) strictly
+                        // against raising range with EXACT `HunlState` uncalled-chip refund!
+                        let mut r_st = child_st.clone();
+                        r_st.apply_action(d_clamped)?;
+                        let mut rf_st = r_st.clone();
+                        rf_st.apply_action(HunlAction::Fold)?;
+                        let ev_fold_r = eval_lbr_ev(
+                            rf_st.stack(lbr_seat) as f64,
+                            rf_st.stack(lbr_seat.other()) as f64 + rf_st.pot as f64,
+                        );
+                        let mut rc_st = r_st.clone();
+                        rc_st.apply_action(HunlAction::Call)?;
+                        let lbr_rc = rc_st.stack(lbr_seat) as f64;
+                        let def_rc = rc_st.stack(lbr_seat.other()) as f64;
+                        let pot_rc = rc_st.pot as f64;
+                        let (ew, et, el) =
+                            eval_hand_equity_vs_range(lbr_cards, b_cards, &act_ranges[ai], rng);
+                        let ev_call_r = ew * eval_lbr_ev(lbr_rc + pot_rc, def_rc)
+                            + et * eval_lbr_ev(lbr_rc + 0.5 * pot_rc, def_rc + 0.5 * pot_rc)
+                            + el * eval_lbr_ev(lbr_rc, def_rc + pot_rc);
                         ev_fold_r.max(ev_call_r)
                     }
                 };
@@ -3493,7 +3505,7 @@ mod tests {
 
     #[test]
     fn layer4b_dead_ante_settlement_and_martingale_cv_exact_zero_mean() {
-        // Gate R2-G1 & R2-G2 (Astra P0-1 exact counterexample + HU + TDA Rule 23 simultaneous bust):
+        // Gate R2-G1 & R2-G2 (Astra P0-1 exact counterexample + HU + starting-stack simultaneous bust):
         // 1. Astra's 3-max counterexample: [1500, 1500, 1500], BBA=50; BTN opens 200, SB folds 50,
         //    BB calls 200 (+50 dead ante), BTN & BB go all-in for effective 1250 postflop!
         let st_before = [1500u32, 1500, 1500];
@@ -3619,7 +3631,7 @@ mod tests {
         );
         assert_eq!(st_hu, [4500, 0, 0]);
 
-        // 4. Simultaneous equal-stack 3-way bust (TDA Rule 23 equal split of 2nd prize = 0.175 each!)
+        // 4. Simultaneous equal-stack 3-way bust (equal split of 2nd prize = 0.175 each!)
         let eq_tie = sng_icm_vec_exact([4500, 0, 0], [1500, 1500, 1500], &[], &pays);
         assert!((eq_tie[0] - 0.65).abs() < 1e-12);
         assert!((eq_tie[1] - 0.175).abs() < 1e-12);
@@ -3629,6 +3641,50 @@ mod tests {
         assert!((eq_uneq[0] - 0.65).abs() < 1e-12);
         assert!((eq_uneq[1] - 0.35).abs() < 1e-12);
         assert!((eq_uneq[2] - 0.0).abs() < 1e-12);
+
+        // 5. Astra Round-3 Finding 3.3: 3-max -> HU blind transition matches `fgs.rs:92-106`
+        //    and prevents consecutive BBs across ALL three single-bust cases!
+        //    Hand started with `[BTN=0, SB=1, BB=2]`:
+        //    - BTN(0) busts -> survivors `[1, 2]` -> next BTN/SB = 2 (old BB avoids consecutive BB!), BB = 1
+        assert_eq!(next_sng_button_seat(&[0, 1, 2], &[0, 1500, 3000]), Some(2));
+        //    - SB(1) busts  -> survivors `[0, 2]` -> next BTN/SB = 2 (old BB avoids consecutive BB!), BB = 0
+        assert_eq!(next_sng_button_seat(&[0, 1, 2], &[3000, 0, 1500]), Some(2));
+        //    - BB(2) busts  -> survivors `[0, 1]` -> next BTN/SB = 1, BB = 0
+        assert_eq!(next_sng_button_seat(&[0, 1, 2], &[3000, 1500, 0]), Some(1));
+        //    - HU 2->2 strict 50/50 alternation
+        assert_eq!(next_sng_button_seat(&[2, 1], &[0, 1500, 3000]), Some(1));
+        assert_eq!(next_sng_button_seat(&[1, 2], &[0, 1500, 3000]), Some(2));
+
+        // 6. Astra Round-3 P0 & short-stack HU regression: exact unquantized `MttPreflopSpot`
+        //    handles BOTH `[2000, 210, 2290]` (SB=210 actual raise over BTN O200 -> BTN gets legal
+        //    Fold/Call decision, NEVER forced fold!) AND HU `[100, 4400]` (SB=50 rem has legal AllIn(100)!)
+        let eq_tbl_test = crate::compute_preflop_equity_table(200, 42);
+        let pvn_neutral = PreflopFlopAvgNet::neutral_test_model(&eq_tbl_test);
+        let sp_r3_p0 = MttPreflopSpot::new(vec![2000, 210, 2290], 50, 100, 0, 50, vec![0.65, 0.35]);
+        let sol_r3_p0 = solve_mtt_preflop(sp_r3_p0, &pvn_neutral, None, 20).unwrap();
+        let dec_btn_vs_210 = sol_r3_p0
+            .decision("O220-A210-F")
+            .or_else(|| sol_r3_p0.decision("O200-A210-F"));
+        // If BTN opened 220 (default 2.2x), SB A210 is an all-in CALL (not a raise) so O220-A210-F is AllIn2!
+        // Test explicit 2.0x open (`open_size_bb = 2.0`) where SB A210 IS a 10-chip raise over O200:
+        let mut sp_2x = MttPreflopSpot::new(vec![2000, 210, 2290], 50, 100, 0, 50, vec![0.65, 0.35]);
+        sp_2x.open_size_bb = 2.0;
+        let sol_2x = solve_mtt_preflop(sp_2x, &pvn_neutral, None, 20).unwrap();
+        let dec_btn = sol_2x
+            .decision("O200-A210-F")
+            .expect("BTN must receive legal Fold/Call decision facing SB A210 over O200!");
+        assert_eq!(dec_btn.seat, 0);
+        assert!(dec_btn.actions.contains(&MttPreflopAction::Call));
+        let _ = dec_btn_vs_210;
+
+        let sp_hu_short = MttPreflopSpot::new(vec![100, 4400], 50, 100, 0, 50, vec![1.0]);
+        let sol_hu_short = solve_mtt_preflop(sp_hu_short, &pvn_neutral, None, 20).unwrap();
+        let root_hu = sol_hu_short.decision("").expect("HU [100,4400] root decision must exist");
+        assert!(
+            root_hu.actions.iter().any(|a| matches!(a, MttPreflopAction::AllIn(100) | MttPreflopAction::Call)),
+            "HU [100,4400] SB (50 rem facing 100 BB) must have legal all-in call, got {:?}",
+            root_hu.actions
+        );
     }
 
     #[test]
@@ -3775,5 +3831,41 @@ mod tests {
             HunlAction::Check,
             "Lookahead LBR must NOT bluff pure air into a 100%-raising/calling defender!"
         );
+
+        // 3. Astra Round-3 Finding 6: Uncalled-chip refund parity in `icm_lbr_action`!
+        //    Exact counterexample: Turn pot=1620, SB=4240, BB=2140, idle=2000; BB bets 1620,
+        //    SB min-raises to 3240 (1100 uncallable over BB's 2140 total!). Calling yields
+        //    5900/2100 (NOT 7000/1000). Verify with `HunlState` directly + LBR call choice!
+        let mut st_ref = HunlState::new_hand_with_antes(50, 100, 5000, 3000, 0, 100, 0);
+        st_ref.apply_action(HunlAction::BetTo(220)).unwrap();
+        st_ref.apply_action(HunlAction::Call).unwrap();
+        st_ref
+            .set_board(vec![
+                Card::from_str("As").unwrap(),
+                Card::from_str("Kd").unwrap(),
+                Card::from_str("Qh").unwrap(),
+            ])
+            .unwrap();
+        st_ref.apply_action(HunlAction::BetTo(540)).unwrap();
+        st_ref.apply_action(HunlAction::Call).unwrap();
+        assert_eq!(st_ref.street, HandStreet::Turn);
+        assert_eq!(st_ref.pot, 1620);
+        assert_eq!(st_ref.stack(Seat::Sb), 4240);
+        assert_eq!(st_ref.stack(Seat::Bb), 2140);
+        st_ref
+            .set_board(vec![
+                Card::from_str("As").unwrap(),
+                Card::from_str("Kd").unwrap(),
+                Card::from_str("Qh").unwrap(),
+                Card::from_str("Js").unwrap(),
+            ])
+            .unwrap();
+        let mut child_test = st_ref.clone();
+        child_test.apply_action(HunlAction::BetTo(1620)).unwrap();
+        child_test.apply_action(HunlAction::BetTo(3240)).unwrap();
+        child_test.apply_action(HunlAction::Call).unwrap();
+        assert_eq!(child_test.pot, 5900);
+        assert_eq!(child_test.stack(Seat::Bb), 0);
+        assert_eq!(child_test.stack(Seat::Sb), 2100);
     }
 }

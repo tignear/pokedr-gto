@@ -1567,6 +1567,7 @@ pub fn run_duplicate_arena(
     villain_flop_game_plan: bool,
     turn_game_plan: bool,
     villain_turn_game_plan: bool,
+    pilot_pairs: Option<usize>,
 ) -> Result<(), String> {
     pokedr_agent::subgame::reset_safe_gadget_stats();
     let mut hero_cfg = build_agent_config(
@@ -1674,10 +1675,16 @@ pub fn run_duplicate_arena(
         pair_cvs_bb.push(hero_cv_pair_bb);
 
         let done = p + 1;
+        let planned_pilot = resolve_frozen_pilot_count(pairs, pilot_pairs);
         if log_interval > 0 && (done % log_interval == 0 || done == pairs) {
             let (bb100, ci95_bb100) = bb100_and_ci95(&pair_deltas_bb);
-            let (cf_bb100, cf_ci95_bb100, cf_vr) =
-                aivat_crossfit_2fold_bb100(&pair_deltas_bb, &pair_deltas_ev_bb, &pair_cvs_bb);
+            let (fp_bb100, fp_ci95_bb100, fp_vr, used_pilot, eval_n) =
+                aivat_frozen_pilot_bb100(
+                    &pair_deltas_bb,
+                    &pair_deltas_ev_bb,
+                    &pair_cvs_bb,
+                    Some(planned_pilot),
+                );
             let (loo_bb100, _, _) =
                 aivat_multifeature_loo_bb100(&pair_deltas_bb, &pair_deltas_ev_bb, &pair_cvs_bb);
             let avg_ms = if total_decisions > 0 {
@@ -1686,7 +1693,7 @@ pub fn run_duplicate_arena(
                 0.0
             };
             println!(
-                "arena pairs={done}/{pairs} hands={} hero={hero_mode} villain={villain_name} chips={total_chips:+.1} bb_per_100={bb100:+.2}±{ci95_bb100:.2} cf2_aivat_bb100={cf_bb100:+.2}±{cf_ci95_bb100:.2} vr={cf_vr:.2}x loo_pt={loo_bb100:+.2} ev_chips={total_ev_chips:+.1} hero_avg_ms={avg_ms:.2} elapsed_s={:.2}",
+                "arena pairs={done}/{pairs} hands={} hero={hero_mode} villain={villain_name} chips={total_chips:+.1} bb_per_100={bb100:+.2}±{ci95_bb100:.2} fp_aivat_bb100={fp_bb100:+.2}±{fp_ci95_bb100:.2} (pilot={used_pilot}/eval={eval_n}) vr={fp_vr:.2}x loo_pt={loo_bb100:+.2} ev_chips={total_ev_chips:+.1} hero_avg_ms={avg_ms:.2} elapsed_s={:.2}",
                 done * 2,
                 started.elapsed().as_secs_f64()
             );
@@ -1848,77 +1855,85 @@ fn fit_centered_ridge_beta(
     beta
 }
 
-/// Strictly calibrated 2-Fold Cross-Fitted Frozen-`beta` Ridge Q-AIVAT estimator with
-/// Welch-Satterthwaite Student-t 95% CI (`Gate R2-G7` / Kim & Sandholm 2026 / Astra Sec 4.4):
-/// - Fits & freezes `beta^(0)` exclusively on Fold 1 (`[N/2..N)`), evaluates IID adjusted outcomes
-///   on Fold 0 (`[0..N/2)`).
-/// - Fits & freezes `beta^(1)` exclusively on Fold 0, evaluates IID adjusted outcomes on Fold 1.
-/// - Combines per-fold sample variances with Student-t critical value (eliminating overlapping-LOO
-///   training-set covariance understatement of small-sample 95% CIs!).
-fn aivat_crossfit_2fold_bb100(
+fn resolve_frozen_pilot_count(n: usize, explicit_pilot: Option<usize>) -> usize {
+    if let Some(p) = explicit_pilot {
+        if p >= 4 && n > p && (n - p) >= 8 {
+            p
+        } else {
+            0
+        }
+    } else if n < 24 {
+        0
+    } else {
+        (n / 5).clamp(8, 200).min(n - 16)
+    }
+}
+
+fn student_t_mean_ci95_bb100(vals: &[f64]) -> (f64, f64) {
+    let n = vals.len();
+    if n == 0 {
+        return (0.0, 0.0);
+    }
+    let nf = n as f64;
+    let mean = vals.iter().sum::<f64>() / nf;
+    if n == 1 {
+        return (mean * 100.0, 0.0);
+    }
+    let var = vals
+        .iter()
+        .map(|&x| (x - mean) * (x - mean))
+        .sum::<f64>()
+        / (n - 1) as f64;
+    let se = (var / nf).sqrt();
+    let t_crit = student_t_975((n - 1) as f64);
+    (mean * 100.0, t_crit * se * 100.0)
+}
+
+/// Strictly Independent Frozen-Pilot Split Q-AIVAT estimator with exact zero-covariance
+/// Student-t 95% CI (`Gate R3-7.2`):
+/// - Fits & FREEZES `beta_pilot` EXCLUSIVELY on the pilot prefix `[0..n_pilot)`.
+/// - Evaluates `{Z_i = y_ev_i - beta_pilot · c_i : i in [n_pilot..N)}` on the strictly
+///   disjoint evaluation suffix of size `n_eval = N - n_pilot`.
+/// - Conditioned on the pilot prefix, `beta_pilot` is a constant vector, so `{Z_i}` are
+///   EXACTLY IID with `Cov(Z_i, Z_j | pilot) == 0` and exact zero bias (`E[c_i] == 0`) under
+///   ANY outcome distribution (eliminating reciprocal 2-fold cross-fit fold-mean covariance!).
+/// - For small `N < 24` (or insufficient eval block), uses zero-fit exact All-In EV Student-t
+///   over all `N` strictly IID pairs (`used_pilot = 0`).
+/// - Returns `(est_bb100, ci95_bb100, end_to_end_vr, used_pilot, eval_n)`.
+fn aivat_frozen_pilot_bb100(
     y_raw: &[f64],
     y_ev: &[f64],
     c: &[[f64; NUM_AIVAT_FEATURES]],
-) -> (f64, f64, f64) {
+    explicit_pilot: Option<usize>,
+) -> (f64, f64, f64, usize, usize) {
     let n = y_ev.len();
-    let (_, raw_ci) = bb100_and_ci95(y_raw);
-    if n < 8 {
-        let (ev_bb, ev_ci) = bb100_and_ci95(y_ev);
-        let vr = if ev_ci > 1e-9 { (raw_ci / ev_ci).powi(2) } else { 1.0 };
-        return (ev_bb, ev_ci, vr);
+    let (_, raw_ci_t) = student_t_mean_ci95_bb100(y_raw);
+    let n_pilot = resolve_frozen_pilot_count(n, explicit_pilot);
+    if n_pilot == 0 {
+        let (ev_bb, ev_ci) = student_t_mean_ci95_bb100(y_ev);
+        let vr = if ev_ci > 1e-9 { (raw_ci_t / ev_ci).powi(2) } else { 1.0 };
+        return (ev_bb, ev_ci, vr, 0, n);
     }
-    let m0 = n / 2;
-    let m1 = n - m0;
-    let beta0 = fit_centered_ridge_beta(&y_ev[m0..], &c[m0..], 8.0);
-    let beta1 = fit_centered_ridge_beta(&y_ev[..m0], &c[..m0], 8.0);
-
-    let eval_fold = |ys: &[f64], cs: &[[f64; NUM_AIVAT_FEATURES]], beta: &[f64; NUM_AIVAT_FEATURES]| -> (f64, f64) {
-        let k = ys.len();
-        let vals: Vec<f64> = ys
-            .iter()
-            .zip(cs.iter())
-            .map(|(&yi, ci)| {
-                let mut dot = 0.0;
-                for a in 0..NUM_AIVAT_FEATURES {
-                    dot += beta[a] * ci[a];
-                }
-                yi - dot
-            })
-            .collect();
-        let mean = vals.iter().sum::<f64>() / k as f64;
-        let var = vals
-            .iter()
-            .map(|&v| (v - mean) * (v - mean))
-            .sum::<f64>()
-            / (k - 1).max(1) as f64;
-        (mean, var)
-    };
-    let (mean0, var0) = eval_fold(&y_ev[..m0], &c[..m0], &beta0);
-    let (mean1, var1) = eval_fold(&y_ev[m0..], &c[m0..], &beta1);
-    let nf = n as f64;
-    let w0 = m0 as f64 / nf;
-    let w1 = m1 as f64 / nf;
-    let mean = w0 * mean0 + w1 * mean1;
-    let v0_term = w0 * w0 * (var0 / m0 as f64);
-    let v1_term = w1 * w1 * (var1 / m1 as f64);
-    let total_v = v0_term + v1_term;
-    let se = total_v.sqrt();
-    let df = if total_v > 1e-18 {
-        let denom = (v0_term * v0_term) / (m0 - 1).max(1) as f64
-            + (v1_term * v1_term) / (m1 - 1).max(1) as f64;
-        if denom > 1e-24 { (total_v * total_v) / denom } else { (n - 2) as f64 }
+    let beta_pilot = fit_centered_ridge_beta(&y_ev[..n_pilot], &c[..n_pilot], 8.0);
+    let n_eval = n - n_pilot;
+    let eval_vals: Vec<f64> = y_ev[n_pilot..]
+        .iter()
+        .zip(c[n_pilot..].iter())
+        .map(|(&yi, ci)| {
+            let mut dot = 0.0;
+            for a in 0..NUM_AIVAT_FEATURES {
+                dot += beta_pilot[a] * ci[a];
+            }
+            yi - dot
+        })
+        .collect();
+    let (mean_bb100, ci95_bb100) = student_t_mean_ci95_bb100(&eval_vals);
+    let vr = if ci95_bb100 > 1e-9 {
+        (raw_ci_t / ci95_bb100).powi(2)
     } else {
-        (n - 2).max(1) as f64
+        1.0
     };
-    let t_crit = student_t_975(df);
-    let ci95_bb100 = t_crit * se * 100.0;
-    let raw_se_t = {
-        let mean_r = y_raw.iter().sum::<f64>() / nf;
-        let var_r = y_raw.iter().map(|&x| (x - mean_r).powi(2)).sum::<f64>() / (n - 1).max(1) as f64;
-        student_t_975((n - 1) as f64) * (var_r / nf).sqrt() * 100.0
-    };
-    let vr = if ci95_bb100 > 1e-9 { (raw_se_t / ci95_bb100).powi(2) } else { 1.0 };
-    (mean * 100.0, ci95_bb100, vr)
+    (mean_bb100, ci95_bb100, vr, n_pilot, n_eval)
 }
 
 /// Strictly unbiased centered leave-one-pair-out multi-feature Ridge AIVAT estimator:
@@ -5200,26 +5215,31 @@ mod aivat_tests {
     }
 
     #[test]
-    fn crossfit_2fold_aivat_achieves_calibrated_95pct_coverage_at_small_n() {
-        // Gate R2-G7 (Astra Section 4.4 calibration test):
-        // Run 2,000 independent null experiments with N=16 pairs and 8 Gaussian controls
-        // (Box-Muller). Overlapping LOO+1.96 under-covers (~91.9%), whereas our 2-Fold
-        // Cross-Fitted Student-t CI95 must achieve calibrated ~95% coverage (`[0.935, 0.970]`)
-        // with strictly zero-centered mean!
+    fn frozen_pilot_aivat_achieves_calibrated_95pct_coverage_gaussian_and_skewed_poker() {
+        // Gate R3-7.2: Independent Frozen-Pilot Split Q-AIVAT eliminates reciprocal cross-fit
+        // fold-mean covariance completely (conditioned on the pilot block, beta_pilot is constant
+        // so all evaluation-block Z_i are strictly IID with zero covariance!).
+        // Test BOTH:
+        //   (1) Small-sample Gaussian (`N=32`, `pilot=8`, `eval=24`, 2,000 trials) -> exact 95% t-coverage
+        //   (2) Skewed, sparse poker-like heavy-tail mixture (`N=120`, `pilot=24`, `eval=96`, 2,000 trials):
+        //       85% small pots, 12% medium pots, 3% asymmetric skewed all-ins (+80 / -26.67 BB, exact mean 0)
+        //       coupled with correlated zero-mean controls -> well-calibrated ~95% coverage & zero bias!
+        //   (3) Tiny `N=16` default fallback -> `used_pilot == 0` (exact zero-fit EV Student-t).
         let mut rng = SimpleRng::new(20261231);
         let next_gauss = |r: &mut SimpleRng| -> f64 {
             let u1 = (r.next_f32() as f64).clamp(1e-7, 1.0 - 1e-7);
             let u2 = r.next_f32() as f64;
             (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
         };
+
+        // (1) Gaussian N=32 (pilot=8, eval=24)
         let n_exp = 2_000usize;
-        let n_obs = 16usize;
-        let mut covered = 0usize;
-        let mut mean_sum = 0.0f64;
+        let mut cov_g = 0usize;
+        let mut mean_g = 0.0f64;
         for _ in 0..n_exp {
-            let mut y = Vec::with_capacity(n_obs);
-            let mut c = Vec::with_capacity(n_obs);
-            for _ in 0..n_obs {
+            let mut y = Vec::with_capacity(32);
+            let mut c = Vec::with_capacity(32);
+            for _ in 0..32 {
                 let mut cv = [0.0f64; NUM_AIVAT_FEATURES];
                 for k in 0..NUM_AIVAT_FEATURES {
                     cv[k] = next_gauss(&mut rng);
@@ -5228,21 +5248,82 @@ mod aivat_tests {
                 y.push(yi);
                 c.push(cv);
             }
-            let (est_bb, ci_bb, _) = aivat_crossfit_2fold_bb100(&y, &y, &c);
-            mean_sum += est_bb;
+            let (est_bb, ci_bb, _, p_used, e_used) = aivat_frozen_pilot_bb100(&y, &y, &c, None);
+            assert_eq!((p_used, e_used), (8, 24));
+            mean_g += est_bb;
             if est_bb.abs() <= ci_bb {
-                covered += 1;
+                cov_g += 1;
             }
         }
-        let cov = covered as f64 / n_exp as f64;
-        let avg_est = mean_sum / n_exp as f64;
+        let cov_g_rate = cov_g as f64 / n_exp as f64;
+        let avg_g = mean_g / n_exp as f64;
         assert!(
-            (0.930..=0.975).contains(&cov),
-            "2-Fold Cross-Fitted Student-t CI95 must be calibrated at N=16, got coverage={cov:.4}"
+            (0.935..=0.968).contains(&cov_g_rate),
+            "Frozen-Pilot Gaussian N=32 Student-t CI95 must achieve ~95% coverage, got {cov_g_rate:.4}"
         );
         assert!(
-            avg_est.abs() < 15.0,
-            "2-Fold Cross-Fitted AIVAT null mean must be ~0 BB/100, got {avg_est:+.2}"
+            avg_g.abs() < 12.0,
+            "Frozen-Pilot Gaussian null mean must be ~0 BB/100, got {avg_g:+.2}"
         );
+
+        // (2) Skewed, sparse poker-like mixture N=120 (pilot=24, eval=96)
+        let mut cov_p = 0usize;
+        let mut mean_p = 0.0f64;
+        let mut vr_sum = 0.0f64;
+        for _ in 0..n_exp {
+            let mut y = Vec::with_capacity(120);
+            let mut c = Vec::with_capacity(120);
+            for _ in 0..120 {
+                let mut cv = [0.0f64; NUM_AIVAT_FEATURES];
+                let u = rng.next_f32() as f64;
+                let (base_cv, resid_sd) = if u < 0.85 {
+                    // Small pot (~85%): symmetric +-1.5 BB
+                    let s = if rng.next_f32() < 0.5 { 1.5 } else { -1.5 };
+                    (s, 0.8)
+                } else if u < 0.97 {
+                    // Medium pot (~12%): asymmetric +-12 BB (exact zero mean: +24*1/3 - 12*2/3 = 0)
+                    let s = if rng.next_f32() < (1.0 / 3.0) { 24.0 } else { -12.0 };
+                    (s, 4.0)
+                } else {
+                    // Rare skewed big pot (~3%): +80 BB (25%) vs -80/3 BB (75%), exact zero mean!
+                    let s = if rng.next_f32() < 0.25 { 80.0 } else { -80.0 / 3.0 };
+                    (s, 10.0)
+                };
+                // Sparse activation across 8 controls (exact zero mean on every coordinate!)
+                let active_k = (rng.next_u64() as usize) % 3;
+                cv[active_k] = base_cv;
+                let yi = 0.85 * cv[0] + 0.80 * cv[1] + 0.75 * cv[2] + resid_sd * next_gauss(&mut rng);
+                y.push(yi);
+                c.push(cv);
+            }
+            let (est_bb, ci_bb, vr, p_used, e_used) = aivat_frozen_pilot_bb100(&y, &y, &c, None);
+            assert_eq!((p_used, e_used), (24, 96));
+            mean_p += est_bb;
+            vr_sum += vr;
+            if est_bb.abs() <= ci_bb {
+                cov_p += 1;
+            }
+        }
+        let cov_p_rate = cov_p as f64 / n_exp as f64;
+        let avg_p = mean_p / n_exp as f64;
+        let avg_vr = vr_sum / n_exp as f64;
+        assert!(
+            (0.925..=0.970).contains(&cov_p_rate),
+            "Frozen-Pilot Skewed Poker Mixture N=120 CI95 must be calibrated, got {cov_p_rate:.4}"
+        );
+        assert!(
+            avg_p.abs() < 25.0,
+            "Frozen-Pilot Skewed Poker Mixture null mean must be ~0 BB/100, got {avg_p:+.2}"
+        );
+        assert!(
+            avg_vr > 1.8,
+            "Frozen-Pilot Skewed Poker Mixture should achieve real end-to-end VR > 1.8x, got {avg_vr:.2}x"
+        );
+
+        // (3) Tiny N=16 default fallback: zero fitting (`used_pilot = 0`), exact EV Student-t
+        let y16 = vec![-0.1; 16];
+        let c16 = vec![[0.0; NUM_AIVAT_FEATURES]; 16];
+        let (_, _, _, p16, e16) = aivat_frozen_pilot_bb100(&y16, &y16, &c16, None);
+        assert_eq!((p16, e16), (0, 16));
     }
 }

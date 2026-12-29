@@ -14,7 +14,7 @@
 //! for seeding Stage 4 (`PDRVN015-Tourney`) with authentic MTT position-asymmetric ranges
 //! (`UTG vs BB`, `CO vs BB`, `BTN vs BB`, `SB vs BB`, `HJ vs BTN 3BP`, etc.).
 
-use crate::fgs::tournament_equities;
+use crate::fgs::{terminal_tournament_equities, tournament_equities};
 use crate::icm_preflop::{
     IcmPreflopSpot, SortedShowdownBoard, eval_3way_showdown_icm, precompute_3way_boards,
 };
@@ -238,6 +238,22 @@ impl MttPreflopSpot {
         )
     }
 
+    /// Evaluate terminal hand-end tournament equities using hand-start `self.stacks` so unequal
+    /// simultaneous eliminations rank strictly by starting stack (`[2000,1500,1000] -> [0.65,0.35,0]`).
+    pub fn eval_terminal_equities(&self, final_stacks: &[f64]) -> Result<Vec<f64>, String> {
+        let start_f: Vec<f64> = self.stacks.iter().map(|&s| s as f64).collect();
+        terminal_tournament_equities(
+            final_stacks,
+            &start_f,
+            &self.payouts,
+            self.small_blind as f64,
+            self.big_blind as f64,
+            self.ante as f64,
+            self.bb_ante as f64,
+            self.fgs_depth,
+        )
+    }
+
     /// Forced blinds + antes in TDA posting order (tracks live street bet separately from dead ante).
     /// Returns `(total_commits, live_street_bets)`.
     pub fn posted_commits_and_live(&self) -> (Vec<u32>, Vec<u32>) {
@@ -450,7 +466,7 @@ fn precompute_3way_mtt_outcomes(
             dead_commits,
             ord,
         );
-        out.push(spot.eval_equities(&fs)?);
+        out.push(spot.eval_terminal_equities(&fs)?);
     }
     Ok(out)
 }
@@ -487,7 +503,7 @@ fn build_mtt_tree(
             &dead_commits,
             &[&[winner]],
         );
-        let u = spot.eval_equities(&fs)?;
+        let u = spot.eval_terminal_equities(&fs)?;
         let id = nodes.len();
         nodes.push(MttTreeNode {
             key,
@@ -538,9 +554,9 @@ fn build_mtt_tree(
                     &dead_commits,
                     &[&[p0, p1]],
                 );
-                let u0 = spot.eval_equities(&fs0)?;
-                let u1 = spot.eval_equities(&fs1)?;
-                let ut = spot.eval_equities(&fst)?;
+                let u0 = spot.eval_terminal_equities(&fs0)?;
+                let u1 = spot.eval_terminal_equities(&fs1)?;
+                let ut = spot.eval_terminal_equities(&fst)?;
                 let id = nodes.len();
                 nodes.push(MttTreeNode {
                     key,
@@ -619,10 +635,10 @@ fn build_mtt_tree(
         s_iwe[ip] += risk_extra;
         s_iwe[oop] = (s_iwe[oop] - risk_extra).max(0.0);
 
-        let u_oop_win = spot.eval_equities(&s_ow)?;
-        let u_ip_win = spot.eval_equities(&s_iw)?;
-        let u_oop_win_extra = spot.eval_equities(&s_owe)?;
-        let u_ip_win_extra = spot.eval_equities(&s_iwe)?;
+        let u_oop_win = spot.eval_terminal_equities(&s_ow)?;
+        let u_ip_win = spot.eval_terminal_equities(&s_iw)?;
+        let u_oop_win_extra = spot.eval_terminal_equities(&s_owe)?;
+        let u_ip_win_extra = spot.eval_terminal_equities(&s_iwe)?;
 
         // Full effective-stack elimination-risk Bubble Factors (matches `tourney_sizing.rs:64`).
         let (bf_oop_allin, bf_ip_allin) = if eff_stack > 0 {
@@ -749,11 +765,13 @@ fn build_mtt_tree(
         // Unopened pot (or SB limped into BB option).
         if to_call > 0 {
             actions.push(MttPreflopAction::Fold);
-            // SB limp when folded to SB
-            if seat == spot.sb_seat()
+            if rem <= to_call {
+                // Short stack facing BB (e.g. HU [100, 4400], SB has 50 rem facing 100 BB):
+                // calling puts seat all-in for `max_live_to`! Never leave Fold as sole action!
+                actions.push(MttPreflopAction::AllIn(max_live_to));
+            } else if seat == spot.sb_seat()
                 && spot.allow_sb_limp
                 && st.caller_count == 0
-                && rem > to_call
             {
                 actions.push(MttPreflopAction::Call);
             }
@@ -2209,47 +2227,75 @@ pub fn solve_mtt_preflop(
                     oop_r[c] = (reaches[nid][meta.oop][c] / mo) as f32;
                     ip_r[c] = (reaches[nid][meta.ip][c] / mi) as f32;
                 }
-                // Compute the exact conditional leaf utilities `(mean_uo, mean_ui, u_by[0..N])`
-                // using the same `HuUtilityCurve` + `allocate_hu_leaf_bystander_utilities` as CFR!
-                let (leaf_mean_uo, leaf_mean_ui, leaf_bystander_u) =
-                    if pvn.supports_hu_utility_curve() {
-                        let hc = &meta.hu_curve;
-                        let (u_ip_n, u_oop_n) = pvn.evaluate_cond_ev_both_with_hu_curve(
-                            meta.pot,
-                            meta.eff_stack,
-                            meta.can_donk,
-                            &ip_r,
-                            &oop_r,
-                            hc,
-                        );
-                        let (sb_norm, _) = crate::preflop_vnet::normalize_reach_169(&ip_r);
-                        let (bb_norm, _) = crate::preflop_vnet::normalize_reach_169(&oop_r);
-                        let (_, _, m_bb, m_sb, tm) =
-                            crate::preflop_vnet::compute_preflop_exact_eq_and_mass(
-                                &pvn.equity_169x169,
-                                &sb_norm,
-                                &bb_norm,
-                            );
-                        if tm > 1e-12 {
-                            let mut mo_n = 0.0f64;
-                            let mut mi_n = 0.0f64;
-                            for c in 0..NUM_CLASSES_169 {
-                                mo_n += (bb_norm[c] * m_sb[c] / tm) as f64 * (u_oop_n[c] as f64);
-                                mi_n += (sb_norm[c] * m_bb[c] / tm) as f64 * (u_ip_n[c] as f64);
+                // Directly observe the ACTUAL per-seat CFR backup values `vals[nid][s]` written by
+                // `eval_mtt_terminals` (ZERO recomputation of `pvn` or `allocate_hu_leaf_bystander_utilities`),
+                // making Gate G6 a strictly independent audit of the live CFR backup!
+                let mut m_excl = vec![[0.0f64; NUM_CLASSES_169]; n];
+                for s in 0..n {
+                    let rs = &reaches[nid][s];
+                    for a in 0..NUM_CLASSES_169 {
+                        let row = a * NUM_CLASSES_169;
+                        let inv_1225_wa = 1.0 / (1225.0 * class169_combo_count(a) as f64);
+                        let mut acc = 0.0f64;
+                        for b in 0..NUM_CLASSES_169 {
+                            let rb = rs[b];
+                            if rb > 0.0 {
+                                acc += eq_table.pair_weight[row + b] as f64 * rb;
                             }
-                            let uo = hc.u_fold_oop + hc.d_eff_oop * mo_n;
-                            let ui = hc.u_fold_ip + hc.d_eff_ip * mi_n;
-                            let u_by = allocate_hu_leaf_bystander_utilities(meta, n, uo, ui);
-                            (uo, ui, u_by)
-                        } else {
-                            let uo = 0.5 * (meta.u_oop_win[meta.oop] + meta.u_ip_win[meta.oop]);
-                            let ui = 0.5 * (meta.u_oop_win[meta.ip] + meta.u_ip_win[meta.ip]);
-                            let u_by = allocate_hu_leaf_bystander_utilities(meta, n, uo, ui);
-                            (uo, ui, u_by)
                         }
-                    } else {
-                        (0.0, 0.0, vec![0.0; n])
-                    };
+                        m_excl[s][a] = acc * inv_1225_wa;
+                    }
+                }
+                let mut sum_uo = 0.0f64;
+                let mut sum_wo = 0.0f64;
+                let mut sum_ui = 0.0f64;
+                let mut sum_wi = 0.0f64;
+                for c in 0..NUM_CLASSES_169 {
+                    let mut reach_opp_o = 1.0f64;
+                    let mut reach_opp_i = 1.0f64;
+                    for j in 0..n {
+                        if j != meta.oop {
+                            reach_opp_o *= m_excl[j][c];
+                        }
+                        if j != meta.ip {
+                            reach_opp_i *= m_excl[j][c];
+                        }
+                    }
+                    if reach_opp_o > 1e-18 {
+                        let u_c = vals[nid][meta.oop][c] / reach_opp_o;
+                        let w_c = class_prob[c] * reaches[nid][meta.oop][c] * m_excl[meta.ip][c];
+                        sum_uo += w_c * u_c;
+                        sum_wo += w_c;
+                    }
+                    if reach_opp_i > 1e-18 {
+                        let u_c = vals[nid][meta.ip][c] / reach_opp_i;
+                        let w_c = class_prob[c] * reaches[nid][meta.ip][c] * m_excl[meta.oop][c];
+                        sum_ui += w_c * u_c;
+                        sum_wi += w_c;
+                    }
+                }
+                let leaf_mean_uo = if sum_wo > 1e-18 { sum_uo / sum_wo } else { 0.0 };
+                let leaf_mean_ui = if sum_wi > 1e-18 { sum_ui / sum_wi } else { 0.0 };
+                let mut leaf_bystander_u = vec![0.0f64; n];
+                for s in 0..n {
+                    if s == meta.oop || s == meta.ip {
+                        continue;
+                    }
+                    let mut num = 0.0f64;
+                    let mut den = 0.0f64;
+                    for c in 0..NUM_CLASSES_169 {
+                        let mut reach_s = 1.0f64;
+                        for j in 0..n {
+                            if j != s {
+                                reach_s *= m_excl[j][c];
+                            }
+                        }
+                        let w_c = class_prob[c] * reaches[nid][s][c] * reach_s;
+                        num += class_prob[c] * reaches[nid][s][c] * vals[nid][s][c];
+                        den += w_c;
+                    }
+                    leaf_bystander_u[s] = if den > 1e-18 { num / den } else { 0.0 };
+                }
                 flop_leaves.push(MttReachedFlopLeaf {
                     key: node.key.clone(),
                     oop_seat: meta.oop,

@@ -119,9 +119,14 @@ def load_pdrtc2_flat_with_counts(paths: list[Path], device: torch.device):
 
 def load_pdrgrp_shard(path: Path) -> np.ndarray:
     raw = path.read_bytes()
-    if raw[:8] != PDRGRP01_MAGIC:
-        raise ValueError(f"Bad .pdrgrp magic in {path}: {raw[:8]!r}")
-    _, count = struct.unpack_from("<IQ", raw, 8)
+    if len(raw) < 20 or raw[:8] != PDRGRP01_MAGIC:
+        raise ValueError(f"Bad .pdrgrp magic/header in {path}: {raw[:8]!r}")
+    ver, count = struct.unpack_from("<IQ", raw, 8)
+    if ver != 1:
+        raise ValueError(f"Unsupported .pdrgrp version in {path}: {ver} (expected 1)")
+    expected_bytes = 20 + int(count) * 8
+    if len(raw) != expected_bytes:
+        raise ValueError(f"Truncated/corrupt .pdrgrp {path}: len={len(raw)} != expected {expected_bytes}")
     arr = np.frombuffer(raw, dtype="<u8", count=count, offset=20).copy()
     return arr
 
@@ -160,6 +165,11 @@ def main() -> int:
     parser.add_argument("--val-frac", type=float, default=0.10)
     parser.add_argument("--max-umax", type=float, default=300.0)
     parser.add_argument("--ema-decay", type=float, default=0.990)
+    parser.add_argument(
+        "--allow-legacy-no-pdrgrp",
+        action="store_true",
+        help="Explicitly allow legacy shards that ALL lack .pdrgrp sidecars (never mixes legacy and .pdrgrp shards)",
+    )
     parser.add_argument("--seed", type=int, default=20261603)
     args = parser.parse_args()
 
@@ -177,21 +187,41 @@ def main() -> int:
     for si, (pp, tp, pc, tc) in enumerate(zip(args.icm_pfds, args.icm_curve2, pf_counts, tc_counts)):
         assert pc == tc, f"Shard #{si} count mismatch: {pp} ({pc}) vs {tp} ({tc})"
 
-    # Load per-shard `.pdrgrp` source-provenance IDs when present (guaranteeing zero source-leaf
-    # leakage even across PKO bounty mutations of the same harvested leaf!).
-    grp_parts: list[np.ndarray] = []
-    used_pdrgrp = True
-    for si, (pp, pc) in enumerate(zip(args.icm_pfds, pf_counts)):
-        gp = pp.with_suffix(".pdrgrp")
-        if gp.exists():
+    # Strictly enforce complete `.pdrgrp` source-provenance coverage for Gen-3:
+    # - By default EVERY `--icm-pfds` shard MUST have a valid `.pdrgrp` sidecar (fail fast on any missing file).
+    # - Mixing shards with and without `.pdrgrp` is ALWAYS rejected (even with `--allow-legacy-no-pdrgrp`)
+    #   so a single missing sidecar can never silently disable provenance across valid shards!
+    # - Provenance policy:
+    #     * Harvested leaves (MSB == 0): global pre-mutation leaf ID shared across all PKO/range mutations & shards.
+    #     * Synthetic rows  (MSB == 1): unique row provenance `(shard_idx, seed, row_idx)`; repeated blueprint paths
+    #       with independent range/utility perturbations are treated as distinct synthetic groups.
+    grp_paths = [pp.with_suffix(".pdrgrp") for pp in args.icm_pfds]
+    present_flags = [gp.exists() for gp in grp_paths]
+    missing_paths = [str(gp) for gp, ok in zip(grp_paths, present_flags) if not ok]
+    if any(present_flags) and missing_paths:
+        raise ValueError(
+            "Mixed provenance shards rejected (some .pdrgrp present, some missing): "
+            f"missing={missing_paths}. Refusing to degrade provenance!"
+        )
+    if missing_paths:
+        if not args.allow_legacy_no_pdrgrp:
+            raise FileNotFoundError(
+                f"Missing required .pdrgrp provenance sidecar(s): {missing_paths}. "
+                "Re-generate with `pokedr-cli gen-preflop-icm-dataset` (or pass --allow-legacy-no-pdrgrp for legacy runs)."
+            )
+        source_gids_all = None
+        shard_ids_all = None
+    else:
+        grp_parts: list[np.ndarray] = []
+        shard_parts: list[np.ndarray] = []
+        for si, (gp, pc) in enumerate(zip(grp_paths, pf_counts)):
             arr = load_pdrgrp_shard(gp)
-            assert arr.shape[0] == pc, f"Shard #{si} .pdrgrp count mismatch: {gp} ({arr.shape[0]}) vs {pc}"
-            # Namespace by shard index for synthetic IDs while keeping harvested leaf IDs global!
+            if arr.shape[0] != pc:
+                raise ValueError(f"Shard #{si} .pdrgrp count mismatch: {gp} ({arr.shape[0]}) vs {pc}")
             grp_parts.append(arr)
-        else:
-            used_pdrgrp = False
-            grp_parts.append(np.empty(0, dtype=np.uint64))
-    source_gids_all = np.concatenate(grp_parts, axis=0) if used_pdrgrp else None
+            shard_parts.append(np.full(pc, si, dtype=np.int32))
+        source_gids_all = np.concatenate(grp_parts, axis=0)
+        shard_ids_all = np.concatenate(shard_parts, axis=0)
 
     # Filter degenerate d_eff ~ 1e-6 outlier leaves (u_max > max_umax) with per-regime logging.
     um_max = torch.maximum(tc_all[2][:, 4], tc_all[2][:, 5])
@@ -219,15 +249,30 @@ def main() -> int:
         )
         icm_all = tuple(t[keep] for t in icm_all)
         tc_all = tuple(t[keep] for t in tc_all)
-        if source_gids_all is not None:
+        if source_gids_all is not None and shard_ids_all is not None:
             source_gids_all = source_gids_all[keep_np]
+            shard_ids_all = shard_ids_all[keep_np]
 
     n_icm = icm_all[0].shape[0]
     groups: dict[object, list[int]] = {}
-    if source_gids_all is not None:
+    if source_gids_all is not None and shard_ids_all is not None:
+        n_harvested_rows = 0
+        n_synth_rows = 0
         for idx in range(n_icm):
-            groups.setdefault(int(source_gids_all[idx]), []).append(idx)
-        split_mode = "exact .pdrgrp source-provenance IDs (zero harvested-leaf/PKO-sibling leakage)"
+            gid = int(source_gids_all[idx])
+            if (gid >> 63) == 0:
+                # Harvested MTT leaf: global pre-mutation provenance key across all PKO/range mutations & shards
+                gkey = (0, gid)
+                n_harvested_rows += 1
+            else:
+                # Synthetic row: unique per-(shard, seed, row_idx) provenance
+                gkey = (1, int(shard_ids_all[idx]), gid)
+                n_synth_rows += 1
+            groups.setdefault(gkey, []).append(idx)
+        split_mode = (
+            f"strict .pdrgrp provenance (harvested_rows={n_harvested_rows} global-leaf-grouped, "
+            f"synthetic_rows={n_synth_rows} per-row-unique)"
+        )
     else:
         eff_np = icm_all[1].cpu().numpy()
         donk_np = icm_all[2].cpu().numpy()
@@ -246,7 +291,9 @@ def main() -> int:
                 round(float(ki_np[idx, 0]), 3),
             )
             groups.setdefault(key, []).append(idx)
-        split_mode = "fallback curve-signature keys (legacy shards without .pdrgrp)"
+        split_mode = "explicit --allow-legacy-no-pdrgrp fallback curve-signature keys"
+    if len(groups) < 2:
+        raise ValueError(f"Need at least 2 provenance groups for train/val split, got {len(groups)}")
     rng_split = np.random.default_rng(args.seed + 77)
     group_keys = list(groups.keys())
     rng_split.shuffle(group_keys)
@@ -254,13 +301,31 @@ def main() -> int:
     val_idx, tr_idx = [], []
     val_gkeys, tr_gkeys = set(), set()
     for gk in group_keys:
-        if len(val_idx) < target_val:
+        if len(val_idx) < target_val and len(val_gkeys) + 1 < len(group_keys):
             val_idx.extend(groups[gk])
             val_gkeys.add(gk)
         else:
             tr_idx.extend(groups[gk])
             tr_gkeys.add(gk)
     assert tr_gkeys.isdisjoint(val_gkeys), "Grouped split violation: shared group key!"
+    if source_gids_all is not None and shard_ids_all is not None:
+        # Post-filter disjointness check directly on original `.pdrgrp` provenance IDs!
+        tr_harv = {int(source_gids_all[i]) for i in tr_idx if (int(source_gids_all[i]) >> 63) == 0}
+        va_harv = {int(source_gids_all[i]) for i in val_idx if (int(source_gids_all[i]) >> 63) == 0}
+        assert tr_harv.isdisjoint(va_harv), (
+            f"Post-filter harvested .pdrgrp provenance leakage: {len(tr_harv & va_harv)} shared leaf IDs!"
+        )
+        tr_synth = {
+            (int(shard_ids_all[i]), int(source_gids_all[i]))
+            for i in tr_idx
+            if (int(source_gids_all[i]) >> 63) == 1
+        }
+        va_synth = {
+            (int(shard_ids_all[i]), int(source_gids_all[i]))
+            for i in val_idx
+            if (int(source_gids_all[i]) >> 63) == 1
+        }
+        assert tr_synth.isdisjoint(va_synth), "Post-filter synthetic .pdrgrp provenance leakage!"
     rng_split.shuffle(tr_idx)
     rng_split.shuffle(val_idx)
     tr_idx_t = torch.tensor(tr_idx, dtype=torch.long, device=device)

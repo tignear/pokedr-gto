@@ -101,33 +101,46 @@ pub fn fgs_equities(
         rot_stacks.push(stacks[idx]);
     }
 
-    // TDA forced blind & ante posting in rotated next hand.
+    // TDA forced blind & ante posting in rotated next hand, strictly separating live blinds
+    // (`live_posted`) from dead antes (`dead_posted`) so dead BB antes are NEVER treated as live
+    // bets that must be called or returned as uncalled excess!
     let new_sb = m - 2;
     let new_bb = m - 1;
-    let mut posted = vec![0.0f64; m];
-    posted[new_sb] = sb.min(rot_stacks[new_sb]);
-    posted[new_bb] = bb.min(rot_stacks[new_bb]);
+    let mut live_posted = vec![0.0f64; m];
+    let mut dead_posted = vec![0.0f64; m];
+    live_posted[new_sb] = sb.min(rot_stacks[new_sb]);
+    live_posted[new_bb] = bb.min(rot_stacks[new_bb]);
     for i in 0..m {
-        let rem = (rot_stacks[i] - posted[i]).max(0.0);
-        posted[i] += ante.min(rem);
+        let rem = (rot_stacks[i] - live_posted[i]).max(0.0);
+        dead_posted[i] += ante.min(rem);
     }
-    let bb_rem = (rot_stacks[new_bb] - posted[new_bb]).max(0.0);
-    posted[new_bb] += bb_ante.min(bb_rem);
+    let bb_rem = (rot_stacks[new_bb] - live_posted[new_bb] - dead_posted[new_bb]).max(0.0);
+    dead_posted[new_bb] += bb_ante.min(bb_rem);
 
     let rem_stacks: Vec<f64> = (0..m)
-        .map(|i| (rot_stacks[i] - posted[i]).max(0.0))
+        .map(|i| (rot_stacks[i] - live_posted[i] - dead_posted[i]).max(0.0))
         .collect();
-    let dead_pot: f64 = posted.iter().sum();
+    let total_posted_pot: f64 = live_posted.iter().sum::<f64>() + dead_posted.iter().sum::<f64>();
 
     let mut acc = vec![0.0f64; m];
     let next_depth = depth - 1;
 
-    // Helper: evaluate a candidate post-next-hand stack vector and accumulate with `weight`.
+    // Helper: evaluate a candidate post-next-hand stack vector with exact starting-stack
+    // simultaneous-bust ranking and accumulate with `weight`.
     let mut add_branch = |weight: f64, next_s: &[f64]| -> Result<(), String> {
         if weight <= 0.0 {
             return Ok(());
         }
-        let eq = fgs_equities(next_s, active_payouts, sb, bb, ante, bb_ante, next_depth)?;
+        let eq = terminal_tournament_equities(
+            next_s,
+            &rot_stacks,
+            active_payouts,
+            sb,
+            bb,
+            ante,
+            bb_ante,
+            next_depth,
+        )?;
         for i in 0..m {
             acc[i] += weight * eq[i];
         }
@@ -136,6 +149,8 @@ pub fn fgs_equities(
 
     // Case A: New BB is forced all-in by blinds+ante (`rem_stacks[new_bb] <= 1e-9`).
     // Resolve exact 50/50 random-hand all-in clash against the covering SB (or highest stack).
+    // Caller matches ONLY `live_posted[new_bb]` (never `dead_posted[new_bb]`!); dead antes stay
+    // strictly inside the contested main pot.
     if rem_stacks[new_bb] <= 1e-9 {
         let caller = if rem_stacks[new_sb] > 0.0 {
             new_sb
@@ -148,33 +163,42 @@ pub fn fgs_equities(
                 })
                 .unwrap_or(new_sb)
         };
-        let extra = (posted[new_bb] - posted[caller]).max(0.0).min(rem_stacks[caller]);
+        let extra = (live_posted[new_bb] - live_posted[caller])
+            .max(0.0)
+            .min(rem_stacks[caller]);
+        let caller_live = live_posted[caller] + extra;
+        let bb_live = live_posted[new_bb];
+        let matched_live = caller_live.min(bb_live);
+        let bb_uncalled_live = (bb_live - matched_live).max(0.0);
+        let caller_uncalled_live = (caller_live - matched_live).max(0.0);
+        let contested_pot = (total_posted_pot + extra - bb_uncalled_live - caller_uncalled_live).max(0.0);
+
         let mut s_bb_win = rem_stacks.clone();
-        s_bb_win[caller] = (s_bb_win[caller] - extra).max(0.0);
-        s_bb_win[new_bb] += dead_pot + extra;
+        s_bb_win[caller] = (s_bb_win[caller] - extra).max(0.0) + caller_uncalled_live;
+        s_bb_win[new_bb] += contested_pot + bb_uncalled_live;
 
         let mut s_caller_win = rem_stacks.clone();
-        s_caller_win[caller] = (s_caller_win[caller] - extra).max(0.0) + dead_pot + extra;
-        // `s_caller_win[new_bb] == 0.0` -> BB busts!
+        s_caller_win[caller] = (s_caller_win[caller] - extra).max(0.0) + contested_pot + caller_uncalled_live;
+        s_caller_win[new_bb] += bb_uncalled_live;
 
         add_branch(0.5, &s_bb_win)?;
         add_branch(0.5, &s_caller_win)?;
     } else if rem_stacks[new_sb] <= 1e-9 {
         // Case B: New SB is forced all-in by `sb + ante` -> New BB already covers and calls.
-        let main_cap = posted[new_sb];
-        let mut main_pot = 0.0f64;
-        let mut side_pot = 0.0f64;
-        for &p in &posted {
-            let mp = p.min(main_cap);
-            main_pot += mp;
-            side_pot += (p - mp).max(0.0);
-        }
+        // Only BB's unmatched LIVE blind excess `(live_posted[bb] - live_posted[sb])` is uncalled;
+        // BB's dead ante (`dead_posted[bb]`) belongs strictly to the main pot contested by SB!
+        let sb_live = live_posted[new_sb];
+        let bb_live = live_posted[new_bb];
+        let matched_live = sb_live.min(bb_live);
+        let bb_uncalled_live = (bb_live - matched_live).max(0.0);
+        let main_pot = (total_posted_pot - bb_uncalled_live).max(0.0);
+
         let mut s_sb_win = rem_stacks.clone();
         s_sb_win[new_sb] += main_pot;
-        s_sb_win[new_bb] += side_pot;
+        s_sb_win[new_bb] += bb_uncalled_live;
 
         let mut s_bb_win = rem_stacks.clone();
-        s_bb_win[new_bb] += dead_pot;
+        s_bb_win[new_bb] += total_posted_pot;
 
         add_branch(0.5, &s_sb_win)?;
         add_branch(0.5, &s_bb_win)?;
@@ -203,9 +227,9 @@ pub fn fgs_equities(
         }
         let walk_p = (1.0 - open_probs.iter().sum::<f64>()).max(0.0);
 
-        // Branch 0: Everyone folds -> New BB walks and collects `dead_pot`.
+        // Branch 0: Everyone folds -> New BB walks and collects `total_posted_pot`.
         let mut s_walk = rem_stacks.clone();
-        s_walk[new_bb] += dead_pot;
+        s_walk[new_bb] += total_posted_pot;
         add_branch(walk_p, &s_walk)?;
 
         // Branches 1..m-1: Seat `k` opens -> either BB folds (steal) or BB defends/clashes!
@@ -219,7 +243,7 @@ pub fn fgs_equities(
             let clash_w = pk * 0.42;
 
             let mut s_steal = rem_stacks.clone();
-            s_steal[k] += dead_pot;
+            s_steal[k] += total_posted_pot;
             add_branch(steal_w, &s_steal)?;
 
             // Clash size: short stack (<= 10 BB) plays push/fold all-in; deeper stacks play ~3.0 BB pot.
@@ -232,11 +256,11 @@ pub fn fgs_equities(
             };
             let mut s_k_win = rem_stacks.clone();
             s_k_win[new_bb] = (s_k_win[new_bb] - clash_extra).max(0.0);
-            s_k_win[k] += dead_pot + clash_extra;
+            s_k_win[k] += total_posted_pot + clash_extra;
 
             let mut s_bb_win = rem_stacks.clone();
             s_bb_win[k] = (s_bb_win[k] - clash_extra).max(0.0);
-            s_bb_win[new_bb] += dead_pot + clash_extra;
+            s_bb_win[new_bb] += total_posted_pot + clash_extra;
 
             add_branch(clash_w * 0.5, &s_k_win)?;
             add_branch(clash_w * 0.5, &s_bb_win)?;
@@ -264,6 +288,102 @@ pub fn tournament_equities(
     } else {
         fgs_equities(stacks, payouts, sb, bb, ante, bb_ante, fgs_depth)
     }
+}
+
+/// Evaluate terminal tournament equities after a hand finishes (`final_stacks`), using hand-start
+/// `start_stacks` to rank simultaneously eliminated players strictly by descending starting stack
+/// (splitting combined payout slots equally ONLY when starting stacks are tied!).
+/// Prevents unequal simultaneous busts (e.g. `[2000,1500,1000]` -> `[4500,0,0]`, `[0.65,0.35]`)
+/// from receiving an erroneous equal split instead of `[0.65, 0.35, 0.0]`.
+#[allow(clippy::too_many_arguments)]
+pub fn terminal_tournament_equities(
+    final_stacks: &[f64],
+    start_stacks: &[f64],
+    payouts: &[f64],
+    sb: f64,
+    bb: f64,
+    ante: f64,
+    bb_ante: f64,
+    fgs_depth: u8,
+) -> Result<Vec<f64>, String> {
+    let n = final_stacks.len();
+    if n == 0 || start_stacks.len() != n {
+        return tournament_equities(final_stacks, payouts, sb, bb, ante, bb_ante, fgs_depth);
+    }
+    let mut alive = Vec::with_capacity(n);
+    let mut newly_busted = Vec::with_capacity(n);
+    let mut already_busted = Vec::with_capacity(n);
+    for i in 0..n {
+        if !final_stacks[i].is_finite() || final_stacks[i] < 0.0 {
+            return Err(format!("invalid terminal stack[{i}] = {}", final_stacks[i]));
+        }
+        if final_stacks[i] > 1e-12 {
+            alive.push(i);
+        } else if start_stacks[i] > 1e-12 {
+            newly_busted.push((start_stacks[i], i));
+        } else {
+            already_busted.push(i);
+        }
+    }
+    if alive.len() >= payouts.len() || (newly_busted.len() <= 1 && already_busted.is_empty()) {
+        return tournament_equities(final_stacks, payouts, sb, bb, ante, bb_ante, fgs_depth);
+    }
+
+    let mut out = vec![0.0f64; n];
+    if alive.len() == 1 {
+        out[alive[0]] = payouts.first().copied().unwrap_or(0.0);
+    } else if alive.len() > 1 {
+        let alive_s: Vec<f64> = alive.iter().map(|&i| final_stacks[i]).collect();
+        let active_pays = &payouts[..alive.len().min(payouts.len())];
+        let eq_alive =
+            tournament_equities(&alive_s, active_pays, sb, bb, ante, bb_ante, fgs_depth)?;
+        for (k, &orig) in alive.iter().enumerate() {
+            out[orig] = eq_alive[k];
+        }
+    }
+
+    // Rank newly eliminated players by descending hand-start stack; equal stacks split combined places.
+    newly_busted.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    let mut next_place = alive.len();
+    let mut idx = 0usize;
+    while idx < newly_busted.len() {
+        let s0 = newly_busted[idx].0;
+        let mut end = idx + 1;
+        while end < newly_busted.len() && (newly_busted[end].0 - s0).abs() <= 1e-9 {
+            end += 1;
+        }
+        let g = end - idx;
+        let mut pool_slice = 0.0f64;
+        for pl in next_place..(next_place + g) {
+            if let Some(&p) = payouts.get(pl) {
+                pool_slice += p;
+            }
+        }
+        let share = pool_slice / g as f64;
+        for &(_, seat) in &newly_busted[idx..end] {
+            out[seat] = share;
+        }
+        next_place += g;
+        idx = end;
+    }
+    if !already_busted.is_empty() {
+        let g = already_busted.len();
+        let mut pool_slice = 0.0f64;
+        for pl in next_place..(next_place + g) {
+            if let Some(&p) = payouts.get(pl) {
+                pool_slice += p;
+            }
+        }
+        let share = pool_slice / g as f64;
+        for &seat in &already_busted {
+            out[seat] = share;
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -314,5 +434,73 @@ mod tests {
         let sum2: f64 = fgs2.iter().sum();
         assert!((sum2 - 1.0).abs() < 1e-11, "FGS-2 payout conservation failed: {sum2}");
         assert!(fgs2[0].abs() < 1e-12, "4th place busted seat gets 0 payout");
+    }
+
+    #[test]
+    fn fgs_separates_dead_bb_ante_and_ranks_unequal_simultaneous_busts() {
+        // 1. Astra Round-3 Finding 4 Case A:
+        //    Next hand after rotation: SB=1000, BB=150, blinds 50/100, BBA=50 (3-max [150, 2000, 1000]).
+        //    In current order `[150, 2000, 1000]`, rotation moves seat 0 (`150`) to new BB and seat 2 (`1000`) to new SB.
+        //    New BB posts 100 live + 50 dead ante (all-in). New SB must match ONLY 50 more live chips (NOT 100!).
+        //    So on BB win: BB gets 250 (NOT 300!), SB has 900, BTN keeps 2000 -> verify exact MH(depth=0) expectation!
+        let pays = [0.65, 0.35];
+        let cur_a = [150.0, 2000.0, 1000.0];
+        let eq_a = fgs_equities(&cur_a, &pays, 50.0, 100.0, 0.0, 50.0, 1).unwrap();
+        let mh_bb_win = malmuth_harville_equities(&[2000.0, 900.0, 250.0], &pays).unwrap();
+        let mh_sb_win = malmuth_harville_equities(&[2000.0, 1150.0, 0.0], &pays).unwrap();
+        // Rotated order is `[seat1=2000, seat2=1000 (SB), seat0=150 (BB)]`
+        let exp_seat0 = 0.5 * mh_bb_win[2] + 0.5 * mh_sb_win[2];
+        let exp_seat2 = 0.5 * mh_bb_win[1] + 0.5 * mh_sb_win[1];
+        assert!(
+            (eq_a[0] - exp_seat0).abs() < 1e-12 && (eq_a[2] - exp_seat2).abs() < 1e-12,
+            "FGS Case A dead-ante mismatch: got={eq_a:?} exp_seat0={exp_seat0:.8} exp_seat2={exp_seat2:.8}"
+        );
+
+        // 2. Astra Round-3 Finding 4 Case B:
+        //    Next hand after rotation: SB=50 (all-in), BB=1000, BTN=2000, blinds 50/100, BBA=50.
+        //    Current order `[1000, 2000, 50]` rotates to `[2000, 50 (SB), 1000 (BB)]`.
+        //    On SB win: SB wins 50 (own) + 50 (BB matched live) + 50 (BB dead ante) = 150 (NOT 100!), BB keeps 900!
+        let cur_b = [1000.0, 2000.0, 50.0];
+        let eq_b = fgs_equities(&cur_b, &pays, 50.0, 100.0, 0.0, 50.0, 1).unwrap();
+        let mh_s_win = malmuth_harville_equities(&[2000.0, 150.0, 900.0], &pays).unwrap();
+        let mh_b_win = malmuth_harville_equities(&[2000.0, 0.0, 1050.0], &pays).unwrap();
+        let exp_sb = 0.5 * mh_s_win[1] + 0.5 * mh_b_win[1];
+        let exp_bb = 0.5 * mh_s_win[2] + 0.5 * mh_b_win[2];
+        assert!(
+            (eq_b[2] - exp_sb).abs() < 1e-12 && (eq_b[0] - exp_bb).abs() < 1e-12,
+            "FGS Case B dead-ante mismatch: got={eq_b:?} exp_sb={exp_sb:.8} exp_bb={exp_bb:.8}"
+        );
+
+        // 3. Astra Round-3 Finding 3.1: unequal simultaneous busts `[2000, 1500, 1000]` -> `[4500, 0, 0]`
+        let eq_uneq = terminal_tournament_equities(
+            &[4500.0, 0.0, 0.0],
+            &[2000.0, 1500.0, 1000.0],
+            &pays,
+            50.0,
+            100.0,
+            0.0,
+            50.0,
+            1,
+        )
+        .unwrap();
+        assert!((eq_uneq[0] - 0.65).abs() < 1e-12);
+        assert!((eq_uneq[1] - 0.35).abs() < 1e-12);
+        assert!(eq_uneq[2].abs() < 1e-12);
+
+        // Equal simultaneous busts `[1500, 1500, 1500]` -> `[4500, 0, 0]` split 2nd equally!
+        let eq_tie = terminal_tournament_equities(
+            &[4500.0, 0.0, 0.0],
+            &[1500.0, 1500.0, 1500.0],
+            &pays,
+            50.0,
+            100.0,
+            0.0,
+            50.0,
+            1,
+        )
+        .unwrap();
+        assert!((eq_tie[0] - 0.65).abs() < 1e-12);
+        assert!((eq_tie[1] - 0.175).abs() < 1e-12);
+        assert!((eq_tie[2] - 0.175).abs() < 1e-12);
     }
 }
