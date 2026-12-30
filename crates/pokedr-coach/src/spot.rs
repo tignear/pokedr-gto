@@ -34,9 +34,17 @@ impl Precision {
 
     pub fn postflop_fixed_iters(self) -> (u32, u32, u32) {
         match self {
-            Self::Fast => (48, 32, 256),
-            Self::Standard => (96, 64, 512),
-            Self::Deep => (192, 128, 1024),
+            Self::Fast => (128, 48, 256),
+            Self::Standard => (256, 96, 512),
+            Self::Deep => (512, 192, 1024),
+        }
+    }
+
+    pub fn postflop_budgets_ms(self) -> (u64, u64, u64) {
+        match self {
+            Self::Fast => (2_000, 3_000, 1_500),
+            Self::Standard => (8_000, 12_000, 4_000),
+            Self::Deep => (25_000, 30_000, 10_000),
         }
     }
 
@@ -374,7 +382,10 @@ impl CanonicalSpot {
     /// dramatically shrinking 5-max / 6-max trees for late-position and postflop spots.
     pub fn leading_prunable_folds(&self) -> usize {
         let n = self.stacks.len();
-        let max_prune = n.saturating_sub(2);
+        // Keep at least 3 active seats on 3..=9-max tables so `MttPreflopSpot::postflop_order_index_for_spot`
+        // preserves ring-table postflop order (`SB = OOP, BB = IP`) instead of flipping to 2-player HU
+        // order (`BB = OOP, SB/BTN = IP`).
+        let max_prune = if n >= 3 { n - 3 } else { 0 };
         let mut k = 0usize;
         for step in &self.input.preflop_history {
             if k >= max_prune {
@@ -449,6 +460,32 @@ impl CanonicalSpot {
         if let Some(open_bb) = inferred_open_bb {
             if open_bb.is_finite() && (2.0..=4.5).contains(&open_bb) {
                 spot.open_size_bb = open_bb;
+            }
+        } else if matches!(p.name.as_str(), "t4_normal" | "t4_expert") {
+            spot.open_size_bb = 2.5;
+        }
+        // High-rake NFND cash formats (T4 Normal / Expert) play raise-or-fold from SB unless a limp
+        // actually occurred in preflop_history.
+        if matches!(p.name.as_str(), "t4_normal" | "t4_expert") && !self.allow_any_seat_limp {
+            let mut saw_raise = false;
+            let mut has_unopened_limp = false;
+            for st in &self.input.preflop_history {
+                let a = st.action.trim().to_ascii_lowercase();
+                if a == "limp" || (!saw_raise && (a == "call" || a == "c")) {
+                    has_unopened_limp = true;
+                    break;
+                }
+                if a.starts_with("open")
+                    || a == "raise"
+                    || a.starts_with("3bet")
+                    || a.starts_with("4bet")
+                    || a.contains("allin")
+                {
+                    saw_raise = true;
+                }
+            }
+            if !has_unopened_limp {
+                spot.allow_sb_limp = false;
             }
         }
         // Apply rake unless an explicit unraked preset override was requested.
@@ -1022,5 +1059,76 @@ mod tests {
         assert!(nbrs.contains(&"A6s".to_string()));
         assert!(nbrs.contains(&"A4s".to_string()));
         assert!(nbrs.contains(&"A5o".to_string()));
+    }
+
+    #[test]
+    fn sixmax_sb_vs_bb_pruning_preserves_ring_postflop_order_and_t4_defaults() {
+        let make_spot = |history: Vec<PreflopActionInput>| {
+            CanonicalSpot::from_input(SpotInput {
+                preset: "t4_normal".to_string(),
+                custom_payouts: None,
+                table: TableSpec {
+                    stacks_bb: Some(vec![100.0; 6]),
+                    stacks: None,
+                    level: None,
+                    sb: Some(50),
+                    bb: Some(100),
+                    ante: Some(0),
+                    bb_ante: Some(0),
+                    fgs_depth: None,
+                    allow_any_seat_limp: None,
+                    rake_rate: None,
+                    rake_cap_bb: None,
+                    no_flop_no_drop: None,
+                    open_size_bb: None,
+                },
+                hero: HeroSpec {
+                    seat: "SB".to_string(),
+                    hand: "AsKd".to_string(),
+                },
+                street: SpotStreet::Preflop,
+                preflop_history: history,
+                postflop: None,
+            })
+            .unwrap()
+        };
+
+        let folds = ["UTG", "HJ", "CO", "BTN"]
+            .into_iter()
+            .map(|s| PreflopActionInput {
+                seat: Some(s.to_string()),
+                action: "fold".to_string(),
+                to_bb: None,
+                to_chips: None,
+            })
+            .collect::<Vec<_>>();
+        let canonical = make_spot(folds);
+        assert_eq!(canonical.leading_prunable_folds(), 3);
+        let mtt = canonical.build_mtt_spot(None, None, Some(2));
+        assert_eq!(mtt.initial_folded_seats, 3);
+        // SB (seat 4) must remain OOP (0) and BB (seat 5) IP (1), NOT HU-inverted!
+        assert_eq!(mtt.postflop_order_index_for_spot(mtt.sb_seat()), 0);
+        assert_eq!(mtt.postflop_order_index_for_spot(mtt.bb_seat()), 1);
+        assert!(!mtt.allow_sb_limp);
+        assert!((mtt.open_size_bb - 2.5).abs() < 1e-6);
+
+        // If an explicit SB limp appears in history, allow_sb_limp stays enabled.
+        let mut with_limp = ["UTG", "HJ", "CO", "BTN"]
+            .into_iter()
+            .map(|s| PreflopActionInput {
+                seat: Some(s.to_string()),
+                action: "fold".to_string(),
+                to_bb: None,
+                to_chips: None,
+            })
+            .collect::<Vec<_>>();
+        with_limp.push(PreflopActionInput {
+            seat: Some("SB".to_string()),
+            action: "limp".to_string(),
+            to_bb: None,
+            to_chips: None,
+        });
+        let limped = make_spot(with_limp);
+        assert!(limped.build_mtt_spot(None, None, Some(2)).allow_sb_limp);
     }
 }

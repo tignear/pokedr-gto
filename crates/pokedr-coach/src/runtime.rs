@@ -4,8 +4,9 @@ use crate::spot::CanonicalSpot;
 use crate::store::{CoachStore, DbStats};
 use pokedr_agent::{
     AcmSizingPriorNet, ExactEquityFeatures, FlopDrawTable, FlopGamePlan, HunlState,
-    MttPreflopSolution, PreflopEquityTable, PreflopFlopAvgNet, SolvedSubgameRoot, TurnGamePlan,
-    compute_preflop_equity_table, load_leaf_evaluator, prewarm_icm_tables,
+    MttPreflopSolution, MttPreflopSpot, PreflopEquityTable, PreflopFlopAvgNet, SolvedSubgameRoot,
+    TurnGamePlan, compute_preflop_equity_table, load_leaf_evaluator, prewarm_icm_tables,
+    solve_mtt_preflop,
 };
 use pokedr_core::{IcmConfig, LeafValueEvaluator};
 use serde::{Deserialize, Serialize};
@@ -217,6 +218,7 @@ pub struct CoachRuntime {
     safe_turn_vnet: Arc<WarmSlot<dyn LeafValueEvaluator>>,
     safe_river_vnet: Arc<WarmSlot<dyn LeafValueEvaluator>>,
     ram_cache: Mutex<LruMap<CachedSolve>>,
+    preflop_tree_cache: Mutex<LruMap<Arc<MttPreflopSolution>>>,
     generated_spots: Mutex<LruMap<GeneratedSpotRecord>>,
     spar_hands: Mutex<LruMap<SparHandState>>,
 }
@@ -237,6 +239,7 @@ impl CoachRuntime {
             safe_turn_vnet: Arc::new(WarmSlot::new_loading()),
             safe_river_vnet: Arc::new(WarmSlot::new_loading()),
             ram_cache: Mutex::new(LruMap::new(cap)),
+            preflop_tree_cache: Mutex::new(LruMap::new(64)),
             generated_spots: Mutex::new(LruMap::new(128)),
             spar_hands: Mutex::new(LruMap::new(32)),
         });
@@ -418,6 +421,30 @@ impl CoachRuntime {
         self.ram_cache.lock().ok()?.get(spot_id)
     }
 
+    /// Solve or retrieve a cached `MttPreflopSolution` keyed strictly by table/tree parameters
+    /// (independent of hero cards or seat), drastically accelerating batch hand-history review.
+    pub fn solve_or_get_preflop_tree(
+        &self,
+        spot: MttPreflopSpot,
+        iterations: u32,
+    ) -> Result<Arc<MttPreflopSolution>, String> {
+        let key = preflop_tree_cache_key(&spot);
+        if let Ok(mut g) = self.preflop_tree_cache.lock() {
+            if let Some(cached) = g.get(&key) {
+                if cached.iterations >= iterations {
+                    return Ok(cached);
+                }
+            }
+        }
+        let eq_table = self.eq_table()?;
+        let pvn = self.pfvn()?;
+        let sol = Arc::new(solve_mtt_preflop(spot, &pvn, Some(&eq_table), iterations)?);
+        if let Ok(mut g) = self.preflop_tree_cache.lock() {
+            g.insert(key, Arc::clone(&sol));
+        }
+        Ok(sol)
+    }
+
     pub fn put_spar_hand(&self, hand_id: String, hand: SparHandState) {
         if let Ok(mut g) = self.spar_hands.lock() {
             g.insert(hand_id, hand);
@@ -427,6 +454,42 @@ impl CoachRuntime {
     pub fn get_spar_hand(&self, hand_id: &str) -> Option<SparHandState> {
         self.spar_hands.lock().ok()?.get(hand_id)
     }
+}
+
+fn preflop_tree_cache_key(s: &MttPreflopSpot) -> String {
+    format!(
+        "st={:?}|b={},{},{},{},{}|f={},d={}|p={:?}|fgs={}|o={:x}|os={:?}|mos={:?}|3b={:x},{:x},{:?}|4b={:x}|l={},{},{},ma={}|rk={:x},{:x},{}",
+        s.stacks,
+        s.small_blind,
+        s.big_blind,
+        s.ante,
+        s.sb_ante,
+        s.bb_ante,
+        s.initial_folded_seats,
+        s.dead_pot,
+        s.payouts.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        s.fgs_depth,
+        s.open_size_bb.to_bits(),
+        s.open_sizes_by_seat
+            .as_ref()
+            .map(|v| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>()),
+        s.multi_open_sizes_by_seat.as_ref().map(|vv| {
+            vv.iter()
+                .map(|v| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        }),
+        s.three_bet_mult_ip.to_bits(),
+        s.three_bet_mult_oop.to_bits(),
+        s.small_three_bet_mult.map(|x| x.to_bits()),
+        s.four_bet_mult.to_bits(),
+        s.allow_sb_limp as u8,
+        s.allow_any_seat_limp as u8,
+        s.stack_adaptive_3bet as u8,
+        s.max_allin_players,
+        s.rake.rate.to_bits(),
+        s.rake.cap.to_bits(),
+        s.rake.no_flop_no_drop as u8,
+    )
 }
 
 fn load_opt_slot<T, F, B>(

@@ -20,7 +20,7 @@ use pokedr_agent::{
     MttPreflopAction, MttPreflopSolution, MttReachedFlopLeaf, NUM_CLASSES_169, NUM_PRIVATE_COMBOS,
     OpponentRemovalStats, PostflopNodeLockSpec, Seat, SubgameConfig, TournamentIcmSpec,
     cached_flop_draw_table, class169_combo_count, class169_label, combo_index_1326,
-    compute_exact_equity_features, solve_mtt_preflop, solve_mtt_preflop_locked,
+    compute_exact_equity_features, solve_mtt_preflop_locked,
     subgame::solve_street_anchored_subgame_with_plan_and_deadline,
 };
 use pokedr_core::{Board, Card, Street};
@@ -583,8 +583,6 @@ fn analyze_preflop(
     include_meta_matrix: bool,
     node_lock_override: Option<&NodeLockOverride>,
 ) -> Result<FactSheet, String> {
-    let eq_table = rt.eq_table()?;
-    let pvn = rt.pfvn()?;
     let iters = precision.preflop_iterations();
     let max_allin = precision.preflop_max_allin();
 
@@ -595,31 +593,27 @@ fn analyze_preflop(
                 if s.iterations >= iters && s.spot.max_allin_players >= max_allin {
                     s
                 } else {
-                    Arc::new(solve_mtt_preflop(
+                    rt.solve_or_get_preflop_tree(
                         canonical.build_mtt_spot(None, None, Some(max_allin)),
-                        &pvn,
-                        Some(&eq_table),
                         iters,
-                    )?)
+                    )?
                 }
             } else {
-                Arc::new(solve_mtt_preflop(
+                rt.solve_or_get_preflop_tree(
                     canonical.build_mtt_spot(None, None, Some(max_allin)),
-                    &pvn,
-                    Some(&eq_table),
                     iters,
-                )?)
+                )?
             }
         } else {
-            Arc::new(solve_mtt_preflop(
+            rt.solve_or_get_preflop_tree(
                 canonical.build_mtt_spot(None, None, Some(max_allin)),
-                &pvn,
-                Some(&eq_table),
                 iters,
-            )?)
+            )?
         };
 
     let sol: Arc<MttPreflopSolution> = if let Some(lk_spec) = node_lock_override {
+        let eq_table = rt.eq_table()?;
+        let pvn = rt.pfvn()?;
         let lk = build_preflop_node_lock(canonical, &base_gto, lk_spec, &pvn, &eq_table, iters)?;
         Arc::new(solve_mtt_preflop_locked(
             canonical.build_mtt_spot(None, None, Some(2)),
@@ -824,7 +818,7 @@ fn analyze_preflop(
     {
         let cev_preset = PayoutPreset::chipev();
         let cev_spot = canonical.build_mtt_spot(Some(&cev_preset), Some(0), Some(2));
-        solve_mtt_preflop(cev_spot, &pvn, Some(&eq_table), diff_iters).ok()
+        rt.solve_or_get_preflop_tree(cev_spot, diff_iters).ok()
     } else {
         None
     };
@@ -847,10 +841,12 @@ fn analyze_preflop(
     };
 
     let meta_payoff_matrix = if include_meta_matrix && node_lock_override.is_none() && !canonical.preset.is_chipev {
+        let eq_table = rt.eq_table()?;
+        let pvn = rt.pfvn()?;
         compute_preflop_meta_matrix(
             canonical,
             &sol,
-            cev_sol_opt.as_ref(),
+            cev_sol_opt.as_deref(),
             &node_key,
             &pvn,
             &eq_table,
@@ -864,7 +860,7 @@ fn analyze_preflop(
 
     let vs_static_icm = if include_static_icm_diff && !canonical.preset.is_chipev && canonical.fgs_depth > 0 {
         let static_spot = canonical.build_mtt_spot(None, Some(0), Some(2));
-        if let Ok(st_sol) = solve_mtt_preflop(static_spot, &pvn, Some(&eq_table), diff_iters) {
+        if let Ok(st_sol) = rt.solve_or_get_preflop_tree(static_spot, diff_iters) {
             st_sol.decision(&node_key).map(|sd| {
                 build_preflop_contrastive_diff(
                     "static_icm_fgs0",
@@ -1075,15 +1071,11 @@ fn analyze_postflop(
         .as_ref()
         .ok_or_else(|| "postflop analysis requires postflop spec".to_string())?;
 
-    // Step 1: Solve preflop tree to obtain exact Poker Chase HU Flop leaf ranges & table stacks!
-    let eq_table = rt.eq_table()?;
-    let pvn = rt.pfvn()?;
-    let pf_sol = Arc::new(solve_mtt_preflop(
+    // Step 1: Solve (or reuse cached) preflop tree to obtain exact HU Flop leaf ranges & table stacks!
+    let pf_sol = rt.solve_or_get_preflop_tree(
         canonical.build_mtt_spot(None, None, Some(2)),
-        &pvn,
-        Some(&eq_table),
         precision.preflop_iterations().min(100),
-    )?);
+    )?;
     let (pf_key, _, _) = walk_preflop_history(&pf_sol, canonical)?;
     let leaf: &MttReachedFlopLeaf = pf_sol
         .flop_leaves
@@ -1183,6 +1175,7 @@ fn analyze_postflop(
     };
 
     let (flop_iters, turn_iters, river_iters) = precision.postflop_fixed_iters();
+    let (flop_budget_ms, turn_budget_ms, river_budget_ms) = precision.postflop_budgets_ms();
     let mut cfg = SubgameConfig::for_mode(match precision {
         Precision::Fast => AgentMode::FastEval,
         Precision::Standard | Precision::Deep => AgentMode::Match,
@@ -1190,8 +1183,22 @@ fn analyze_postflop(
     cfg.flop_iterations = flop_iters;
     cfg.turn_iterations = turn_iters;
     cfg.river_iterations = river_iters;
+    cfg.flop_budget_ms = flop_budget_ms;
+    cfg.turn_budget_ms = turn_budget_ms;
+    cfg.river_budget_ms = river_budget_ms;
+    cfg.decision_budget_ms = flop_budget_ms.max(turn_budget_ms).max(river_budget_ms) * 2;
     cfg.rake = canonical.rake;
     cfg.flop_leaf_evaluator = rt.flop_vnet()?;
+    if cfg.flop_leaf_evaluator.is_some() {
+        // Loaded coach flop VNets (`flop_end_*.pdrvn`) are Stage-3 `BeforeChance(Flop)` models;
+        // `AgentMode::Match` defaults to `AfterChance(Turn)`, which would expand 49 turn chance cards
+        // and starve flop iterations at the 16-iter floor.
+        cfg.flop_depth_limit = pokedr_core::DepthLimit::BeforeChance(Street::Flop);
+        if !matches!(precision, Precision::Fast) {
+            cfg.max_range_combos_flop = None;
+            cfg.max_range_combos_turn = None;
+        }
+    }
     cfg.flop_sizing_prior_net = rt.flop_critic()?;
     cfg.turn_sizing_prior_net = rt.turn_critic()?;
     cfg.turn_root_safe_evaluator = rt.safe_turn_vnet()?;
@@ -1548,11 +1555,15 @@ fn solve_postflop_target(
     };
 
     let (fi, ti, ri) = precision.postflop_fixed_iters();
-    let iters = match pub_st.street {
-        Street::Flop => fi,
-        Street::Turn => ti,
-        Street::River => ri,
-    };
+    let (fb, tb, rb) = precision.postflop_budgets_ms();
+    let mut local_cfg = cfg.clone();
+    local_cfg.flop_iterations = fi;
+    local_cfg.turn_iterations = ti;
+    local_cfg.river_iterations = ri;
+    local_cfg.flop_budget_ms = fb;
+    local_cfg.turn_budget_ms = tb;
+    local_cfg.river_budget_ms = rb;
+    local_cfg.decision_budget_ms = fb.max(tb).max(rb) * 2;
 
     let solved_tree = solve_street_anchored_subgame_with_plan_and_deadline(
         street_start_state,
@@ -1560,8 +1571,8 @@ fn solve_postflop_target(
         street_actions,
         Some(hero_seat),
         None,
-        cfg,
-        Some(iters),
+        &local_cfg,
+        None,
         false,
         false,
         None,
