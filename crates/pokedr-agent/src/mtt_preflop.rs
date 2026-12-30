@@ -25,7 +25,7 @@ use crate::preflop_solver::{
     compute_preflop_equity_table,
 };
 use crate::preflop_vnet::PreflopFlopAvgNet;
-use pokedr_core::HuUtilityCurve;
+use pokedr_core::{HuUtilityCurve, RakeConfig};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::time::Instant;
@@ -94,6 +94,8 @@ pub struct MttPreflopSpot {
     pub stack_adaptive_3bet: bool,
     /// Max simultaneous all-in players (`2` or `3`, default `3`).
     pub max_allin_players: usize,
+    /// Optional cash-game capped rake (default `RakeConfig::NONE`, standard NFND when raked).
+    pub rake: RakeConfig,
 }
 
 impl MttPreflopSpot {
@@ -128,6 +130,7 @@ impl MttPreflopSpot {
             allow_any_seat_limp: false,
             stack_adaptive_3bet: false,
             max_allin_players: 3,
+            rake: RakeConfig::NONE,
         }
     }
 
@@ -175,7 +178,23 @@ impl MttPreflopSpot {
             allow_any_seat_limp: false,
             stack_adaptive_3bet: false,
             max_allin_players: 2,
+            rake: RakeConfig::NONE,
         }
+    }
+
+    pub fn with_rake(mut self, rake: RakeConfig) -> Self {
+        self.rake = rake;
+        self
+    }
+
+    #[inline]
+    pub fn is_raked_cash(&self) -> bool {
+        self.rake.is_raked()
+    }
+
+    #[inline]
+    pub fn total_table_chips(&self) -> f64 {
+        (self.stacks.iter().map(|&s| s as f64).sum::<f64>() + self.dead_pot as f64).max(1.0)
     }
 
     pub fn with_fgs_depth(mut self, depth: u8) -> Self {
@@ -251,6 +270,7 @@ impl MttPreflopSpot {
         if !pay_sum.is_finite() || pay_sum <= 0.0 {
             return Err("payouts must have positive finite sum".into());
         }
+        self.rake.validate()?;
         let max_contenders = self.max_allin_players.clamp(2, 3);
         let (total, live, _, _) = self.posted_commits_split();
         let highest = live.iter().copied().max().unwrap_or(0);
@@ -292,6 +312,69 @@ impl MttPreflopSpot {
             self.bb_ante as f64,
             self.fgs_depth,
         )
+    }
+
+    /// Evaluate terminal hand-end utilities with optional cash-game capped rake (NFND-aware).
+    /// When `self.rake` is unraked, delegates identically to `eval_terminal_equities`.
+    /// When raked, deducts exact capped rake proportionally from pot winner(s) and normalizes
+    /// by initial `total_table_chips()` (never re-normalizing rake back to the table!).
+    pub fn eval_terminal_with_rake(
+        &self,
+        final_stacks: &[f64],
+        total_commits: &[u32],
+        live_bets: &[u32],
+        is_preflop_uncontested: bool,
+    ) -> Result<Vec<f64>, String> {
+        if !self.rake.is_raked() {
+            return self.eval_terminal_equities(final_stacks);
+        }
+        let n = self.stacks.len();
+        let total_in_pot: u32 = total_commits
+            .iter()
+            .sum::<u32>()
+            .saturating_add(self.dead_pot);
+        // Compute uncalled excess live bet (returned uncontested, never raked).
+        let mut top1 = 0u32;
+        let mut top1_idx = None;
+        let mut top2 = 0u32;
+        for (i, &b) in live_bets.iter().enumerate() {
+            if b > top1 {
+                top2 = top1;
+                top1 = b;
+                top1_idx = Some(i);
+            } else if b > top2 {
+                top2 = b;
+            }
+        }
+        let uncalled = top1.saturating_sub(top2);
+        let contested_pot = total_in_pot.saturating_sub(uncalled);
+        let rake_chips = self
+            .rake
+            .rake_for_pot(contested_pot, is_preflop_uncontested) as f64;
+
+        let mut fs_after = final_stacks.to_vec();
+        if rake_chips > 0.0 {
+            let mut won = vec![0.0f64; n];
+            let mut sum_won = 0.0f64;
+            for s in 0..n {
+                let mut pre = self.stacks[s].saturating_sub(total_commits[s]) as f64;
+                if top1_idx == Some(s) && uncalled > 0 {
+                    pre += uncalled as f64;
+                }
+                let w = (final_stacks[s] - pre).max(0.0);
+                won[s] = w;
+                sum_won += w;
+            }
+            if sum_won > 1e-9 {
+                for s in 0..n {
+                    if won[s] > 0.0 {
+                        fs_after[s] = (fs_after[s] - rake_chips * (won[s] / sum_won)).max(0.0);
+                    }
+                }
+            }
+        }
+        let total_table = self.total_table_chips();
+        Ok(fs_after.into_iter().map(|s| s / total_table).collect())
     }
 
     /// Forced blinds + antes in TDA posting order, strictly separating live bets, individual
@@ -376,6 +459,8 @@ struct HuFlopLeafMeta {
     total_pool: f64,
     /// Exact remaining stacks `[0..N]` of all seats (including folded bystanders after blinds/antes/folds).
     base_rem: Vec<f64>,
+    /// True when solving a raked cash spot (bystanders keep constant utility, no rake refund).
+    is_raked_cash: bool,
 }
 
 /// Shared exact bystander utility allocation at an `HuFlop` leaf (used identically by CFR
@@ -396,7 +481,7 @@ fn allocate_hu_leaf_bystander_utilities(
     // Neon P2-1: On flat-utility leaves (`is_flat_oop && is_flat_ip`), bypass `total_pool - mean_uo - mean_ui`
     // subtraction entirely so 1-ULP decimal-scale rounding (`0.4 - 0.1 - 0.1`) NEVER injects non-zero
     // bystander regrets into flat tournaments!
-    if hc.is_flat_oop() && hc.is_flat_ip() {
+    if meta.is_raked_cash || (hc.is_flat_oop() && hc.is_flat_ip()) {
         for s in 0..n_players {
             if s != oop && s != ip {
                 u_by[s] = meta.u_oop_win[s];
@@ -1086,6 +1171,7 @@ struct BuildState {
 
 fn precompute_3way_mtt_outcomes(
     spot: &MttPreflopSpot,
+    total_commits: &[u32],
     live_commits: &[u32],
     indiv_antes: &[u32],
     communal_dead: &[u32],
@@ -1125,7 +1211,7 @@ fn precompute_3way_mtt_outcomes(
             }
         }
         busts.push([fs[p0] <= 1e-9, fs[p1] <= 1e-9, fs[p2] <= 1e-9]);
-        out.push(spot.eval_terminal_equities(&fs)?);
+        out.push(spot.eval_terminal_with_rake(&fs, total_commits, live_commits, false)?);
     }
     Ok((out, busts))
 }
@@ -1164,7 +1250,7 @@ fn build_mtt_tree(
         if spot.dead_pot > 0 {
             fs[winner] += spot.dead_pot as f64;
         }
-        let u = spot.eval_terminal_equities(&fs)?;
+        let u = spot.eval_terminal_with_rake(&fs, &st.total_commits, &st.live_bets, true)?;
         let allin_shover = if (st.allin & (1u16 << winner)) != 0 {
             let fmask = st.acted_since_raise & !(1u16 << winner);
             if fmask != 0 { Some((winner, fmask)) } else { None }
@@ -1241,9 +1327,9 @@ fn build_mtt_tree(
                     fst[p0] += 0.5 * dp;
                     fst[p1] += 0.5 * dp;
                 }
-                let u0 = spot.eval_terminal_equities(&fs0)?;
-                let u1 = spot.eval_terminal_equities(&fs1)?;
-                let ut = spot.eval_terminal_equities(&fst)?;
+                let u0 = spot.eval_terminal_with_rake(&fs0, &st.total_commits, &st.live_bets, false)?;
+                let u1 = spot.eval_terminal_with_rake(&fs1, &st.total_commits, &st.live_bets, false)?;
+                let ut = spot.eval_terminal_with_rake(&fst, &st.total_commits, &st.live_bets, false)?;
                 let p0_busts_on_lose = fs1[p0] <= 1e-9;
                 let p1_busts_on_lose = fs0[p1] <= 1e-9;
                 let id = nodes.len();
@@ -1266,6 +1352,7 @@ fn build_mtt_tree(
                 let (p0, p1, p2) = (live_seats[0], live_seats[1], live_seats[2]);
                 let (u_outcomes, busts_by_outcome) = precompute_3way_mtt_outcomes(
                     spot,
+                    &st.total_commits,
                     &st.live_bets,
                     &indiv_antes,
                     &communal_dead,
@@ -1332,10 +1419,30 @@ fn build_mtt_tree(
         s_iwe[ip] += risk_extra;
         s_iwe[oop] = (s_iwe[oop] - risk_extra).max(0.0);
 
-        let u_oop_win = spot.eval_terminal_equities(&s_ow)?;
-        let u_ip_win = spot.eval_terminal_equities(&s_iw)?;
-        let u_oop_win_extra = spot.eval_terminal_equities(&s_owe)?;
-        let u_ip_win_extra = spot.eval_terminal_equities(&s_iwe)?;
+        let (u_oop_win, u_ip_win, u_oop_win_extra, u_ip_win_extra) = if spot.rake.is_raked() {
+            let total_table = spot.total_table_chips();
+            let r_pot = spot.rake.rake_for_pot(pot, false) as f64;
+            let r_ex = spot
+                .rake
+                .rake_for_pot((pot as f64 + 2.0 * risk_extra).round() as u32, false)
+                as f64;
+            let mut u_ow: Vec<f64> = s_ow.iter().map(|&s| s / total_table).collect();
+            u_ow[oop] = (s_ow[oop] - r_pot).max(0.0) / total_table;
+            let mut u_iw: Vec<f64> = s_iw.iter().map(|&s| s / total_table).collect();
+            u_iw[ip] = (s_iw[ip] - r_pot).max(0.0) / total_table;
+            let mut u_owe: Vec<f64> = s_owe.iter().map(|&s| s / total_table).collect();
+            u_owe[oop] = (s_owe[oop] - r_ex).max(0.0) / total_table;
+            let mut u_iwe: Vec<f64> = s_iwe.iter().map(|&s| s / total_table).collect();
+            u_iwe[ip] = (s_iwe[ip] - r_ex).max(0.0) / total_table;
+            (u_ow, u_iw, u_owe, u_iwe)
+        } else {
+            (
+                spot.eval_terminal_equities(&s_ow)?,
+                spot.eval_terminal_equities(&s_iw)?,
+                spot.eval_terminal_equities(&s_owe)?,
+                spot.eval_terminal_equities(&s_iwe)?,
+            )
+        };
 
         let total_pool: f64 = u_oop_win.iter().sum();
         let pool_scale = total_pool.abs().max(1e-300);
@@ -1374,7 +1481,28 @@ fn build_mtt_tree(
         } else {
             0.0
         };
-        let hu_curve = if spot.fgs_depth <= 1 {
+        let hu_curve = if spot.rake.is_raked() {
+            let total_table = spot.total_table_chips();
+            let so0 = oop_rem as f64;
+            let si0 = ip_rem as f64;
+            let p0 = pot as f64;
+            let rake = spot.rake;
+            HuUtilityCurve::from_utility_fn(pot, oop_rem, ip_rem, |so, si| {
+                let extra = (so0 - so).max(si0 - si).max(0.0);
+                let final_pot = (p0 + 2.0 * extra).round() as u32;
+                let r = rake.rake_for_pot(final_pot, false) as f64;
+                let gain_o = so - so0;
+                let gain_i = si - si0;
+                let (ro, ri) = if (gain_o - gain_i).abs() < 1e-6 {
+                    (0.5 * r, 0.5 * r)
+                } else if gain_o > gain_i {
+                    (r, 0.0)
+                } else {
+                    (0.0, r)
+                };
+                ((so - ro) / total_table, (si - ri) / total_table)
+            })
+        } else if spot.fgs_depth <= 1 {
             // Exact uninterpolated curve for MH-ICM (`fgs_depth == 0`) AND production FGS-1
             // (`fgs_depth == 1`, ~1ms/leaf), eliminating 17-pt fold/elimination-kink interpolation
             // drift on deep/3-bet Bubble FGS-1 pots!
@@ -1453,6 +1581,7 @@ fn build_mtt_tree(
                 hu_curve,
                 total_pool,
                 base_rem,
+                is_raked_cash: spot.rake.is_raked(),
             }),
             regrets: Vec::new(),
             strat_sum: Vec::new(),
@@ -2419,14 +2548,16 @@ fn eval_mtt_terminals(
                             let mut si = hc.d_eff_ip * (pi2 - mi2);
                             let uo_proj = hc.u_fold_oop + hc.d_eff_oop * po2;
                             let ui_proj = hc.u_fold_ip + hc.d_eff_ip * pi2;
-                            let pool_err = meta.total_pool - (uo_proj + ui_proj);
-                            match (hc.is_flat_oop(), hc.is_flat_ip()) {
-                                (true, true) => {}
-                                (true, false) => si += pool_err,
-                                (false, true) => so += pool_err,
-                                (false, false) => {
-                                    so += 0.5 * pool_err;
-                                    si += 0.5 * pool_err;
+                            if !meta.is_raked_cash {
+                                let pool_err = meta.total_pool - (uo_proj + ui_proj);
+                                match (hc.is_flat_oop(), hc.is_flat_ip()) {
+                                    (true, true) => {}
+                                    (true, false) => si += pool_err,
+                                    (false, true) => so += pool_err,
+                                    (false, false) => {
+                                        so += 0.5 * pool_err;
+                                        si += 0.5 * pool_err;
+                                    }
                                 }
                             }
                             (so, si)
@@ -5529,5 +5660,55 @@ mod tests {
         );
         audit_mtt_leaf_g6_backup(&spot, &pvn, &sol)
             .expect("G6 audit must pass cleanly with dual 3-bet sizes");
+    }
+
+    #[test]
+    fn raked_cash_preflop_nfnd_reduces_table_ev_and_preserves_bystanders() {
+        let eq_tbl = compute_preflop_equity_table(400, 2026_1231);
+        let mut pvn = PreflopFlopAvgNet::neutral_test_model(&eq_tbl);
+        pvn.version = 3;
+        pvn.icm_v3 = Some(crate::preflop_vnet::PreflopIcmAdapterV3::zero_init(
+            pvn.global_h,
+            pvn.combo_h,
+        ));
+        // 3-max 100BB cash: BTN vs SB vs BB (zero ante)
+        let base_spot = MttPreflopSpot::new(vec![10_000, 10_000, 10_000], 50, 100, 0, 0, vec![1.0]);
+        let raked_spot = base_spot
+            .clone()
+            .with_rake(RakeConfig::new(0.05, 400.0).unwrap());
+
+        let sol_unraked =
+            solve_mtt_preflop(base_spot, &pvn, Some(&eq_tbl), 30).expect("unraked solve");
+        let sol_raked =
+            solve_mtt_preflop(raked_spot.clone(), &pvn, Some(&eq_tbl), 30).expect("raked solve");
+
+        let sum_unraked: f64 = sol_unraked.eq_ev.iter().sum();
+        let sum_raked: f64 = sol_raked.eq_ev.iter().sum();
+        assert!(
+            (sum_unraked - 1.0).abs() < 1e-12,
+            "unraked 3-max cash must conserve 1.0: {sum_unraked}"
+        );
+        assert!(
+            sum_raked < 0.9999 && sum_raked > 0.95,
+            "raked 3-max cash must lose exact rake to house: sum_raked={sum_raked}"
+        );
+        // Verify NFND on uncontested preflop fold win: zero rake charged when everyone folds to BB
+        let fs_walk = vec![10_000.0, 9_950.0, 10_050.0];
+        let u_walk = raked_spot
+            .eval_terminal_with_rake(&fs_walk, &[0, 50, 100], &[0, 50, 100], true)
+            .unwrap();
+        let sum_walk: f64 = u_walk.iter().sum();
+        assert!(
+            (sum_walk - 1.0).abs() < 1e-12,
+            "NFND uncontested walk must charge 0 rake: sum={sum_walk}"
+        );
+        // Verify showdown all-in charges exact capped rake (5% of 200BB = 10BB -> capped at 4BB = 400 chips)
+        let fs_ai = vec![10_000.0, 20_000.0, 0.0];
+        let u_ai = raked_spot
+            .eval_terminal_with_rake(&fs_ai, &[0, 10_000, 10_000], &[0, 10_000, 10_000], false)
+            .unwrap();
+        assert!((u_ai[0] - 10_000.0 / 30_000.0).abs() < 1e-12, "bystander unaffected");
+        assert!((u_ai[1] - 19_600.0 / 30_000.0).abs() < 1e-12, "winner pays 4BB cap");
+        assert!((u_ai[2] - 0.0).abs() < 1e-12, "loser keeps 0");
     }
 }

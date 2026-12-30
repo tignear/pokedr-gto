@@ -1,6 +1,6 @@
 # pokedr-gto
 
-Real-time game-theoretic (GTO / ICM / FGS) poker solver, continuous bet-sizing agent, and agent-native **Poker Chase Coaching MCP server** written in Rust.
+Real-time game-theoretic (GTO / ICM / FGS / Capped Rake) poker solver, continuous bet-sizing agent, hand-history batch reviewer, and agent-native **Coaching MCP server** written in Rust. Supports **Ten-Four (T4)**, **PokerStars**, **GGPoker**, **KKPoker**, and **Poker Chase** out of the box.
 
 Prebuilt release binaries (`pokedr-mcp` and `pokedr-cli`) ship with all 7 certified neural models **embedded directly inside the executable**—no external model downloads, Python runtime, or GPU required.
 
@@ -66,16 +66,18 @@ Or using the unified CLI binary:
 | Tool / Resource | Purpose |
 |---|---|
 | `coach_status` | Server readiness, model inventory (`embedded:...` or custom paths), thread count, DB path |
-| `coach_analyze` | Solve a Poker Chase / 6-Max MTT / HUNL preflop or postflop spot (GTO + ICM/FGS-1, optional Meta Payoff Matrix & node-locking exploit) |
-| `coach_compare` | Side-by-side EV/strategy diff between two configurations (e.g. `chipev` vs `legend_base` / `legend_season`, or baseline vs node-locked villain) |
+| `coach_analyze` | Solve a 2–9-max preflop or HU postflop spot across Cash/Fast-Fold (`t4_normal`, `t4_expert`, `cash_nl50`, `cash_nl500`, `gg_nl50`, `chipev`) or ICM/FGS tournaments (`legend_base`, `legend_season`, custom payouts) |
+| `coach_compare` | Side-by-side EV/strategy diff between two configurations (e.g. `t4_normal` vs `t4_expert` vs `chipev`, `legend_base` vs `legend_season`, or baseline vs node-locked villain) |
 | `coach_inspect` | Zero-cost drill-down into cached solve trees (child nodes, neighbor hands, range summaries) |
+| `coach_import_hh` | Import and batch-review hand histories (Ten-Four / PokerStars / GGPoker / KKPoker text or `.txt` files/dirs) across Preflop/Flop/Turn/River with EV loss summary & optional SQLite leak logging |
 | `coach_spot_gen` | Generate high-ICM-divergence training spots filtered by stage/street/leak tags |
 | `coach_record_attempt` | Log user answers & EV loss into local SQLite (`coach.db`) |
 | `coach_leak_report` | Aggregate historical EV loss and top recurring leaks by tag |
 | `coach_play_start` | Start an interactive full-hand sparring session against the GTO / exploitative solver |
 | `coach_play_step` | Submit hero action in an active sparring hand and receive villain response + instant EV feedback |
+| `pokedr://presets/all` | Full catalog of Cash/Fast-Fold (`t4_normal` 5%/4bb, `t4_expert` 5%/0.6bb, `cash_nl50`, `cash_nl500`, `gg_nl50`, `chipev`) and Tournament/SNG presets |
 | `pokedr://presets/poker-chase` | Pure structured JSON data for Poker Chase Legend Match (`legend_base` / `legend_season`) payouts, Lv1–16 blinds/antes, and equal-stack BF table |
-| `pokedr://user/leaks` | Aggregated RP-EV loss statistics across recorded coaching attempts |
+| `pokedr://user/leaks` | Aggregated EV loss statistics across recorded coaching attempts |
 
 ---
 
@@ -84,6 +86,10 @@ Or using the unified CLI binary:
 ```bash
 # Start the MCP server via pokedr-cli
 pokedr-cli mcp
+
+# Batch-review Ten-Four / PokerStars / GGPoker / KKPoker hand histories (file, directory, or stdin!)
+pokedr-cli review-hh ./hands.txt --preset t4_normal --precision standard
+cat hands.txt | pokedr-cli review-hh --preset t4_expert --record
 
 # Run the real-time HUNL / ICM JSON-over-stdio playing agent (uses embedded models automatically)
 pokedr-cli agent-stdio --mode fast

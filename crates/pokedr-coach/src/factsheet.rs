@@ -70,6 +70,10 @@ pub struct SolveMeta {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TableDynamics {
     pub preset: String,
+    pub ev_unit: String,
+    pub rake_rate: f32,
+    pub rake_cap_bb: f32,
+    pub no_flop_no_drop: bool,
     pub players: usize,
     pub seat_names: Vec<String>,
     pub stacks_bb: Vec<f64>,
@@ -263,6 +267,12 @@ pub struct CompareOverrides {
     #[serde(default)]
     pub allow_any_seat_limp: Option<bool>,
     #[serde(default)]
+    pub rake_rate: Option<f32>,
+    #[serde(default)]
+    pub rake_cap_bb: Option<f32>,
+    #[serde(default)]
+    pub no_flop_no_drop: Option<bool>,
+    #[serde(default)]
     pub node_lock: Option<NodeLockOverride>,
 }
 
@@ -445,6 +455,10 @@ fn build_table_dynamics(
 
     Ok(TableDynamics {
         preset: canonical.preset.name.clone(),
+        ev_unit: canonical.preset.ev_unit.clone(),
+        rake_rate: canonical.rake.rate,
+        rake_cap_bb: canonical.rake_cap_bb,
+        no_flop_no_drop: canonical.rake.no_flop_no_drop,
         players: n,
         seat_names: canonical.seat_names.clone(),
         stacks_bb,
@@ -664,6 +678,20 @@ fn analyze_preflop(
         .ok()
         .map(|v| v[canonical.hero_seat])
         .unwrap_or(sol.starting_equities[canonical.hero_seat]);
+    // Scale factor from preflop solver utility `u` to output EV unit (`pt` for RP, `bb` for Cash/ChipEV).
+    let preflop_ev_scale = if canonical.preset.is_chipev {
+        sol.spot.total_table_chips() / canonical.bb as f64
+    } else {
+        1.0
+    };
+    let u_to_out_ev = |u: f64| -> f64 {
+        if canonical.preset.is_chipev {
+            (u - start_u) * preflop_ev_scale
+        } else {
+            canonical.preset.preflop_u_to_rp(u)
+        }
+    };
+
     let mut win_uncontested_stacks: Vec<f64> = canonical.stacks.iter().map(|&s| s as f64).collect();
     let dead_per_other = pot_chips as f64 / canonical.stacks.len().max(2) as f64;
     for (i, st) in win_uncontested_stacks.iter_mut().enumerate() {
@@ -679,7 +707,7 @@ fn analyze_preflop(
         .ok()
         .map(|v| v[canonical.hero_seat])
         .unwrap_or(start_u);
-    let immediate_win_gain_pt = round3(u_win_uncontested - start_u);
+    let immediate_win_gain_pt = round3((u_win_uncontested - start_u) * preflop_ev_scale);
 
     let mut bust_stacks: Vec<f64> = canonical.stacks.iter().map(|&s| s as f64).collect();
     bust_stacks[main_opp_idx] += bust_stacks[canonical.hero_seat];
@@ -690,7 +718,7 @@ fn analyze_preflop(
         .ok()
         .map(|v| v[canonical.hero_seat])
         .unwrap_or(0.0);
-    let bust_loss_pt = round3(u_bust - start_u);
+    let bust_loss_pt = round3((u_bust - start_u) * preflop_ev_scale);
 
     let mut dbl_stacks: Vec<f64> = canonical.stacks.iter().map(|&s| s as f64).collect();
     let clash = dbl_stacks[canonical.hero_seat].min(dbl_stacks[main_opp_idx]);
@@ -702,7 +730,7 @@ fn analyze_preflop(
         .ok()
         .map(|v| v[canonical.hero_seat])
         .unwrap_or(start_u);
-    let double_gain_pt = round3(u_double - start_u);
+    let double_gain_pt = round3((u_double - start_u) * preflop_ev_scale);
 
     let c = canonical.hero_class169;
     let n_acts = dec.actions.len();
@@ -722,18 +750,18 @@ fn analyze_preflop(
         let label = format_mtt_action(dec.actions[a], canonical.bb);
         let freq = dec.action_probs[a * NUM_CLASSES_169 + c] as f64;
         let u = dec.action_ev_169[a * NUM_CLASSES_169 + c];
-        let rp_ev = canonical.preset.preflop_u_to_rp(u);
-        let ev_loss = (best_u - u).max(0.0);
+        let rp_ev = u_to_out_ev(u);
+        let ev_loss = ((best_u - u) * preflop_ev_scale).max(0.0);
         let fold_all = dec.action_fold_all_prob_169[a * NUM_CLASSES_169 + c] as f64;
         let bust_p = dec.action_bust_prob_169[a * NUM_CLASSES_169 + c] as f64;
         let cont_p = (1.0 - fold_all).clamp(0.0, 1.0);
         let cont_ev = if cont_p > 0.02 {
-            let rp_win = canonical.preset.preflop_u_to_rp(u_win_uncontested);
+            let rp_win = u_to_out_ev(u_win_uncontested);
             Some(round3((rp_ev - fold_all * rp_win) / cont_p))
         } else {
             None
         };
-        let rp_std = dec.action_ev_std_169[a * NUM_CLASSES_169 + c] as f64;
+        let rp_std = dec.action_ev_std_169[a * NUM_CLASSES_169 + c] as f64 * preflop_ev_scale;
         hero_freqs_map.insert(label.clone(), round4(freq));
         action_rows.push(ActionEvalRow {
             action: label,
@@ -785,13 +813,15 @@ fn analyze_preflop(
     };
 
     let overall_freqs = preflop_overall_freqs_map(dec, canonical.bb);
-    let neighbor_hands = build_preflop_neighbors(dec, c, canonical.bb);
+    let neighbor_hands = build_preflop_neighbors(dec, c, canonical.bb, preflop_ev_scale);
     let category_buckets = build_preflop_category_buckets(dec, canonical.bb);
     let simplification_candidates = preflop_simplification_candidates(dec, c, canonical.bb);
 
-    // Contrastive diffs (use fast 2-way all-in cap for crisp interactive latency)
+    // Contrastive diffs (compare ICM OR raked cash against unraked ChipEV baseline)
     let diff_iters = iters.min(80);
-    let cev_sol_opt = if (include_chipev_diff || include_meta_matrix) && !canonical.preset.is_chipev {
+    let cev_sol_opt = if (include_chipev_diff || include_meta_matrix)
+        && (!canonical.preset.is_chipev || canonical.rake.is_raked())
+    {
         let cev_preset = PayoutPreset::chipev();
         let cev_spot = canonical.build_mtt_spot(Some(&cev_preset), Some(0), Some(2));
         solve_mtt_preflop(cev_spot, &pvn, Some(&eq_table), diff_iters).ok()
@@ -904,6 +934,7 @@ fn build_preflop_neighbors(
     dec: &MttDecisionSummary,
     hero_class: usize,
     bb: u32,
+    ev_scale: f64,
 ) -> Vec<NeighborHandSummary> {
     let n_acts = dec.actions.len();
     neighbor_classes_169(hero_class)
@@ -920,7 +951,7 @@ fn build_preflop_neighbors(
             evs.sort_by(|x, y| y.1.total_cmp(&x.1));
             let best_a = evs.first().map(|x| x.0).unwrap_or(0);
             let gap = if evs.len() >= 2 {
-                (evs[0].1 - evs[1].1).max(0.0)
+                ((evs[0].1 - evs[1].1) * ev_scale).max(0.0)
             } else {
                 0.0
             };
@@ -1159,6 +1190,7 @@ fn analyze_postflop(
     cfg.flop_iterations = flop_iters;
     cfg.turn_iterations = turn_iters;
     cfg.river_iterations = river_iters;
+    cfg.rake = canonical.rake;
     cfg.flop_leaf_evaluator = rt.flop_vnet()?;
     cfg.flop_sizing_prior_net = rt.flop_critic()?;
     cfg.turn_sizing_prior_net = rt.turn_critic()?;
@@ -1299,10 +1331,11 @@ fn analyze_postflop(
             hero_action_raw,
         )?;
 
-    // Contrastive ChipEV postflop diff
-    let vs_chipev = if include_chipev_diff && !canonical.preset.is_chipev {
+    // Contrastive unraked ChipEV postflop diff (for ICM OR raked cash spots)
+    let vs_chipev = if include_chipev_diff && (!canonical.preset.is_chipev || canonical.rake.is_raked()) {
         let mut cev_cfg = cfg.clone();
         cev_cfg.icm = None;
+        cev_cfg.rake = pokedr_core::RakeConfig::NONE;
         if let Ok((cev_root, _, _, _)) = solve_postflop_target(
             &street_start_state,
             &street_start_belief,
@@ -2674,6 +2707,15 @@ pub fn compare_spots(
     }
     if let Some(limp) = overrides.allow_any_seat_limp {
         var_input.table.allow_any_seat_limp = Some(limp);
+    }
+    if overrides.rake_rate.is_some() {
+        var_input.table.rake_rate = overrides.rake_rate;
+    }
+    if overrides.rake_cap_bb.is_some() {
+        var_input.table.rake_cap_bb = overrides.rake_cap_bb;
+    }
+    if overrides.no_flop_no_drop.is_some() {
+        var_input.table.no_flop_no_drop = overrides.no_flop_no_drop;
     }
     if let Some(ref h) = overrides.hero_hand {
         var_input.hero.hand = h.clone();

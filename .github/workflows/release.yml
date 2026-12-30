@@ -136,7 +136,7 @@ jobs:
               init_r = rpc(1, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "ci", "version": "1"}})
               assert "result" in init_r, init_r
               tools_r = rpc(2, "tools/list", {})
-              assert len(tools_r["result"]["tools"]) >= 9, tools_r
+              assert len(tools_r["result"]["tools"]) >= 10, tools_r
 
               status = None
               for i in range(150):

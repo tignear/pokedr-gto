@@ -230,7 +230,7 @@ enum Command {
         #[arg(long, default_value = "bf16", help = "Weight codec: bf16 (~2x smaller) or int8 (~3.4x smaller)")]
         codec: String,
     },
-    #[command(about = "Run the Poker Chase coaching MCP server over stdio (uses embedded models when built with --features embed-models)")]
+    #[command(about = "Run the coaching MCP server over stdio (uses embedded models when built with --features embed-models)")]
     Mcp {
         #[arg(long, help = "Optional TOML configuration file")]
         config: Option<PathBuf>,
@@ -248,6 +248,41 @@ enum Command {
         safe_turn_vnet: Option<PathBuf>,
         #[arg(long, help = "Optional River-Root Safe ValueNet (.pdrvn)")]
         safe_river_vnet: Option<PathBuf>,
+        #[arg(long, help = "Rayon worker thread count")]
+        threads: Option<usize>,
+    },
+    #[command(about = "Import and batch-review online poker hand histories (Ten-Four / PokerStars / GGPoker / KKPoker)")]
+    ReviewHh {
+        #[arg(help = "Path to hand history .txt/.hh file or directory (omit or pass '-' to read stdin)")]
+        input: Option<String>,
+        #[arg(long, default_value = "auto", help = "Preset: auto, t4_normal, t4_expert, cash_nl50, cash_nl500, gg_nl50, chipev, legend_base, legend_season")]
+        preset: String,
+        #[arg(long, default_value = "fast", help = "Solve precision: fast, standard, or deep")]
+        precision: String,
+        #[arg(long, default_value_t = 20, help = "Maximum number of Hero decisions to solve")]
+        max_decisions: usize,
+        #[arg(long, help = "Comma-separated street filter (e.g. preflop,flop)")]
+        streets: Option<String>,
+        #[arg(long, help = "Skip decisions with pot strictly below this BB threshold")]
+        min_pot_bb: Option<f64>,
+        #[arg(long, help = "Override cash rake rate (e.g. 0.05 for 5%)")]
+        rake_rate: Option<f32>,
+        #[arg(long, help = "Override cash rake cap in BB (e.g. 4.0 for T4 Normal, 0.6 for T4 Expert)")]
+        rake_cap_bb: Option<f32>,
+        #[arg(long, help = "Override No-Flop-No-Drop (true/false)")]
+        no_flop_no_drop: Option<bool>,
+        #[arg(long, help = "Hero player name override if not inferred from 'Dealt to'")]
+        hero_name: Option<String>,
+        #[arg(long, default_value_t = false, help = "Parse hands without running solver")]
+        parse_only: bool,
+        #[arg(long, default_value_t = false, help = "Record reviewed decisions into SQLite coach.db")]
+        record: bool,
+        #[arg(long, default_value_t = false, help = "Output full structured JSON")]
+        json: bool,
+        #[arg(long, help = "Optional TOML configuration file")]
+        config: Option<PathBuf>,
+        #[arg(long, help = "SQLite database path")]
+        db: Option<PathBuf>,
         #[arg(long, help = "Rayon worker thread count")]
         threads: Option<usize>,
     },
@@ -1200,6 +1235,80 @@ fn main() -> Result<(), String> {
                 threads,
             )?;
             pokedr_coach::run_mcp_stdio(cfg)?;
+        }
+        Command::ReviewHh {
+            input,
+            preset,
+            precision,
+            max_decisions,
+            streets,
+            min_pot_bb,
+            rake_rate,
+            rake_cap_bb,
+            no_flop_no_drop,
+            hero_name,
+            parse_only,
+            record,
+            json,
+            config,
+            db,
+            threads,
+        } => {
+            use std::io::Read;
+            let cfg = pokedr_coach::config::CoachConfig::load_with_overrides(
+                config.as_deref(),
+                db,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                threads,
+            )?;
+            let prec = match precision.trim().to_ascii_lowercase().as_str() {
+                "fast" => pokedr_coach::spot::Precision::Fast,
+                "standard" | "std" => pokedr_coach::spot::Precision::Standard,
+                "deep" => pokedr_coach::spot::Precision::Deep,
+                other => {
+                    return Err(format!(
+                        "invalid --precision {other:?} (expected fast, standard, or deep)"
+                    ));
+                }
+            };
+            let (text, path) = match input.as_deref() {
+                None | Some("-") => {
+                    let mut buf = String::new();
+                    std::io::stdin()
+                        .read_to_string(&mut buf)
+                        .map_err(|e| format!("failed to read hand history from stdin: {e}"))?;
+                    (Some(buf), None)
+                }
+                Some(p) => (None, Some(p.to_string())),
+            };
+            let streets_vec = streets.map(|s| {
+                s.split(',')
+                    .map(|x| x.trim().to_ascii_lowercase())
+                    .filter(|x| !x.is_empty())
+                    .collect::<Vec<_>>()
+            });
+            let req = pokedr_coach::hand_history::ImportHhRequest {
+                text,
+                path,
+                preset,
+                custom_payouts: None,
+                rake_rate,
+                rake_cap_bb,
+                no_flop_no_drop,
+                hero_name,
+                analyze: !parse_only,
+                precision: prec,
+                max_decisions: Some(max_decisions),
+                streets: streets_vec,
+                min_pot_bb,
+                record_attempts: record,
+            };
+            pokedr_coach::run_review_hh_cli(cfg, &req, json)?;
         }
         Command::AgentStdio {
             mode,

@@ -277,6 +277,7 @@ fn gen_t1_deep_bf(
             bb_ante: Some(0),
             fgs_depth: Some(0),
             allow_any_seat_limp: Some(false),
+            ..TableSpec::default()
         },
         hero: HeroSpec {
             seat: hero_seat.to_string(),
@@ -362,6 +363,7 @@ fn gen_t2_mid_10_25bb(
             bb_ante: Some(0),
             fgs_depth: Some(1),
             allow_any_seat_limp: Some(allow_limp),
+            ..TableSpec::default()
         },
         hero: HeroSpec {
             seat: hero_seat.to_string(),
@@ -436,6 +438,7 @@ fn gen_t3_asym_stacks(
             bb_ante: Some(0),
             fgs_depth: Some(1),
             allow_any_seat_limp: Some(false),
+            ..TableSpec::default()
         },
         hero: HeroSpec {
             seat: hero_seat.to_string(),
@@ -610,6 +613,7 @@ fn gen_t4_postflop_icm(
             bb_ante: Some(0),
             fgs_depth: Some(1),
             allow_any_seat_limp: Some(false),
+            ..TableSpec::default()
         },
         hero: HeroSpec {
             seat: hero_seat.to_string(),

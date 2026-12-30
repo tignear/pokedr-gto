@@ -298,6 +298,7 @@ pub fn start_spar_hand(
                 bb_ante: Some(0),
                 fgs_depth: Some(fgs_depth),
                 allow_any_seat_limp: Some(false),
+                ..TableSpec::default()
             },
             hero: HeroSpec {
                 seat: seat_names[hero_seat].clone(),
@@ -418,6 +419,7 @@ pub fn step_spar_hand(
                 bb_ante: Some(0),
                 fgs_depth: Some(hand.fgs_depth),
                 allow_any_seat_limp: Some(false),
+                ..TableSpec::default()
             },
             hero: HeroSpec {
                 seat: hand.seat_names[hand.hero_seat].clone(),
@@ -475,6 +477,7 @@ pub fn step_spar_hand(
                 bb_ante: Some(0),
                 fgs_depth: Some(hand.fgs_depth),
                 allow_any_seat_limp: Some(false),
+                ..TableSpec::default()
             },
             hero: HeroSpec {
                 seat: hand.seat_names[hand.hero_seat].clone(),

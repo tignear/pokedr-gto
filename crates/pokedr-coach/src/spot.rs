@@ -3,7 +3,7 @@ use pokedr_agent::{
     HandClass169, HunlAction, MttPreflopAction, MttPreflopSpot, class169_from_cards,
     class169_index, class169_label,
 };
-use pokedr_core::{Board, Card, Rank, Suit};
+use pokedr_core::{Board, Card, RakeConfig, Rank, Suit};
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
@@ -70,7 +70,7 @@ impl SpotStreet {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TableSpec {
     /// Starting stacks in BB in preflop action order `[UTG.., CO, BTN, SB, BB]`.
     #[serde(default)]
@@ -94,6 +94,18 @@ pub struct TableSpec {
     /// Enable non-SB limping in unopened pots (useful for high-ICM 10-20BB spots).
     #[serde(default)]
     pub allow_any_seat_limp: Option<bool>,
+    /// Optional cash-game rake rate in `[0.0, 1.0)` (overrides preset default, e.g. `0.05` for 5%).
+    #[serde(default)]
+    pub rake_rate: Option<f32>,
+    /// Optional cash-game rake cap in BB (overrides preset default, e.g. `4.0` for T4 Normal, `0.6` for T4 Expert).
+    #[serde(default)]
+    pub rake_cap_bb: Option<f32>,
+    /// Optional "No Flop, No Drop" toggle (defaults to preset's `default_no_flop_no_drop`, usually `true`).
+    #[serde(default)]
+    pub no_flop_no_drop: Option<bool>,
+    /// Optional explicit preflop open size in BB (e.g. `2.5` for 100BB cash; defaults to observed open or solver default).
+    #[serde(default)]
+    pub open_size_bb: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,6 +202,8 @@ pub struct CanonicalSpot {
     pub bb: u32,
     pub ante: u32,
     pub bb_ante: u32,
+    pub rake: RakeConfig,
+    pub rake_cap_bb: f32,
     pub fgs_depth: u8,
     pub allow_any_seat_limp: bool,
     pub seat_names: Vec<String>,
@@ -227,8 +241,32 @@ impl CanonicalSpot {
             .table
             .ante
             .or_else(|| lvl.map(|x| x.ante))
-            .unwrap_or_else(|| ((bb as f64 * 0.25).round() as u32).max(1));
+            .unwrap_or_else(|| {
+                if preset.default_ante_bb > 0.0 {
+                    ((bb as f64 * preset.default_ante_bb).round() as u32).max(1)
+                } else {
+                    0
+                }
+            });
         let bb_ante = input.table.bb_ante.unwrap_or(0);
+
+        let rake_rate = input.table.rake_rate.unwrap_or(preset.default_rake_rate);
+        let rake_cap_bb = input
+            .table
+            .rake_cap_bb
+            .unwrap_or(preset.default_rake_cap_bb);
+        let no_flop_no_drop = input
+            .table
+            .no_flop_no_drop
+            .unwrap_or(preset.default_no_flop_no_drop);
+        let rake = if rake_rate > 0.0 && rake_cap_bb > 0.0 {
+            RakeConfig::new(rake_rate, rake_cap_bb * bb as f32)?
+                .with_no_flop_no_drop(no_flop_no_drop)
+        } else if rake_rate > 0.0 && rake_cap_bb.is_infinite() {
+            RakeConfig::new(rake_rate, f32::INFINITY)?.with_no_flop_no_drop(no_flop_no_drop)
+        } else {
+            RakeConfig::NONE
+        };
 
         let stacks: Vec<u32> = if let Some(ref s_bb) = input.table.stacks_bb {
             s_bb.iter()
@@ -250,8 +288,8 @@ impl CanonicalSpot {
         };
 
         let n = stacks.len();
-        if !(2..=6).contains(&n) {
-            return Err(format!("Poker Chase supports 2..=6 players, got {n}"));
+        if !(2..=9).contains(&n) {
+            return Err(format!("solver supports 2..=9 players, got {n}"));
         }
 
         let avg_bb =
@@ -316,6 +354,8 @@ impl CanonicalSpot {
             bb,
             ante,
             bb_ante,
+            rake,
+            rake_cap_bb: if rake.is_raked() { rake_cap_bb } else { 0.0 },
             fgs_depth,
             allow_any_seat_limp,
             seat_names,
@@ -388,6 +428,42 @@ impl CanonicalSpot {
         .with_fgs_depth(fgs)
         .with_stack_adaptive_3bet(true)
         .with_allow_any_seat_limp(self.allow_any_seat_limp);
+        // Adapt open size to explicit TableSpec override or observed preflop open in history (e.g. 2.5BB T4/Cash).
+        let inferred_open_bb = self.input.table.open_size_bb.or_else(|| {
+            for step in &self.input.preflop_history {
+                let a = step.action.trim().to_ascii_lowercase();
+                if a.starts_with("open") || a == "raise" {
+                    let sz = step
+                        .to_bb
+                        .or_else(|| step.to_chips.map(|c| c as f64 / self.bb as f64));
+                    if let Some(v) = sz {
+                        if (2.0..=4.5).contains(&v) {
+                            return Some(v as f32);
+                        }
+                    }
+                    break;
+                }
+            }
+            None
+        });
+        if let Some(open_bb) = inferred_open_bb {
+            if open_bb.is_finite() && (2.0..=4.5).contains(&open_bb) {
+                spot.open_size_bb = open_bb;
+            }
+        }
+        // Apply rake unless an explicit unraked preset override was requested.
+        let effective_rake = if let Some(ov) = preset_override {
+            if ov.default_rake_rate > 0.0 && ov.default_rake_cap_bb > 0.0 {
+                RakeConfig::new(ov.default_rake_rate, ov.default_rake_cap_bb * self.bb as f32)
+                    .unwrap_or(RakeConfig::NONE)
+                    .with_no_flop_no_drop(ov.default_no_flop_no_drop)
+            } else {
+                RakeConfig::NONE
+            }
+        } else {
+            self.rake
+        };
+        spot.rake = effective_rake;
         spot.initial_folded_seats = k;
         spot.dead_pot = dead_pot;
         if let Some(ma) = max_allin_override {
@@ -507,6 +583,9 @@ impl CanonicalSpot {
         mix(&mut h, &self.bb.to_le_bytes());
         mix(&mut h, &self.ante.to_le_bytes());
         mix(&mut h, &self.bb_ante.to_le_bytes());
+        mix(&mut h, &self.rake.rate.to_bits().to_le_bytes());
+        mix(&mut h, &self.rake.cap.to_bits().to_le_bytes());
+        mix(&mut h, &[self.rake.no_flop_no_drop as u8]);
         mix(&mut h, &[self.fgs_depth, self.allow_any_seat_limp as u8, self.hero_seat as u8]);
         mix(&mut h, &[self.hero_cards.0.index() as u8, self.hero_cards.1.index() as u8]);
         mix(&mut h, self.street.as_str().as_bytes());
@@ -529,6 +608,9 @@ pub fn seat_names_for_n(n: usize) -> Vec<String> {
         4 => vec!["CO", "BTN", "SB", "BB"],
         5 => vec!["HJ", "CO", "BTN", "SB", "BB"],
         6 => vec!["UTG", "HJ", "CO", "BTN", "SB", "BB"],
+        7 => vec!["UTG", "LJ", "HJ", "CO", "BTN", "SB", "BB"],
+        8 => vec!["UTG", "UTG+1", "LJ", "HJ", "CO", "BTN", "SB", "BB"],
+        9 => vec!["UTG", "UTG+1", "UTG+2", "LJ", "HJ", "CO", "BTN", "SB", "BB"],
         _ => (0..n).map(|_| "S").collect(),
     }
     .into_iter()
@@ -544,10 +626,20 @@ pub fn parse_seat_name(raw: &str, seat_names: &[String]) -> Result<usize, String
         }
     }
     let up = trimmed.to_ascii_uppercase();
-    // Accept common aliases like LJ -> HJ in 6-max, BU -> BTN
+    if let Some(pos) = seat_names.iter().position(|s| s.eq_ignore_ascii_case(&up)) {
+        return Ok(pos);
+    }
+    // Accept common aliases: BU/D/DEALER -> BTN (or SB in 2-handed HU), LJ/MP -> HJ in 6-max, EP -> UTG
     let norm = match up.as_str() {
-        "BU" | "D" | "DEALER" => "BTN",
-        "LJ" | "MP" => "HJ",
+        "BU" | "D" | "DEALER" | "BTN" => {
+            if seat_names.len() == 2 {
+                "SB"
+            } else {
+                "BTN"
+            }
+        }
+        "LJ" | "MP" | "MP1" => "HJ",
+        "EP" | "EP1" => "UTG",
         other => other,
     };
     seat_names
@@ -688,7 +780,14 @@ pub fn match_preflop_action_str(
         return actions.iter().position(|a| matches!(a, MttPreflopAction::Check));
     }
     if s == "c" || s.starts_with("call") || s.starts_with("limp") || s.starts_with("flat") {
-        return actions.iter().position(|a| matches!(a, MttPreflopAction::Call));
+        if let Some(i) = actions.iter().position(|a| matches!(a, MttPreflopAction::Call)) {
+            return Some(i);
+        }
+        // Short-stack all-in call is represented as `AllIn(_)` in `MttPreflopAction`.
+        if s == "c" || s.starts_with("call") {
+            return actions.iter().position(|a| matches!(a, MttPreflopAction::AllIn(_)));
+        }
+        return None;
     }
     if s.contains("allin")
         || s.contains("all-in")
@@ -704,14 +803,32 @@ pub fn match_preflop_action_str(
         if let Some(i) = actions.iter().position(|a| matches!(a, MttPreflopAction::Open(_))) {
             return Some(i);
         }
+        if s.starts_with("raise") {
+            if let Some(i) = actions
+                .iter()
+                .position(|a| matches!(a, MttPreflopAction::ThreeBet(_)))
+                .or_else(|| actions.iter().position(|a| matches!(a, MttPreflopAction::FourBet(_))))
+                .or_else(|| actions.iter().position(|a| matches!(a, MttPreflopAction::AllIn(_))))
+            {
+                return Some(i);
+            }
+        }
     }
     if s.starts_with("3b") || s.starts_with("three") {
-        if let Some(i) = actions.iter().position(|a| matches!(a, MttPreflopAction::ThreeBet(_))) {
+        if let Some(i) = actions
+            .iter()
+            .position(|a| matches!(a, MttPreflopAction::ThreeBet(_)))
+            .or_else(|| actions.iter().position(|a| matches!(a, MttPreflopAction::AllIn(_))))
+        {
             return Some(i);
         }
     }
     if s.starts_with("4b") || s.starts_with("four") {
-        if let Some(i) = actions.iter().position(|a| matches!(a, MttPreflopAction::FourBet(_))) {
+        if let Some(i) = actions
+            .iter()
+            .position(|a| matches!(a, MttPreflopAction::FourBet(_)))
+            .or_else(|| actions.iter().position(|a| matches!(a, MttPreflopAction::AllIn(_))))
+        {
             return Some(i);
         }
     }

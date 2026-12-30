@@ -49,6 +49,34 @@ pub struct PayoutPreset {
     /// Additive offset added back to solver utility to recover signed RP (`rp = u + rp_offset`).
     pub rp_offset: f64,
     pub is_chipev: bool,
+    /// Default rake rate in `[0.0, 1.0)` (e.g. `0.05` for 5% cash rake; `0.0` for tournaments/unraked).
+    #[serde(default)]
+    pub default_rake_rate: f32,
+    /// Default rake cap in BB (e.g. `4.0` for T4 Normal, `0.6` for T4 Expert / NL500, `3.0` for NL50).
+    #[serde(default)]
+    pub default_rake_cap_bb: f32,
+    /// Standard "No Flop, No Drop" default (`true` for T4 / Stars / most cash sites).
+    #[serde(default = "default_true_preset")]
+    pub default_no_flop_no_drop: bool,
+    /// Default per-player individual ante as a fraction of BB (`0.25` for Poker Chase, `0.0` for cash).
+    #[serde(default)]
+    pub default_ante_bb: f64,
+    /// Default stack depth in BB when omitted (`100.0` for cash / Poker Chase Lv1).
+    #[serde(default = "default_stack_100")]
+    pub default_stack_bb: f64,
+    /// EV unit string: `"pt"` for Poker Chase RP presets, `"bb"` for Cash / ChipEV presets.
+    #[serde(default = "default_ev_unit_pt")]
+    pub ev_unit: String,
+}
+
+fn default_true_preset() -> bool {
+    true
+}
+fn default_stack_100() -> f64 {
+    100.0
+}
+fn default_ev_unit_pt() -> String {
+    "pt".to_string()
 }
 
 impl PayoutPreset {
@@ -56,9 +84,16 @@ impl PayoutPreset {
         match name.trim().to_ascii_lowercase().as_str() {
             "legend_base" | "base" | "poker_chase_base" => Ok(Self::legend_base()),
             "legend_season" | "season" | "poker_chase_season" => Ok(Self::legend_season()),
-            "chipev" | "cev" => Ok(Self::chipev()),
+            "t4_normal" | "t4" | "tenfour_normal" | "ten_four_normal" | "tenfour" => {
+                Ok(Self::t4_normal())
+            }
+            "t4_expert" | "tenfour_expert" | "ten_four_expert" => Ok(Self::t4_expert()),
+            "cash_nl50" | "nl50" | "stars_nl50" => Ok(Self::cash_nl50()),
+            "cash_nl500" | "nl500" | "stars_nl500" => Ok(Self::cash_nl500()),
+            "gg_nl50" | "ggpoker_nl50" | "rush_and_cash_nl50" => Ok(Self::gg_nl50()),
+            "chipev" | "cev" | "cash_unraked" | "unraked" => Ok(Self::chipev()),
             other => Err(format!(
-                "unknown preset {other:?} (expected legend_base, legend_season, or chipev)"
+                "unknown preset {other:?} (expected legend_base, legend_season, t4_normal, t4_expert, cash_nl50, cash_nl500, gg_nl50, or chipev)"
             )),
         }
     }
@@ -70,6 +105,12 @@ impl PayoutPreset {
             solver_payouts: vec![70.0, 56.0, 42.0, 28.0, 14.0, 0.0],
             rp_offset: -35.0,
             is_chipev: false,
+            default_rake_rate: 0.0,
+            default_rake_cap_bb: 0.0,
+            default_no_flop_no_drop: true,
+            default_ante_bb: 0.25,
+            default_stack_bb: 100.0,
+            ev_unit: "pt".to_string(),
         }
     }
 
@@ -80,6 +121,97 @@ impl PayoutPreset {
             solver_payouts: vec![80.0, 55.0, 43.0, 40.0, 22.0, 0.0],
             rp_offset: -40.0,
             is_chipev: false,
+            default_rake_rate: 0.0,
+            default_rake_cap_bb: 0.0,
+            default_no_flop_no_drop: true,
+            default_ante_bb: 0.25,
+            default_stack_bb: 100.0,
+            ev_unit: "pt".to_string(),
+        }
+    }
+
+    /// Ten-Four (T4) Normal 6-max 100BB Fast-Fold Cash: 5% rake / 4.0 BB cap (NFND), no ante.
+    pub fn t4_normal() -> Self {
+        Self {
+            name: "t4_normal".to_string(),
+            raw_rp_payouts: vec![1.0],
+            solver_payouts: vec![1.0],
+            rp_offset: 0.0,
+            is_chipev: true,
+            default_rake_rate: 0.05,
+            default_rake_cap_bb: 4.0,
+            default_no_flop_no_drop: true,
+            default_ante_bb: 0.0,
+            default_stack_bb: 100.0,
+            ev_unit: "bb".to_string(),
+        }
+    }
+
+    /// Ten-Four (T4) Expert 6-max 100BB Fast-Fold Cash: 5% rake / 0.6 BB cap (NFND), no ante.
+    pub fn t4_expert() -> Self {
+        Self {
+            name: "t4_expert".to_string(),
+            raw_rp_payouts: vec![1.0],
+            solver_payouts: vec![1.0],
+            rp_offset: 0.0,
+            is_chipev: true,
+            default_rake_rate: 0.05,
+            default_rake_cap_bb: 0.6,
+            default_no_flop_no_drop: true,
+            default_ante_bb: 0.0,
+            default_stack_bb: 100.0,
+            ev_unit: "bb".to_string(),
+        }
+    }
+
+    /// Standard online 6-max NL50 Cash (e.g. PokerStars Zoom NL50): 5% rake / 3.0 BB cap (NFND).
+    pub fn cash_nl50() -> Self {
+        Self {
+            name: "cash_nl50".to_string(),
+            raw_rp_payouts: vec![1.0],
+            solver_payouts: vec![1.0],
+            rp_offset: 0.0,
+            is_chipev: true,
+            default_rake_rate: 0.05,
+            default_rake_cap_bb: 3.0,
+            default_no_flop_no_drop: true,
+            default_ante_bb: 0.0,
+            default_stack_bb: 100.0,
+            ev_unit: "bb".to_string(),
+        }
+    }
+
+    /// High-stakes 6-max NL500 Cash (PokerStars / GTO Wizard standard): 5% rake / 0.6 BB cap (NFND).
+    pub fn cash_nl500() -> Self {
+        Self {
+            name: "cash_nl500".to_string(),
+            raw_rp_payouts: vec![1.0],
+            solver_payouts: vec![1.0],
+            rp_offset: 0.0,
+            is_chipev: true,
+            default_rake_rate: 0.05,
+            default_rake_cap_bb: 0.6,
+            default_no_flop_no_drop: true,
+            default_ante_bb: 0.0,
+            default_stack_bb: 100.0,
+            ev_unit: "bb".to_string(),
+        }
+    }
+
+    /// GGPoker Rush & Cash NL50: 5% rake / 3.0 BB cap (NFND configurable via table override).
+    pub fn gg_nl50() -> Self {
+        Self {
+            name: "gg_nl50".to_string(),
+            raw_rp_payouts: vec![1.0],
+            solver_payouts: vec![1.0],
+            rp_offset: 0.0,
+            is_chipev: true,
+            default_rake_rate: 0.05,
+            default_rake_cap_bb: 3.0,
+            default_no_flop_no_drop: true,
+            default_ante_bb: 0.0,
+            default_stack_bb: 100.0,
+            ev_unit: "bb".to_string(),
         }
     }
 
@@ -90,6 +222,12 @@ impl PayoutPreset {
             solver_payouts: vec![1.0],
             rp_offset: 0.0,
             is_chipev: true,
+            default_rake_rate: 0.0,
+            default_rake_cap_bb: 0.0,
+            default_no_flop_no_drop: true,
+            default_ante_bb: 0.0,
+            default_stack_bb: 100.0,
+            ev_unit: "bb".to_string(),
         }
     }
 
@@ -109,6 +247,12 @@ impl PayoutPreset {
             solver_payouts,
             rp_offset: -shift,
             is_chipev: false,
+            default_rake_rate: 0.0,
+            default_rake_cap_bb: 0.0,
+            default_no_flop_no_drop: true,
+            default_ante_bb: 0.0,
+            default_stack_bb: 100.0,
+            ev_unit: "pt".to_string(),
         })
     }
 
@@ -247,10 +391,75 @@ pub fn poker_chase_resource_json() -> serde_json::Value {
         "presets": {
             "legend_base": base,
             "legend_season": season,
+            "t4_normal": PayoutPreset::t4_normal(),
+            "t4_expert": PayoutPreset::t4_expert(),
+            "cash_nl50": PayoutPreset::cash_nl50(),
+            "cash_nl500": PayoutPreset::cash_nl500(),
+            "gg_nl50": PayoutPreset::gg_nl50(),
             "chipev": PayoutPreset::chipev(),
         },
         "equal_stack_bf_reference_legend_base": equal_refs,
         "blind_schedule": POKER_CHASE_BLINDS,
+    })
+}
+
+/// Pure-data JSON catalog of all supported online poker site presets (`pokedr://presets/all`).
+pub fn all_presets_resource_json() -> serde_json::Value {
+    serde_json::json!({
+        "cash_fast_fold": {
+            "t4_normal": {
+                "site": "Ten-Four (T4) Normal",
+                "format": "6-max 100BB Fast-Fold Cash",
+                "rake": "5% / 4.0 BB cap (No Flop, No Drop)",
+                "preset": PayoutPreset::t4_normal(),
+            },
+            "t4_expert": {
+                "site": "Ten-Four (T4) Expert",
+                "format": "6-max 100BB Fast-Fold Cash",
+                "rake": "5% / 0.6 BB cap (No Flop, No Drop)",
+                "preset": PayoutPreset::t4_expert(),
+            },
+            "cash_nl50": {
+                "site": "PokerStars Zoom / Standard Online NL50",
+                "format": "6-max 100BB Cash",
+                "rake": "5% / 3.0 BB cap (No Flop, No Drop)",
+                "preset": PayoutPreset::cash_nl50(),
+            },
+            "cash_nl500": {
+                "site": "PokerStars / GTO Wizard Standard NL500",
+                "format": "6-max 100BB Cash",
+                "rake": "5% / 0.6 BB cap (No Flop, No Drop)",
+                "preset": PayoutPreset::cash_nl500(),
+            },
+            "gg_nl50": {
+                "site": "GGPoker Rush & Cash NL50",
+                "format": "6-max 100BB Fast-Fold Cash",
+                "rake": "5% / 3.0 BB cap (override no_flop_no_drop as needed)",
+                "preset": PayoutPreset::gg_nl50(),
+            },
+            "chipev": {
+                "site": "Unraked ChipEV / Custom",
+                "format": "2..9-max Unraked Cash / ChipEV",
+                "rake": "0%",
+                "preset": PayoutPreset::chipev(),
+            },
+        },
+        "tournament_sng": {
+            "legend_base": {
+                "site": "Poker Chase Legend Match (Base Rate)",
+                "format": "6-max Hyper-Turbo SNG, 25% BB individual ante",
+                "preset": PayoutPreset::legend_base(),
+            },
+            "legend_season": {
+                "site": "Poker Chase Legend Match (Season Rate)",
+                "format": "6-max Hyper-Turbo SNG, 25% BB individual ante",
+                "preset": PayoutPreset::legend_season(),
+            },
+        },
+        "custom_overrides": {
+            "table_fields": ["rake_rate", "rake_cap_bb", "no_flop_no_drop", "ante", "bb_ante", "fgs_depth", "stacks_bb"],
+            "spot_fields": ["custom_payouts"],
+        }
     })
 }
 

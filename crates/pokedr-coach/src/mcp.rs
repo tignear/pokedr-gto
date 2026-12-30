@@ -3,7 +3,8 @@ use crate::factsheet::{
     AnalyzeRequest, CompareOverrides, InspectQuery, analyze_spot, compare_spots,
     inspect_cached_spot,
 };
-use crate::preset::poker_chase_resource_json;
+use crate::hand_history::{ImportHhRequest, import_and_review_hh};
+use crate::preset::{all_presets_resource_json, poker_chase_resource_json};
 use crate::runtime::CoachRuntime;
 use crate::spar::{PlayStartRequest, PlayStepRequest, start_spar_hand, step_spar_hand};
 use crate::spot::Precision;
@@ -158,6 +159,12 @@ fn handle_request(
             json!({
                 "resources": [
                     {
+                        "uri": "pokedr://presets/all",
+                        "name": "All Online Poker Site Presets",
+                        "description": "Catalog of supported Cash/Fast-Fold (Ten-Four Normal 5%/4bb, Ten-Four Expert 5%/0.6bb, NL50, NL500, GGPoker, Unraked ChipEV) and SNG/MTT (Poker Chase Legend Base & Season) presets.",
+                        "mimeType": "application/json"
+                    },
+                    {
                         "uri": "pokedr://presets/poker-chase",
                         "name": "Poker Chase Presets & Blind Schedule",
                         "description": "Exact Poker Chase Legend Match payouts (Base/Season), Lv1-16 blinds/antes, and equal-stack BF table.",
@@ -166,7 +173,7 @@ fn handle_request(
                     {
                         "uri": "pokedr://user/leaks",
                         "name": "User Leak Report",
-                        "description": "Aggregated RP-EV loss statistics across recorded coaching attempts.",
+                        "description": "Aggregated EV loss statistics across recorded coaching attempts.",
                         "mimeType": "application/json"
                     }
                 ]
@@ -197,6 +204,7 @@ fn handle_request(
 
 fn read_resource(rt: &CoachRuntime, uri: &str) -> Result<Value, String> {
     match uri {
+        "pokedr://presets/all" => Ok(all_presets_resource_json()),
         "pokedr://presets/poker-chase" => Ok(poker_chase_resource_json()),
         "pokedr://user/leaks" => {
             let rep = rt.store.leak_report(None, None, None)?;
@@ -275,6 +283,12 @@ fn dispatch_tool(rt: &CoachRuntime, name: &str, args: Value) -> Result<Value, St
                 .leak_report(a.limit, a.preset.as_deref(), a.theme.as_deref())?;
             serde_json::to_value(rep).map_err(|e| e.to_string())
         }
+        "coach_import_hh" => {
+            let req: ImportHhRequest = serde_json::from_value(args)
+                .map_err(|e| format!("invalid coach_import_hh args: {e}"))?;
+            let resp = import_and_review_hh(rt, &req)?;
+            serde_json::to_value(resp).map_err(|e| e.to_string())
+        }
         other => Err(format!("unknown tool: {other}")),
     }
 }
@@ -331,7 +345,7 @@ fn tools_catalog() -> Value {
         }),
         json!({
             "name": "coach_analyze",
-            "description": "Solve a Poker Chase preflop or HU postflop spot (by spot_id or full custom spot) and return a grounded Fact Sheet JSON with RP-EV, RP std-dev, Meta Payoff Matrix, EV loss, physical EV decomposition, BF matrix, neighbor thresholds, range buckets, blocker/draw anatomy, and ChipEV/Static-ICM contrastive diffs.",
+            "description": "Solve a 2..9-max preflop or HU postflop spot across Cash/Fast-Fold (Ten-Four Normal 5%/4bb, Ten-Four Expert 5%/0.6bb, NL50, NL500, GGPoker, Unraked ChipEV) or ICM/FGS tournaments (Poker Chase Legend Base/Season or custom payouts) and return a grounded Fact Sheet JSON with EV, EV loss, physical EV decomposition, BF matrix, neighbor thresholds, range buckets, blocker/draw anatomy, and contrastive diffs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -340,7 +354,11 @@ fn tools_catalog() -> Value {
                         "type": "object",
                         "description": "Custom SpotInput when reviewing a real hand instead of a generated spot_id.",
                         "properties": {
-                            "preset": { "type": "string", "default": "legend_base" },
+                            "preset": {
+                                "type": "string",
+                                "description": "Format preset: legend_base, legend_season, t4_normal, t4_expert, cash_nl50, cash_nl500, gg_nl50, or chipev.",
+                                "default": "legend_base"
+                            },
                             "custom_payouts": { "type": "array", "items": { "type": "number" } },
                             "table": {
                                 "type": "object",
@@ -353,7 +371,11 @@ fn tools_catalog() -> Value {
                                     "ante": { "type": "integer" },
                                     "bb_ante": { "type": "integer" },
                                     "fgs_depth": { "type": "integer", "minimum": 0, "maximum": 2 },
-                                    "allow_any_seat_limp": { "type": "boolean" }
+                                    "allow_any_seat_limp": { "type": "boolean" },
+                                    "rake_rate": { "type": "number", "description": "Fractional cash rake rate in [0.0, 1.0), e.g. 0.05 for 5%." },
+                                    "rake_cap_bb": { "type": "number", "description": "Cash rake cap in BB, e.g. 4.0 (T4 Normal) or 0.6 (T4 Expert / NL500)." },
+                                    "no_flop_no_drop": { "type": "boolean", "default": true },
+                                    "open_size_bb": { "type": "number", "description": "Optional explicit preflop open sizing in BB (e.g. 2.5)." }
                                 }
                             },
                             "hero": {
@@ -449,6 +471,9 @@ fn tools_catalog() -> Value {
                             "hero_hand": { "type": "string" },
                             "hero_seat": { "type": "string" },
                             "allow_any_seat_limp": { "type": "boolean" },
+                            "rake_rate": { "type": "number" },
+                            "rake_cap_bb": { "type": "number" },
+                            "no_flop_no_drop": { "type": "boolean" },
                             "node_lock": {
                                 "type": "object",
                                 "properties": {
@@ -529,6 +554,33 @@ fn tools_catalog() -> Value {
                 }
             }
         }),
+        json!({
+            "name": "coach_import_hh",
+            "description": "Import and batch-review online poker hand histories (Ten-Four / T4, PokerStars Cash/Zoom/MTT, GGPoker Rush & Cash, KKPoker, PokerTracker/HM3 text exports) from raw text or a file/directory path. Extracts every Hero decision point across Preflop/Flop/Turn/River, solves with exact NFND capped rake or ICM/FGS, flags 3-way+ postflop spots honestly, and returns EV loss summary, top mistakes (with spot_id for coach_inspect/coach_compare), and optional SQLite leak logging.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string", "description": "Raw hand history text (single hand or multi-hand dump)." },
+                    "path": { "type": "string", "description": "Path to a .txt/.hh hand history file or directory of hand history files." },
+                    "preset": {
+                        "type": "string",
+                        "description": "Preset name or 'auto' (auto-detects t4_normal, t4_expert, cash_nl50, cash_nl500, gg_nl50, legend_base, legend_season, chipev).",
+                        "default": "auto"
+                    },
+                    "custom_payouts": { "type": "array", "items": { "type": "number" } },
+                    "rake_rate": { "type": "number" },
+                    "rake_cap_bb": { "type": "number" },
+                    "no_flop_no_drop": { "type": "boolean" },
+                    "hero_name": { "type": "string", "description": "Optional Hero player name override if not inferred from 'Dealt to'." },
+                    "analyze": { "type": "boolean", "default": true, "description": "If false, parse-only preview without running solver." },
+                    "precision": { "type": "string", "enum": ["fast", "standard", "deep"], "default": "fast" },
+                    "max_decisions": { "type": "integer", "minimum": 1, "maximum": 500, "default": 12 },
+                    "streets": { "type": "array", "items": { "type": "string", "enum": ["preflop", "flop", "turn", "river"] } },
+                    "min_pot_bb": { "type": "number" },
+                    "record_attempts": { "type": "boolean", "default": false, "description": "Log all analyzed decisions into SQLite coach.db for coach_leak_report." }
+                }
+            }
+        }),
     ])
 }
 
@@ -574,7 +626,7 @@ mod tests {
         assert_eq!(lines.len(), 4);
         assert_eq!(lines[0]["result"]["serverInfo"]["name"], "pokedr-mcp");
         assert!(lines[0]["result"]["capabilities"].get("prompts").is_none());
-        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 10);
         assert!(lines[2]["result"]["contents"][0]["text"].as_str().unwrap().contains("legend_base"));
         let spot_val = &lines[3]["result"]["structuredContent"];
         assert!(spot_val["spot_id"].as_str().unwrap().starts_with("sp_"));

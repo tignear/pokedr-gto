@@ -74,6 +74,12 @@ pub fn overfold_reg_payout_preset(base: &PayoutPreset, n_players: usize) -> Payo
         solver_payouts: warped,
         rp_offset: base.rp_offset,
         is_chipev: false,
+        default_rake_rate: 0.0,
+        default_rake_cap_bb: 0.0,
+        default_no_flop_no_drop: true,
+        default_ante_bb: base.default_ante_bb,
+        default_stack_bb: base.default_stack_bb,
+        ev_unit: base.ev_unit.clone(),
     }
 }
 
