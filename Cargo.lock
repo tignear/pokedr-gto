@@ -572,6 +572,7 @@ dependencies = [
  "axum",
  "clap",
  "pokedr-agent",
+ "pokedr-coach",
  "pokedr-core",
  "rusqlite",
  "serde",

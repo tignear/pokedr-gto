@@ -5,10 +5,15 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+embed-models = ["pokedr-agent/embed-models", "pokedr-coach/embed-models"]
+
 [dependencies]
 axum = "0.8.9"
 clap = { version = "4.5.51", features = ["derive"] }
 pokedr-agent = { path = "../pokedr-agent" }
+pokedr-coach = { path = "../pokedr-coach" }
 pokedr-core = { path = "../pokedr-core" }
 rusqlite = { version = "0.40.1", features = ["bundled"] }
 serde = { version = "1.0.228", features = ["derive"] }

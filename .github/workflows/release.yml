@@ -1,0 +1,208 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing GitHub Release tag (with pokedr-models-*.tar.gz uploaded), e.g. v0.1.0"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-upload:
+    name: Build (${{ matrix.artifact_suffix }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact_suffix: linux-x86_64
+            archive: tar.gz
+            ext: ""
+          - os: macos-latest
+            artifact_suffix: macos-arm64
+            archive: tar.gz
+            ext: ""
+          - os: windows-latest
+            artifact_suffix: windows-x86_64
+            archive: zip
+            ext: ".exe"
+
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      ARTIFACT_SUFFIX: ${{ matrix.artifact_suffix }}
+      ARCHIVE_FMT: ${{ matrix.archive }}
+      BIN_EXT: ${{ matrix.ext }}
+      CARGO_TERM_COLOR: always
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install Rust nightly toolchain
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Download certified models from GitHub Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p work/models
+          downloaded=0
+          for attempt in 1 2 3 4 5; do
+            if gh release download "$RELEASE_TAG" --pattern 'pokedr-models-*.tar.gz' --dir work/models --clobber; then
+              downloaded=1
+              break
+            fi
+            echo "Attempt $attempt to download pokedr-models-*.tar.gz failed; retrying in 10s..."
+            sleep 10
+          done
+          if [ "$downloaded" -ne 1 ]; then
+            echo "ERROR: Could not download pokedr-models-*.tar.gz from release $RELEASE_TAG" >&2
+            exit 1
+          fi
+          tar -xzf work/models/pokedr-models-*.tar.gz -C work/models
+          rm -f work/models/pokedr-models-*.tar.gz
+          ls -lh work/models
+
+      - name: Build embedded-model release binaries
+        shell: bash
+        env:
+          POKEDR_EMBED_MODELS_DIR: ${{ github.workspace }}/work/models
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --features pokedr-cli/embed-models --bin pokedr-mcp --bin pokedr-cli
+          ls -lh "target/release/pokedr-mcp${BIN_EXT}" "target/release/pokedr-cli${BIN_EXT}"
+
+      - name: Smoke-test standalone binaries (zero external files)
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY=$(command -v python3 || command -v python)
+          SMOKE_DIR="${RUNNER_TEMP}/pokedr-smoke"
+          rm -rf "$SMOKE_DIR"
+          mkdir -p "$SMOKE_DIR"
+          cp "target/release/pokedr-mcp${BIN_EXT}" "$SMOKE_DIR/"
+          cp "target/release/pokedr-cli${BIN_EXT}" "$SMOKE_DIR/"
+
+          "$PY" - "$SMOKE_DIR" "$BIN_EXT" <<'PY'
+          import json, os, subprocess, sys, time
+
+          smoke_dir = sys.argv[1]
+          ext = sys.argv[2]
+          env = os.environ.copy()
+          for k in list(env.keys()):
+              if k.startswith("POKEDR_"):
+                  del env[k]
+          env["POKEDR_COACH_DB"] = os.path.join(smoke_dir, "smoke.db")
+
+          for name in ("pokedr-mcp", "pokedr-cli"):
+              exe = os.path.join(smoke_dir, name + ext)
+              out = subprocess.run([exe, "--version"], cwd=smoke_dir, env=env,
+                                   capture_output=True, text=True, check=True)
+              print(f"[version] {out.stdout.strip()}")
+
+          def check_mcp(cmd, label):
+              proc = subprocess.Popen(cmd, cwd=smoke_dir, env=env,
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, text=True)
+              def rpc(req_id, method, params=None):
+                  msg = {"jsonrpc": "2.0", "id": req_id, "method": method}
+                  if params is not None:
+                      msg["params"] = params
+                  proc.stdin.write(json.dumps(msg) + "\n")
+                  proc.stdin.flush()
+                  line = proc.stdout.readline()
+                  assert line, f"{label}: EOF on {method}; stderr={proc.stderr.read()}"
+                  return json.loads(line)
+
+              init_r = rpc(1, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "ci", "version": "1"}})
+              assert "result" in init_r, init_r
+              tools_r = rpc(2, "tools/list", {})
+              assert len(tools_r["result"]["tools"]) >= 9, tools_r
+
+              status = None
+              for i in range(150):
+                  st = rpc(10 + i, "tools/call", {"name": "coach_status", "arguments": {}})
+                  status = json.loads(st["result"]["content"][0]["text"])
+                  warmup = status.get("warmup", {})
+                  if warmup and all(v == "ready" for v in warmup.values()):
+                      break
+                  time.sleep(0.1)
+              warmup = status.get("warmup", {}) if status else {}
+              assert warmup and all(v == "ready" for v in warmup.values()), f"{label}: not ready: {status}"
+              for k, v in status["models"].items():
+                  assert isinstance(v, str) and v.startswith("embedded:"), f"{label}: {k}={v}"
+              print(f"[{label}] standalone embedded smoke test OK ({len(status['models'])} embedded models)")
+              proc.stdin.close()
+              proc.wait(timeout=10)
+              assert proc.returncode == 0, f"{label}: rc={proc.returncode}; stderr={proc.stderr.read()}"
+
+          check_mcp([os.path.join(smoke_dir, "pokedr-mcp" + ext)], "pokedr-mcp")
+          check_mcp([os.path.join(smoke_dir, "pokedr-cli" + ext), "mcp"], "pokedr-cli mcp")
+          PY
+
+      - name: Package release archive & SHA256
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY=$(command -v python3 || command -v python)
+          PKG_NAME="pokedr-${RELEASE_TAG}-${ARTIFACT_SUFFIX}"
+          STAGE_DIR="dist/${PKG_NAME}"
+          rm -rf dist
+          mkdir -p "$STAGE_DIR"
+          cp "target/release/pokedr-mcp${BIN_EXT}" "$STAGE_DIR/"
+          cp "target/release/pokedr-cli${BIN_EXT}" "$STAGE_DIR/"
+          cp README.md "$STAGE_DIR/"
+
+          if [ "$ARCHIVE_FMT" = "tar.gz" ]; then
+            ARCHIVE_FILE="dist/${PKG_NAME}.tar.gz"
+            tar -czf "$ARCHIVE_FILE" -C dist "$PKG_NAME"
+          else
+            ARCHIVE_FILE="dist/${PKG_NAME}.zip"
+            pwsh -NoProfile -Command "Compress-Archive -Path '${STAGE_DIR}' -DestinationPath '${ARCHIVE_FILE}' -Force"
+          fi
+
+          "$PY" - "$ARCHIVE_FILE" <<'PY'
+          import hashlib, os, sys
+          path = sys.argv[1]
+          h = hashlib.sha256()
+          with open(path, "rb") as f:
+              for chunk in iter(lambda: f.read(1 << 20), b""):
+                  h.update(chunk)
+          digest = h.hexdigest()
+          out_path = path + ".sha256"
+          with open(out_path, "w", encoding="utf-8") as f:
+              f.write(f"{digest}  {os.path.basename(path)}\n")
+          print(f"{digest}  {os.path.basename(path)}")
+          PY
+
+          ls -lh dist/
+
+      - name: Upload assets to GitHub Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          PKG_NAME="pokedr-${RELEASE_TAG}-${ARTIFACT_SUFFIX}"
+          if [ "$ARCHIVE_FMT" = "tar.gz" ]; then
+            gh release upload "$RELEASE_TAG" "dist/${PKG_NAME}.tar.gz" "dist/${PKG_NAME}.tar.gz.sha256" --clobber
+          else
+            gh release upload "$RELEASE_TAG" "dist/${PKG_NAME}.zip" "dist/${PKG_NAME}.zip.sha256" --clobber
+          fi

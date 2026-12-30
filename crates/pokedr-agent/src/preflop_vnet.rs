@@ -566,6 +566,11 @@ impl PreflopFlopAvgNet {
         Self::read_from(&mut r)
     }
 
+    pub fn load_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let mut r = std::io::Cursor::new(bytes);
+        Self::read_from(&mut r)
+    }
+
     pub fn save_file(&self, path: impl AsRef<Path>) -> Result<(), String> {
         if let Some(parent) = path.as_ref().parent() {
             if !parent.as_os_str().is_empty() {

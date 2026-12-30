@@ -88,15 +88,23 @@ pub fn build_agent_config(
     let mut cfg = SubgameConfig::for_mode(agent_mode);
     if let Some(path) = preflop_bp {
         let bp = if path.as_os_str() == "auto" {
-            default_preflop_blueprint()
+            if let Some(res) = pokedr_agent::embedded_models::load_embedded_preflop_bp_200bb() {
+                res?
+            } else {
+                default_preflop_blueprint()
+            }
         } else {
             Arc::new(PreflopBlueprint::load_file(path)?)
         };
         cfg.preflop_blueprint = Some(bp);
+    } else if let Some(res) = pokedr_agent::embedded_models::load_embedded_preflop_bp_200bb() {
+        cfg.preflop_blueprint = Some(res?);
     }
     if let Some(path) = preflop_vnet {
         let pvn = Arc::new(pokedr_agent::PreflopFlopAvgNet::load_file(path)?);
         cfg.preflop_vnet = Some(pvn);
+    } else if let Some(res) = pokedr_agent::embedded_models::load_embedded_pfvn() {
+        cfg.preflop_vnet = Some(res?);
     }
     if matches!(
         std::env::var("POKEDR_TURN_GAME_PLAN").ok().as_deref(),
@@ -138,6 +146,9 @@ pub fn build_agent_config(
                 pokedr_agent::AcmSizingPriorNet::load_file(&sp_path)?,
             ));
         }
+    } else if let Some(res) = pokedr_agent::embedded_models::load_embedded_flop_critic() {
+        cfg.flop_sizing_prior_net = Some(res?);
+        cfg.enable_flop_game_plan = true;
     }
     if let Ok(sp_path) = std::env::var("POKEDR_TURN_SIZING_PRIOR") {
         if !sp_path.is_empty() && sp_path != "none" {
@@ -145,6 +156,9 @@ pub fn build_agent_config(
                 pokedr_agent::AcmSizingPriorNet::load_file(&sp_path)?,
             ));
         }
+    } else if let Some(res) = pokedr_agent::embedded_models::load_embedded_turn_critic() {
+        cfg.turn_sizing_prior_net = Some(res?);
+        cfg.enable_turn_game_plan = true;
     }
     if matches!(
         std::env::var("POKEDR_SIZING_PRIOR_ALL_FORMATS").ok().as_deref(),
@@ -185,8 +199,14 @@ pub fn build_agent_config(
             }
         }
     }
-    if let Some(path) = flop_vnet {
-        let vnet = Arc::new(pokedr_agent::ValueNetLeafEvaluator::load_file(path)?);
+    let resolved_flop_vnet: Option<Arc<pokedr_agent::ValueNetLeafEvaluator>> = if let Some(path) = flop_vnet {
+        Some(Arc::new(pokedr_agent::ValueNetLeafEvaluator::load_file(path)?))
+    } else if let Some(res) = pokedr_agent::embedded_models::load_embedded_flop_vnet() {
+        Some(res?)
+    } else {
+        None
+    };
+    if let Some(vnet) = resolved_flop_vnet {
         let street_tag = vnet.street_tag();
         cfg.flop_leaf_evaluator = Some(vnet.clone());
         cfg.flop_smooth_eval = Some(vnet);
@@ -276,14 +296,14 @@ pub fn build_agent_config(
             }
             other => {
                 return Err(format!(
-                    "invalid --flop-vnet {} with street_tag={other} (expected 3=Flop-End or 4=Turn-Root)",
-                    path.display()
+                    "invalid --flop-vnet with street_tag={other} (expected 3=Flop-End or 4=Turn-Root)"
                 ));
             }
         }
     }
-    let safe_turn_env_path = std::env::var("POKEDR_SAFE_TURN_VNET")
-        .ok()
+    let safe_turn_env_raw = std::env::var("POKEDR_SAFE_TURN_VNET").ok();
+    let safe_turn_disabled = safe_turn_env_raw.as_deref() == Some("none");
+    let safe_turn_env_path = safe_turn_env_raw
         .filter(|s| !s.is_empty() && s != "none")
         .map(PathBuf::from);
     let effective_safe_turn = safe_turn_vnet.or(safe_turn_env_path.as_ref());
@@ -298,6 +318,12 @@ pub fn build_agent_config(
         cfg.turn_root_safe_evaluator = Some(eval);
         cfg.safe_resolving_margin = 0.015;
         cfg.enable_safe_resolving = true;
+    } else if !safe_turn_disabled {
+        if let Some(res) = pokedr_agent::embedded_models::load_embedded_safe_turn_vnet() {
+            cfg.turn_root_safe_evaluator = Some(res?);
+            cfg.safe_resolving_margin = 0.015;
+            cfg.enable_safe_resolving = true;
+        }
     }
     if let Ok(s) = std::env::var("POKEDR_TURN_MAX_RAISES") {
         if let Ok(v) = s.parse::<u8>() {
@@ -315,6 +341,9 @@ pub fn build_agent_config(
             ));
         }
         cfg.river_root_safe_evaluator = Some(eval);
+        cfg.enable_safe_resolving = true;
+    } else if let Some(res) = pokedr_agent::embedded_models::load_embedded_safe_river_vnet() {
+        cfg.river_root_safe_evaluator = Some(res?);
         cfg.enable_safe_resolving = true;
     }
     // Optional diagnostic ablation overrides (Astra R4 Q2.2 decisive ablation harness)

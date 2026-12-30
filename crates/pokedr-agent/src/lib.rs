@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod belief;
 pub mod dataset;
+pub mod embedded_models;
 pub mod equity_features;
 pub mod fgs;
 pub mod flop_sizing;

@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+embed-models = []
+
 [dependencies]
 pokedr-core = { path = "../pokedr-core" }
 rayon = "1.12.0"

@@ -1692,29 +1692,38 @@ impl AcmSizingPriorNet {
             File::open(path.as_ref())
                 .map_err(|e| format!("open AcmSizingPriorNet {}: {e}", path.as_ref().display()))?,
         );
+        Self::load_reader(&mut r)
+    }
+
+    pub fn load_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let mut r = std::io::Cursor::new(bytes);
+        Self::load_reader(&mut r)
+    }
+
+    pub fn load_reader(r: &mut impl Read) -> Result<Self, String> {
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)
             .map_err(|e| format!("read AcmSizingPriorNet magic: {e}"))?;
         if &magic == PDRSP_MAGIC {
             Ok(Self::V1(MlpSizingPriorModel::load_body(
-                &mut r,
+                r,
                 SIZING_PRIOR_OUT_DIM,
             )?))
         } else if &magic == PDRSP2_MAGIC {
             Ok(Self::V2(MlpSizingPriorModel::load_body(
-                &mut r,
+                r,
                 SIZING_PRIOR_V2_OUT_DIM,
             )?))
         } else if &magic == PDRCR_MAGIC {
             Ok(Self::V3Critic(PlanCriticModel::load_body(
-                &mut r,
+                r,
                 SIZING_PRIOR_FEAT_DIM,
                 CAND_FEAT_DIM,
                 false,
             )?))
         } else if &magic == PDRCR2_MAGIC {
             Ok(Self::V31Critic(PlanCriticModel::load_body(
-                &mut r,
+                r,
                 CRITIC_V2_STATE_DIM,
                 CRITIC_V2_CAND_DIM,
                 true,

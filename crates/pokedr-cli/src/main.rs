@@ -33,8 +33,8 @@ use tracing::info;
 use pokedr_core::tree::{BetSizeSpec, RaiseSizeSpec};
 
 #[derive(Debug, Parser)]
-#[command(name = "pokedr-cli")]
-#[command(about = "Pokedr postflop solver tooling")]
+#[command(name = "pokedr-cli", version)]
+#[command(about = "Pokedr GTO solver, agent, and Poker Chase MCP CLI")]
 struct Cli {
     #[arg(
         long,
@@ -229,6 +229,27 @@ enum Command {
         output: PathBuf,
         #[arg(long, default_value = "bf16", help = "Weight codec: bf16 (~2x smaller) or int8 (~3.4x smaller)")]
         codec: String,
+    },
+    #[command(about = "Run the Poker Chase coaching MCP server over stdio (uses embedded models when built with --features embed-models)")]
+    Mcp {
+        #[arg(long, help = "Optional TOML configuration file")]
+        config: Option<PathBuf>,
+        #[arg(long, help = "SQLite database path for attempt history and L2 solve cache")]
+        db: Option<PathBuf>,
+        #[arg(long, help = "PreflopFlopAvgNet (.pdrpfvn) model path (overrides embedded model)")]
+        pfvn: Option<PathBuf>,
+        #[arg(long, help = "Flop-End ValueNet (.pdrvn) model path (overrides embedded model)")]
+        flop_vnet: Option<PathBuf>,
+        #[arg(long, help = "Flop Critic (.pdrcr2) model path (overrides embedded model)")]
+        flop_critic: Option<PathBuf>,
+        #[arg(long, help = "Turn Critic (.pdrcr2) model path (overrides embedded model)")]
+        turn_critic: Option<PathBuf>,
+        #[arg(long, help = "Optional Turn-Root Safe ValueNet (.pdrvn)")]
+        safe_turn_vnet: Option<PathBuf>,
+        #[arg(long, help = "Optional River-Root Safe ValueNet (.pdrvn)")]
+        safe_river_vnet: Option<PathBuf>,
+        #[arg(long, help = "Rayon worker thread count")]
+        threads: Option<usize>,
     },
     #[command(about = "Run the HUNL 200BB agent over JSON Lines stdin/stdout (for Slumbot/external harnesses)")]
     AgentStdio {
@@ -1155,6 +1176,30 @@ fn main() -> Result<(), String> {
             codec,
         } => {
             agent_cli::run_quantize_model(&input, &output, &codec)?;
+        }
+        Command::Mcp {
+            config,
+            db,
+            pfvn,
+            flop_vnet,
+            flop_critic,
+            turn_critic,
+            safe_turn_vnet,
+            safe_river_vnet,
+            threads,
+        } => {
+            let cfg = pokedr_coach::config::CoachConfig::load_with_overrides(
+                config.as_deref(),
+                db,
+                pfvn,
+                flop_vnet,
+                flop_critic,
+                turn_critic,
+                safe_turn_vnet,
+                safe_river_vnet,
+                threads,
+            )?;
+            pokedr_coach::run_mcp_stdio(cfg)?;
         }
         Command::AgentStdio {
             mode,

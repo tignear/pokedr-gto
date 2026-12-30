@@ -1,14 +1,11 @@
 use clap::Parser;
 use pokedr_coach::config::CoachConfig;
-use pokedr_coach::mcp::run_mcp_loop;
-use pokedr_coach::runtime::CoachRuntime;
-use pokedr_coach::store::CoachStore;
-use std::io::{self, BufReader, BufWriter};
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "pokedr-mcp",
+    version,
     about = "Agent-Native Poker Chase coaching MCP server backed by pokedr-gto"
 )]
 struct Cli {
@@ -18,22 +15,22 @@ struct Cli {
     /// SQLite database path for attempt history and L2 solve cache
     #[arg(long)]
     db: Option<PathBuf>,
-    /// PreflopFlopAvgNet (.pdrpfvn) model path
+    /// PreflopFlopAvgNet (.pdrpfvn) model path (overrides embedded model)
     #[arg(long)]
     pfvn: Option<PathBuf>,
-    /// Flop-End ValueNet (.pdrvn, e.g. PDRVN016-ICM) model path
+    /// Flop-End ValueNet (.pdrvn, e.g. PDRVN016-ICM) model path (overrides embedded model)
     #[arg(long)]
     flop_vnet: Option<PathBuf>,
-    /// Flop Critic (.pdrcr2) model path
+    /// Flop Critic (.pdrcr2) model path (overrides embedded model)
     #[arg(long)]
     flop_critic: Option<PathBuf>,
-    /// Turn Critic (.pdrcr2) model path
+    /// Turn Critic (.pdrcr2) model path (overrides embedded model)
     #[arg(long)]
     turn_critic: Option<PathBuf>,
-    /// Optional Turn-Root Safe ValueNet (.pdrvn)
+    /// Optional Turn-Root Safe ValueNet (.pdrvn) (overrides embedded model)
     #[arg(long)]
     safe_turn_vnet: Option<PathBuf>,
-    /// Optional River-Root Safe ValueNet (.pdrvn)
+    /// Optional River-Root Safe ValueNet (.pdrvn) (overrides embedded model)
     #[arg(long)]
     safe_river_vnet: Option<PathBuf>,
     /// Rayon worker thread count
@@ -54,25 +51,5 @@ fn main() -> Result<(), String> {
         cli.safe_river_vnet,
         cli.threads,
     )?;
-
-    if let Some(n) = cfg.threads {
-        if n > 0 {
-            let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global();
-        }
-    }
-
-    let store = CoachStore::open(&cfg.db_path)?;
-    eprintln!(
-        "[pokedr-mcp] starting stdio MCP server (db={}, pfvn={:?}, flop_vnet={:?})",
-        cfg.db_path.display(),
-        cfg.pfvn_path.as_ref().and_then(|p| p.file_name()),
-        cfg.flop_vnet_path.as_ref().and_then(|p| p.file_name()),
-    );
-
-    let rt = CoachRuntime::start(cfg, store);
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let reader = BufReader::new(stdin.lock());
-    let writer = BufWriter::new(stdout.lock());
-    run_mcp_loop(rt, reader, writer)
+    pokedr_coach::run_mcp_stdio(cfg)
 }

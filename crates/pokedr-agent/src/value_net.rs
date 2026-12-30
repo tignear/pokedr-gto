@@ -218,6 +218,11 @@ impl ValueNetModel {
         Self::read_from(&mut reader)
     }
 
+    pub fn load_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let mut reader = std::io::Cursor::new(bytes);
+        Self::read_from(&mut reader)
+    }
+
     pub fn save_file(&self, path: impl AsRef<Path>) -> Result<(), String> {
         let file = File::create(path.as_ref())
             .map_err(|e| format!("failed to create {}: {e}", path.as_ref().display()))?;
@@ -6633,56 +6638,74 @@ impl ValueNetLeafEvaluator {
             .read_exact(&mut magic)
             .map_err(|e| format!("failed to read pdrvn magic: {e}"))?;
         if &magic == PDRVN_MAGIC {
-            // Re-open or read from start via ValueNetModel::load_file
             drop(reader);
             Ok(Self::new(ValueNetModel::load_file(path)?))
-        } else if &magic == PDRVN2_MAGIC {
-            let model = EquitySetValueNetModel::read_after_magic(&mut reader)?;
+        } else {
+            Self::load_after_magic(&magic, &mut reader)
+        }
+    }
+
+    pub fn load_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let mut reader = std::io::Cursor::new(bytes);
+        let mut magic = [0u8; 8];
+        reader
+            .read_exact(&mut magic)
+            .map_err(|e| format!("failed to read pdrvn magic: {e}"))?;
+        if &magic == PDRVN_MAGIC {
+            Ok(Self::new(ValueNetModel::load_bytes(bytes)?))
+        } else {
+            Self::load_after_magic(&magic, &mut reader)
+        }
+    }
+
+    fn load_after_magic(magic: &[u8; 8], reader: &mut impl Read) -> Result<Self, String> {
+        if magic == PDRVN2_MAGIC {
+            let model = EquitySetValueNetModel::read_after_magic(reader)?;
             Ok(Self::new_v2(model))
-        } else if &magic == PDRVN3_MAGIC {
-            let model = TwoRoundDeepSetValueNetModel::read_after_magic(&mut reader)?;
+        } else if magic == PDRVN3_MAGIC {
+            let model = TwoRoundDeepSetValueNetModel::read_after_magic(reader)?;
             Ok(Self::new_v3(model))
-        } else if &magic == PDRVN4_MAGIC {
-            let model = BlockerAttnValueNetModel::read_after_magic(&mut reader)?;
+        } else if magic == PDRVN4_MAGIC {
+            let model = BlockerAttnValueNetModel::read_after_magic(reader)?;
             Ok(Self::new_v4(model))
-        } else if &magic == PDRVN5_MAGIC {
-            let model = EquityGridDominanceModel::read_after_magic(&mut reader)?;
+        } else if magic == PDRVN5_MAGIC {
+            let model = EquityGridDominanceModel::read_after_magic(reader)?;
             Ok(Self::new_v5(model))
-        } else if &magic == PDRVN6_MAGIC {
-            let model = EquityGridDominanceModel::read_after_magic_v6(&mut reader)?;
+        } else if magic == PDRVN6_MAGIC {
+            let model = EquityGridDominanceModel::read_after_magic_v6(reader)?;
             Ok(Self::new_v5(model))
-        } else if &magic == PDRVN7_MAGIC {
-            let model = EquityGridDominanceModel::read_after_magic_v7(&mut reader)?;
+        } else if magic == PDRVN7_MAGIC {
+            let model = EquityGridDominanceModel::read_after_magic_v7(reader)?;
             Ok(Self::new_v5(model))
-        } else if &magic == PDRVN8_MAGIC {
-            let model = EquityGridDominanceModel::read_after_magic_v8(&mut reader)?;
+        } else if magic == PDRVN8_MAGIC {
+            let model = EquityGridDominanceModel::read_after_magic_v8(reader)?;
             Ok(Self::new_v5(model))
-        } else if &magic == PDRVN9_MAGIC {
-            let model = EquityGridDominanceModel::read_after_magic_v9(&mut reader)?;
+        } else if magic == PDRVN9_MAGIC {
+            let model = EquityGridDominanceModel::read_after_magic_v9(reader)?;
             Ok(Self::new_v5(model))
-        } else if &magic == PDRVN10_MAGIC {
-            let model = EquityGridDominanceModel::read_after_magic_v10(&mut reader)?;
+        } else if magic == PDRVN10_MAGIC {
+            let model = EquityGridDominanceModel::read_after_magic_v10(reader)?;
             Ok(Self::new_v5(model))
-        } else if &magic == PDRVN11_MAGIC {
-            let model = EquityGridDominanceModel::read_after_magic_v11(&mut reader)?;
+        } else if magic == PDRVN11_MAGIC {
+            let model = EquityGridDominanceModel::read_after_magic_v11(reader)?;
             Ok(Self::new_v5(model))
-        } else if &magic == PDRVN12_MAGIC {
-            let model = EquityGridDominanceModel::read_after_magic_v12(&mut reader)?;
+        } else if magic == PDRVN12_MAGIC {
+            let model = EquityGridDominanceModel::read_after_magic_v12(reader)?;
             Ok(Self::new_v5(model))
-        } else if &magic == PDRVN13_MAGIC {
-            let model = EquityGridDominanceModel::read_after_magic_v13(&mut reader)?;
+        } else if magic == PDRVN13_MAGIC {
+            let model = EquityGridDominanceModel::read_after_magic_v13(reader)?;
             Ok(Self::new_v5(model))
-        } else if &magic == PDRVN14_MAGIC {
-            let model = EquityGridDominanceModel::read_after_magic_v14(&mut reader)?;
+        } else if magic == PDRVN14_MAGIC {
+            let model = EquityGridDominanceModel::read_after_magic_v14(reader)?;
             Ok(Self::new_v5(model))
-        } else if &magic == PDRVN15_MAGIC {
-            let model = EquityGridDominanceModel::read_after_magic_v15(&mut reader)?;
+        } else if magic == PDRVN15_MAGIC {
+            let model = EquityGridDominanceModel::read_after_magic_v15(reader)?;
             Ok(Self::new_v5(model))
-        } else if &magic == PDRVN16_MAGIC {
-            let model = EquityGridDominanceModel::read_after_magic_v16(&mut reader)?;
+        } else if magic == PDRVN16_MAGIC {
+            let model = EquityGridDominanceModel::read_after_magic_v16(reader)?;
             Ok(Self::new_v5(model))
-        } else if &magic == PDRVNQ_MAGIC {
-            let model = EquityGridDominanceModel::read_quantized_after_magic(&mut reader)?;
+        } else if magic == PDRVNQ_MAGIC {
+            let model = EquityGridDominanceModel::read_quantized_after_magic(reader)?;
             Ok(Self::new_v5(model))
         } else {
             Err(format!("unknown .pdrvn magic: {magic:?}"))

@@ -622,6 +622,15 @@ impl PreflopBlueprint {
         let file = File::open(path.as_ref())
             .map_err(|e| format!("failed to open {}: {e}", path.as_ref().display()))?;
         let mut r = BufReader::new(file);
+        Self::load_reader(&mut r)
+    }
+
+    pub fn load_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let mut r = std::io::Cursor::new(bytes);
+        Self::load_reader(&mut r)
+    }
+
+    pub fn load_reader<R: Read>(r: &mut R) -> Result<Self, String> {
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic).map_err(|e| format!("read error: {e}"))?;
         let (has_cfvs, has_br_cfvs) = if &magic == PDRPF_MAGIC {
@@ -633,36 +642,36 @@ impl PreflopBlueprint {
         } else {
             return Err(format!("invalid .pdrpf magic: {magic:?}"));
         };
-        let read_u32 = |r: &mut BufReader<File>| -> Result<u32, String> {
+        let read_u32 = |r: &mut R| -> Result<u32, String> {
             let mut b = [0u8; 4];
             r.read_exact(&mut b).map_err(|e| format!("read error: {e}"))?;
             Ok(u32::from_le_bytes(b))
         };
-        let read_f32 = |r: &mut BufReader<File>| -> Result<f32, String> {
+        let read_f32 = |r: &mut R| -> Result<f32, String> {
             let mut b = [0u8; 4];
             r.read_exact(&mut b).map_err(|e| format!("read error: {e}"))?;
             Ok(f32::from_le_bytes(b))
         };
-        let stack = read_u32(&mut r)?;
-        let small_blind = read_u32(&mut r)?;
-        let big_blind = read_u32(&mut r)?;
-        let exploitability_bb100 = read_f32(&mut r)?;
-        let iterations = read_u32(&mut r)?;
-        let num_nodes = read_u32(&mut r)? as usize;
+        let stack = read_u32(r)?;
+        let small_blind = read_u32(r)?;
+        let big_blind = read_u32(r)?;
+        let exploitability_bb100 = read_f32(r)?;
+        let iterations = read_u32(r)?;
+        let num_nodes = read_u32(r)? as usize;
         let mut nodes = HashMap::with_capacity(num_nodes);
         let mut node_cfvs = HashMap::with_capacity(if has_cfvs { num_nodes } else { 0 });
         let mut node_br_cfvs = HashMap::with_capacity(if has_br_cfvs { num_nodes } else { 0 });
         for _ in 0..num_nodes {
-            let klen = read_u32(&mut r)? as usize;
+            let klen = read_u32(r)? as usize;
             let mut kb = vec![0u8; klen];
             r.read_exact(&mut kb).map_err(|e| format!("read error: {e}"))?;
             let key = String::from_utf8(kb).map_err(|e| format!("utf8 error: {e}"))?;
-            let n_act = read_u32(&mut r)? as usize;
+            let n_act = read_u32(r)? as usize;
             let mut actions = Vec::with_capacity(n_act);
             for _ in 0..n_act {
                 let mut tag = [0u8; 1];
                 r.read_exact(&mut tag).map_err(|e| format!("read error: {e}"))?;
-                let amt = read_u32(&mut r)?;
+                let amt = read_u32(r)?;
                 let act = match tag[0] {
                     0 => HunlAction::Fold,
                     1 => HunlAction::Check,
@@ -674,26 +683,26 @@ impl PreflopBlueprint {
             }
             let mut probs = vec![0.0f32; n_act * NUM_CLASSES_169];
             for p in &mut probs {
-                *p = read_f32(&mut r)?;
+                *p = read_f32(r)?;
             }
             if has_cfvs {
                 let mut vs = [0.0f32; NUM_CLASSES_169];
                 let mut vb = [0.0f32; NUM_CLASSES_169];
                 for v in &mut vs {
-                    *v = read_f32(&mut r)?;
+                    *v = read_f32(r)?;
                 }
                 for v in &mut vb {
-                    *v = read_f32(&mut r)?;
+                    *v = read_f32(r)?;
                 }
                 node_cfvs.insert(key.clone(), (vs, vb));
                 if has_br_cfvs {
                     let mut bs = [0.0f32; NUM_CLASSES_169];
                     let mut bb = [0.0f32; NUM_CLASSES_169];
                     for v in &mut bs {
-                        *v = read_f32(&mut r)?;
+                        *v = read_f32(r)?;
                     }
                     for v in &mut bb {
-                        *v = read_f32(&mut r)?;
+                        *v = read_f32(r)?;
                     }
                     node_br_cfvs.insert(key.clone(), (bs, bb));
                 }

@@ -254,39 +254,70 @@ impl CoachRuntime {
         });
 
         // Thread 2: Load neural models without blocking MCP `initialize` / `tools/list`.
+        // Explicit file paths take precedence; otherwise falls back to compile-time embedded models.
         let rt_m = Arc::clone(&rt);
         std::thread::spawn(move || {
-            load_opt_slot(&rt_m.config.pfvn_path, &rt_m.pfvn, |p| {
-                PreflopFlopAvgNet::load_file(p).map(Arc::new)
-            });
-            load_opt_dyn_slot(&rt_m.config.flop_vnet_path, &rt_m.flop_vnet, |p| {
-                load_leaf_evaluator(p)
-            });
-            load_opt_slot(&rt_m.config.flop_critic_path, &rt_m.flop_critic, |p| {
-                AcmSizingPriorNet::load_file(p).map(Arc::new)
-            });
-            load_opt_slot(&rt_m.config.turn_critic_path, &rt_m.turn_critic, |p| {
-                AcmSizingPriorNet::load_file(p).map(Arc::new)
-            });
+            load_opt_slot(
+                &rt_m.config.pfvn_path,
+                pokedr_agent::embedded_models::pfvn_bytes(),
+                &rt_m.pfvn,
+                |p| PreflopFlopAvgNet::load_file(p).map(Arc::new),
+                |b| PreflopFlopAvgNet::load_bytes(b).map(Arc::new),
+            );
+            load_opt_dyn_slot(
+                &rt_m.config.flop_vnet_path,
+                pokedr_agent::embedded_models::flop_vnet_bytes(),
+                &rt_m.flop_vnet,
+                |p| load_leaf_evaluator(p),
+                |b| {
+                    pokedr_agent::ValueNetLeafEvaluator::load_bytes(b)
+                        .map(|v| Arc::new(v) as Arc<dyn LeafValueEvaluator>)
+                },
+            );
+            load_opt_slot(
+                &rt_m.config.flop_critic_path,
+                pokedr_agent::embedded_models::flop_critic_bytes(),
+                &rt_m.flop_critic,
+                |p| AcmSizingPriorNet::load_file(p).map(Arc::new),
+                |b| AcmSizingPriorNet::load_bytes(b).map(Arc::new),
+            );
+            load_opt_slot(
+                &rt_m.config.turn_critic_path,
+                pokedr_agent::embedded_models::turn_critic_bytes(),
+                &rt_m.turn_critic,
+                |p| AcmSizingPriorNet::load_file(p).map(Arc::new),
+                |b| AcmSizingPriorNet::load_bytes(b).map(Arc::new),
+            );
             load_opt_dyn_slot(
                 &rt_m.config.safe_turn_vnet_path,
+                pokedr_agent::embedded_models::safe_turn_vnet_bytes(),
                 &rt_m.safe_turn_vnet,
                 |p| load_leaf_evaluator(p),
+                |b| {
+                    pokedr_agent::ValueNetLeafEvaluator::load_bytes(b)
+                        .map(|v| Arc::new(v) as Arc<dyn LeafValueEvaluator>)
+                },
             );
             load_opt_dyn_slot(
                 &rt_m.config.safe_river_vnet_path,
+                pokedr_agent::embedded_models::safe_river_vnet_bytes(),
                 &rt_m.safe_river_vnet,
                 |p| load_leaf_evaluator(p),
+                |b| {
+                    pokedr_agent::ValueNetLeafEvaluator::load_bytes(b)
+                        .map(|v| Arc::new(v) as Arc<dyn LeafValueEvaluator>)
+                },
             );
         });
     }
 
     pub fn status(&self) -> RuntimeStatus {
-        let name_of = |p: &Option<PathBuf>| {
+        let name_of = |p: &Option<PathBuf>, emb: Option<(&'static str, &'static [u8])>| {
             p.as_ref()
                 .and_then(|x| x.file_name())
                 .and_then(|s| s.to_str())
                 .map(str::to_string)
+                .or_else(|| emb.map(|(n, _)| format!("embedded:{n}")))
         };
         let ram_entries = self.ram_cache.lock().map(|g| g.len()).unwrap_or(0);
         let pending_drills = self.generated_spots.lock().map(|g| g.len()).unwrap_or(0);
@@ -301,12 +332,27 @@ impl CoachRuntime {
                 safe_river_vnet: self.safe_river_vnet.status(),
             },
             models: ConfiguredModelsMap {
-                pfvn: name_of(&self.config.pfvn_path),
-                flop_vnet: name_of(&self.config.flop_vnet_path),
-                flop_critic: name_of(&self.config.flop_critic_path),
-                turn_critic: name_of(&self.config.turn_critic_path),
-                safe_turn_vnet: name_of(&self.config.safe_turn_vnet_path),
-                safe_river_vnet: name_of(&self.config.safe_river_vnet_path),
+                pfvn: name_of(&self.config.pfvn_path, pokedr_agent::embedded_models::pfvn_bytes()),
+                flop_vnet: name_of(
+                    &self.config.flop_vnet_path,
+                    pokedr_agent::embedded_models::flop_vnet_bytes(),
+                ),
+                flop_critic: name_of(
+                    &self.config.flop_critic_path,
+                    pokedr_agent::embedded_models::flop_critic_bytes(),
+                ),
+                turn_critic: name_of(
+                    &self.config.turn_critic_path,
+                    pokedr_agent::embedded_models::turn_critic_bytes(),
+                ),
+                safe_turn_vnet: name_of(
+                    &self.config.safe_turn_vnet_path,
+                    pokedr_agent::embedded_models::safe_turn_vnet_bytes(),
+                ),
+                safe_river_vnet: name_of(
+                    &self.config.safe_river_vnet_path,
+                    pokedr_agent::embedded_models::safe_river_vnet_bytes(),
+                ),
             },
             model_fingerprint: self.model_fingerprint.clone(),
             cache: CacheStatus {
@@ -383,31 +429,52 @@ impl CoachRuntime {
     }
 }
 
-fn load_opt_slot<T, F>(path_opt: &Option<PathBuf>, slot: &WarmSlot<T>, loader: F)
-where
+fn load_opt_slot<T, F, B>(
+    path_opt: &Option<PathBuf>,
+    embedded: Option<(&'static str, &'static [u8])>,
+    slot: &WarmSlot<T>,
+    file_loader: F,
+    bytes_loader: B,
+) where
     F: FnOnce(&PathBuf) -> Result<Arc<T>, String>,
+    B: FnOnce(&[u8]) -> Result<Arc<T>, String>,
 {
     match path_opt {
-        Some(p) => match loader(p) {
+        Some(p) => match file_loader(p) {
             Ok(v) => slot.set_ready(v),
             Err(e) => slot.set_error(e),
         },
-        None => slot.set_missing(),
+        None => match embedded {
+            Some((_, bytes)) => match bytes_loader(bytes) {
+                Ok(v) => slot.set_ready(v),
+                Err(e) => slot.set_error(e),
+            },
+            None => slot.set_missing(),
+        },
     }
 }
 
-fn load_opt_dyn_slot<F>(
+fn load_opt_dyn_slot<F, B>(
     path_opt: &Option<PathBuf>,
+    embedded: Option<(&'static str, &'static [u8])>,
     slot: &WarmSlot<dyn LeafValueEvaluator>,
-    loader: F,
+    file_loader: F,
+    bytes_loader: B,
 ) where
     F: FnOnce(&PathBuf) -> Result<Arc<dyn LeafValueEvaluator>, String>,
+    B: FnOnce(&[u8]) -> Result<Arc<dyn LeafValueEvaluator>, String>,
 {
     match path_opt {
-        Some(p) => match loader(p) {
+        Some(p) => match file_loader(p) {
             Ok(v) => slot.set_ready(v),
             Err(e) => slot.set_error(e),
         },
-        None => slot.set_missing(),
+        None => match embedded {
+            Some((_, bytes)) => match bytes_loader(bytes) {
+                Ok(v) => slot.set_ready(v),
+                Err(e) => slot.set_error(e),
+            },
+            None => slot.set_missing(),
+        },
     }
 }

@@ -32,26 +32,51 @@ struct TomlConfigFile {
 
 impl Default for CoachConfig {
     fn default() -> Self {
+        let embedded = pokedr_agent::embedded_models::IS_EMBEDDED;
         Self {
-            pfvn_path: discover_model("preflop_flop_avg_v3_icm_gen3.pdrpfvn")
-                .or_else(|| discover_model("preflop_flop_avg_v3_icm_gen2.pdrpfvn"))
-                .or_else(|| discover_model("preflop_flop_avg_v3_icm.pdrpfvn"))
-                .or_else(|| discover_model("preflop_flop_avg_v4.pdrpfvn")),
-            flop_vnet_path: discover_model("flop_end_v161_gen1_opt.pdrvn")
-                .or_else(|| discover_model("flop_end_v161_gen1_final.pdrvn"))
-                .or_else(|| discover_model("flop_end_v16_icm_v2_ef.pdrvn"))
-                .or_else(|| discover_model("flop_end_v16_icm_c48_r2.pdrvn"))
-                .or_else(|| discover_model("flop_end_v14u_c48_r2.pdrvn")),
-            flop_critic_path: discover_model("flop_critic_v35_icm.pdrcr2")
-                .or_else(|| discover_model("flop_critic_v34_icm.pdrcr2"))
-                .or_else(|| discover_model("flop_critic_v33_icm.pdrcr2"))
-                .or_else(|| discover_model("flop_critic_v31.pdrcr2")),
-            turn_critic_path: discover_model("turn_critic_v35_icm.pdrcr2")
-                .or_else(|| discover_model("turn_critic_v34_icm.pdrcr2"))
-                .or_else(|| discover_model("turn_critic_v33_icm.pdrcr2"))
-                .or_else(|| discover_model("turn_critic_v31.pdrcr2")),
-            safe_turn_vnet_path: discover_model("turn_root_v9_cont_c48_r2.pdrvn"),
-            safe_river_vnet_path: discover_model("river_v6_r2_100k_c48.pdrvn"),
+            pfvn_path: if embedded {
+                None
+            } else {
+                discover_model("preflop_flop_avg_v3_icm_gen3.pdrpfvn")
+                    .or_else(|| discover_model("preflop_flop_avg_v3_icm_gen2.pdrpfvn"))
+                    .or_else(|| discover_model("preflop_flop_avg_v3_icm.pdrpfvn"))
+                    .or_else(|| discover_model("preflop_flop_avg_v4.pdrpfvn"))
+            },
+            flop_vnet_path: if embedded {
+                None
+            } else {
+                discover_model("flop_end_v161_gen1_opt.pdrvn")
+                    .or_else(|| discover_model("flop_end_v161_gen1_final.pdrvn"))
+                    .or_else(|| discover_model("flop_end_v16_icm_v2_ef.pdrvn"))
+                    .or_else(|| discover_model("flop_end_v16_icm_c48_r2.pdrvn"))
+                    .or_else(|| discover_model("flop_end_v14u_c48_r2.pdrvn"))
+            },
+            flop_critic_path: if embedded {
+                None
+            } else {
+                discover_model("flop_critic_v35_icm.pdrcr2")
+                    .or_else(|| discover_model("flop_critic_v34_icm.pdrcr2"))
+                    .or_else(|| discover_model("flop_critic_v33_icm.pdrcr2"))
+                    .or_else(|| discover_model("flop_critic_v31.pdrcr2"))
+            },
+            turn_critic_path: if embedded {
+                None
+            } else {
+                discover_model("turn_critic_v35_icm.pdrcr2")
+                    .or_else(|| discover_model("turn_critic_v34_icm.pdrcr2"))
+                    .or_else(|| discover_model("turn_critic_v33_icm.pdrcr2"))
+                    .or_else(|| discover_model("turn_critic_v31.pdrcr2"))
+            },
+            safe_turn_vnet_path: if embedded {
+                None
+            } else {
+                discover_model("turn_root_v9_cont_c48_r2.pdrvn")
+            },
+            safe_river_vnet_path: if embedded {
+                None
+            } else {
+                discover_model("river_v6_r2_100k_c48.pdrvn")
+            },
             db_path: default_db_path(),
             default_preset: "legend_base".to_string(),
             ram_cache_capacity: 64,
@@ -186,15 +211,15 @@ impl CoachConfig {
                 *h = h.wrapping_mul(0x100000001b3);
             }
         };
-        let slots: [(&str, &Option<PathBuf>); 6] = [
-            ("pfvn", &self.pfvn_path),
-            ("flop", &self.flop_vnet_path),
-            ("fcrit", &self.flop_critic_path),
-            ("tcrit", &self.turn_critic_path),
-            ("sturn", &self.safe_turn_vnet_path),
-            ("sriv", &self.safe_river_vnet_path),
+        let slots: [(&str, &Option<PathBuf>, Option<(&'static str, &'static [u8])>); 6] = [
+            ("pfvn", &self.pfvn_path, pokedr_agent::embedded_models::pfvn_bytes()),
+            ("flop", &self.flop_vnet_path, pokedr_agent::embedded_models::flop_vnet_bytes()),
+            ("fcrit", &self.flop_critic_path, pokedr_agent::embedded_models::flop_critic_bytes()),
+            ("tcrit", &self.turn_critic_path, pokedr_agent::embedded_models::turn_critic_bytes()),
+            ("sturn", &self.safe_turn_vnet_path, pokedr_agent::embedded_models::safe_turn_vnet_bytes()),
+            ("sriv", &self.safe_river_vnet_path, pokedr_agent::embedded_models::safe_river_vnet_bytes()),
         ];
-        for (tag, opt) in slots {
+        for (tag, opt, emb) in slots {
             mix(&mut h, tag.as_bytes());
             if let Some(p) = opt {
                 if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
@@ -208,6 +233,10 @@ impl CoachConfig {
                         }
                     }
                 }
+            } else if let Some((name, bytes)) = emb {
+                mix(&mut h, b"embedded:");
+                mix(&mut h, name.as_bytes());
+                mix(&mut h, &(bytes.len() as u64).to_le_bytes());
             } else {
                 mix(&mut h, b"none");
             }
@@ -228,6 +257,20 @@ fn default_db_path() -> PathBuf {
                 .join(".local")
                 .join("share")
                 .join("pokedr-coach")
+                .join("coach.db");
+        }
+    }
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        if !local_app_data.trim().is_empty() {
+            return PathBuf::from(local_app_data)
+                .join("pokedr-coach")
+                .join("coach.db");
+        }
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        if !profile.trim().is_empty() {
+            return PathBuf::from(profile)
+                .join(".pokedr-coach")
                 .join("coach.db");
         }
     }

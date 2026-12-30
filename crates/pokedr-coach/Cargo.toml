@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+embed-models = ["pokedr-agent/embed-models"]
+
 [lib]
 name = "pokedr_coach"
 path = "src/lib.rs"
