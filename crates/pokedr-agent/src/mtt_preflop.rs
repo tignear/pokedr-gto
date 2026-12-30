@@ -1341,7 +1341,10 @@ fn build_mtt_tree(
         } else {
             0.0
         };
-        let hu_curve = if spot.fgs_depth == 0 {
+        let hu_curve = if spot.fgs_depth <= 1 {
+            // Exact uninterpolated curve for MH-ICM (`fgs_depth == 0`) AND production FGS-1
+            // (`fgs_depth == 1`, ~1ms/leaf), eliminating 17-pt fold/elimination-kink interpolation
+            // drift on deep/3-bet Bubble FGS-1 pots!
             HuUtilityCurve::from_utility_fn(pot, oop_rem, ip_rem, |so, si| {
                 let mut st_s = base_rem.clone();
                 st_s[oop] = so.max(0.0);
@@ -1354,10 +1357,19 @@ fn build_mtt_tree(
         } else {
             let p_f = pot.max(1) as f64;
             let s_f = eff_stack as f64 / p_f;
-            let n_coarse = 17usize;
-            let mut coarse: Vec<(f64, f64, f64)> = Vec::with_capacity(n_coarse);
-            for k in 0..n_coarse {
-                let xi = -s_f + (k as f64 / (n_coarse - 1) as f64) * (1.0 + 2.0 * s_f);
+            let n_coarse = 33usize;
+            let mut xis: Vec<f64> = (0..n_coarse)
+                .map(|k| -s_f + (k as f64 / (n_coarse - 1) as f64) * (1.0 + 2.0 * s_f))
+                .collect();
+            for &anc in &[0.0f64, 0.5, 1.0] {
+                if anc >= -s_f && anc <= 1.0 + s_f {
+                    xis.push(anc);
+                }
+            }
+            xis.sort_by(|a, b| a.total_cmp(b));
+            xis.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
+            let mut coarse: Vec<(f64, f64, f64)> = Vec::with_capacity(xis.len());
+            for xi in xis {
                 let so = (oop_rem as f64 + xi * p_f).max(0.0);
                 let si = (ip_rem as f64 + (1.0 - xi) * p_f).max(0.0);
                 let mut st_s = base_rem.clone();
