@@ -1307,7 +1307,8 @@ pub fn build_flop_critic_menu_v2(
         && (curve.ell_bf_call(!h_oop, curve.spr) - curve.ell_bf_call(!h_oop, 0.25f64.min(curve.spr))
             > 0.35
             || curve.sigma_sat(h_oop, 0.5f64.min(curve.spr)) < -0.45);
-    let allow_ai = spr <= 6.5 || (is_coercer && spr <= 10.0);
+    let (allow_1s_ai, allow_2s_ai) =
+        crate::game_plan::allin_menu_eligibility(spr, false, hero, Some(curve));
     let std_r = |rf: f32| -> Vec<RaiseSizeSpec> {
         let mut v = vec![RaiseSizeSpec::PotFraction(rf)];
         if spr <= 4.5 || (is_coercer && spr <= 7.5) {
@@ -1380,7 +1381,7 @@ pub fn build_flop_critic_menu_v2(
             push_bets(vec![BetSizeSpec::PotFraction(kc)]);
         }
     }
-    if allow_ai {
+    if allow_1s_ai {
         push_bets(vec![BetSizeSpec::AllIn]);
     }
 
@@ -1404,7 +1405,7 @@ pub fn build_flop_critic_menu_v2(
             push_bets(vec![BetSizeSpec::PotFraction(a), BetSizeSpec::PotFraction(b)]);
         }
     }
-    if allow_ai {
+    if allow_2s_ai {
         let ai_pairs: &[f32] = if is_sat_cliff {
             &[0.12, 0.20, 0.35, 0.55]
         } else {
@@ -1427,7 +1428,8 @@ fn build_flop_critic_menu(
     geo_frac: f32,
     kink_frac: Option<f32>,
 ) -> Vec<(String, Vec<BetSizeSpec>, bool, Vec<RaiseSizeSpec>)> {
-    let allow_ai = spr <= 6.5;
+    let (allow_1s_ai, allow_2s_ai) =
+        crate::game_plan::allin_menu_eligibility(spr, false, hero, None);
     let std_r = |rf: f32| -> Vec<RaiseSizeSpec> {
         let mut v = vec![RaiseSizeSpec::PotFraction(rf)];
         if spr <= 4.5 {
@@ -1490,7 +1492,7 @@ fn build_flop_critic_menu(
             push_bets(vec![BetSizeSpec::PotFraction(kc)]);
         }
     }
-    if allow_ai {
+    if allow_1s_ai {
         push_bets(vec![BetSizeSpec::AllIn]);
     }
 
@@ -1509,7 +1511,7 @@ fn build_flop_critic_menu(
             push_bets(vec![BetSizeSpec::PotFraction(a), BetSizeSpec::PotFraction(b)]);
         }
     }
-    if allow_ai {
+    if allow_2s_ai {
         for a in [0.18f32, 0.28, 0.55] {
             if a < spr * 0.75 {
                 push_bets(vec![BetSizeSpec::PotFraction(a), BetSizeSpec::AllIn]);
@@ -1519,15 +1521,17 @@ fn build_flop_critic_menu(
     out
 }
 
-/// Build the rich continuous-anchored Turn candidate menu `M_Turn(s)` (~18-24 plans) for v3 Critic.
+/// Build the rich continuous-anchored Turn candidate menu `M_Turn(s)` (~18-24 plans) for v3/v3.1 Critic.
 fn build_turn_critic_menu(
     spr: f32,
     hero: Player,
     can_donk: bool,
     geo_frac: f32,
     kink_frac: Option<f32>,
+    curve: Option<&HuUtilityCurve>,
 ) -> Vec<(String, Vec<BetSizeSpec>, bool, Vec<RaiseSizeSpec>)> {
-    let allow_ai = spr <= 8.0;
+    let (allow_1s_ai, allow_ai) =
+        crate::game_plan::allin_menu_eligibility(spr, true, hero, curve);
     let std_r = |rf: f32| -> Vec<RaiseSizeSpec> {
         let mut v = vec![RaiseSizeSpec::PotFraction(rf)];
         if spr <= 5.5 {
@@ -1566,7 +1570,7 @@ fn build_turn_critic_menu(
                 }
             }
         }
-        if allow_ai {
+        if allow_1s_ai {
             out.push((
                 "OOP-TQ:DonkAI+XR0.85".into(),
                 vec![BetSizeSpec::AllIn],
@@ -2007,7 +2011,14 @@ impl AcmSizingPriorNet {
                 } else {
                     None
                 };
-                let menu = build_turn_critic_menu(spr, hero, pub_state.can_donk, geo_frac, kink_frac);
+                let menu = build_turn_critic_menu(
+                    spr,
+                    hero,
+                    pub_state.can_donk,
+                    geo_frac,
+                    kink_frac,
+                    Some(&curve),
+                );
                 let mut best_idx = 0usize;
                 let mut best_q = f32::NEG_INFINITY;
                 for (idx, (_, bets, on_donk, raises)) in menu.iter().enumerate() {
@@ -2185,8 +2196,14 @@ impl AcmSizingPriorNet {
                 } else {
                     None
                 };
-                let menu =
-                    build_turn_critic_menu(spr, hero, pub_state.can_donk, geo_frac, kink_frac);
+                let menu = build_turn_critic_menu(
+                    spr,
+                    hero,
+                    pub_state.can_donk,
+                    geo_frac,
+                    kink_frac,
+                    None,
+                );
                 let mut best_idx = 0usize;
                 let mut best_q = f32::NEG_INFINITY;
                 for (idx, (_, bets, on_donk, raises)) in menu.iter().enumerate() {
@@ -2948,6 +2965,7 @@ pub fn generate_plan_critic_dataset(
                         pub_st.can_donk,
                         geo_frac,
                         kink_frac,
+                        Some(&curve),
                     );
                     if let Ok((plan, evals)) = plan_turn_game_tree_with_menu(
                         &pub_st,
@@ -3456,5 +3474,226 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_allin_menu_eligibility_sym_high_bf_and_coercer() {
+        // 1) Symmetric high-BF SPR=4.83 (Poker Chase Season Rate): must exclude BOTH 1S(AI) and dead 2S(_,AI)!
+        let pot = 3840u32;
+        let eff = 18530u32;
+        let others = vec![19850.0, 19850.0, 19850.0, 19550.0];
+        let payouts = vec![80.0, 55.0, 43.0, 40.0, 22.0, 0.0];
+        let icm = IcmConfig::new(pot, eff, eff, others, payouts).unwrap();
+        let curve = HuUtilityCurve::from_icm(&icm, pot, eff, eff);
+        let spr = eff as f32 / pot as f32;
+        let flop_menu = build_flop_critic_menu_v2(spr, Player::Ip, true, 0.65, None, &curve);
+        assert!(
+            !flop_menu.iter().any(|(_, b, _, _)| b.contains(&BetSizeSpec::AllIn)),
+            "Symmetric high-BF SPR=4.83 Flop menu must exclude 1S(AI) and dead 2S(_,AI), got: {:?}",
+            flop_menu.iter().map(|x| &x.0).collect::<Vec<_>>()
+        );
+        let turn_menu = build_turn_critic_menu(spr, Player::Ip, true, 1.0, None, Some(&curve));
+        assert!(
+            !turn_menu.iter().any(|(_, b, _, _)| b.contains(&BetSizeSpec::AllIn)),
+            "Symmetric high-BF SPR=4.83 Turn menu must exclude dead AllIn branches"
+        );
+
+        // 2) Asymmetric Big-Stack Coercer at SPR=2.25 (e.g. T1 Mystery Bounty / G7 Sat): MUST retain 1S(AI) & 2S(_,AI)!
+        let icm_co = IcmConfig::new(1000, 2250, 9000, vec![2200.0, 2100.0], vec![1.0, 1.0, 1.0]).unwrap();
+        let curve_co = HuUtilityCurve::from_icm(&icm_co, 1000, 2250, 9000);
+        let co_menu = build_flop_critic_menu_v2(2.25, Player::Ip, true, 0.55, None, &curve_co);
+        assert!(
+            co_menu.iter().any(|(_, b, _, _)| b.len() == 1 && b[0] == BetSizeSpec::AllIn),
+            "Asymmetric Satellite Coercer SPR=2.25 MUST retain 1S(AI)!"
+        );
+        // Meanwhile the covered Victim at SPR=3.5 must NOT get degenerate 1S(AI)!
+        let icm_vic = IcmConfig::new(1000, 3500, 12000, vec![3400.0, 3300.0], vec![1.0, 1.0, 1.0]).unwrap();
+        let curve_vic = HuUtilityCurve::from_icm(&icm_vic, 1000, 3500, 12000);
+        let vic_menu = build_flop_critic_menu_v2(3.5, Player::Oop, false, 0.65, None, &curve_vic);
+        assert!(
+            !vic_menu.iter().any(|(_, b, _, _)| b.len() == 1 && b[0] == BetSizeSpec::AllIn),
+            "Covered Satellite Victim at SPR=3.5 must NOT get degenerate 1S(AI)!"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn diag_repro_legend_season_sym_high_bf() {
+        use std::str::FromStr;
+
+        // Exact user bug report reproduction:
+        // 6-max [20000]*6, sb=300, bb=600, ante=150, fgs_depth=1, payouts=[80,55,43,40,22,0]
+        // BTN Open 2.2BB (1320) -> BB Call, pot=3840, oop=ip=18530, SPR=4.826, hero=IP, can_donk=true
+        let pot = 3840u32;
+        let eff = 18530u32;
+        let others = vec![19850.0, 19850.0, 19850.0, 19550.0];
+        let payouts = vec![80.0, 55.0, 43.0, 40.0, 22.0, 0.0];
+        let mut icm = IcmConfig::new(pot, eff, eff, others.clone(), payouts.clone()).unwrap();
+        let tot = 2.0 * eff as f64 + pot as f64;
+        let mut knots = Vec::with_capacity(65);
+        for k in 0..65 {
+            let so = tot * (k as f64 / 64.0);
+            let si = (tot - so).max(0.0);
+            let st_f = vec![others[0], others[1], others[2], si, others[3], so];
+            let eq = crate::tournament_equities(&st_f, &payouts, 300.0, 600.0, 150.0, 0.0, 1).unwrap();
+            knots.push((so, eq[5], eq[3]));
+        }
+        icm = icm.with_custom_curve(pot, knots).unwrap();
+        let spr = eff as f32 / pot as f32;
+        let bf_o = exact_bubble_factor(&icm, pot, eff, eff, Player::Oop);
+        let bf_i = exact_bubble_factor(&icm, pot, eff, eff, Player::Ip);
+        println!("Legend Season ICM: SPR={spr:.3}, BF_oop={bf_o:.3}, BF_ip={bf_i:.3}");
+
+        let oop = RangeSpec::from_str("22+,A2s+,K2s+,Q4s+,J6s+,T6s+,96s+,85s+,75s+,64s+,54s,A7o+,K9o+,Q9o+,J9o+,T9o").unwrap();
+        let ip = RangeSpec::from_str("22+,A2s+,K5s+,Q7s+,J8s+,T8s+,97s+,87s,76s,65s,A8o+,KTo+,QTo+,JTo").unwrap();
+
+        let root_dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let vnet: Arc<dyn LeafValueEvaluator> =
+            Arc::new(crate::value_net::ValueNetLeafEvaluator::load_file(root_dir.join("work/models/flop_end_v161_gen1_opt.pdrvn")).unwrap());
+        let cr_v35 = AcmSizingPriorNet::load_file(root_dir.join("work/models/flop_critic_v35_icm.pdrcr2")).unwrap();
+        let mut tmpl_solve = crate::game_plan::base_flop_template(spr);
+        tmpl_solve.action_abstraction.raise.max_raises_per_street = 2;
+
+        let cfg = GamePlanConfig { scout_target_combos: 48, scout_iterations: 24, kappa_leaf: 0.0012, max_raises: 2 };
+        for b_str in ["Qs8c3d", "Js8c3d", "Ks8s3s", "As8d3c", "7s6d5c", "Kh9d4c"] {
+            let board = Board::from_str(b_str).unwrap();
+            let st = PublicState {
+                street: Street::Flop,
+                board,
+                pot,
+                oop_stack: eff,
+                ip_stack: eff,
+                oop_street_commit: 0,
+                ip_street_commit: 0,
+                last_raise_size: 0,
+                raises_this_street: 0,
+                checks_this_street: 0,
+                can_donk: true,
+                player: Player::Oop,
+            };
+            let p_v35_icm = cr_v35.propose_flop_plan(&st, &oop, &ip, Player::Ip, Some(&icm), RakeConfig::NONE, 2).unwrap();
+            let p_v35_ce = cr_v35.propose_flop_plan(&st, &oop, &ip, Player::Ip, None, RakeConfig::NONE, 2).unwrap();
+            assert!(!p_v35_icm.name.contains("AI"), "v3.5 Critic must NEVER pick AI on {b_str}, got {}", p_v35_icm.name);
+
+            // Solve actual Flop subgame with v3.5 Critic plan vs old degenerate 1S(AI) plan (96 iters) and measure bet% & AA RP-EV!
+            let solve_bet_and_aa = |plan: &FlopGamePlan| -> (f32, f32) {
+                let (c_o, c_i) = crate::game_plan::compress_ranges_orbit_preserving(&st.board, &oop, &ip, 64);
+                let tb = pokedr_core::TreeBuilder::new(tmpl_solve.clone()).unwrap();
+                let tree = plan.apply_to_tree_builder(tb, spr, None)
+                    .build_from_state(st.clone(), c_o.clone(), c_i.clone(), pokedr_core::DepthLimit::BeforeChance(Street::Flop)).unwrap();
+                let mut sol = pokedr_core::NodeLocalCfrSolver::new_with_leaf_evaluator(tree, c_o, c_i, Some(Arc::clone(&vnet))).unwrap();
+                sol.set_icm(icm.clone()).unwrap();
+                sol.run_with_progress(pokedr_core::RealCfrConfig {
+                    iterations: 96,
+                    variant: pokedr_core::RealCfrVariant::DcfrPlus { alpha: 1.5, gamma: 3.5 },
+                    average_strategy: pokedr_core::RealCfrAverageStrategy::ReachWeighted,
+                }, |_| {}).unwrap();
+                let chk_i = sol.actions_at_node(0).iter().position(|a| matches!(a, pokedr_core::ActionKind::Check)).unwrap();
+                let ip_nid = sol.child_at_node(0, chk_i).unwrap();
+                let ip_f = sol.action_frequencies_at_node(ip_nid).unwrap();
+                let bet_pct = (1.0 - ip_f[0]) * 100.0;
+                // Find AA combo EV at ip_nid
+                let aev = sol.action_ev_at_node(ip_nid).unwrap();
+                let strat = sol.strategy_at_node(ip_nid).unwrap();
+                let n_c = aev.combos;
+                let mut aa_sum = 0.0f64;
+                let mut aa_n = 0usize;
+                for (c, cw) in sol.ip_combos().iter().enumerate() {
+                    if cw.first.rank == pokedr_core::Rank::Ace && cw.second.rank == pokedr_core::Rank::Ace {
+                        let mut ev_c = 0.0f64;
+                        for ai in 0..aev.actions {
+                            let v = aev.action_major[ai * n_c + c];
+                            if v.is_finite() {
+                                ev_c += strat.action_major[ai * n_c + c] as f64 * v as f64;
+                            }
+                        }
+                        aa_sum += ev_c;
+                        aa_n += 1;
+                    }
+                }
+                let aa_ev = if aa_n > 0 { (aa_sum / aa_n as f64) as f32 } else { 0.0 };
+                (bet_pct, aa_ev)
+            };
+            let mut deg_plan = p_v35_icm.clone();
+            deg_plan.hero_flop_bets = vec![BetSizeSpec::AllIn];
+            let (v35_bet, v35_aa) = solve_bet_and_aa(&p_v35_icm);
+            let (ai_bet, ai_aa) = solve_bet_and_aa(&deg_plan);
+            let curve = build_curve_for_state(&st, Some(&icm), RakeConfig::NONE);
+            let feat = extract_critic_v2_state_features(&st, &oop, &ip, Player::Ip, &curve, RakeConfig::NONE).unwrap();
+            let geo = (feat[77].exp() - 1.0).max(0.18);
+            let mut menu = build_flop_critic_menu_v2(spr, Player::Ip, true, geo, None, &curve);
+            // Stress-test: deliberately inject 1S(AI) & 2S(0.35,AI) into the teacher menu to prove
+            // Frozen-Check Subgame + Honest Leaf+AllIn defeats them EVEN IF present!
+            let r85 = vec![RaiseSizeSpec::PotFraction(0.85)];
+            menu.push(("STRESS:1S(AI)".into(), vec![BetSizeSpec::AllIn], false, r85.clone()));
+            menu.push(("STRESS:2S(0.35,AI)".into(), vec![BetSizeSpec::PotFraction(0.35), BetSizeSpec::AllIn], false, r85));
+
+            let (plan, evals) = plan_flop_game_tree_v2_with_menu(
+                &st, &oop, &ip, Player::Ip, Arc::clone(&vnet), Some(&icm), RakeConfig::NONE, cfg, false, Some(&menu)
+            ).unwrap();
+            let ai_row = evals.iter().find(|e| e.name == "STRESS:1S(AI)").unwrap();
+            let ai2_row = evals.iter().find(|e| e.name == "STRESS:2S(0.35,AI)").unwrap();
+            let s35_row = evals.iter().find(|e| e.name.contains("1S(0.35)")).unwrap();
+            let best_non_ai = evals.iter().filter(|e| !e.name.contains("AI")).max_by(|a, b| a.ev_pot.total_cmp(&b.ev_pot)).unwrap();
+            let best_real = evals.iter().filter(|e| !e.name.starts_with("STRESS:")).max_by(|a, b| a.score.total_cmp(&b.score)).unwrap();
+            println!(
+                "  {b_str}: v3.5_ICM={:<18} (bet={:4.1}%, AA={:+.3}pt vs 1S(AI) bet={:4.1}% dAA={:+.3}pt) | v3.5_CE={:<18} | teacher={:<16} (dEV_vs_AI={:+.2}mP)",
+                p_v35_icm.name, v35_bet, v35_aa, ai_bet, v35_aa - ai_aa, p_v35_ce.name, best_real.name, (best_non_ai.ev_pot - ai_row.ev_pot)*1000.0
+            );
+            assert!(v35_bet >= 35.0, "v3.5 plan on {b_str} must bet healthy range (>=35%), got {v35_bet:.1}%");
+            assert!(!best_real.name.contains("AI"), "Real menu must NEVER pick AI on {b_str}!");
+            assert!(best_non_ai.ev_pot > ai_row.ev_pot);
+            assert!(s35_row.score > ai2_row.score);
+            let _ = &plan;
+        }
+
+        // Also verify OOP 3BP (!can_donk) on Qs8c3d under legend_season (real menu)!
+        let st_oop_3bp = PublicState {
+            street: Street::Flop, board: Board::from_str("Qs8c3d").unwrap(),
+            pot, oop_stack: eff, ip_stack: eff, oop_street_commit: 0, ip_street_commit: 0,
+            last_raise_size: 0, raises_this_street: 0, checks_this_street: 0,
+            can_donk: false, player: Player::Oop,
+        };
+        let curve3 = build_curve_for_state(&st_oop_3bp, Some(&icm), RakeConfig::NONE);
+        let m3 = build_flop_critic_menu_v2(spr, Player::Oop, false, 0.65, None, &curve3);
+        let (p3, e3) = plan_flop_game_tree_v2_with_menu(
+            &st_oop_3bp, &ip, &oop, Player::Oop, Arc::clone(&vnet), Some(&icm), RakeConfig::NONE, cfg, false, Some(&m3)
+        ).unwrap();
+        println!("  OOP 3BP (!can_donk) Qs8c3d: winner={} (ev={:.5}, score={:.5})", p3.name, e3[0].ev_pot, e3[0].score);
+        assert!(!p3.name.contains("AI"), "Fixed OOP 3BP teacher must NEVER pick 1S(AI)!");
+
+        // Also verify Asymmetric Coercer (SPR=2.25 Satellite Big Stack): AllIn MUST stay eligible and strong!
+        let icm_co = IcmConfig::new(1000, 2250, 9000, vec![2200.0, 2100.0], vec![1.0, 1.0, 1.0]).unwrap();
+        let st_co = PublicState {
+            street: Street::Flop, board: Board::from_str("As8d3c").unwrap(),
+            pot: 1000, oop_stack: 2250, ip_stack: 9000, oop_street_commit: 0, ip_street_commit: 0,
+            last_raise_size: 0, raises_this_street: 0, checks_this_street: 0,
+            can_donk: true, player: Player::Oop,
+        };
+        let curve_co = build_curve_for_state(&st_co, Some(&icm_co), RakeConfig::NONE);
+        let m_co = build_flop_critic_menu_v2(2.25, Player::Ip, true, 0.55, None, &curve_co);
+        let (p_co, e_co) = plan_flop_game_tree_v2_with_menu(
+            &st_co, &oop, &ip, Player::Ip, Arc::clone(&vnet), Some(&icm_co), RakeConfig::NONE, cfg, false, Some(&m_co)
+        ).unwrap();
+        println!("  Asymmetric Sat Coercer (SPR=2.25) As8d3c: winner={} top3={:?}",
+            p_co.name, e_co.iter().take(3).map(|e| (&e.name, format!("{:.4}", e.score))).collect::<Vec<_>>());
+
+        // Also verify Turn exact teacher on Qs8c3d2h legend_season!
+        let st_t = PublicState {
+            street: Street::Turn, board: Board::from_str("Qs8c3d2h").unwrap(),
+            pot, oop_stack: eff, ip_stack: eff, oop_street_commit: 0, ip_street_commit: 0,
+            last_raise_size: 0, raises_this_street: 0, checks_this_street: 0,
+            can_donk: true, player: Player::Oop,
+        };
+        let t_cfg = TurnGamePlanConfig { scout_target_combos: 28, scout_iterations: 20, kappa_leaf: 0.00025, max_raises: 2, eval_max_raises: Some(2) };
+        let mut tm = build_turn_critic_menu(spr, Player::Ip, true, 1.0, None, Some(&curve3));
+        tm.push(("STRESS:1S(AI)".into(), vec![BetSizeSpec::AllIn], false, vec![RaiseSizeSpec::PotFraction(0.85)]));
+        let (pt, et) = plan_turn_game_tree_with_menu(
+            &st_t, &oop, &ip, Player::Ip, None, Some(&icm), RakeConfig::NONE, t_cfg, false, Some(&tm)
+        ).unwrap();
+        let ait = et.iter().find(|e| e.name == "STRESS:1S(AI)").unwrap();
+        println!("  TURN Qs8c3d2h: winner={} (score={:.5}) vs STRESS 1S(AI) score={:.5} (margin={:+.2}mP)",
+            pt.name, et[0].score, ait.score, (ait.score - et[0].score)*1000.0);
+        assert!(!pt.name.contains("AI"), "Fixed Turn teacher must NEVER pick 1S(AI)!");
     }
 }

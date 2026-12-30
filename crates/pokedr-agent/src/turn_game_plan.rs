@@ -29,7 +29,10 @@
 //!    Turn card `f3`, compresses ranges strictly along exact `G`-orbits (`hero_hand = None`), and
 //!    runs strictly FIXED deterministic DCFR+ iterations -> `exact_L1 = xproc_L1 = 0.000000`.
 
-use crate::game_plan::EvaluatedPlanCandidate;
+use crate::game_plan::{
+    EvaluatedPlanCandidate, FrozenCheckSubgame, allin_menu_eligibility, build_frozen_check_subgame,
+    count_eval_terminals,
+};
 use pokedr_core::acm_do::{RiverProbeNodeState, canonicalize_board_and_ranges};
 use pokedr_core::acm_do_leaf::{
     AntiGoodhartConfig, LeafProbeContext, probe_node_pure_offensive_lcb,
@@ -975,7 +978,37 @@ fn build_and_solve_turn_candidate(
     leaf_eval: Arc<dyn LeafValueEvaluator>,
     icm: Option<&IcmConfig>,
     rake: RakeConfig,
+    frozen_sub: Option<&FrozenCheckSubgame>,
 ) -> Result<(NodeLocalCfrSolver, f32, usize, f32), String> {
+    let (eff_state, eff_oop, eff_ip, eff_vil_bets, eff_vil_donks, eff_leaf_eval, eff_iters) =
+        if let Some(fsub) = frozen_sub {
+            let vb: &[BetSizeSpec] = if fsub.prune_vil_bets { &[] } else { vil_bets };
+            let vd: &[BetSizeSpec] = if fsub.prune_vil_bets { &[] } else { vil_donks };
+            (
+                &fsub.sub_state,
+                &fsub.sub_oop,
+                &fsub.sub_ip,
+                vb,
+                vd,
+                Arc::clone(&fsub.leaf_eval),
+                scout_iterations.max(fsub.min_scout_iters),
+            )
+        } else {
+            let it = if icm.is_some() {
+                scout_iterations.max(36)
+            } else {
+                scout_iterations
+            };
+            (
+                pub_state,
+                comp_oop,
+                comp_ip,
+                vil_bets,
+                vil_donks,
+                leaf_eval,
+                it,
+            )
+        };
     let plan_stub = TurnGamePlan {
         name: cand.name.clone(),
         hero,
@@ -983,8 +1016,8 @@ fn build_and_solve_turn_candidate(
         hero_apply_on_donk: cand.hero_apply_on_donk,
         hero_turn_raises: cand.hero_raises.clone(),
         hero_max_raises: scout_max_raises,
-        villain_turn_bets: vil_bets.to_vec(),
-        villain_donk_bets: vil_donks.to_vec(),
+        villain_turn_bets: eff_vil_bets.to_vec(),
+        villain_donk_bets: eff_vil_donks.to_vec(),
         villain_turn_raises: vil_raises.to_vec(),
         villain_max_raises: scout_max_raises,
         scout_hero_ev_pot: 0.0,
@@ -998,29 +1031,21 @@ fn build_and_solve_turn_candidate(
     let tb = plan_stub.apply_to_tree_builder(tb, spr, None);
     let tree = tb
         .build_from_state(
-            pub_state.clone(),
-            comp_oop.clone(),
-            comp_ip.clone(),
+            eff_state.clone(),
+            eff_oop.clone(),
+            eff_ip.clone(),
             DepthLimit::BeforeChance(Street::Turn),
         )
         .map_err(|e| format!("build_from_state failed in turn_game_plan: {e:?}"))?;
-    let n_leaves = tree
-        .nodes
-        .iter()
-        .filter(|n| {
-            matches!(
-                n.kind,
-                PublicNodeKind::Terminal {
-                    reason: pokedr_core::TerminalReason::Leaf
-                }
-            )
-        })
-        .count();
+    // Honest evaluation terminal count: count BOTH `TerminalReason::Leaf` AND `TerminalReason::AllIn`
+    // so `1S(AI)` receives no free discount and dead `2S(x, AI)` / `3S(x, y, AI)` branches pay
+    // strictly higher complexity cost!
+    let n_leaves = count_eval_terminals(&tree) + frozen_sub.map_or(0, |f| f.extra_terminals);
     let mut solver = NodeLocalCfrSolver::new_with_leaf_evaluator(
         tree,
-        comp_oop.clone(),
-        comp_ip.clone(),
-        Some(leaf_eval),
+        eff_oop.clone(),
+        eff_ip.clone(),
+        Some(eff_leaf_eval),
     )?;
     if let Some(icm_cfg) = icm {
         solver.set_icm(icm_cfg.clone())?;
@@ -1029,7 +1054,7 @@ fn build_and_solve_turn_candidate(
     }
     solver.run_with_progress(
         RealCfrConfig {
-            iterations: scout_iterations,
+            iterations: eff_iters,
             variant: RealCfrVariant::DcfrPlus {
                 alpha: 1.5,
                 gamma: 3.5,
@@ -1039,7 +1064,16 @@ fn build_and_solve_turn_candidate(
         |_| {},
     )?;
     let hero_ev = solver.raw_player_strategy_ev_at_root(hero)?;
-    let hero_ev_pot = hero_ev / pot_scale;
+    let raw_sub_ev_pot = hero_ev / pot_scale;
+    let hero_ev_pot = if let Some(fsub) = frozen_sub {
+        if fsub.p_reach < 0.9999 {
+            fsub.ref_root_ev_pot + fsub.p_reach * (raw_sub_ev_pot - fsub.ref_sub_ev_pot)
+        } else {
+            raw_sub_ev_pot
+        }
+    } else {
+        raw_sub_ev_pot
+    };
     // Only apply gentle Astra overbet LCB regularization beyond 1.5P when using a neural leaf VNet
     // (Exact 48-river Turn Control-Variate has ZERO neural Goodhart error!).
     let overbet_lcb_pen = if is_neural {
@@ -1321,7 +1355,16 @@ pub fn plan_turn_game_tree_with_menu(
     let usable_neural = leaf_eval.filter(|ev| {
         (icm.is_none() && !rake.is_raked()) || ev.supports_utility_curve()
     });
-    let allow_turn_allin = spr <= 8.0;
+    let hu_curve_opt = icm.map(|icm_cfg| {
+        pokedr_core::HuUtilityCurve::from_icm(
+            icm_cfg,
+            canon_pub_state.pot,
+            canon_pub_state.oop_stack,
+            canon_pub_state.ip_stack,
+        )
+    });
+    let (_allow_turn_1s_ai, allow_turn_allin) =
+        allin_menu_eligibility(spr, true, hero, hu_curve_opt.as_ref());
 
     // Precompute legal_z_root for Exact backend if needed
     let backend: TurnScoutBackend = if let Some(ev) = usable_neural {
@@ -1446,6 +1489,68 @@ pub fn plan_turn_game_tree_with_menu(
     let leaf_eval_for_scout = backend.leaf_eval();
     let is_neural = backend.is_neural();
 
+    // For non-zero-sum ICM Role-2 Turn spots (`IP` or `OOP !can_donk`), solve ONE compact converged
+    // reference equilibrium (`96` iters on `[0.33, 1.00]` + optional `AllIn`) to freeze Villain's
+    // root strategy & `Check -> Check` continuation, eliminating ICM Braess & convergence lag!
+    let frozen_sub: Option<FrozenCheckSubgame> = if let Some(icm_cfg) = icm {
+        if !(hero == Player::Oop && canon_pub_state.can_donk) {
+            let mut ref_bets: Vec<BetSizeSpec> = [0.33f32, 1.00]
+                .into_iter()
+                .filter(|&f| f < spr * 0.90)
+                .map(BetSizeSpec::PotFraction)
+                .collect();
+            if allow_turn_allin || ref_bets.is_empty() {
+                ref_bets.push(BetSizeSpec::AllIn);
+            }
+            ref_bets = canonicalize_bet_list(ref_bets, spr);
+            let ref_plan = TurnGamePlan {
+                name: "IcmTurnRefRich".into(),
+                hero,
+                hero_turn_bets: ref_bets,
+                hero_apply_on_donk: false,
+                hero_turn_raises: std_raise.clone(),
+                hero_max_raises: scout_max_raises,
+                villain_turn_bets: vil_bets.clone(),
+                villain_donk_bets: vil_donks.clone(),
+                villain_turn_raises: base_vil_raises.clone(),
+                villain_max_raises: scout_max_raises,
+                scout_hero_ev_pot: 0.0,
+                scout_leaves: 0,
+                scout_score: 0.0,
+                scout_ms: 0.0,
+                candidate_scores: Vec::new(),
+            };
+            let ref_tb = TreeBuilder::new(tmpl.clone())
+                .map_err(|e| format!("TreeBuilder::new failed in icm_turn_ref: {e:?}"))?;
+            let ref_tree = ref_plan
+                .apply_to_tree_builder(ref_tb, spr, None)
+                .build_from_state(
+                    canon_pub_state.clone(),
+                    comp_oop.clone(),
+                    comp_ip.clone(),
+                    DepthLimit::BeforeChance(Street::Turn),
+                )
+                .map_err(|e| format!("build_from_state failed in icm_turn_ref: {e:?}"))?;
+            build_frozen_check_subgame(
+                ref_tree,
+                &canon_pub_state,
+                &comp_oop,
+                &comp_ip,
+                hero,
+                pot_scale,
+                96,
+                48,
+                Arc::clone(&leaf_eval_for_scout),
+                icm_cfg,
+            )?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let frozen_sub_ref = frozen_sub.as_ref();
+
     let mut candidate_plans: Vec<TurnCandidateSpec> = Vec::new();
     let mut pre_solved: Vec<(TurnCandidateSpec, NodeLocalCfrSolver, f32, usize, f32)> = Vec::new();
 
@@ -1508,6 +1613,7 @@ pub fn plan_turn_game_tree_with_menu(
             Arc::clone(&leaf_eval_for_scout),
             icm,
             rake,
+            None,
         )?;
 
         // Find OOP's single highest-reach facing-IP-bet node after Check
@@ -1767,6 +1873,7 @@ pub fn plan_turn_game_tree_with_menu(
             Arc::clone(&leaf_eval_for_scout),
             icm,
             rake,
+            None,
         )?;
 
         let bet_nid_opt = if hero == Player::Ip {
@@ -1824,10 +1931,14 @@ pub fn plan_turn_game_tree_with_menu(
             }
         }
 
-        pre_solved.push((anchor_cand, r0_solver, r0_ev, r0_lf, r0_sc));
+        if frozen_sub_ref.is_some() {
+            push_unique_cand(&mut candidate_plans, &pre_solved, anchor_cand);
+        } else {
+            pre_solved.push((anchor_cand, r0_solver, r0_ev, r0_lf, r0_sc));
+        }
 
         let with_turn_ai = |mut list: Vec<BetSizeSpec>| -> Vec<BetSizeSpec> {
-            if spr <= 3.2 && !list.contains(&BetSizeSpec::AllIn) && list.len() < 3 {
+            if allow_turn_allin && spr <= 3.2 && !list.contains(&BetSizeSpec::AllIn) && list.len() < 3 {
                 list.push(BetSizeSpec::AllIn);
             }
             canonicalize_bet_list(list, spr)
@@ -2054,6 +2165,7 @@ pub fn plan_turn_game_tree_with_menu(
                     Arc::clone(&leaf_eval_for_scout),
                     icm,
                     rake,
+                    frozen_sub_ref,
                 )?;
                 Ok((cand, s, ev, lf, sc))
             })
@@ -2124,6 +2236,7 @@ pub fn plan_turn_game_tree_with_menu(
                     Arc::clone(&leaf_eval_for_scout),
                     icm,
                     rake,
+                    frozen_sub_ref,
                 )?;
                 Ok((idx, ev_new, lf_new, sc_new))
             })
