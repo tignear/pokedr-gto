@@ -23,7 +23,8 @@ pub mod value_net;
 
 pub use agent::{AgentDecision, HunlAgent};
 pub use lbr::{
-    LbrEstimator, LbrMode, LbrOptions, LbrReport, evaluate_lbr, evaluate_lbr_with_options,
+    LbrEstimator, LbrMode, LbrOptions, LbrReport, evaluate_lbr, evaluate_lbr_with_hard_pbs,
+    evaluate_lbr_with_options,
 };
 pub use belief::{BeliefState, NUM_PRIVATE_COMBOS, all_1326_combos, combo_index_1326};
 pub use dataset::{

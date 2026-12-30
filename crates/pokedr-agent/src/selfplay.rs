@@ -13,8 +13,9 @@ use crate::preflop::preflop_strategy_with_blueprint;
 use crate::state::{HandOutcome, HandStreet, HunlAction, HunlState, Seat};
 use crate::subgame::{SubgameConfig, postflop_abstraction_for_spot};
 use pokedr_core::{
-    Card, ChanceExpansion, DepthLimit, NodeLocalCfrSolver, Player, RealCfrAverageStrategy,
-    RealCfrConfig, RealCfrVariant, Street, TreeBuilder, TreeTemplate,
+    BetSizeSpec, Card, ChanceExpansion, DepthLimit, NodeLocalCfrSolver, Player, RaiseSizeSpec,
+    RakeConfig, RealCfrAverageStrategy, RealCfrConfig, RealCfrVariant, Street, TreeBuilder,
+    TreeTemplate,
 };
 use rayon::prelude::*;
 use std::path::Path;
@@ -27,6 +28,8 @@ pub struct SelfPlayConfig {
     pub seed: u64,
     /// Postflop epsilon-exploration probability (ReBeL uses ~0.15-0.25 to cover off-policy lines).
     pub explore_eps: f32,
+    /// Multiplicative ±jitter applied to postflop pot-fraction bet/raise sizes (e.g. `0.15` for ±15%).
+    pub size_jitter_frac: f32,
     pub agent_config: SubgameConfig,
 }
 
@@ -240,18 +243,121 @@ fn play_selfplay_hand(cfg: &SelfPlayConfig, hand_idx: usize) -> SelfPlayPbsBank 
             Some(220),
             Some((sb_cards[0], sb_cards[1])),
         );
-        let abstraction = postflop_abstraction_for_spot(street, cfg.agent_config.mode, spr);
+        let mut abstraction = postflop_abstraction_for_spot(street, cfg.agent_config.mode, spr);
+        let jitter = cfg.size_jitter_frac.clamp(0.0, 0.45);
+        let jitter_bet = |b: &mut BetSizeSpec, r: &mut Rng64| {
+            if jitter > 0.0 {
+                if let BetSizeSpec::PotFraction(f) = b {
+                    let mult = 1.0 + (2.0 * r.next_f32() - 1.0) * jitter;
+                    *f = (*f * mult).clamp(0.10, 4.0);
+                }
+            }
+        };
+        let jitter_raise = |rz: &mut RaiseSizeSpec, r: &mut Rng64| {
+            if jitter > 0.0 {
+                if let RaiseSizeSpec::PotFraction(f) = rz {
+                    let mult = 1.0 + (2.0 * r.next_f32() - 1.0) * jitter;
+                    *f = (*f * mult).clamp(0.25, 4.0);
+                }
+            }
+        };
+        if jitter > 0.0 {
+            for b in &mut abstraction.flop.first_bet_sizes {
+                jitter_bet(b, &mut rng);
+            }
+            for b in &mut abstraction.flop.donk_bet_sizes {
+                jitter_bet(b, &mut rng);
+            }
+            for b in &mut abstraction.turn.first_bet_sizes {
+                jitter_bet(b, &mut rng);
+            }
+            for b in &mut abstraction.turn.donk_bet_sizes {
+                jitter_bet(b, &mut rng);
+            }
+            for rz in &mut abstraction.raise.raise_sizes {
+                jitter_raise(rz, &mut rng);
+            }
+        }
         let future_max_raises = if street == Street::Turn && depth_limit == DepthLimit::None {
             Some(1)
         } else {
             None
         };
-        let Ok(builder) = TreeBuilder::new(TreeTemplate {
+        let Ok(mut builder) = TreeBuilder::new(TreeTemplate {
             action_abstraction: abstraction,
             chance_expansion: ChanceExpansion::Isomorphic,
         }) else {
             return bank;
         };
+        if street == Street::Flop {
+            if let Some(cr) = cfg
+                .agent_config
+                .flop_sizing_prior_net
+                .as_deref()
+                .or(cfg.agent_config.sizing_prior_net.as_deref())
+            {
+                if let (Ok(mut po), Ok(mut pi)) = (
+                    cr.propose_flop_plan(
+                        &pub_state,
+                        &oop_range,
+                        &ip_range,
+                        Player::Oop,
+                        None,
+                        RakeConfig::NONE,
+                        1,
+                    ),
+                    cr.propose_flop_plan(
+                        &pub_state,
+                        &oop_range,
+                        &ip_range,
+                        Player::Ip,
+                        None,
+                        RakeConfig::NONE,
+                        1,
+                    ),
+                ) {
+                    if jitter > 0.0 {
+                        for b in &mut po.hero_flop_bets {
+                            jitter_bet(b, &mut rng);
+                        }
+                        for rz in &mut po.hero_flop_raises {
+                            jitter_raise(rz, &mut rng);
+                        }
+                        for b in &mut pi.hero_flop_bets {
+                            jitter_bet(b, &mut rng);
+                        }
+                        for rz in &mut pi.hero_flop_raises {
+                            jitter_raise(rz, &mut rng);
+                        }
+                    }
+                    builder = builder
+                        .with_player_street_bets(
+                            Street::Flop,
+                            Player::Oop,
+                            po.hero_flop_bets,
+                            po.hero_apply_on_donk,
+                        )
+                        .with_player_street_raises(Street::Flop, Player::Oop, po.hero_flop_raises)
+                        .with_player_street_max_raises(
+                            Street::Flop,
+                            Player::Oop,
+                            po.hero_max_raises.max(1),
+                        )
+                        .with_player_street_bets(
+                            Street::Flop,
+                            Player::Ip,
+                            pi.hero_flop_bets,
+                            pi.hero_apply_on_donk,
+                        )
+                        .with_player_street_raises(Street::Flop, Player::Ip, pi.hero_flop_raises)
+                        .with_player_street_max_raises(
+                            Street::Flop,
+                            Player::Ip,
+                            pi.hero_max_raises.max(1),
+                        );
+                }
+            }
+        }
         let Ok((tree, _)) = builder.build_from_state_with_forced_path(
             pub_state,
             oop_range.clone(),
@@ -475,6 +581,7 @@ mod tests {
             num_hands: 12,
             seed: 42,
             explore_eps: 0.20,
+            size_jitter_frac: 0.15,
             agent_config: agent_cfg,
         };
         let dir = std::env::temp_dir().join("pokedr_selfplay_test");

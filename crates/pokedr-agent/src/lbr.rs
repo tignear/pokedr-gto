@@ -1020,6 +1020,63 @@ fn merge_clamped_hero_actions(
     (acts, probs)
 }
 
+fn snapshot_lbr_flop_end_pbs(
+    hero_agent: &mut HunlAgent,
+    action_str: &str,
+    flop_cards: [Card; 3],
+) -> Option<crate::dataset::PbsRecord> {
+    let trimmed = action_str.trim_end_matches('/');
+    let (st, belief) = hero_agent
+        .replay_and_track_belief_opt(trimmed, &flop_cards, None)
+        .ok()?;
+    let eff = st.sb_stack.min(st.bb_stack);
+    if st.pot == 0 || eff == 0 {
+        return None;
+    }
+    let b_mask = card_bit(flop_cards[0]) | card_bit(flop_cards[1]) | card_bit(flop_cards[2]);
+    let mut oop_range = vec![0.0f32; NUM_PRIVATE_COMBOS];
+    let mut ip_range = vec![0.0f32; NUM_PRIVATE_COMBOS];
+    let mut o_sum = 0.0f32;
+    let mut i_sum = 0.0f32;
+    for (idx, &(c1, c2)) in belief.combos.iter().enumerate() {
+        if ((card_bit(c1) | card_bit(c2)) & b_mask) != 0 {
+            continue;
+        }
+        let wo = belief.bb_weights[idx].max(0.0);
+        let wi = belief.sb_weights[idx].max(0.0);
+        oop_range[idx] = wo;
+        ip_range[idx] = wi;
+        o_sum += wo;
+        i_sum += wi;
+    }
+    if o_sum <= 1e-9 || i_sum <= 1e-9 {
+        return None;
+    }
+    let inv_o = 1.0 / o_sum;
+    let inv_i = 1.0 / i_sum;
+    for v in &mut oop_range {
+        *v *= inv_o;
+    }
+    for v in &mut ip_range {
+        *v *= inv_i;
+    }
+    Some(crate::dataset::PbsRecord {
+        board_len: 3,
+        board_cards: [
+            flop_cards[0].index() as u8,
+            flop_cards[1].index() as u8,
+            flop_cards[2].index() as u8,
+            255,
+            255,
+        ],
+        can_donk: st.can_donk,
+        pot: st.pot as f32,
+        eff_stack: eff as f32,
+        oop_range,
+        ip_range,
+    })
+}
+
 /// Recursive Rao-Blackwellized public-state LBR evaluator with exact ancestral Flop dealing,
 /// texture-stratified Systematic PPS Turn/River multi-runout branching, exact Postflop
 /// facing-bet terminal separation + weight-thresholded Russian Roulette (eliminating rare
@@ -1037,10 +1094,12 @@ fn play_lbr_rb_from_state(
     opts: LbrOptions,
     path_weight: f64,
     rng: &mut SplitMix,
+    mut hard_pbs: Option<(&mut Vec<crate::dataset::PbsRecord>, f64)>,
 ) -> Result<(f64, [f64; 4], [f64; 4]), String> {
     let lbr_seat = hero_seat.other();
     let all = cached_all_combos();
     let trace_enabled = std::env::var_os("POKEDR_LBR_TRACE").is_some();
+    let mut single_branch_flop_end: Option<(String, [Card; 3])> = None;
 
     while state.outcome == HandOutcome::Ongoing {
         let target_board_len = match state.street {
@@ -1089,6 +1148,12 @@ fn play_lbr_rb_from_state(
                     };
                     let branches = select_pps_runouts(&rem, &probs, k_req, rng);
                     if branches.len() == 1 {
+                        if target_board_len == 4 && visible_board.len() == 3 && hard_pbs.is_some() {
+                            single_branch_flop_end = Some((
+                                action_str.clone(),
+                                [visible_board[0], visible_board[1], visible_board[2]],
+                            ));
+                        }
                         let c = branches[0].0;
                         visible_board.push(c);
                         condition_reach_on_mask(&mut hero_reach, card_bit(c));
@@ -1129,6 +1194,7 @@ fn play_lbr_rb_from_state(
                                 opts,
                                 path_weight * w_branch,
                                 &mut child_rng,
+                                None,
                             )?;
                             // Isolate sibling branches and keep memory O(1) while preserving Flop/Turn cache!
                             hero_agent.prune_hand_cache_above_board_len(keep_board_len);
@@ -1136,6 +1202,18 @@ fn play_lbr_rb_from_state(
                             for s in 0..4 {
                                 sum_sw[s] += w_branch * sw_b[s];
                                 sum_slbr[s] += w_branch * slbr_b[s];
+                            }
+                        }
+                        if target_board_len == 4 && visible_board.len() == 3 {
+                            if let Some((buf, min_gain)) = hard_pbs.as_mut() {
+                                if sum_ev >= *min_gain {
+                                    let fc = [visible_board[0], visible_board[1], visible_board[2]];
+                                    if let Some(rec) =
+                                        snapshot_lbr_flop_end_pbs(hero_agent, &action_str, fc)
+                                    {
+                                        buf.push(rec);
+                                    }
+                                }
                             }
                         }
                         return Ok((sum_ev, sum_sw, sum_slbr));
@@ -1347,6 +1425,7 @@ fn play_lbr_rb_from_state(
                         opts,
                         path_weight * mult,
                         &mut child_rng,
+                        hard_pbs.as_mut().map(|(b, m)| (&mut **b, *m)),
                     )?;
                     hero_agent.prune_hand_cache_above_board_len(keep_board_len);
                     total_ev += mult * ev_c;
@@ -1442,6 +1521,7 @@ fn play_lbr_rb_from_state(
                         opts,
                         path_weight * mult,
                         rng,
+                        None,
                     )?;
                     total_ev += mult * ev_c;
                     for s in 0..4 {
@@ -1525,6 +1605,15 @@ fn play_lbr_rb_from_state(
     }
 
     let lbr_ev = eval_terminal_rb(&state, lbr_seat, lbr_hand, &visible_board, &hero_reach);
+    if let (Some((f_act, fc)), Some((buf, min_gain))) =
+        (single_branch_flop_end, hard_pbs.as_mut())
+    {
+        if lbr_ev >= *min_gain {
+            if let Some(rec) = snapshot_lbr_flop_end_pbs(hero_agent, &f_act, fc) {
+                buf.push(rec);
+            }
+        }
+    }
     let end_st = street_index(state.street);
     if trace_enabled && lbr_ev.abs() >= 200.0 {
         let board_s: Vec<String> = visible_board.iter().map(|c| c.to_string()).collect();
@@ -1549,6 +1638,7 @@ fn play_lbr_hand_rb(
     hand_id: &str,
     opts: LbrOptions,
     rng: &mut SplitMix,
+    hard_pbs: Option<(&mut Vec<crate::dataset::PbsRecord>, f64)>,
 ) -> Result<(f64, [f64; 4], [f64; 4]), String> {
     hero_agent.clear_hand_cache();
     let mut hero_reach = [1.0f32; NUM_PRIVATE_COMBOS];
@@ -1566,6 +1656,7 @@ fn play_lbr_hand_rb(
         opts,
         1.0,
         rng,
+        hard_pbs,
     )
 }
 
@@ -1582,6 +1673,7 @@ fn play_lbr_hand_mc(
     mode: LbrMode,
     use_allin_ev: bool,
     rng: &mut SplitMix,
+    mut hard_pbs: Option<(&mut Vec<crate::dataset::PbsRecord>, f64)>,
 ) -> Result<(f64, usize), String> {
     hero_agent.clear_hand_cache();
     let lbr_seat = hero_seat.other();
@@ -1598,6 +1690,7 @@ fn play_lbr_hand_mc(
     let mut state = HunlState::new_slumbot_hand();
     let mut action_str = String::new();
     let mut visible_len = 0usize;
+    let mut mc_flop_end: Option<String> = None;
 
     while state.outcome == HandOutcome::Ongoing {
         let board_len = match state.street {
@@ -1609,6 +1702,9 @@ fn play_lbr_hand_mc(
         let visible_board = &full_board[..board_len];
         visible_len = board_len;
         if board_len > 0 && state.board.cards().len() != board_len {
+            if board_len == 4 && state.board.cards().len() == 3 && hard_pbs.is_some() {
+                mc_flop_end = Some(action_str.clone());
+            }
             state.set_board(visible_board.to_vec())?;
             let b_mask = visible_board.iter().fold(0u64, |m, &c| m | card_bit(c));
             condition_reach_on_mask(&mut hero_reach, b_mask);
@@ -1703,6 +1799,14 @@ fn play_lbr_hand_mc(
         Seat::Sb => sb_net,
         Seat::Bb => -sb_net,
     };
+    if let (Some(f_act), Some((buf, min_gain))) = (mc_flop_end, hard_pbs.as_mut()) {
+        if lbr_net >= *min_gain {
+            let fc = [full_board[0], full_board[1], full_board[2]];
+            if let Some(rec) = snapshot_lbr_flop_end_pbs(hero_agent, &f_act, fc) {
+                buf.push(rec);
+            }
+        }
+    }
     let end_street = street_index(state.street);
     if std::env::var_os("POKEDR_LBR_TRACE").is_some() && lbr_net.abs() >= 200.0 {
         let board_s: Vec<String> = full_board.iter().map(|c| c.to_string()).collect();
@@ -1739,12 +1843,28 @@ pub fn evaluate_lbr_with_options(
     opts: LbrOptions,
     log_interval: usize,
 ) -> Result<LbrReport, String> {
+    evaluate_lbr_with_hard_pbs(hero_config, pairs, seed, opts, log_interval, None, 1.5)
+}
+
+/// Evaluate LBR and optionally harvest high-BR-gap Flop-End PBS records (`>= min_gain_bb` BB)
+/// into `dump_hard_pbs` (`.pdrpbs`, tag=3) for LBR-guided Gen-1+ ReBeL active learning!
+pub fn evaluate_lbr_with_hard_pbs(
+    hero_config: SubgameConfig,
+    pairs: usize,
+    seed: u64,
+    opts: LbrOptions,
+    log_interval: usize,
+    dump_hard_pbs: Option<&std::path::Path>,
+    min_gain_bb: f64,
+) -> Result<LbrReport, String> {
     let started = Instant::now();
     let mut hero = HunlAgent::with_config(hero_config, seed);
     let mut pair_lbr_bb_per_hand: Vec<f64> = Vec::with_capacity(pairs);
     let mut total_lbr_chips = 0.0f64;
     let mut street_weights = [0.0f64; 4];
     let mut street_lbr_chips = [0.0f64; 4];
+    let mut harvested_hard_pbs: Vec<crate::dataset::PbsRecord> = Vec::new();
+    let min_gain_chips = min_gain_bb.max(0.0) * 100.0;
 
     let mut pair_log_file = std::env::var("POKEDR_LBR_PAIR_LOG")
         .ok()
@@ -1763,6 +1883,11 @@ pub fn evaluate_lbr_with_options(
                     &format!("lbr_p{p}a"),
                     opts,
                     &mut rng_a,
+                    if dump_hard_pbs.is_some() {
+                        Some((&mut harvested_hard_pbs, min_gain_chips))
+                    } else {
+                        None
+                    },
                 )?;
                 let (eb, sb, lb) = play_lbr_hand_rb(
                     &mut hero,
@@ -1771,6 +1896,11 @@ pub fn evaluate_lbr_with_options(
                     &format!("lbr_p{p}b"),
                     opts,
                     &mut rng_b,
+                    if dump_hard_pbs.is_some() {
+                        Some((&mut harvested_hard_pbs, min_gain_chips))
+                    } else {
+                        None
+                    },
                 )?;
                 (ea, sa, la, eb, sb, lb)
             }
@@ -1791,6 +1921,11 @@ pub fn evaluate_lbr_with_options(
                     opts.mode,
                     use_allin_ev,
                     &mut rng_a,
+                    if dump_hard_pbs.is_some() {
+                        Some((&mut harvested_hard_pbs, min_gain_chips))
+                    } else {
+                        None
+                    },
                 )?;
                 let (eb, stb) = play_lbr_hand_mc(
                     &mut hero,
@@ -1802,6 +1937,11 @@ pub fn evaluate_lbr_with_options(
                     opts.mode,
                     use_allin_ev,
                     &mut rng_b,
+                    if dump_hard_pbs.is_some() {
+                        Some((&mut harvested_hard_pbs, min_gain_chips))
+                    } else {
+                        None
+                    },
                 )?;
                 let mut sa = [0.0f64; 4];
                 let mut la = [0.0f64; 4];
@@ -1842,6 +1982,16 @@ pub fn evaluate_lbr_with_options(
             );
             let _ = std::io::Write::flush(&mut std::io::stdout());
         }
+    }
+
+    if let Some(out_path) = dump_hard_pbs {
+        crate::dataset::save_pdrpbs_records(out_path, 3, &harvested_hard_pbs)?;
+        println!(
+            "lbr_hard_pbs saved={} min_gain_bb={:.2} path={}",
+            harvested_hard_pbs.len(),
+            min_gain_bb,
+            out_path.display()
+        );
     }
 
     let (lbr_bb_per_100, lbr_ci95_bb_per_100) = bb100_ci95(&pair_lbr_bb_per_hand);
