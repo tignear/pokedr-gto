@@ -211,6 +211,8 @@ impl CoachConfig {
                 *h = h.wrapping_mul(0x100000001b3);
             }
         };
+        // Bump cache schema version when solver normalization / depth semantics change.
+        mix(&mut h, b"coach_scale_v2");
         let slots: [(&str, &Option<PathBuf>, Option<(&'static str, &'static [u8])>); 6] = [
             ("pfvn", &self.pfvn_path, pokedr_agent::embedded_models::pfvn_bytes()),
             ("flop", &self.flop_vnet_path, pokedr_agent::embedded_models::flop_vnet_bytes()),

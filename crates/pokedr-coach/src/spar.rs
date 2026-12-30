@@ -510,7 +510,7 @@ pub fn step_spar_hand(
         let idx = match_postflop_action_str(
             &req.action,
             &cached.solved_root.actions,
-            hand.bb,
+            st.big_blind,
             st.pot,
             st.to_call(),
             st.max_street_commit(st.to_act),
@@ -519,11 +519,19 @@ pub fn step_spar_hand(
         let ha = cached.solved_root.actions[idx];
         let label = format_postflop_action(
             ha,
-            hand.bb,
+            st.big_blind,
             st.pot,
             st.to_call(),
             st.max_street_commit(st.to_act),
         );
+        let ha_orig = match ha {
+            HunlAction::BetTo(amt) if st.big_blind != hand.bb && st.big_blind > 0 => {
+                let scaled = (amt as f64 * hand.bb as f64 / st.big_blind as f64).round() as u32;
+                let pf_st = &hand.postflop.as_ref().unwrap().state;
+                pf_st.clamp_action(HunlAction::BetTo(scaled.max(1)))
+            }
+            other => other,
+        };
         hand.decisions_audit.push(HeroDecisionAudit {
             street: street_enum.as_str().to_string(),
             spot_id: fs.spot_id,
@@ -537,7 +545,7 @@ pub fn step_spar_hand(
         });
         let probs = cached.solved_root.combo_probs_for_observed_action(ha);
         let combos = cached.solved_root.combos.clone();
-        apply_postflop_action(&mut hand, ha, &label, Some((&combos, &probs)))?;
+        apply_postflop_action(&mut hand, ha_orig, &label, Some((&combos, &probs)))?;
     }
 
     advance_until_hero_or_end(rt, &mut hand)?;

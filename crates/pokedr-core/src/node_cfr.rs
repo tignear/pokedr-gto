@@ -81,10 +81,17 @@ impl RakeConfig {
 
     #[inline]
     pub fn rake_for_pot(&self, pot: u32, is_preflop_fold: bool) -> f32 {
+        self.rake_for_pot_f64(pot as f64, is_preflop_fold) as f32
+    }
+
+    /// Exact continuous `f64` capped rake without integer-chip rounding, preserving strict
+    /// chip-unit scale invariance across continuous utility-curve knot evaluations.
+    #[inline]
+    pub fn rake_for_pot_f64(&self, pot: f64, is_preflop_fold: bool) -> f64 {
         if !self.is_raked() || (self.no_flop_no_drop && is_preflop_fold) {
             return 0.0;
         }
-        ((pot as f64) * (self.rate as f64)).min(self.cap as f64) as f32
+        (pot.max(0.0) * (self.rate as f64)).min(self.cap as f64)
     }
 
     /// Right-derivative `dR/dP` at total pot `pot` (`rate` while uncapped, `0.0` once capped or disabled).

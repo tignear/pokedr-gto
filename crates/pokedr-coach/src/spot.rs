@@ -417,23 +417,37 @@ impl CanonicalSpot {
         fgs_override: Option<u8>,
         max_allin_override: Option<usize>,
     ) -> MttPreflopSpot {
+        // Normalize all preflop chip units to `PREFLOP_NORM_BB = 1000` (0.001 BB resolution),
+        // eliminating integer rounding and ULP drift across arbitrary blind units (e.g. `bb=100`,
+        // `$0.50/$1` `bb=200`, tournament `bb=560/2000`) while maximizing preflop tree cache hits.
+        const PREFLOP_NORM_BB: u32 = 1000;
+        let scale = PREFLOP_NORM_BB as f64 / self.bb.max(1) as f64;
+        let scale_u32 = |chips: u32| -> u32 { (chips as f64 * scale).round() as u32 };
+        let norm_sb = if self.sb > 0 { scale_u32(self.sb).max(1) } else { 0 };
+        let norm_ante = if self.ante > 0 { scale_u32(self.ante).max(1) } else { 0 };
+        let norm_bb_ante = if self.bb_ante > 0 { scale_u32(self.bb_ante).max(1) } else { 0 };
+
         let p = preset_override.unwrap_or(&self.preset);
         let fgs = fgs_override.unwrap_or(self.fgs_depth);
         let payouts = p.solver_payouts_for(self.stacks.len());
         let k = self.leading_prunable_folds();
-        let mut stacks = self.stacks.clone();
+        let mut stacks: Vec<u32> = self
+            .stacks
+            .iter()
+            .map(|&s| scale_u32(s).max(1))
+            .collect();
         let mut dead_pot = 0u32;
         for s in stacks.iter_mut().take(k) {
-            let ia = self.ante.min(*s);
+            let ia = norm_ante.min(*s);
             *s -= ia;
             dead_pot += ia;
         }
         let mut spot = MttPreflopSpot::new(
             stacks,
-            self.sb,
-            self.bb,
-            self.ante,
-            self.bb_ante,
+            norm_sb,
+            PREFLOP_NORM_BB,
+            norm_ante,
+            norm_bb_ante,
             payouts,
         )
         .with_fgs_depth(fgs)
@@ -491,14 +505,28 @@ impl CanonicalSpot {
         // Apply rake unless an explicit unraked preset override was requested.
         let effective_rake = if let Some(ov) = preset_override {
             if ov.default_rake_rate > 0.0 && ov.default_rake_cap_bb > 0.0 {
-                RakeConfig::new(ov.default_rake_rate, ov.default_rake_cap_bb * self.bb as f32)
-                    .unwrap_or(RakeConfig::NONE)
-                    .with_no_flop_no_drop(ov.default_no_flop_no_drop)
+                RakeConfig::new(
+                    ov.default_rake_rate,
+                    ov.default_rake_cap_bb * PREFLOP_NORM_BB as f32,
+                )
+                .unwrap_or(RakeConfig::NONE)
+                .with_no_flop_no_drop(ov.default_no_flop_no_drop)
             } else {
                 RakeConfig::NONE
             }
+        } else if self.rake.is_raked() {
+            let norm_cap = if self.rake_cap_bb.is_infinite() {
+                f32::INFINITY
+            } else if self.rake_cap_bb > 0.0 {
+                self.rake_cap_bb * PREFLOP_NORM_BB as f32
+            } else {
+                (self.rake.cap as f64 * scale) as f32
+            };
+            RakeConfig::new(self.rake.rate, norm_cap)
+                .unwrap_or(RakeConfig::NONE)
+                .with_no_flop_no_drop(self.rake.no_flop_no_drop)
         } else {
-            self.rake
+            RakeConfig::NONE
         };
         spot.rake = effective_rake;
         spot.initial_folded_seats = k;
@@ -1130,5 +1158,51 @@ mod tests {
         });
         let limped = make_spot(with_limp);
         assert!(limped.build_mtt_spot(None, None, Some(2)).allow_sb_limp);
+    }
+
+    #[test]
+    fn build_mtt_spot_is_invariant_to_chip_unit_scale() {
+        let mk = |bb: u32| {
+            CanonicalSpot::from_input(SpotInput {
+                preset: "t4_normal".to_string(),
+                custom_payouts: None,
+                table: TableSpec {
+                    stacks_bb: None,
+                    stacks: Some(vec![100 * bb; 6]),
+                    level: None,
+                    sb: Some(bb / 2),
+                    bb: Some(bb),
+                    ante: Some(0),
+                    bb_ante: Some(0),
+                    fgs_depth: None,
+                    allow_any_seat_limp: None,
+                    rake_rate: None,
+                    rake_cap_bb: None,
+                    no_flop_no_drop: None,
+                    open_size_bb: Some(2.5),
+                },
+                hero: HeroSpec {
+                    seat: "UTG".to_string(),
+                    hand: "ThAh".to_string(),
+                },
+                street: SpotStreet::Preflop,
+                preflop_history: vec![],
+                postflop: None,
+            })
+            .unwrap()
+            .build_mtt_spot(None, None, Some(2))
+        };
+        let s100 = mk(100);
+        let s200 = mk(200);
+        let s560 = mk(560);
+        assert_eq!(s100.big_blind, 1000);
+        assert_eq!(s100.stacks, s200.stacks);
+        assert_eq!(s100.stacks, s560.stacks);
+        assert_eq!(s100.small_blind, s200.small_blind);
+        assert_eq!(s100.small_blind, s560.small_blind);
+        assert_eq!(s100.big_blind, s200.big_blind);
+        assert_eq!(s100.big_blind, s560.big_blind);
+        assert_eq!(s100.rake, s200.rake);
+        assert_eq!(s100.rake, s560.rake);
     }
 }

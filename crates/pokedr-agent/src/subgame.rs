@@ -1315,6 +1315,7 @@ fn solve_postflop_subgame_inner(
     );
 
     let mut abstraction = postflop_abstraction_for_spot(street, config.mode, spr);
+    abstraction.min_bet = state.big_blind.max(1);
     // When facing a bet or raise (`to_call > 0`), ALWAYS allow at least TWO raise levels from the
     // current root (`hero raise -> villain re-raise/shove`). Without villain's counter-raise
     // branch, an accurate Turn ValueNet lets OOP exploit the truncated tree by raising/3-betting
@@ -1946,6 +1947,7 @@ pub fn solve_street_anchored_subgame_with_plan_and_deadline(
     );
 
     let mut abstraction = postflop_abstraction_for_spot(street, config.mode, spr);
+    abstraction.min_bet = street_start_state.big_blind.max(1);
     // Allow at least one counter-raise past any observed non-all-in raise on this street
     // without blowing up the entire tree with 4+ raise depths on Turn/Flop.
     let last_is_all_in = matches!(forced_path.last(), Some(ActionKind::AllIn { .. }));

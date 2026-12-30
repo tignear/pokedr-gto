@@ -475,12 +475,13 @@ fn build_table_dynamics(
     })
 }
 
-/// Walk `preflop_history` through a solved `MttPreflopSolution`, returning `(node_key, pot_chips, to_call_chips)`.
+/// Walk `preflop_history` through a solved `MttPreflopSolution`, returning `(node_key, pot_chips_in_sol_units, to_call_chips_in_sol_units)`.
 pub fn walk_preflop_history(
     sol: &MttPreflopSolution,
     canonical: &CanonicalSpot,
 ) -> Result<(String, u32, u32), String> {
-    let n = canonical.stacks.len();
+    let n = sol.spot.stacks.len();
+    let sol_bb = sol.spot.big_blind.max(1);
     let pruned = sol.spot.initial_folded_seats;
     let (mut total_commits, mut live_bets) = sol.spot.posted_commits_and_live();
     let mut key = String::new();
@@ -510,32 +511,30 @@ pub fn walk_preflop_history(
         let act_label = if let Some(to_bb) = step.to_bb {
             format!("{}({:.1}BB)", step.action, to_bb)
         } else if let Some(to_chips) = step.to_chips {
-            format!("{}({:.1}BB)", step.action, to_chips as f64 / canonical.bb as f64)
+            format!("{}({:.1}BB)", step.action, to_chips as f64 / canonical.bb.max(1) as f64)
         } else {
             step.action.clone()
         };
-        let a_idx = match_preflop_action_str(&act_label, &dec.actions, canonical.bb).ok_or_else(
-            || {
-                let avail: Vec<String> = dec
-                    .actions
-                    .iter()
-                    .map(|&a| format_mtt_action(a, canonical.bb))
-                    .collect();
-                format!(
-                    "preflop_history step {step_idx} action {:?} not matched at {} (available: {:?})",
-                    step.action, dec.seat_name, avail
-                )
-            },
-        )?;
+        let a_idx = match_preflop_action_str(&act_label, &dec.actions, sol_bb).ok_or_else(|| {
+            let avail: Vec<String> = dec
+                .actions
+                .iter()
+                .map(|&a| format_mtt_action(a, sol_bb))
+                .collect();
+            format!(
+                "preflop_history step {step_idx} action {:?} not matched at {} (available: {:?})",
+                step.action, dec.seat_name, avail
+            )
+        })?;
         let ma = dec.actions[a_idx];
         let seat = dec.seat;
-        let max_live = live_bets[seat] + canonical.stacks[seat].saturating_sub(total_commits[seat]);
+        let max_live = live_bets[seat] + sol.spot.stacks[seat].saturating_sub(total_commits[seat]);
         let highest_live = live_bets.iter().copied().max().unwrap_or(0);
         match ma {
             MttPreflopAction::Fold | MttPreflopAction::Check => {}
             MttPreflopAction::Call => {
                 let add = highest_live.saturating_sub(live_bets[seat]).min(
-                    canonical.stacks[seat].saturating_sub(total_commits[seat]),
+                    sol.spot.stacks[seat].saturating_sub(total_commits[seat]),
                 );
                 live_bets[seat] += add;
                 total_commits[seat] += add;
@@ -566,7 +565,7 @@ pub fn walk_preflop_history(
     let highest_live = live_bets.iter().copied().max().unwrap_or(0);
     let hero_live = live_bets.get(canonical.hero_seat).copied().unwrap_or(0);
     let to_call_chips = highest_live.saturating_sub(hero_live).min(
-        canonical.stacks[canonical.hero_seat].saturating_sub(total_commits[canonical.hero_seat]),
+        sol.spot.stacks[canonical.hero_seat].saturating_sub(total_commits[canonical.hero_seat]),
     );
     let _ = n;
     Ok((key, pot_chips, to_call_chips))
@@ -626,7 +625,9 @@ fn analyze_preflop(
         Arc::clone(&base_gto)
     };
 
-    let (node_key, pot_chips, _to_call) = walk_preflop_history(&sol, canonical)?;
+    let sol_bb = sol.spot.big_blind.max(1);
+    let sol_scale = sol_bb as f64 / canonical.bb.max(1) as f64;
+    let (node_key, pot_chips_sol, _to_call_sol) = walk_preflop_history(&sol, canonical)?;
     let dec = sol.decision(&node_key).ok_or_else(|| {
         format!(
             "target preflop node key={node_key:?} is terminal or unreachable; check preflop_history"
@@ -662,19 +663,24 @@ fn analyze_preflop(
         .map(|(i, _)| i)
         .unwrap_or(0);
     let eff_chips = hero_s.min(canonical.stacks[main_opp_idx]);
-    let table_dynamics = build_table_dynamics(canonical, pot_chips, eff_chips, None)?;
+    let pot_chips_orig = (pot_chips_sol as f64 / sol_scale).round() as u32;
+    let table_dynamics = build_table_dynamics(canonical, pot_chips_orig, eff_chips, None)?;
 
-    // Exact baseline RP quantities for physical decomposition (on true hand-start `canonical.stacks`)
-    let canonical_stacks_f: Vec<f64> = canonical.stacks.iter().map(|&s| s as f64).collect();
+    // Exact baseline RP quantities for physical decomposition (scaled into `sol.spot` chip units)
+    let sol_stacks_f: Vec<f64> = canonical
+        .stacks
+        .iter()
+        .map(|&s| s as f64 * sol_scale)
+        .collect();
     let start_u = sol
         .spot
-        .eval_equities(&canonical_stacks_f)
+        .eval_equities(&sol_stacks_f)
         .ok()
         .map(|v| v[canonical.hero_seat])
         .unwrap_or(sol.starting_equities[canonical.hero_seat]);
     // Scale factor from preflop solver utility `u` to output EV unit (`pt` for RP, `bb` for Cash/ChipEV).
     let preflop_ev_scale = if canonical.preset.is_chipev {
-        sol.spot.total_table_chips() / canonical.bb as f64
+        sol.spot.total_table_chips() / sol_bb as f64
     } else {
         1.0
     };
@@ -686,11 +692,11 @@ fn analyze_preflop(
         }
     };
 
-    let mut win_uncontested_stacks: Vec<f64> = canonical.stacks.iter().map(|&s| s as f64).collect();
-    let dead_per_other = pot_chips as f64 / canonical.stacks.len().max(2) as f64;
+    let mut win_uncontested_stacks = sol_stacks_f.clone();
+    let dead_per_other = pot_chips_sol as f64 / canonical.stacks.len().max(2) as f64;
     for (i, st) in win_uncontested_stacks.iter_mut().enumerate() {
         if i == canonical.hero_seat {
-            *st += pot_chips as f64;
+            *st += pot_chips_sol as f64;
         } else {
             *st = (*st - dead_per_other).max(1.0);
         }
@@ -703,7 +709,7 @@ fn analyze_preflop(
         .unwrap_or(start_u);
     let immediate_win_gain_pt = round3((u_win_uncontested - start_u) * preflop_ev_scale);
 
-    let mut bust_stacks: Vec<f64> = canonical.stacks.iter().map(|&s| s as f64).collect();
+    let mut bust_stacks = sol_stacks_f.clone();
     bust_stacks[main_opp_idx] += bust_stacks[canonical.hero_seat];
     bust_stacks[canonical.hero_seat] = 0.0;
     let u_bust = sol
@@ -714,7 +720,7 @@ fn analyze_preflop(
         .unwrap_or(0.0);
     let bust_loss_pt = round3((u_bust - start_u) * preflop_ev_scale);
 
-    let mut dbl_stacks: Vec<f64> = canonical.stacks.iter().map(|&s| s as f64).collect();
+    let mut dbl_stacks = sol_stacks_f;
     let clash = dbl_stacks[canonical.hero_seat].min(dbl_stacks[main_opp_idx]);
     dbl_stacks[canonical.hero_seat] += clash;
     dbl_stacks[main_opp_idx] = (dbl_stacks[main_opp_idx] - clash).max(0.0);
@@ -741,7 +747,7 @@ fn analyze_preflop(
     let mut action_rows = Vec::with_capacity(n_acts);
     let mut hero_freqs_map = BTreeMap::new();
     for a in 0..n_acts {
-        let label = format_mtt_action(dec.actions[a], canonical.bb);
+        let label = format_mtt_action(dec.actions[a], sol_bb);
         let freq = dec.action_probs[a * NUM_CLASSES_169 + c] as f64;
         let u = dec.action_ev_169[a * NUM_CLASSES_169 + c];
         let rp_ev = u_to_out_ev(u);
@@ -776,16 +782,14 @@ fn analyze_preflop(
     }
 
     let (chosen_action, ev_loss_pt, severity) = if let Some(raw_act) = hero_action_raw {
-        let idx = match_preflop_action_str(raw_act, &dec.actions, canonical.bb).ok_or_else(
-            || {
-                let avail: Vec<String> = dec
-                    .actions
-                    .iter()
-                    .map(|&a| format_mtt_action(a, canonical.bb))
-                    .collect();
-                format!("hero_action {raw_act:?} did not match any legal action ({avail:?})")
-            },
-        )?;
+        let idx = match_preflop_action_str(raw_act, &dec.actions, sol_bb).ok_or_else(|| {
+            let avail: Vec<String> = dec
+                .actions
+                .iter()
+                .map(|&a| format_mtt_action(a, sol_bb))
+                .collect();
+            format!("hero_action {raw_act:?} did not match any legal action ({avail:?})")
+        })?;
         let loss = action_rows[idx].ev_loss_pt;
         (
             Some(action_rows[idx].action.clone()),
@@ -800,16 +804,16 @@ fn analyze_preflop(
         hand: format!("{}{}", canonical.hero_cards.0, canonical.hero_cards.1),
         hand_class: class169_label(c),
         chosen_action,
-        best_action: format_mtt_action(dec.actions[best_a_idx], canonical.bb),
+        best_action: format_mtt_action(dec.actions[best_a_idx], sol_bb),
         ev_loss_pt,
         severity,
         actions: action_rows,
     };
 
-    let overall_freqs = preflop_overall_freqs_map(dec, canonical.bb);
-    let neighbor_hands = build_preflop_neighbors(dec, c, canonical.bb, preflop_ev_scale);
-    let category_buckets = build_preflop_category_buckets(dec, canonical.bb);
-    let simplification_candidates = preflop_simplification_candidates(dec, c, canonical.bb);
+    let overall_freqs = preflop_overall_freqs_map(dec, sol_bb);
+    let neighbor_hands = build_preflop_neighbors(dec, c, sol_bb, preflop_ev_scale);
+    let category_buckets = build_preflop_category_buckets(dec, sol_bb);
+    let simplification_candidates = preflop_simplification_candidates(dec, c, sol_bb);
 
     // Contrastive diffs (compare ICM OR raked cash against unraked ChipEV baseline)
     let diff_iters = iters.min(80);
@@ -830,7 +834,7 @@ fn analyze_preflop(
                     dec,
                     cd,
                     c,
-                    canonical.bb,
+                    cev_sol.spot.big_blind.max(1),
                     &hero_freqs_map,
                     &overall_freqs,
                 )
@@ -867,7 +871,7 @@ fn analyze_preflop(
                     dec,
                     sd,
                     c,
-                    canonical.bb,
+                    st_sol.spot.big_blind.max(1),
                     &hero_freqs_map,
                     &overall_freqs,
                 )
@@ -1102,23 +1106,57 @@ fn analyze_postflop(
     let hero_is_oop = canonical.hero_seat == leaf.oop_seat;
     let hero_hunl_seat = if hero_is_oop { Seat::Bb } else { Seat::Sb };
 
-    // Build Flop root `HunlState` directly from `MttReachedFlopLeaf`
+    // Normalize all postflop chip units to `POSTFLOP_NORM_BB = 100` (matching `pokedr-agent`'s
+    // canonical HUNL unit used by `sizing_prior`'s `pot / 1000.0` feature and `subgame.rs`'s
+    // `min_bet`), guaranteeing exact scale-invariance across arbitrary stakes (`bb=100`,
+    // `$0.50/$1` `bb=200`, tournament `bb=560/2000`, etc.).
+    const POSTFLOP_NORM_BB: u32 = 100;
+    let leaf_norm_scale = POSTFLOP_NORM_BB as f64 / pf_sol.spot.big_blind.max(1) as f64;
+    let norm_scale = POSTFLOP_NORM_BB as f64 / canonical.bb.max(1) as f64;
+    let scale_leaf = |chips: u32| -> u32 { (chips as f64 * leaf_norm_scale).round() as u32 };
+    let scale_orig = |chips: u32| -> u32 { (chips as f64 * norm_scale).round() as u32 };
+    let norm_sb = scale_orig(canonical.sb).max(1);
+    let norm_bb = POSTFLOP_NORM_BB;
+    let norm_pot = scale_leaf(leaf.pot).max(1);
+    let norm_oop_stack = scale_leaf(leaf.oop_stack);
+    let norm_ip_stack = scale_leaf(leaf.ip_stack);
+    let norm_base_rem_stacks: Vec<f64> = leaf
+        .base_rem_stacks
+        .iter()
+        .map(|&s| s * leaf_norm_scale)
+        .collect();
+    let norm_rake = if canonical.rake.is_raked() {
+        let cap_norm = if canonical.rake_cap_bb.is_infinite() {
+            f32::INFINITY
+        } else if canonical.rake_cap_bb > 0.0 {
+            canonical.rake_cap_bb * POSTFLOP_NORM_BB as f32
+        } else {
+            (canonical.rake.cap as f64 * norm_scale) as f32
+        };
+        pokedr_core::RakeConfig::new(canonical.rake.rate, cap_norm)
+            .unwrap_or(pokedr_core::RakeConfig::NONE)
+            .with_no_flop_no_drop(canonical.rake.no_flop_no_drop)
+    } else {
+        pokedr_core::RakeConfig::NONE
+    };
+
+    // Build Flop root `HunlState` directly from `MttReachedFlopLeaf` (normalized to BB=100 chips)
     let flop_cards = board.cards()[0..3].to_vec();
     let flop_board = Board::new(flop_cards)?;
     let mut state = HunlState {
-        small_blind: canonical.sb,
-        big_blind: canonical.bb,
-        initial_stack: leaf.oop_stack.min(leaf.ip_stack),
+        small_blind: norm_sb,
+        big_blind: norm_bb,
+        initial_stack: norm_oop_stack.min(norm_ip_stack),
         street: HandStreet::Flop,
         board: flop_board.clone(),
-        pot: leaf.pot,
-        sb_stack: leaf.ip_stack,
-        bb_stack: leaf.oop_stack,
+        pot: norm_pot,
+        sb_stack: norm_ip_stack,
+        bb_stack: norm_oop_stack,
         sb_street_commit: 0,
         bb_street_commit: 0,
         sb_total_commit: 0,
         bb_total_commit: 0,
-        last_raise_size: canonical.bb,
+        last_raise_size: norm_bb,
         raises_this_street: 0,
         actions_this_street: 0,
         checks_this_street: 0,
@@ -1144,11 +1182,10 @@ fn analyze_postflop(
         }
     }
 
-    let other_stacks: Vec<f64> = leaf
-        .base_rem_stacks
+    let other_stacks: Vec<f64> = norm_base_rem_stacks
         .iter()
         .enumerate()
-        .filter(|&(i, _)| i != leaf.oop_seat && i != leaf.ip_seat && leaf.base_rem_stacks[i] > 0.0)
+        .filter(|&(i, _)| i != leaf.oop_seat && i != leaf.ip_seat && norm_base_rem_stacks[i] > 0.0)
         .map(|(_, &s)| s)
         .collect();
     let icm_spec = if canonical.preset.is_chipev {
@@ -1161,13 +1198,13 @@ fn analyze_postflop(
             )
             .with_fgs_depth(canonical.fgs_depth)
             .with_blinds(
-                canonical.sb as f64,
-                canonical.bb as f64,
-                canonical.ante as f64,
-                canonical.bb_ante as f64,
+                canonical.sb as f64 * norm_scale,
+                norm_bb as f64,
+                canonical.ante as f64 * norm_scale,
+                canonical.bb_ante as f64 * norm_scale,
             )
             .with_table_seat_order(
-                leaf.base_rem_stacks.clone(),
+                norm_base_rem_stacks,
                 leaf.oop_seat,
                 leaf.ip_seat,
             ),
@@ -1187,7 +1224,7 @@ fn analyze_postflop(
     cfg.turn_budget_ms = turn_budget_ms;
     cfg.river_budget_ms = river_budget_ms;
     cfg.decision_budget_ms = flop_budget_ms.max(turn_budget_ms).max(river_budget_ms) * 2;
-    cfg.rake = canonical.rake;
+    cfg.rake = norm_rake;
     cfg.flop_leaf_evaluator = rt.flop_vnet()?;
     if cfg.flop_leaf_evaluator.is_some() {
         // Loaded coach flop VNets (`flop_end_*.pdrvn`) are Stage-3 `BeforeChance(Flop)` models;
@@ -1329,7 +1366,9 @@ fn analyze_postflop(
 
     let eff_post = target_state.sb_stack.min(target_state.bb_stack);
     let spr = eff_post as f64 / target_state.pot.max(1) as f64;
-    let table_dynamics = build_table_dynamics(canonical, target_state.pot, eff_post, Some(spr))?;
+    let pot_orig = (target_state.pot as f64 / norm_scale).round() as u32;
+    let eff_orig = (eff_post as f64 / norm_scale).round() as u32;
+    let table_dynamics = build_table_dynamics(canonical, pot_orig, eff_orig, Some(spr))?;
 
     let (hero_decision, range_context, simplification_candidates, hero_freqs_map, overall_freqs_map) =
         extract_postflop_facts(
@@ -1639,8 +1678,10 @@ fn solve_postflop_target(
 fn parse_street_actions(
     start_state: &HunlState,
     inputs: &[&PostflopActionInput],
-    bb: u32,
+    orig_bb: u32,
 ) -> Result<Vec<HunlAction>, String> {
+    let norm_bb = start_state.big_blind.max(1);
+    let chip_scale = norm_bb as f64 / orig_bb.max(1) as f64;
     let mut st = start_state.clone();
     let mut out = Vec::with_capacity(inputs.len());
     for inp in inputs {
@@ -1655,9 +1696,9 @@ fn parse_street_actions(
             HunlAction::BetTo(st.max_street_commit(st.to_act))
         } else {
             let amt = if let Some(ch) = inp.amount_chips {
-                ch
+                (ch as f64 * chip_scale).round() as u32
             } else if let Some(b) = inp.amount_bb {
-                (b * bb as f64).round() as u32
+                (b * norm_bb as f64).round() as u32
             } else if let Some(pct) = inp.amount_pct_pot {
                 let frac = if pct > 5.0 { pct / 100.0 } else { pct };
                 (frac * st.pot as f64).round() as u32
@@ -1777,10 +1818,11 @@ fn extract_postflop_facts(
     let n_acts = root.actions.len();
     let n_combos = root.combos.len();
 
+    let postflop_bb = st.big_blind.max(1);
     let action_labels: Vec<String> = root
         .actions
         .iter()
-        .map(|&a| format_postflop_action(a, canonical.bb, st.pot, to_call, max_to))
+        .map(|&a| format_postflop_action(a, postflop_bb, st.pot, to_call, max_to))
         .collect();
 
     let convert_ev = |raw_ev: f32| -> f64 {
@@ -1794,7 +1836,7 @@ fn extract_postflop_facts(
                 .preset
                 .postflop_icm_ev_to_rp(raw_ev as f64, icm.utility_scale, base)
         } else {
-            raw_ev as f64 / canonical.bb as f64
+            raw_ev as f64 / postflop_bb as f64
         }
     };
     let convert_loss = |raw_diff: f32| -> f64 {
@@ -1803,7 +1845,7 @@ fn extract_postflop_facts(
                 .preset
                 .postflop_icm_loss_to_pt(raw_diff as f64, icm.utility_scale)
         } else {
-            (raw_diff as f64 / canonical.bb as f64).max(0.0)
+            (raw_diff as f64 / postflop_bb as f64).max(0.0)
         }
     };
 
@@ -1888,7 +1930,7 @@ fn extract_postflop_facts(
         let idx = match_postflop_action_str(
             raw_act,
             &root.actions,
-            canonical.bb,
+            postflop_bb,
             st.pot,
             to_call,
             max_to,
@@ -2240,7 +2282,7 @@ fn build_postflop_chipev_diff(
     let labels: Vec<String> = cev_root
         .actions
         .iter()
-        .map(|&a| format_postflop_action(a, canonical.bb, st.pot, to_call, max_to))
+        .map(|&a| format_postflop_action(a, st.big_blind.max(1), st.pot, to_call, max_to))
         .collect();
     let probs = cev_root.action_probs_for_hand_on_board(
         Some(&st.board),
@@ -2452,15 +2494,16 @@ pub fn inspect_cached_spot(
                     .solved_root
                     .action_probs_for_hand_on_board(Some(&st.board), c1, c2);
                 let raw_evs = pf.solved_root.action_evs_for_hand(c1, c2);
+                let postflop_bb = st.big_blind.max(1);
                 let mut rows = Vec::new();
                 for (i, &act) in pf.solved_root.actions.iter().enumerate() {
-                    let label = format_postflop_action(act, cached.canonical.bb, st.pot, to_call, max_to);
+                    let label = format_postflop_action(act, postflop_bb, st.pot, to_call, max_to);
                     let rp_ev = raw_evs.get(i).map(|&(_, e)| {
                         if let Some(ref icm) = pf.icm_cfg {
                             let base = if pf.hero_is_oop { icm.oop_baseline } else { icm.ip_baseline };
                             cached.canonical.preset.postflop_icm_ev_to_rp(e as f64, icm.utility_scale, base)
                         } else {
-                            e as f64 / cached.canonical.bb as f64
+                            e as f64 / postflop_bb as f64
                         }
                     });
                     rows.push(serde_json::json!({
@@ -2476,6 +2519,7 @@ pub fn inspect_cached_spot(
                     "actions": rows,
                 }))
             } else if let (Some(sol), Some(key)) = (&cached.preflop_solution, &cached.preflop_node_key) {
+                let sol_bb = sol.spot.big_blind.max(1);
                 let target_key = query.node_key.as_deref().unwrap_or(key.as_str());
                 let dec = sol
                     .decision(target_key)
@@ -2488,7 +2532,7 @@ pub fn inspect_cached_spot(
                     .map(|a| {
                         let u = dec.action_ev_169[a * NUM_CLASSES_169 + c];
                         serde_json::json!({
-                            "action": format_mtt_action(dec.actions[a], cached.canonical.bb),
+                            "action": format_mtt_action(dec.actions[a], sol_bb),
                             "freq": round4(dec.action_probs[a * NUM_CLASSES_169 + c] as f64),
                             "rp_ev": round3(cached.canonical.preset.preflop_u_to_rp(u)),
                             "ev_loss_pt": round3((best_u - u).max(0.0)),
@@ -2513,6 +2557,7 @@ pub fn inspect_cached_spot(
                 .preflop_solution
                 .as_ref()
                 .ok_or_else(|| "class_grid requires a preflop solution".to_string())?;
+            let sol_bb = sol.spot.big_blind.max(1);
             let key = query
                 .node_key
                 .as_deref()
@@ -2537,7 +2582,7 @@ pub fn inspect_cached_spot(
                     }
                 }
                 by_action.insert(
-                    format_mtt_action(ma, cached.canonical.bb),
+                    format_mtt_action(ma, sol_bb),
                     serde_json::json!({
                         "overall_freq": round4(dec.action_freqs[a_idx]),
                         "primary_ge_75pct": pure_or_primary,
@@ -2558,12 +2603,13 @@ pub fn inspect_cached_spot(
                 .preflop_solution
                 .as_ref()
                 .ok_or_else(|| "child_node inspection requires a preflop solution".to_string())?;
+            let sol_bb = sol.spot.big_blind.max(1);
             let target_key = match (query.node_key.as_deref(), query.action_taken.as_deref()) {
                 (Some(base_key), Some(act_str)) => {
                     let base_dec = sol
                         .decision(base_key)
                         .ok_or_else(|| format!("base node {base_key:?} missing"))?;
-                    let a_idx = match_preflop_action_str(act_str, &base_dec.actions, cached.canonical.bb)
+                    let a_idx = match_preflop_action_str(act_str, &base_dec.actions, sol_bb)
                         .ok_or_else(|| format!("action_taken {act_str:?} not matched"))?;
                     let tag = base_dec.actions[a_idx].short_tag();
                     if base_key.is_empty() {
@@ -2581,7 +2627,7 @@ pub fn inspect_cached_spot(
                     let base_dec = sol
                         .decision(base_key)
                         .ok_or_else(|| format!("base node {base_key:?} missing"))?;
-                    let a_idx = match_preflop_action_str(act_str, &base_dec.actions, cached.canonical.bb)
+                    let a_idx = match_preflop_action_str(act_str, &base_dec.actions, sol_bb)
                         .ok_or_else(|| format!("action_taken {act_str:?} not matched"))?;
                     let tag = base_dec.actions[a_idx].short_tag();
                     if base_key.is_empty() {
@@ -2601,8 +2647,8 @@ pub fn inspect_cached_spot(
                 "node_key": target_key,
                 "seat": dec.seat_name,
                 "reach_pct": round2(dec.reach_prob * 100.0),
-                "overall_freqs": preflop_overall_freqs_map(dec, cached.canonical.bb),
-                "category_buckets": build_preflop_category_buckets(dec, cached.canonical.bb),
+                "overall_freqs": preflop_overall_freqs_map(dec, sol_bb),
+                "category_buckets": build_preflop_category_buckets(dec, sol_bb),
             }))
         }
         "bucket_detail" => {
@@ -2618,7 +2664,7 @@ pub fn inspect_cached_spot(
                 let labels: Vec<String> = root
                     .actions
                     .iter()
-                    .map(|&a| format_postflop_action(a, cached.canonical.bb, st.pot, to_call, max_to))
+                    .map(|&a| format_postflop_action(a, st.big_blind.max(1), st.pot, to_call, max_to))
                     .collect();
                 let n_combos = root.combos.len();
                 let mut rows = Vec::new();
@@ -2646,6 +2692,7 @@ pub fn inspect_cached_spot(
                     "sample_combos": rows,
                 }))
             } else if let (Some(sol), Some(key)) = (&cached.preflop_solution, &cached.preflop_node_key) {
+                let sol_bb = sol.spot.big_blind.max(1);
                 let dec = sol.decision(key).ok_or_else(|| "base preflop node missing".to_string())?;
                 let mut rows = Vec::new();
                 for c in 0..NUM_CLASSES_169 {
@@ -2655,7 +2702,7 @@ pub fn inspect_cached_spot(
                     let mut freqs = BTreeMap::new();
                     for (a, &ma) in dec.actions.iter().enumerate() {
                         freqs.insert(
-                            format_mtt_action(ma, cached.canonical.bb),
+                            format_mtt_action(ma, sol_bb),
                             round4(dec.action_probs[a * NUM_CLASSES_169 + c] as f64),
                         );
                     }
@@ -2815,4 +2862,77 @@ fn round3(v: f64) -> f64 {
 }
 fn round4(v: f64) -> f64 {
     (v * 10000.0).round() / 10000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    #[test]
+    fn parse_street_actions_is_invariant_to_original_bb_chip_scale() {
+        let board = Board::from_str("5h6h9s").unwrap();
+        let norm_state = HunlState {
+            small_blind: 50,
+            big_blind: 100,
+            initial_stack: 9250,
+            street: HandStreet::Flop,
+            board,
+            pot: 1650,
+            sb_stack: 9250,
+            bb_stack: 9250,
+            sb_street_commit: 0,
+            bb_street_commit: 0,
+            sb_total_commit: 0,
+            bb_total_commit: 0,
+            last_raise_size: 100,
+            raises_this_street: 0,
+            actions_this_street: 0,
+            checks_this_street: 0,
+            last_aggressor: None,
+            can_donk: false,
+            to_act: Seat::Bb,
+            outcome: pokedr_agent::HandOutcome::Ongoing,
+            history: Vec::new(),
+        };
+
+        let run_for_bb = |orig_bb: u32| {
+            let bet_chips = (5.5 * orig_bb as f64).round() as u32;
+            let raise_chips = (16.5 * orig_bb as f64).round() as u32;
+            let a1 = PostflopActionInput {
+                street: "flop".to_string(),
+                seat: Some("UTG".to_string()),
+                action: "check".to_string(),
+                amount_bb: None,
+                amount_chips: None,
+                amount_pct_pot: None,
+            };
+            let a2 = PostflopActionInput {
+                street: "flop".to_string(),
+                seat: Some("CO".to_string()),
+                action: "bet".to_string(),
+                amount_bb: Some(5.5),
+                amount_chips: Some(bet_chips),
+                amount_pct_pot: None,
+            };
+            let a3 = PostflopActionInput {
+                street: "flop".to_string(),
+                seat: Some("UTG".to_string()),
+                action: "raise".to_string(),
+                amount_bb: Some(16.5),
+                amount_chips: Some(raise_chips),
+                amount_pct_pot: None,
+            };
+            parse_street_actions(&norm_state, &[&a1, &a2, &a3], orig_bb).unwrap()
+        };
+
+        let acts_100 = run_for_bb(100);
+        let acts_200 = run_for_bb(200);
+        let acts_560 = run_for_bb(560);
+        let acts_2000 = run_for_bb(2000);
+        assert_eq!(acts_100, vec![HunlAction::Check, HunlAction::BetTo(550), HunlAction::BetTo(1650)]);
+        assert_eq!(acts_100, acts_200);
+        assert_eq!(acts_100, acts_560);
+        assert_eq!(acts_100, acts_2000);
+    }
 }

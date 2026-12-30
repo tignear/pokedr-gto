@@ -737,12 +737,12 @@ impl LeafUtilityCurve {
         Self::from_utility_fn(leaf_pot, oop_stack, ip_stack, |so, si| {
             // Net extra chips wagered beyond `leaf_pot`: `delta = max(so0 - so, si0 - si, 0)`.
             let extra = (so0 - so).max(si0 - si).max(0.0);
-            let final_pot = (p0 + 2.0 * extra).round() as u32;
-            let r = rake.rake_for_pot(final_pot, false) as f64;
+            let r = rake.rake_for_pot_f64(p0 + 2.0 * extra, false);
             // Winner pays full rake; on exact chop (`so - so0 == si - si0`) split rake 50/50.
             let gain_o = so - so0;
             let gain_i = si - si0;
-            let (ro, ri) = if (gain_o - gain_i).abs() < 1e-6 {
+            let tie_eps = 1e-9 * p0.max(1.0);
+            let (ro, ri) = if (gain_o - gain_i).abs() <= tie_eps {
                 (0.5 * r, 0.5 * r)
             } else if gain_o > gain_i {
                 (r, 0.0)
@@ -1298,11 +1298,11 @@ impl HuUtilityCurve {
         let ic = ip_total_commit as f64;
         Self::from_utility_fn(leaf_pot, oop_stack, ip_stack, |so, si| {
             let extra = (so0 - so).max(si0 - si).max(0.0);
-            let final_pot = (p0 + 2.0 * extra).round() as u32;
-            let r = rake.rake_for_pot(final_pot, false) as f64;
+            let r = rake.rake_for_pot_f64(p0 + 2.0 * extra, false);
             let gain_o = so - so0;
             let gain_i = si - si0;
-            let (ro, ri) = if (gain_o - gain_i).abs() < 1e-6 {
+            let tie_eps = 1e-9 * p0.max(1.0);
+            let (ro, ri) = if (gain_o - gain_i).abs() <= tie_eps {
                 (0.5 * r, 0.5 * r)
             } else if gain_o > gain_i {
                 (r, 0.0)

@@ -186,12 +186,17 @@ pub fn compute_preflop_meta_matrix(
     };
 
     Ok(Some(assemble_preflop_meta_matrix(
-        canonical, gto_dec, dec_ov, dec_cev,
+        canonical,
+        gto_sol.spot.big_blind.max(1),
+        gto_dec,
+        dec_ov,
+        dec_cev,
     )))
 }
 
 fn assemble_preflop_meta_matrix(
     canonical: &CanonicalSpot,
+    sol_bb: u32,
     gto_dec: &MttDecisionSummary,
     ov_dec: &MttDecisionSummary,
     cev_dec: &MttDecisionSummary,
@@ -201,7 +206,7 @@ fn assemble_preflop_meta_matrix(
 
     let ev_for = |dec: &MttDecisionSummary, label: &str| -> f64 {
         for (i, &a) in dec.actions.iter().enumerate() {
-            if format_mtt_action(a, canonical.bb) == label {
+            if format_mtt_action(a, sol_bb) == label {
                 return canonical.preset.preflop_u_to_rp(dec.action_ev_169[i * NUM_CLASSES_169 + c]);
             }
         }
@@ -215,7 +220,7 @@ fn assemble_preflop_meta_matrix(
         (String::new(), String::new(), String::new());
 
     for a in 0..n_acts {
-        let label = format_mtt_action(gto_dec.actions[a], canonical.bb);
+        let label = format_mtt_action(gto_dec.actions[a], sol_bb);
         let e_gto = canonical
             .preset
             .preflop_u_to_rp(gto_dec.action_ev_169[a * NUM_CLASSES_169 + c]);

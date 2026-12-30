@@ -1430,11 +1430,10 @@ fn build_mtt_tree(
 
         let (u_oop_win, u_ip_win, u_oop_win_extra, u_ip_win_extra) = if spot.rake.is_raked() {
             let total_table = spot.total_table_chips();
-            let r_pot = spot.rake.rake_for_pot(pot, false) as f64;
+            let r_pot = spot.rake.rake_for_pot_f64(pot as f64, false);
             let r_ex = spot
                 .rake
-                .rake_for_pot((pot as f64 + 2.0 * risk_extra).round() as u32, false)
-                as f64;
+                .rake_for_pot_f64(pot as f64 + 2.0 * risk_extra, false);
             let mut u_ow: Vec<f64> = s_ow.iter().map(|&s| s / total_table).collect();
             u_ow[oop] = (s_ow[oop] - r_pot).max(0.0) / total_table;
             let mut u_iw: Vec<f64> = s_iw.iter().map(|&s| s / total_table).collect();
@@ -1498,11 +1497,11 @@ fn build_mtt_tree(
             let rake = spot.rake;
             HuUtilityCurve::from_utility_fn(pot, oop_rem, ip_rem, |so, si| {
                 let extra = (so0 - so).max(si0 - si).max(0.0);
-                let final_pot = (p0 + 2.0 * extra).round() as u32;
-                let r = rake.rake_for_pot(final_pot, false) as f64;
+                let r = rake.rake_for_pot_f64(p0 + 2.0 * extra, false);
                 let gain_o = so - so0;
                 let gain_i = si - si0;
-                let (ro, ri) = if (gain_o - gain_i).abs() < 1e-6 {
+                let tie_eps = 1e-9 * p0.max(1.0);
+                let (ro, ri) = if (gain_o - gain_i).abs() <= tie_eps {
                     (0.5 * r, 0.5 * r)
                 } else if gain_o > gain_i {
                     (r, 0.0)
@@ -5945,6 +5944,60 @@ mod tests {
                 dec.actions,
                 dec.action_freqs
             );
+        }
+    }
+
+    #[test]
+    fn raked_preflop_is_scale_invariant_across_chip_units() {
+        let eq_tbl = compute_preflop_equity_table(400, 2026_1231);
+        let mut pvn = PreflopFlopAvgNet::neutral_test_model(&eq_tbl);
+        pvn.version = 3;
+        pvn.icm_v3 = Some(crate::preflop_vnet::PreflopIcmAdapterV3::zero_init(
+            pvn.global_h,
+            pvn.combo_h,
+        ));
+        let mk = |bb: u32| {
+            let mut spot = MttPreflopSpot::new(vec![100 * bb; 3], bb / 2, bb, 0, 0, vec![1.0])
+                .with_rake(
+                    RakeConfig::new(0.05, 4.0 * bb as f32)
+                        .unwrap()
+                        .with_no_flop_no_drop(true),
+                )
+                .with_fgs_depth(0)
+                .with_stack_adaptive_3bet(true)
+                .with_allow_any_seat_limp(false);
+            spot.open_size_bb = 2.5;
+            spot.allow_sb_limp = false;
+            spot.max_allin_players = 2;
+            spot
+        };
+        let sol200 = solve_mtt_preflop(mk(200), &pvn, Some(&eq_tbl), 30).unwrap();
+        let sol400 = solve_mtt_preflop(mk(400), &pvn, Some(&eq_tbl), 30).unwrap();
+        assert_eq!(sol200.decisions.len(), sol400.decisions.len());
+        let scale200 = sol200.spot.total_table_chips() / 200.0;
+        let scale400 = sol400.spot.total_table_chips() / 400.0;
+        for (d2, d4) in sol200.decisions.iter().zip(sol400.decisions.iter()) {
+            assert_eq!(d2.actions.len(), d4.actions.len());
+            for (&f2, &f4) in d2.action_freqs.iter().zip(d4.action_freqs.iter()) {
+                assert!(
+                    (f2 - f4).abs() < 1e-10,
+                    "freq drift at {} vs {}: {f2} vs {f4}",
+                    d2.key,
+                    d4.key
+                );
+            }
+            let su2 = sol200.starting_equities[d2.seat];
+            let su4 = sol400.starting_equities[d4.seat];
+            for (&e2, &e4) in d2.action_ev_169.iter().zip(d4.action_ev_169.iter()) {
+                let bb2 = (e2 - su2) * scale200;
+                let bb4 = (e4 - su4) * scale400;
+                assert!(
+                    (bb2 - bb4).abs() < 1e-9,
+                    "EV drift at {} vs {}: {bb2} vs {bb4}",
+                    d2.key,
+                    d4.key
+                );
+            }
         }
     }
 }
