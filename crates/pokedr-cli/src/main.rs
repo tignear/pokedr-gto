@@ -396,6 +396,14 @@ enum Command {
         flop_game_plan: bool,
         #[arg(long, default_value_t = false, help = "Enable Mode B Live Turn Continuous Sizing + Micro-Turn-Lead Game-Plan optimization")]
         turn_game_plan: bool,
+        #[arg(long, help = "Optional Mode C Flop Sizing Critic (.pdrcr2)")]
+        sizing_prior: Option<PathBuf>,
+        #[arg(long, help = "Optional Mode C Turn Sizing Critic (.pdrcr2)")]
+        turn_sizing_prior: Option<PathBuf>,
+        #[arg(long, help = "Optional path to dump high-BR-gap Flop-End PBS records (.pdrpbs, tag=3) for LBR-guided ReBeL")]
+        dump_hard_pbs: Option<PathBuf>,
+        #[arg(long, default_value_t = 1.5, help = "Minimum LBR gain in BB to harvest a visited Flop-End PBS into --dump-hard-pbs")]
+        hard_pbs_min_gain_bb: f64,
     },
     #[command(about = "Evaluate Flop ValueNet(s) directly against Exact Full-Tree Flop-to-River Nash equilibria (zero variance)")]
     EvalFlopOracle {
@@ -472,6 +480,12 @@ enum Command {
         max_nash_conv_pot: f32,
         #[arg(long, help = "Optional universal selfplay PBS bank (.pdrpbs) to mix with 6-max MTT leaves")]
         selfplay_pbs: Option<PathBuf>,
+        #[arg(long, help = "Optional LBR-harvested hard-PBS bank (.pdrpbs, tag=3) for Gen-1+ ReBeL active learning")]
+        hard_pbs: Option<PathBuf>,
+        #[arg(long, default_value_t = 0.25, help = "Sampling fraction from --hard-pbs when provided")]
+        hard_pbs_frac: f32,
+        #[arg(long, default_value_t = false, help = "Solve paired multi-utility contrast (primary tourney + ChipEV or 2nd regime) on shared trees/boards")]
+        paired_contrast: bool,
         #[arg(long, help = "Optional PDRPFVN2 (.pdrpfvn) to pre-solve realistic 6-max MTT preflop leaf ranges")]
         preflop_vnet: Option<PathBuf>,
         #[arg(long, help = "Optional Flop-End PDRVN016-ICM (.pdrvn, tag=3) to generate fast 1-street 6-regime Flop-Root (tag=30) dataset")]
@@ -621,6 +635,8 @@ enum Command {
         iterations: u32,
         #[arg(long, default_value_t = 0.02, help = "Only display extra decision nodes with equilibrium reach >= min_reach")]
         min_reach: f64,
+        #[arg(long, help = "Optional small ICM 3-bet multiplier over open size (e.g. 2.05) alongside standard 3-bet")]
+        small_3bet_mult: Option<f32>,
     },
     #[command(about = "Generate exact 1,755-Flop-integrated preflop training samples (.pdrpfds) for PreflopFlopAvgNet")]
     GenPreflopAvgDataset {
@@ -649,6 +665,8 @@ enum Command {
         seed: u64,
         #[arg(long, default_value_t = 0.18)]
         explore_eps: f32,
+        #[arg(long, default_value_t = 0.0, help = "Multiplicative ±jitter on postflop pot-fraction bet/raise sizes (e.g. 0.15 for ±15%)")]
+        size_jitter: f32,
         #[arg(long, default_value = "fast")]
         mode: String,
         #[arg(long, help = "Optional PreflopBlueprint (.pdrpf) or 'auto'")]
@@ -657,6 +675,8 @@ enum Command {
         turn_vnet: Option<PathBuf>,
         #[arg(long, help = "Optional Flop ValueNet (.pdrvn)")]
         flop_vnet: Option<PathBuf>,
+        #[arg(long, help = "Optional Mode C Flop Sizing Critic (.pdrcr2) for continuous-sizing selfplay")]
+        sizing_prior: Option<PathBuf>,
         #[arg(long)]
         out_dir: PathBuf,
         #[arg(long, default_value_t = 500)]
@@ -1275,6 +1295,10 @@ fn main() -> Result<(), String> {
             safe_river_vnet,
             flop_game_plan,
             turn_game_plan,
+            sizing_prior,
+            turn_sizing_prior,
+            dump_hard_pbs,
+            hard_pbs_min_gain_bb,
         } => {
             agent_cli::run_eval_lbr(
                 &mode,
@@ -1294,6 +1318,10 @@ fn main() -> Result<(), String> {
                 safe_river_vnet,
                 flop_game_plan,
                 turn_game_plan,
+                sizing_prior,
+                turn_sizing_prior,
+                dump_hard_pbs,
+                hard_pbs_min_gain_bb,
             )?;
         }
         Command::EvalFlopOracle {
@@ -1364,6 +1392,9 @@ fn main() -> Result<(), String> {
             min_reach_frac,
             max_nash_conv_pot,
             selfplay_pbs,
+            hard_pbs,
+            hard_pbs_frac,
+            paired_contrast,
             preflop_vnet,
             flop_end_vnet,
             sizing_prior,
@@ -1379,6 +1410,9 @@ fn main() -> Result<(), String> {
                 min_reach_frac,
                 max_nash_conv_pot,
                 selfplay_pbs,
+                hard_pbs,
+                hard_pbs_frac,
+                paired_contrast,
                 preflop_vnet,
                 flop_end_vnet,
                 sizing_prior,
@@ -1522,6 +1556,7 @@ fn main() -> Result<(), String> {
             fgs_depth,
             iterations,
             min_reach,
+            small_3bet_mult,
         } => {
             agent_cli::run_solve_mtt_preflop(
                 &stacks,
@@ -1534,6 +1569,7 @@ fn main() -> Result<(), String> {
                 fgs_depth,
                 iterations,
                 min_reach,
+                small_3bet_mult,
             )?;
         }
         Command::GenPreflopAvgDataset {
@@ -1561,10 +1597,12 @@ fn main() -> Result<(), String> {
             hands,
             seed,
             explore_eps,
+            size_jitter,
             mode,
             preflop_bp,
             turn_vnet,
             flop_vnet,
+            sizing_prior,
             out_dir,
             log_interval,
         } => {
@@ -1572,10 +1610,12 @@ fn main() -> Result<(), String> {
                 hands,
                 seed,
                 explore_eps,
+                size_jitter,
                 &mode,
                 preflop_bp,
                 turn_vnet,
                 flop_vnet,
+                sizing_prior,
                 out_dir,
                 log_interval,
             )?;

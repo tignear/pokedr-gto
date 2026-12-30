@@ -668,6 +668,14 @@ pub struct TourneyDatasetGenConfig {
     pub min_chance_reach_frac: f32,
     pub max_nash_conv_pot: f32,
     pub selfplay_pbs: Option<Arc<Vec<PbsRecord>>>,
+    /// Optional LBR-harvested hard-PBS bank (`.pdrpbs`, tag=3) for Gen-1+ ReBeL active learning.
+    pub hard_pbs: Option<Arc<Vec<PbsRecord>>>,
+    /// Fraction of trees drawn from `hard_pbs` when provided (default `0.25`).
+    pub hard_pbs_frac: f32,
+    /// When true, solves a paired multi-utility contrast (primary non-ChipEV tourney regime +
+    /// either ChipEV or a distinct second tourney regime on the exact same board, ranges, pot,
+    /// and effective stack, sharing one `.pdrtgrp` source-tree ID).
+    pub paired_contrast: bool,
     /// Optional `PDRPFVN2/3` path to pre-solve realistic Stage-3 6-max MTT preflop ranges at startup.
     pub preflop_vnet: Option<Arc<crate::preflop_vnet::PreflopFlopAvgNet>>,
     /// Optional `Flop-End PDRVN016-ICM` evaluator: when `Some`, solves fast 1-street `BeforeChance(Flop)`
@@ -1158,83 +1166,45 @@ fn pack_tourney_node_sample(
     Some((sample, tc, tc2))
 }
 
-fn solve_single_tourney_tree(
+fn sample_root_from_pbs_bank(
+    bank: &[PbsRecord],
+    max_combos: usize,
+    rng: &mut FastRng,
+) -> Result<(Board, u32, u32, pokedr_core::RangeSpec, pokedr_core::RangeSpec, bool), String> {
+    let rec = &bank[(rng.next_u64() as usize) % bank.len()];
+    let deck = Card::deck();
+    let b_cards: Vec<Card> = rec.board_cards[..3]
+        .iter()
+        .map(|&idx| deck[idx as usize])
+        .collect();
+    let b = Board::new(b_cards)?;
+    let mut belief = BeliefState::uniform();
+    belief.sb_weights.copy_from_slice(&rec.ip_range);
+    belief.bb_weights.copy_from_slice(&rec.oop_range);
+    belief.remove_board_conflicts(&b);
+    let oop = build_suit_symmetric_range(&belief, Seat::Bb, &b, max_combos)?;
+    let ip = build_suit_symmetric_range(&belief, Seat::Sb, &b, max_combos)?;
+    // Normalize pot to 1000 so ICM stack ratios & rake caps are clean integer units
+    let spr = (rec.eff_stack / rec.pot.max(1.0)).clamp(0.6, 25.0);
+    let pot_u = 1000u32;
+    let eff_u = ((pot_u as f32) * spr).round().clamp(500.0, 25_000.0) as u32;
+    Ok((b, pot_u, eff_u, oop, ip, rec.can_donk))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_tourney_tree_for_regime(
     cfg: &TourneyDatasetGenConfig,
-    mtt_leaves: &[MttReachedFlopLeaf],
-    tree_idx: usize,
+    board: &Board,
+    pot: u32,
+    eff_stack: u32,
+    oop_range: &pokedr_core::RangeSpec,
+    ip_range: &pokedr_core::RangeSpec,
+    can_donk: bool,
+    regime_tag: u32,
+    oop_stack: u32,
+    ip_stack: u32,
+    regime: &UtilityRegime,
 ) -> Result<Option<(Vec<(DatasetSample, TourneyCurveRecord, HuTourneyCurveRecord)>, f32)>, String> {
-    let mut rng = FastRng::new(
-        cfg.seed
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(tree_idx as u64 + 1),
-    );
-    let canon = canonical_1755_flops();
-    let stride = 733usize;
-    let f_idx = ((cfg.seed as usize) % canon.len() + tree_idx.wrapping_mul(stride)) % canon.len();
-
-    let use_mtt_leaf = !mtt_leaves.is_empty()
-        && (cfg.selfplay_pbs.is_none() || rng.next_f32() < 0.48);
-
-    let (board, pot, eff_stack, oop_range, ip_range, can_donk) = if use_mtt_leaf {
-        let leaf = &mtt_leaves[(rng.next_u64() as usize) % mtt_leaves.len()];
-        let b = canon[f_idx].0.clone();
-        let all = all_1326_combos();
-        let mut belief = BeliefState::uniform();
-        // Expand 169-class MTT preflop ranges onto 1326 combos + mild suit-symmetric perturbation
-        let mut mult_o = [1.0f32; 169];
-        let mut mult_i = [1.0f32; 169];
-        for c in 0..169 {
-            mult_o[c] = 0.65 + 0.70 * rng.next_f32();
-            mult_i[c] = 0.65 + 0.70 * rng.next_f32();
-        }
-        for (idx, &(c1, c2)) in all.iter().enumerate() {
-            let cls = class169_from_cards(c1, c2);
-            belief.bb_weights[idx] = leaf.oop_range_169[cls].max(0.0) * mult_o[cls];
-            belief.sb_weights[idx] = leaf.ip_range_169[cls].max(0.0) * mult_i[cls];
-        }
-        belief.remove_board_conflicts(&b);
-        let oop = build_suit_symmetric_range(&belief, Seat::Bb, &b, cfg.max_combos)?;
-        let ip = build_suit_symmetric_range(&belief, Seat::Sb, &b, cfg.max_combos)?;
-        // Scale pot/eff cleanly into SPR in [0.8, 12.0] typical of MTT flop leaves
-        let base_spr = (leaf.oop_stack.min(leaf.ip_stack) as f32 / leaf.pot.max(1) as f32)
-            .clamp(0.7, 14.0);
-        let spr = (base_spr * (0.65 + 0.85 * rng.next_f32())).clamp(0.6, 16.0);
-        let pot_u = 1000u32;
-        let eff_u = ((pot_u as f32) * spr).round().clamp(500.0, 20_000.0) as u32;
-        (b, pot_u, eff_u, oop, ip, rng.next_f32() < 0.35)
-    } else if let Some(bank) = &cfg.selfplay_pbs {
-        let rec = &bank[(rng.next_u64() as usize) % bank.len()];
-        let deck = Card::deck();
-        let b_cards: Vec<Card> = rec.board_cards[..3]
-            .iter()
-            .map(|&idx| deck[idx as usize])
-            .collect();
-        let b = Board::new(b_cards)?;
-        let mut belief = BeliefState::uniform();
-        belief.sb_weights.copy_from_slice(&rec.ip_range);
-        belief.bb_weights.copy_from_slice(&rec.oop_range);
-        belief.remove_board_conflicts(&b);
-        let oop = build_suit_symmetric_range(&belief, Seat::Bb, &b, cfg.max_combos)?;
-        let ip = build_suit_symmetric_range(&belief, Seat::Sb, &b, cfg.max_combos)?;
-        // Normalize pot to 1000 so ICM stack ratios & rake caps are clean integer units
-        let spr = (rec.eff_stack / rec.pot.max(1.0)).clamp(0.6, 25.0);
-        let pot_u = 1000u32;
-        let eff_u = ((pot_u as f32) * spr).round().clamp(500.0, 25_000.0) as u32;
-        (b, pot_u, eff_u, oop, ip, rec.can_donk)
-    } else {
-        let b = canon[f_idx].0.clone();
-        let mut belief = BeliefState::uniform();
-        belief.remove_board_conflicts(&b);
-        let oop = build_suit_symmetric_range(&belief, Seat::Bb, &b, cfg.max_combos)?;
-        let ip = build_suit_symmetric_range(&belief, Seat::Sb, &b, cfg.max_combos)?;
-        let spr = (0.7f32.ln() + rng.next_f32() * (12.0f32.ln() - 0.7f32.ln())).exp();
-        let pot_u = 1000u32;
-        let eff_u = ((pot_u as f32) * spr).round().clamp(500.0, 14_000.0) as u32;
-        (b, pot_u, eff_u, oop, ip, rng.next_f32() < 0.4)
-    };
-
-    let (regime_tag, oop_stack, ip_stack, regime) = sample_utility_regime(&mut rng, pot, eff_stack);
-
     // Crisp 2-size Flop + 2-size Turn + 1-size River + 1-raise exact 49x48 tree with automatic
     // All-In snapping (matching exact-flop speed ~10x faster than 3x3x2x2 while preserving full
     // Coercer All-In leverage across low/mid/high SPRs and emitting 6-8 Flop-End leaves per tree!).
@@ -1293,19 +1263,19 @@ fn solve_single_tourney_tree(
     .map_err(|e| format!("tourney TreeBuilder::new failed: {e:?}"))?;
     if is_flop_root_mode {
         if let Some(cr) = cfg.sizing_prior.as_deref() {
-            let icm_opt = match &regime {
+            let icm_opt = match regime {
                 UtilityRegime::Icm(icm) => Some(icm),
                 _ => None,
             };
-            let rake_v = match &regime {
+            let rake_v = match regime {
                 UtilityRegime::Rake(r) => *r,
                 _ => RakeConfig::NONE,
             };
             if let (Ok(po), Ok(pi)) = (
                 cr.propose_flop_plan(
                     &root_state,
-                    &oop_range,
-                    &ip_range,
+                    oop_range,
+                    ip_range,
                     Player::Oop,
                     icm_opt,
                     rake_v,
@@ -1313,8 +1283,8 @@ fn solve_single_tourney_tree(
                 ),
                 cr.propose_flop_plan(
                     &root_state,
-                    &oop_range,
-                    &ip_range,
+                    oop_range,
+                    ip_range,
                     Player::Ip,
                     icm_opt,
                     rake_v,
@@ -1372,11 +1342,11 @@ fn solve_single_tourney_tree(
 
     let mut solver = NodeLocalCfrSolver::new_with_leaf_evaluator(
         tree,
-        oop_range,
-        ip_range,
+        oop_range.clone(),
+        ip_range.clone(),
         cfg.flop_end_vnet.clone(),
     )?;
-    match &regime {
+    match regime {
         UtilityRegime::ChipEv => {}
         UtilityRegime::Icm(icm) => solver.set_icm(icm.clone())?,
         UtilityRegime::Rake(rake) => solver.set_rake(*rake)?,
@@ -1393,7 +1363,7 @@ fn solve_single_tourney_tree(
 
     // Strict non-zero-sum equilibrium convergence filter!
     let exp = solver.exploitability(0)?;
-    let (root_curve, root_hu) = match &regime {
+    let (root_curve, root_hu) = match regime {
         UtilityRegime::ChipEv => (
             LeafUtilityCurve::chipev(pot, eff_stack, 0, 0),
             HuUtilityCurve::chipev(pot, eff_stack, 0, 0),
@@ -1407,8 +1377,6 @@ fn solve_single_tourney_tree(
             HuUtilityCurve::from_rake(*rake, pot, oop_stack, ip_stack, 0, 0),
         ),
     };
-    // Normalize NashConv by average marginal pot utility `(d_o + d_i)/2` so Satellite locked seats
-    // & ChipEV spots are filtered on the exact same dimensionless pot-fraction threshold!
     let avg_d_pot = 0.5 * (root_hu.d_eff_oop + root_hu.d_eff_ip);
     let nash_conv_pot = (exp.nash_conv_chips as f64 / avg_d_pot.max(1e-6)) as f32;
     if !nash_conv_pot.is_finite() || nash_conv_pot > cfg.max_nash_conv_pot {
@@ -1421,7 +1389,7 @@ fn solve_single_tourney_tree(
         let ip_r: Vec<f32> = solver.ip_combos().iter().map(|c| c.weight).collect();
         let mut emitted = Vec::with_capacity(1);
         if let Some(triple) = pack_tourney_node_sample(
-            &board,
+            board,
             pot,
             oop_stack,
             ip_stack,
@@ -1445,7 +1413,7 @@ fn solve_single_tourney_tree(
     let chance_nodes = solver.flop_chance_nodes_cfv(cfg.min_chance_reach_frac)?;
     let mut emitted = Vec::with_capacity(chance_nodes.len());
     for cn in chance_nodes {
-        let (curve, hu_curve) = match &regime {
+        let (curve, hu_curve) = match regime {
             UtilityRegime::ChipEv => (
                 LeafUtilityCurve::chipev(
                     cn.pot,
@@ -1514,6 +1482,151 @@ fn solve_single_tourney_tree(
         }
     }
     Ok(Some((emitted, nash_conv_pot)))
+}
+
+fn solve_single_tourney_tree(
+    cfg: &TourneyDatasetGenConfig,
+    mtt_leaves: &[MttReachedFlopLeaf],
+    tree_idx: usize,
+) -> Result<Option<(Vec<(DatasetSample, TourneyCurveRecord, HuTourneyCurveRecord)>, f32)>, String> {
+    let mut rng = FastRng::new(
+        cfg.seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(tree_idx as u64 + 1),
+    );
+    let canon = canonical_1755_flops();
+    let stride = 733usize;
+    let f_idx = ((cfg.seed as usize) % canon.len() + tree_idx.wrapping_mul(stride)) % canon.len();
+
+    let has_hard = cfg
+        .hard_pbs
+        .as_ref()
+        .is_some_and(|b| !b.is_empty());
+    let hard_p = if has_hard {
+        cfg.hard_pbs_frac.clamp(0.0, 0.90)
+    } else {
+        0.0
+    };
+    let pick_u = rng.next_f32();
+    let (board, pot, eff_stack, oop_range, ip_range, can_donk) = if has_hard && pick_u < hard_p {
+        sample_root_from_pbs_bank(cfg.hard_pbs.as_ref().unwrap(), cfg.max_combos, &mut rng)?
+    } else {
+        // When `hard_pbs` is supplied (default 25%), allocate remaining 75% as 50% self-play /
+        // 25% MTT-Gen0 leaves (mtt share = 1/3 of remainder); otherwise preserve 48% MTT / 52% SP.
+        let mtt_share = if has_hard { 1.0 / 3.0 } else { 0.48 };
+        let use_mtt_leaf = !mtt_leaves.is_empty()
+            && (cfg.selfplay_pbs.is_none() || rng.next_f32() < mtt_share);
+        if use_mtt_leaf {
+            let leaf = &mtt_leaves[(rng.next_u64() as usize) % mtt_leaves.len()];
+            let b = canon[f_idx].0.clone();
+            let all = all_1326_combos();
+            let mut belief = BeliefState::uniform();
+            let mut mult_o = [1.0f32; 169];
+            let mut mult_i = [1.0f32; 169];
+            for c in 0..169 {
+                mult_o[c] = 0.65 + 0.70 * rng.next_f32();
+                mult_i[c] = 0.65 + 0.70 * rng.next_f32();
+            }
+            for (idx, &(c1, c2)) in all.iter().enumerate() {
+                let cls = class169_from_cards(c1, c2);
+                belief.bb_weights[idx] = leaf.oop_range_169[cls].max(0.0) * mult_o[cls];
+                belief.sb_weights[idx] = leaf.ip_range_169[cls].max(0.0) * mult_i[cls];
+            }
+            belief.remove_board_conflicts(&b);
+            let oop = build_suit_symmetric_range(&belief, Seat::Bb, &b, cfg.max_combos)?;
+            let ip = build_suit_symmetric_range(&belief, Seat::Sb, &b, cfg.max_combos)?;
+            let base_spr = (leaf.oop_stack.min(leaf.ip_stack) as f32 / leaf.pot.max(1) as f32)
+                .clamp(0.7, 14.0);
+            let spr = (base_spr * (0.65 + 0.85 * rng.next_f32())).clamp(0.6, 16.0);
+            let pot_u = 1000u32;
+            let eff_u = ((pot_u as f32) * spr).round().clamp(500.0, 20_000.0) as u32;
+            (b, pot_u, eff_u, oop, ip, rng.next_f32() < 0.35)
+        } else if let Some(bank) = &cfg.selfplay_pbs {
+            sample_root_from_pbs_bank(bank, cfg.max_combos, &mut rng)?
+        } else {
+            let b = canon[f_idx].0.clone();
+            let mut belief = BeliefState::uniform();
+            belief.remove_board_conflicts(&b);
+            let oop = build_suit_symmetric_range(&belief, Seat::Bb, &b, cfg.max_combos)?;
+            let ip = build_suit_symmetric_range(&belief, Seat::Sb, &b, cfg.max_combos)?;
+            let spr = (0.7f32.ln() + rng.next_f32() * (12.0f32.ln() - 0.7f32.ln())).exp();
+            let pot_u = 1000u32;
+            let eff_u = ((pot_u as f32) * spr).round().clamp(500.0, 14_000.0) as u32;
+            (b, pot_u, eff_u, oop, ip, rng.next_f32() < 0.4)
+        }
+    };
+
+    if !cfg.paired_contrast {
+        let (regime_tag, oop_stack, ip_stack, regime) =
+            sample_utility_regime(&mut rng, pot, eff_stack);
+        return solve_tourney_tree_for_regime(
+            cfg,
+            &board,
+            pot,
+            eff_stack,
+            &oop_range,
+            &ip_range,
+            can_donk,
+            regime_tag,
+            oop_stack,
+            ip_stack,
+            &regime,
+        );
+    }
+
+    // Shared-tree paired multi-utility contrast batching: solve the EXACT same board, ranges,
+    // pot, and effective stack under two distinct utility regimes sharing one `.pdrtgrp` tree ID!
+    let mut primary = sample_utility_regime(&mut rng, pot, eff_stack);
+    for _ in 0..8 {
+        if primary.0 != 0 {
+            break;
+        }
+        primary = sample_utility_regime(&mut rng, pot, eff_stack);
+    }
+    let contrast = if rng.next_f32() < 0.50 {
+        (0u32, eff_stack, eff_stack, UtilityRegime::ChipEv)
+    } else {
+        let mut alt = sample_utility_regime(&mut rng, pot, eff_stack);
+        for _ in 0..16 {
+            if alt.0 != 0 && alt.0 != primary.0 {
+                break;
+            }
+            alt = sample_utility_regime(&mut rng, pot, eff_stack);
+        }
+        if alt.0 == primary.0 {
+            (0u32, eff_stack, eff_stack, UtilityRegime::ChipEv)
+        } else {
+            alt
+        }
+    };
+
+    let mut all_emitted = Vec::new();
+    let mut nc_sum = 0.0f64;
+    let mut nc_cnt = 0usize;
+    for (tag, os, is, reg) in [primary, contrast] {
+        if let Some((mut rows, nc)) = solve_tourney_tree_for_regime(
+            cfg,
+            &board,
+            pot,
+            eff_stack,
+            &oop_range,
+            &ip_range,
+            can_donk,
+            tag,
+            os,
+            is,
+            &reg,
+        )? {
+            all_emitted.append(&mut rows);
+            nc_sum += nc as f64;
+            nc_cnt += 1;
+        }
+    }
+    if all_emitted.is_empty() || nc_cnt == 0 {
+        Ok(None)
+    } else {
+        Ok(Some((all_emitted, (nc_sum / nc_cnt as f64) as f32)))
+    }
 }
 
 pub fn generate_tourney_flop_end_dataset(
@@ -1625,6 +1738,9 @@ mod tests {
             min_chance_reach_frac: 0.01,
             max_nash_conv_pot: 0.10,
             selfplay_pbs: None,
+            hard_pbs: None,
+            hard_pbs_frac: 0.25,
+            paired_contrast: false,
             preflop_vnet: None,
             flop_end_vnet: None,
             sizing_prior: None,
@@ -1687,6 +1803,51 @@ mod tests {
         let _ = std::fs::remove_file(&tmp_tc2);
         let _ = std::fs::remove_file(&tmp_tgrp);
         let _ = std::fs::remove_file(&tmp_manifest);
+    }
+
+    #[test]
+    fn tourney_dataset_paired_contrast_shares_tree_gid_and_emits_distinct_regimes() {
+        let cfg = TourneyDatasetGenConfig {
+            num_trees: 3,
+            iterations: 36,
+            seed: 20261591,
+            max_combos: 28,
+            min_chance_reach_frac: 0.01,
+            max_nash_conv_pot: 0.12,
+            selfplay_pbs: None,
+            hard_pbs: None,
+            hard_pbs_frac: 0.25,
+            paired_contrast: true,
+            preflop_vnet: None,
+            flop_end_vnet: None,
+            sizing_prior: None,
+        };
+        let tmp_ds = std::env::temp_dir().join("test_tourney_paired_ds.pdrds");
+        let tmp_tc = std::env::temp_dir().join("test_tourney_paired_ds.pdrtc");
+        let stats = generate_tourney_flop_end_dataset(&cfg, &tmp_ds, &tmp_tc, 0).unwrap();
+        assert!(stats.trees_kept >= 2, "expected kept paired trees, got {stats:?}");
+        assert!(stats.end_samples >= 8, "expected paired samples, got {stats:?}");
+        let distinct_regimes = stats.regime_counts.iter().filter(|&&c| c > 0).count();
+        assert!(
+            distinct_regimes >= 2,
+            "paired contrast must emit >= 2 distinct regimes, got {:?}",
+            stats.regime_counts
+        );
+        let tmp_tgrp = tmp_ds.with_extension("pdrtgrp");
+        let tgrp_bytes = std::fs::read(&tmp_tgrp).unwrap();
+        let gids: std::collections::HashSet<u64> = (0..stats.end_samples)
+            .map(|i| u64::from_le_bytes(tgrp_bytes[52 + i * 8..60 + i * 8].try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            gids.len(),
+            stats.trees_kept,
+            "all paired contrast siblings of a tree must share one .pdrtgrp ID"
+        );
+        let _ = std::fs::remove_file(&tmp_ds);
+        let _ = std::fs::remove_file(&tmp_tc);
+        let _ = std::fs::remove_file(tmp_tc.with_extension("pdrtc2"));
+        let _ = std::fs::remove_file(&tmp_tgrp);
+        let _ = std::fs::remove_file(tmp_ds.with_extension("pdrmanifest.json"));
     }
 
     #[test]

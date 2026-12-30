@@ -3,8 +3,8 @@ use pokedr_agent::{
     HunlAgent, HunlState, LbrEstimator, LbrMode, LbrOptions, NUM_CLASSES_169, PreflopBlueprint,
     Seat, SelfPlayConfig, SubgameConfig, all_1326_combos, class169_combo_count,
     class169_from_cards, collect_selfplay_pbs, compute_preflop_equity_table,
-    default_preflop_blueprint, enrich_pdrds_with_equity, evaluate_lbr_with_options,
-    generate_cfv_dataset, load_leaf_evaluator_with_tag, load_pdrpbs_records,
+    default_preflop_blueprint, enrich_pdrds_with_equity, generate_cfv_dataset,
+    load_leaf_evaluator_with_tag, load_pdrpbs_records,
     parse_slumbot_action_string, postflop_abstraction_for_spot, preflop_strategy_with_blueprint,
     solve_preflop_blueprint,
 };
@@ -1414,14 +1414,16 @@ pub fn run_collect_selfplay_pbs(
     hands: usize,
     seed: u64,
     explore_eps: f32,
+    size_jitter: f32,
     mode: &str,
     preflop_bp: Option<PathBuf>,
     turn_vnet: Option<PathBuf>,
     flop_vnet: Option<PathBuf>,
+    sizing_prior: Option<PathBuf>,
     out_dir: PathBuf,
     log_interval: usize,
 ) -> Result<(), String> {
-    let agent_config = build_agent_config(
+    let mut agent_config = build_agent_config(
         mode,
         preflop_bp.as_ref(),
         None,
@@ -1430,10 +1432,15 @@ pub fn run_collect_selfplay_pbs(
         None,
         None,
     )?;
+    if let Some(sp) = sizing_prior.as_ref() {
+        let net = Arc::new(pokedr_agent::AcmSizingPriorNet::load_file(sp)?);
+        agent_config.flop_sizing_prior_net = Some(net);
+    }
     let cfg = SelfPlayConfig {
         num_hands: hands,
         seed,
         explore_eps,
+        size_jitter_frac: size_jitter,
         agent_config,
     };
     let _bank = collect_selfplay_pbs(&cfg, &out_dir, log_interval)?;
@@ -2547,6 +2554,10 @@ pub fn run_eval_lbr(
     safe_river_vnet: Option<PathBuf>,
     flop_game_plan: bool,
     turn_game_plan: bool,
+    sizing_prior: Option<PathBuf>,
+    turn_sizing_prior: Option<PathBuf>,
+    dump_hard_pbs: Option<PathBuf>,
+    hard_pbs_min_gain_bb: f64,
 ) -> Result<(), String> {
     let mut cfg = build_agent_config(
         mode,
@@ -2561,6 +2572,14 @@ pub fn run_eval_lbr(
         cfg.enable_flop_game_plan = true;
     }
     if turn_game_plan {
+        cfg.enable_turn_game_plan = true;
+    }
+    if let Some(sp) = sizing_prior.as_ref() {
+        cfg.flop_sizing_prior_net = Some(Arc::new(pokedr_agent::AcmSizingPriorNet::load_file(sp)?));
+        cfg.enable_flop_game_plan = true;
+    }
+    if let Some(tsp) = turn_sizing_prior.as_ref() {
+        cfg.turn_sizing_prior_net = Some(Arc::new(pokedr_agent::AcmSizingPriorNet::load_file(tsp)?));
         cfg.enable_turn_game_plan = true;
     }
     if let Some(spec) = fixed_iters {
@@ -2608,7 +2627,15 @@ pub fn run_eval_lbr(
         river_runouts: river_runouts.max(1),
     };
     pokedr_agent::subgame::reset_safe_gadget_stats();
-    let rep = evaluate_lbr_with_options(cfg, pairs, seed, opts, log_interval)?;
+    let rep = pokedr_agent::evaluate_lbr_with_hard_pbs(
+        cfg,
+        pairs,
+        seed,
+        opts,
+        log_interval,
+        dump_hard_pbs.as_deref(),
+        hard_pbs_min_gain_bb,
+    )?;
     let sg = pokedr_agent::subgame::snapshot_safe_gadget_stats();
     let names = ["Preflop", "Flop", "Turn", "River"];
     println!(
@@ -3813,6 +3840,9 @@ pub fn run_generate_tourney_dataset(
     min_reach_frac: f32,
     max_nash_conv_pot: f32,
     selfplay_pbs: Option<PathBuf>,
+    hard_pbs: Option<PathBuf>,
+    hard_pbs_frac: f32,
+    paired_contrast: bool,
     preflop_vnet: Option<PathBuf>,
     flop_end_vnet: Option<PathBuf>,
     sizing_prior: Option<PathBuf>,
@@ -3825,6 +3855,18 @@ pub fn run_generate_tourney_dataset(
             let (tag, recs) = pokedr_agent::load_pdrpbs_records(&p)?;
             println!(
                 "tourney-dataset loaded selfplay_pbs={} tag={tag} records={}",
+                p.display(),
+                recs.len()
+            );
+            Some(Arc::new(recs))
+        }
+        None => None,
+    };
+    let hard_bank = match hard_pbs {
+        Some(p) => {
+            let (tag, recs) = pokedr_agent::load_pdrpbs_records(&p)?;
+            println!(
+                "tourney-dataset loaded hard_pbs={} tag={tag} records={} frac={hard_pbs_frac:.2}",
                 p.display(),
                 recs.len()
             );
@@ -3870,6 +3912,9 @@ pub fn run_generate_tourney_dataset(
         min_chance_reach_frac: min_reach_frac,
         max_nash_conv_pot,
         selfplay_pbs: sp_bank,
+        hard_pbs: hard_bank,
+        hard_pbs_frac,
+        paired_contrast,
         preflop_vnet: pfvn,
         flop_end_vnet: fe_vnet,
         sizing_prior: sp_net,
@@ -4144,6 +4189,7 @@ pub fn run_solve_mtt_preflop(
     fgs_depth: u8,
     iterations: u32,
     min_reach: f64,
+    small_3bet_mult: Option<f32>,
 ) -> Result<(), String> {
     let stacks: Vec<u32> = stacks_csv
         .split(',')
@@ -4165,7 +4211,8 @@ pub fn run_solve_mtt_preflop(
         .collect::<Result<Vec<_>, _>>()?;
     let pvn = pokedr_agent::PreflopFlopAvgNet::load_file(preflop_vnet_path)?;
     let spot = pokedr_agent::MttPreflopSpot::new(stacks, sb, bb, ante, bb_ante, payouts)
-        .with_fgs_depth(fgs_depth);
+        .with_fgs_depth(fgs_depth)
+        .with_small_three_bet_mult(small_3bet_mult);
     let sol = pokedr_agent::solve_mtt_preflop(spot, &pvn, None, iterations)?;
     print!("{}", sol.format_summary());
     println!("\nKey Post-Open / Defense Nodes (reach >= {:.1}%):", min_reach * 100.0);

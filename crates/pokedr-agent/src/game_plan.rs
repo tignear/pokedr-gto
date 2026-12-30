@@ -32,10 +32,10 @@ use pokedr_core::acm_do_leaf::{
 use pokedr_core::isomorphism::suit_permutations_preserving_ranges;
 use pokedr_core::{
     ActionAbstraction, ActionKind, BetSizeSpec, Board, Card, ChanceExpansion, ComboWeight,
-    DepthLimit, IcmConfig, LeafUtilityCurve, LeafValueEvaluator, NodeLocalCfrSolver, Player,
-    PublicNodeKind, PublicState, RaisePolicy, RaiseSizeSpec, RakeConfig, RangeSpec,
-    RealCfrAverageStrategy, RealCfrConfig, RealCfrVariant, Street, StreetTemplate, TreeBuilder,
-    TreeTemplate,
+    DepthLimit, PublicTree, HuUtilityCurve, IcmConfig, LeafEvalContext, LeafUtilityCurve,
+    LeafValueEvaluator, NodeLocalCfrSolver, Player, PublicNodeKind, PublicState, RaisePolicy,
+    RaiseSizeSpec, RakeConfig, RangeSpec, RealCfrAverageStrategy, RealCfrConfig, RealCfrVariant,
+    Street, StreetTemplate, TerminalReason, TreeBuilder, TreeTemplate,
 };
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
@@ -795,7 +795,7 @@ fn candidate_hero_plans(hero: Player, can_donk: bool, spr: f32) -> Vec<Candidate
     }
 }
 
-fn base_flop_template(spr: f32) -> TreeTemplate {
+pub(crate) fn base_flop_template(spr: f32) -> TreeTemplate {
     TreeTemplate {
         action_abstraction: ActionAbstraction {
             min_bet: 100,
@@ -1213,7 +1213,489 @@ fn has_small_bet(bets: &[BetSizeSpec]) -> bool {
         .any(|b| matches!(*b, BetSizeSpec::PotFraction(f) if f <= 0.50))
 }
 
+/// Scale-free, affine-invariant AllIn menu eligibility gate shared by Flop & Turn Mode B and
+/// Candidate-Scoring Critics (`PDRCR002`).
+///
+/// Returns `(allow_1s_ai, allow_multi_ai)`:
+/// - Prevents degenerate open-shove-only `1S(AI)` (`Check 99.9% / AllIn 0.1%`) and dead
+///   `0.01%`-usage `2S(x, AI)` branches at mid/high SPR under symmetric high-BF ICM
+///   (e.g. `SPR = 4.83, BF = 2.39`),
+/// - Strictly preserves shallow-SPR push/fold (`SPR <= 1.8..2.5`), Turn jams (`SPR <= 3.5..5.5`),
+///   and asymmetric Big-Stack / PKO / Satellite Coercer jams (`T1` Mystery Bounty, `G7` OOD Sat).
 #[inline]
+pub(crate) fn allin_menu_eligibility(
+    spr: f32,
+    is_turn: bool,
+    hero: Player,
+    curve: Option<&HuUtilityCurve>,
+) -> (bool, bool) {
+    let (is_coercer, is_high_bf_hero) = match curve {
+        Some(c) if !c.is_chipev => {
+            let h_oop = hero == Player::Oop;
+            let ell_h = c.ell_bf_call(h_oop, c.spr);
+            let ell_v = c.ell_bf_call(!h_oop, c.spr);
+            let coercer = (ell_v - ell_h > 0.55) || (c.delta_ko(h_oop) > 0.25);
+            let hi_bf_h = ell_h > 0.30; // BF_hero > exp(0.30) ~= 1.35
+            (coercer, hi_bf_h)
+        }
+        _ => (false, false),
+    };
+    if is_turn {
+        let allow_1s = spr <= 1.8 || (spr <= 2.4 && !is_high_bf_hero) || (is_coercer && spr <= 4.0);
+        let allow_multi =
+            spr <= 3.5 || (spr <= 5.5 && !is_high_bf_hero) || (is_coercer && spr <= 8.5);
+        (allow_1s, allow_multi)
+    } else {
+        let allow_1s = spr <= 1.8 || (spr <= 2.5 && !is_high_bf_hero) || (is_coercer && spr <= 4.0);
+        let allow_multi =
+            spr <= 2.8 || (spr <= 4.0 && !is_high_bf_hero) || (is_coercer && spr <= 7.5);
+        (allow_1s, allow_multi)
+    }
+}
+
+/// Linear frozen-Check leaf wrapper for non-zero-sum ICM candidate evaluation.
+///
+/// At `ctx.pot == frozen_pot` (exclusively the `Check -> Check` leaf of the candidate subgame),
+/// returns exact frozen per-combo linear continuation values from the converged rich reference
+/// equilibrium instead of re-invoking the non-linear ValueNet / River re-solver. This eliminates
+/// BOTH Flop/Turn Stackelberg Braess self-handicapping AND Turn+River re-solving Braess windfalls
+/// (where deleting Hero's bets causes the leaf evaluator to reward collusive check-down under
+/// symmetric high-BF ICM), while delegating all `Bet -> Call` and `Bet -> Raise -> Call` leaves
+/// (`ctx.pot > frozen_pot`) unchanged to `base_eval`.
+#[derive(Debug)]
+pub(crate) struct FrozenCheckLeafEvaluator {
+    base_eval: Arc<dyn LeafValueEvaluator>,
+    frozen_pot: u32,
+    v_o_cond: Vec<f32>,
+    v_i_cond: Vec<f32>,
+    oop_same_ip: Vec<usize>,
+    ip_same_oop: Vec<usize>,
+}
+
+impl FrozenCheckLeafEvaluator {
+    fn new(
+        base_eval: Arc<dyn LeafValueEvaluator>,
+        frozen_pot: u32,
+        v_o_cond: Vec<f32>,
+        v_i_cond: Vec<f32>,
+        oop_combos: &[ComboWeight],
+        ip_combos: &[ComboWeight],
+    ) -> Self {
+        let pair_key = |cw: &ComboWeight| {
+            let (a, b) = (cw.first.index(), cw.second.index());
+            if a < b { (a, b) } else { (b, a) }
+        };
+        let mut ip_map = std::collections::HashMap::with_capacity(ip_combos.len());
+        for (j, cw) in ip_combos.iter().enumerate() {
+            ip_map.insert(pair_key(cw), j);
+        }
+        let mut oop_same_ip = vec![usize::MAX; oop_combos.len()];
+        let mut ip_same_oop = vec![usize::MAX; ip_combos.len()];
+        for (i, cw) in oop_combos.iter().enumerate() {
+            if let Some(&j) = ip_map.get(&pair_key(cw)) {
+                oop_same_ip[i] = j;
+                ip_same_oop[j] = i;
+            }
+        }
+        Self {
+            base_eval,
+            frozen_pot,
+            v_o_cond,
+            v_i_cond,
+            oop_same_ip,
+            ip_same_oop,
+        }
+    }
+
+    #[inline]
+    fn fill_frozen(&self, ctx: &LeafEvalContext<'_>, is_oop: bool, out: &mut [f32]) -> bool {
+        let (vals, same_idx, own_combos, opp_combos, opp_r) = if is_oop {
+            (
+                &self.v_o_cond,
+                &self.oop_same_ip,
+                ctx.oop_combos,
+                ctx.ip_combos,
+                ctx.ip_reach,
+            )
+        } else {
+            (
+                &self.v_i_cond,
+                &self.ip_same_oop,
+                ctx.ip_combos,
+                ctx.oop_combos,
+                ctx.oop_reach,
+            )
+        };
+        if out.len() != vals.len() || own_combos.len() != vals.len() || opp_combos.len() != opp_r.len()
+        {
+            return false;
+        }
+        let mut tot_opp = 0.0f64;
+        let mut card_opp = [0.0f64; 52];
+        for (j, cw) in opp_combos.iter().enumerate() {
+            let w = opp_r[j] as f64;
+            tot_opp += w;
+            card_opp[cw.first.index()] += w;
+            card_opp[cw.second.index()] += w;
+        }
+        for (i, cw) in own_combos.iter().enumerate() {
+            let mut comp = tot_opp - card_opp[cw.first.index()] - card_opp[cw.second.index()];
+            let si = same_idx[i];
+            if si < opp_r.len() {
+                comp += opp_r[si] as f64;
+            }
+            out[i] = vals[i] * (comp.max(0.0) as f32);
+        }
+        true
+    }
+}
+
+impl LeafValueEvaluator for FrozenCheckLeafEvaluator {
+    fn supports_utility_curve(&self) -> bool {
+        self.base_eval.supports_utility_curve()
+    }
+
+    fn supports_hu_utility_curve(&self) -> bool {
+        self.base_eval.supports_hu_utility_curve()
+    }
+
+    fn evaluate_leaf(&self, ctx: &LeafEvalContext<'_>, out: &mut [f32]) -> Result<(), String> {
+        if ctx.pot == self.frozen_pot && self.fill_frozen(ctx, ctx.update_player == Player::Oop, out)
+        {
+            return Ok(());
+        }
+        self.base_eval.evaluate_leaf(ctx, out)
+    }
+
+    fn evaluate_leaf_both(
+        &self,
+        ctx: &LeafEvalContext<'_>,
+        out_oop: &mut [f32],
+        out_ip: &mut [f32],
+    ) -> Result<(), String> {
+        if ctx.pot == self.frozen_pot
+            && self.fill_frozen(ctx, true, out_oop)
+            && self.fill_frozen(ctx, false, out_ip)
+        {
+            return Ok(());
+        }
+        self.base_eval.evaluate_leaf_both(ctx, out_oop, out_ip)
+    }
+
+    fn evaluate_leaf_with_curve(
+        &self,
+        ctx: &LeafEvalContext<'_>,
+        curve: &LeafUtilityCurve,
+        out: &mut [f32],
+    ) -> Result<(), String> {
+        if ctx.pot == self.frozen_pot && self.fill_frozen(ctx, ctx.update_player == Player::Oop, out)
+        {
+            return Ok(());
+        }
+        self.base_eval.evaluate_leaf_with_curve(ctx, curve, out)
+    }
+
+    fn evaluate_leaf_both_with_curve(
+        &self,
+        ctx: &LeafEvalContext<'_>,
+        curve: &LeafUtilityCurve,
+        out_oop: &mut [f32],
+        out_ip: &mut [f32],
+    ) -> Result<(), String> {
+        if ctx.pot == self.frozen_pot
+            && self.fill_frozen(ctx, true, out_oop)
+            && self.fill_frozen(ctx, false, out_ip)
+        {
+            return Ok(());
+        }
+        self.base_eval
+            .evaluate_leaf_both_with_curve(ctx, curve, out_oop, out_ip)
+    }
+
+    fn evaluate_leaf_with_hu_curve(
+        &self,
+        ctx: &LeafEvalContext<'_>,
+        curve: &HuUtilityCurve,
+        out: &mut [f32],
+    ) -> Result<(), String> {
+        if ctx.pot == self.frozen_pot && self.fill_frozen(ctx, ctx.update_player == Player::Oop, out)
+        {
+            return Ok(());
+        }
+        self.base_eval.evaluate_leaf_with_hu_curve(ctx, curve, out)
+    }
+
+    fn evaluate_leaf_both_with_hu_curve(
+        &self,
+        ctx: &LeafEvalContext<'_>,
+        curve: &HuUtilityCurve,
+        out_oop: &mut [f32],
+        out_ip: &mut [f32],
+    ) -> Result<(), String> {
+        if ctx.pot == self.frozen_pot
+            && self.fill_frozen(ctx, true, out_oop)
+            && self.fill_frozen(ctx, false, out_ip)
+        {
+            return Ok(());
+        }
+        self.base_eval
+            .evaluate_leaf_both_with_hu_curve(ctx, curve, out_oop, out_ip)
+    }
+}
+
+/// Pre-solved non-zero-sum ICM Frozen-Check Subgame context shared across all candidate plans
+/// in Role 2 (`IP` or `OOP !can_donk`) on both Flop and Turn.
+pub(crate) struct FrozenCheckSubgame {
+    pub sub_state: PublicState,
+    pub sub_oop: RangeSpec,
+    pub sub_ip: RangeSpec,
+    pub leaf_eval: Arc<dyn LeafValueEvaluator>,
+    /// Reach probability of reaching `sub_state` from the root (`1.0` for OOP / `!can_donk`).
+    pub p_reach: f32,
+    /// Reference solver root EV (in `pot_scale`) and conditional EV at `sub_state` (in `pot_scale`).
+    pub ref_root_ev_pot: f32,
+    pub ref_sub_ev_pot: f32,
+    /// Constant evaluation terminal count (`Leaf | AllIn`) outside the subgame so total complexity
+    /// matches the full tree.
+    pub extra_terminals: usize,
+    /// Whether to prune Villain's `first_bet_sizes` inside the subgame (`true` for `OOP !can_donk`
+    /// so `OOP Check -> IP Check` directly hits the frozen `v_o_cond` continuation vector).
+    pub prune_vil_bets: bool,
+    /// Minimum DCFR+ scout iterations on the compact Frozen-Check Subgame.
+    pub min_scout_iters: u32,
+}
+
+#[inline]
+pub(crate) fn count_eval_terminals(tree: &PublicTree) -> usize {
+    tree.nodes
+        .iter()
+        .filter(|n| {
+            matches!(
+                n.kind,
+                PublicNodeKind::Terminal {
+                    reason: TerminalReason::Leaf | TerminalReason::AllIn
+                }
+            )
+        })
+        .count()
+}
+
+fn count_subtree_eval_terminals(tree: &PublicTree, root_nid: usize) -> usize {
+    let mut stack = vec![root_nid];
+    let mut count = 0usize;
+    while let Some(nid) = stack.pop() {
+        let node = &tree.nodes[nid];
+        if matches!(
+            node.kind,
+            PublicNodeKind::Terminal {
+                reason: TerminalReason::Leaf | TerminalReason::AllIn
+            }
+        ) {
+            count += 1;
+        } else {
+            for &ch in &node.children {
+                stack.push(ch);
+            }
+        }
+    }
+    count
+}
+
+fn legal_joint_mass(
+    oop_combos: &[ComboWeight],
+    ip_combos: &[ComboWeight],
+    oop_r: &[f32],
+    ip_r: &[f32],
+) -> f64 {
+    let pair_key = |cw: &ComboWeight| {
+        let (a, b) = (cw.first.index(), cw.second.index());
+        if a < b { (a, b) } else { (b, a) }
+    };
+    let mut ip_tot = 0.0f64;
+    let mut ip_card = [0.0f64; 52];
+    let mut ip_map = std::collections::HashMap::with_capacity(ip_combos.len());
+    for (j, cw) in ip_combos.iter().enumerate() {
+        let w = ip_r[j] as f64;
+        ip_tot += w;
+        ip_card[cw.first.index()] += w;
+        ip_card[cw.second.index()] += w;
+        ip_map.insert(pair_key(cw), w);
+    }
+    let mut z = 0.0f64;
+    for (i, cw) in oop_combos.iter().enumerate() {
+        let same = ip_map.get(&pair_key(cw)).copied().unwrap_or(0.0);
+        let comp = (ip_tot - ip_card[cw.first.index()] - ip_card[cw.second.index()] + same).max(0.0);
+        z += (oop_r[i] as f64) * comp;
+    }
+    z
+}
+
+/// Build ONE converged rich reference equilibrium for a non-zero-sum ICM Role-2 spot (`IP` or
+/// `OOP !can_donk`) and extract the Frozen-Check Subgame context.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_frozen_check_subgame(
+    ref_tree: PublicTree,
+    pub_state: &PublicState,
+    comp_oop: &RangeSpec,
+    comp_ip: &RangeSpec,
+    hero: Player,
+    pot_scale: f32,
+    ref_iters: u32,
+    min_scout_iters: u32,
+    leaf_eval: Arc<dyn LeafValueEvaluator>,
+    icm: &IcmConfig,
+) -> Result<Option<FrozenCheckSubgame>, String> {
+    if hero == Player::Oop && pub_state.can_donk {
+        return Ok(None);
+    }
+    let mut ref_solver = NodeLocalCfrSolver::new_with_leaf_evaluator(
+        ref_tree,
+        comp_oop.clone(),
+        comp_ip.clone(),
+        Some(Arc::clone(&leaf_eval)),
+    )?;
+    ref_solver.set_icm(icm.clone())?;
+    ref_solver.run_with_progress(
+        RealCfrConfig {
+            iterations: ref_iters,
+            variant: RealCfrVariant::DcfrPlus {
+                alpha: 1.5,
+                gamma: 3.5,
+            },
+            average_strategy: RealCfrAverageStrategy::ReachWeighted,
+        },
+        |_| {},
+    )?;
+
+    let total_ref_terms = count_eval_terminals(ref_solver.tree());
+    if hero == Player::Ip {
+        let r_ip_nid = if ref_solver.tree().nodes[0].state.player == Player::Ip {
+            0usize
+        } else {
+            let Some(chk_idx) = ref_solver
+                .actions_at_node(0)
+                .iter()
+                .position(|a| matches!(a, ActionKind::Check))
+            else {
+                return Ok(None);
+            };
+            let Some(cid) = ref_solver.child_at_node(0, chk_idx) else {
+                return Ok(None);
+            };
+            cid
+        };
+        let ip_acts = ref_solver.actions_at_node(r_ip_nid);
+        let Some(ip_chk_idx) = ip_acts.iter().position(|a| matches!(a, ActionKind::Check)) else {
+            return Ok(None);
+        };
+        let (ro_root, ri_root) = ref_solver.profile_reach_at_node(0)?;
+        let (ro_at_ip, ri_at_ip) = ref_solver.profile_reach_at_node(r_ip_nid)?;
+        let z_root = legal_joint_mass(
+            ref_solver.oop_combos(),
+            ref_solver.ip_combos(),
+            &ro_root,
+            &ri_root,
+        );
+        let z_sub = legal_joint_mass(
+            ref_solver.oop_combos(),
+            ref_solver.ip_combos(),
+            &ro_at_ip,
+            &ri_at_ip,
+        );
+        if z_root <= 1e-12 || z_sub / z_root < 1e-4 {
+            return Ok(None);
+        }
+        let p_reach = (z_sub / z_root).clamp(0.0, 1.0) as f32;
+        let aev = ref_solver.action_ev_at_node(r_ip_nid)?;
+        let n_ip = aev.combos;
+        let mut v_i_cond = vec![0.0f32; n_ip];
+        for c in 0..n_ip {
+            let v = aev.action_major[ip_chk_idx * n_ip + c];
+            v_i_cond[c] = if v.is_finite() { v } else { 0.0 };
+        }
+        let v_o_cond = vec![0.0f32; ref_solver.oop_combos().len()];
+        let sub_oop = RangeSpec::new(
+            ref_solver
+                .oop_combos()
+                .iter()
+                .zip(&ro_at_ip)
+                .map(|(c, &w)| ComboWeight {
+                    first: c.first,
+                    second: c.second,
+                    weight: w.max(1e-12),
+                })
+                .collect(),
+        )?;
+        let sub_ip = comp_ip.clone();
+        let sub_state = ref_solver.tree().nodes[r_ip_nid].state.clone();
+        let ref_root_ev_pot = ref_solver.raw_player_strategy_ev_at_root(Player::Ip)? / pot_scale;
+        let ref_sub_ev_pot = ref_solver.raw_strategy_ev_at_node(r_ip_nid)?.1 / pot_scale;
+        let sub_ref_terms = count_subtree_eval_terminals(ref_solver.tree(), r_ip_nid);
+        let extra_terminals = total_ref_terms.saturating_sub(sub_ref_terms);
+        let frozen_eval: Arc<dyn LeafValueEvaluator> = Arc::new(FrozenCheckLeafEvaluator::new(
+            leaf_eval,
+            sub_state.pot,
+            v_o_cond,
+            v_i_cond,
+            sub_oop.combos(),
+            sub_ip.combos(),
+        ));
+        Ok(Some(FrozenCheckSubgame {
+            sub_state,
+            sub_oop,
+            sub_ip,
+            leaf_eval: frozen_eval,
+            p_reach,
+            ref_root_ev_pot,
+            ref_sub_ev_pot,
+            extra_terminals,
+            prune_vil_bets: false,
+            min_scout_iters,
+        }))
+    } else {
+        // Role 2 OOP (`!can_donk`): freeze OOP's `Check` continuation at node `0`!
+        let oop_acts = ref_solver.actions_at_node(0);
+        let Some(oop_chk_idx) = oop_acts.iter().position(|a| matches!(a, ActionKind::Check)) else {
+            return Ok(None);
+        };
+        let Some(chk_child_nid) = ref_solver.child_at_node(0, oop_chk_idx) else {
+            return Ok(None);
+        };
+        let aev = ref_solver.action_ev_at_node(0)?;
+        let n_oop = aev.combos;
+        let mut v_o_cond = vec![0.0f32; n_oop];
+        for c in 0..n_oop {
+            let v = aev.action_major[oop_chk_idx * n_oop + c];
+            v_o_cond[c] = if v.is_finite() { v } else { 0.0 };
+        }
+        let v_i_cond = vec![0.0f32; ref_solver.ip_combos().len()];
+        let chk_terms = count_subtree_eval_terminals(ref_solver.tree(), chk_child_nid);
+        let extra_terminals = chk_terms.saturating_sub(1);
+        let frozen_eval: Arc<dyn LeafValueEvaluator> = Arc::new(FrozenCheckLeafEvaluator::new(
+            leaf_eval,
+            pub_state.pot,
+            v_o_cond,
+            v_i_cond,
+            comp_oop.combos(),
+            comp_ip.combos(),
+        ));
+        Ok(Some(FrozenCheckSubgame {
+            sub_state: pub_state.clone(),
+            sub_oop: comp_oop.clone(),
+            sub_ip: comp_ip.clone(),
+            leaf_eval: frozen_eval,
+            p_reach: 1.0,
+            ref_root_ev_pot: 0.0,
+            ref_sub_ev_pot: 0.0,
+            extra_terminals,
+            prune_vil_bets: true,
+            min_scout_iters,
+        }))
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
 fn build_and_solve_plan_candidate(
     pub_state: &PublicState,
     comp_oop: &RangeSpec,
@@ -1232,7 +1714,37 @@ fn build_and_solve_plan_candidate(
     leaf_eval: Arc<dyn LeafValueEvaluator>,
     icm: Option<&IcmConfig>,
     rake: RakeConfig,
+    frozen_sub: Option<&FrozenCheckSubgame>,
 ) -> Result<(NodeLocalCfrSolver, f32, usize, f32), String> {
+    let (eff_state, eff_oop, eff_ip, eff_vil_bets, eff_vil_donks, eff_leaf_eval, eff_iters) =
+        if let Some(fsub) = frozen_sub {
+            let vb: &[BetSizeSpec] = if fsub.prune_vil_bets { &[] } else { vil_bets };
+            let vd: &[BetSizeSpec] = if fsub.prune_vil_bets { &[] } else { vil_donks };
+            (
+                &fsub.sub_state,
+                &fsub.sub_oop,
+                &fsub.sub_ip,
+                vb,
+                vd,
+                Arc::clone(&fsub.leaf_eval),
+                scout_iterations.max(fsub.min_scout_iters),
+            )
+        } else {
+            let it = if icm.is_some() {
+                scout_iterations.max(48)
+            } else {
+                scout_iterations
+            };
+            (
+                pub_state,
+                comp_oop,
+                comp_ip,
+                vil_bets,
+                vil_donks,
+                leaf_eval,
+                it,
+            )
+        };
     let plan_stub = FlopGamePlan {
         name: cand.name.clone(),
         hero,
@@ -1240,8 +1752,8 @@ fn build_and_solve_plan_candidate(
         hero_apply_on_donk: cand.hero_apply_on_donk,
         hero_flop_raises: cand.hero_raises.clone(),
         hero_max_raises: scout_max_raises,
-        villain_flop_bets: vil_bets.to_vec(),
-        villain_donk_bets: vil_donks.to_vec(),
+        villain_flop_bets: eff_vil_bets.to_vec(),
+        villain_donk_bets: eff_vil_donks.to_vec(),
         villain_flop_raises: vil_raises.to_vec(),
         villain_max_raises: scout_max_raises,
         scout_hero_ev_pot: 0.0,
@@ -1255,29 +1767,21 @@ fn build_and_solve_plan_candidate(
     let tb = plan_stub.apply_to_tree_builder(tb, spr, None);
     let tree = tb
         .build_from_state(
-            pub_state.clone(),
-            comp_oop.clone(),
-            comp_ip.clone(),
+            eff_state.clone(),
+            eff_oop.clone(),
+            eff_ip.clone(),
             DepthLimit::BeforeChance(Street::Flop),
         )
         .map_err(|e| format!("build_from_state failed in game_plan_v2: {e:?}"))?;
-    let n_leaves = tree
-        .nodes
-        .iter()
-        .filter(|n| {
-            matches!(
-                n.kind,
-                PublicNodeKind::Terminal {
-                    reason: pokedr_core::TerminalReason::Leaf
-                }
-            )
-        })
-        .count();
+    // Honest evaluation terminal count: count BOTH `TerminalReason::Leaf` AND `TerminalReason::AllIn`
+    // so `1S(AI)` receives no free `kappa_leaf` discount and dead `2S(x, AI)` branches pay strictly
+    // higher complexity cost than `1S(x)`!
+    let n_leaves = count_eval_terminals(&tree) + frozen_sub.map_or(0, |f| f.extra_terminals);
     let mut solver = NodeLocalCfrSolver::new_with_leaf_evaluator(
         tree,
-        comp_oop.clone(),
-        comp_ip.clone(),
-        Some(leaf_eval),
+        eff_oop.clone(),
+        eff_ip.clone(),
+        Some(eff_leaf_eval),
     )?;
     if let Some(icm_cfg) = icm {
         solver.set_icm(icm_cfg.clone())?;
@@ -1286,7 +1790,7 @@ fn build_and_solve_plan_candidate(
     }
     solver.run_with_progress(
         RealCfrConfig {
-            iterations: scout_iterations,
+            iterations: eff_iters,
             variant: RealCfrVariant::DcfrPlus {
                 alpha: 1.5,
                 gamma: 3.5,
@@ -1296,7 +1800,16 @@ fn build_and_solve_plan_candidate(
         |_| {},
     )?;
     let hero_ev = solver.raw_player_strategy_ev_at_root(hero)?;
-    let hero_ev_pot = hero_ev / pot_scale;
+    let raw_sub_ev_pot = hero_ev / pot_scale;
+    let hero_ev_pot = if let Some(fsub) = frozen_sub {
+        if fsub.p_reach < 0.9999 {
+            fsub.ref_root_ev_pot + fsub.p_reach * (raw_sub_ev_pot - fsub.ref_sub_ev_pot)
+        } else {
+            raw_sub_ev_pot
+        }
+    } else {
+        raw_sub_ev_pot
+    };
     // Gentle Astra (1 + 2b/P) overbet Anti-Goodhart regularization in Bilevel scoring:
     // zero penalty for bets/raises <= 1.0P and exact AllIn; guards against OOD neural leaf
     // amplification on large non-AllIn Flop overbets AND over-raises (B2 fix!).
@@ -1591,10 +2104,19 @@ pub fn plan_flop_game_tree_v2_with_menu(
     };
 
     // Calibrated Anti-Goodhart Mode B Flop config (lambda=1.5 from Phase 2A-2 Kill #5!)
-    // Trust regions strictly stay inside `v14_champ` / `v15_tourney_gentle` trained Flop support
-    // (`[0.18P, 1.65P]` C-bet, `[0.18P, 1.00P]` Donk, `[0.45P, 1.55P]` Raise; exact AllIn when SPR <= 6.5).
-    // Compact `n_grid=4..5, probe_iters=3` keeps total Pass-1 latency <= GP-v1!
-    let allow_flop_allin = spr <= 6.5;
+    // Trust regions strictly stay inside `v14_champ` / `v16_icm` trained Flop support
+    // (`[0.18P, 1.65P]` C-bet, `[0.18P, 1.00P]` Donk, `[0.45P, 1.55P]` Raise; curve-gated AllIn!).
+    let hu_curve_opt = icm.map(|icm_cfg| {
+        HuUtilityCurve::from_icm(
+            icm_cfg,
+            canon_pub_state.pot,
+            canon_pub_state.oop_stack,
+            canon_pub_state.ip_stack,
+        )
+    });
+    let (allow_1s_ai, allow_multi_ai) =
+        allin_menu_eligibility(spr, false, hero, hu_curve_opt.as_ref());
+    let allow_flop_allin = allow_multi_ai;
     let ag_bet = AntiGoodhartConfig {
         lambda_good: 1.5,
         sigma_vn_base: 0.008,
@@ -1612,6 +2134,7 @@ pub fn plan_flop_game_tree_v2_with_menu(
     let ag_donk = AntiGoodhartConfig {
         trust_max_frac: 1.00,
         n_grid: 4,
+        include_allin: allow_1s_ai,
         ..ag_bet
     };
     let ag_raise = AntiGoodhartConfig {
@@ -1621,6 +2144,68 @@ pub fn plan_flop_game_tree_v2_with_menu(
         ..ag_bet
     };
     let r0_scout_iters = 4u32.min(cfg.scout_iterations.max(1));
+
+    // For non-zero-sum ICM Role-2 spots (`IP` or `OOP !can_donk`), solve ONE compact converged
+    // reference equilibrium (`128` iters on a clean 2-size polarized anchor `[0.25, 0.75]` +
+    // optional `AllIn`) to freeze Villain's root strategy & the `Check -> Check` continuation,
+    // eliminating both Flop & ValueNet Turn+River Braess self-handicapping AND high-BF lag!
+    let frozen_sub: Option<FrozenCheckSubgame> = if let Some(icm_cfg) = icm {
+        if !(hero == Player::Oop && canon_pub_state.can_donk) {
+            let mut ref_bets: Vec<BetSizeSpec> = [0.25f32, 0.75]
+                .into_iter()
+                .filter(|&f| f < spr * 0.92)
+                .map(BetSizeSpec::PotFraction)
+                .collect();
+            if allow_multi_ai || ref_bets.is_empty() {
+                ref_bets.push(BetSizeSpec::AllIn);
+            }
+            ref_bets = canonicalize_bet_list(ref_bets, spr);
+            let ref_plan = FlopGamePlan {
+                name: "IcmRefRich".into(),
+                hero,
+                hero_flop_bets: ref_bets,
+                hero_apply_on_donk: false,
+                hero_flop_raises: std_raise.clone(),
+                hero_max_raises: scout_max_raises,
+                villain_flop_bets: vil_bets.clone(),
+                villain_donk_bets: vil_donks.clone(),
+                villain_flop_raises: base_vil_raises.clone(),
+                villain_max_raises: scout_max_raises,
+                scout_hero_ev_pot: 0.0,
+                scout_leaves: 0,
+                scout_score: 0.0,
+                scout_ms: 0.0,
+                candidate_scores: Vec::new(),
+            };
+            let ref_tb = TreeBuilder::new(tmpl.clone())
+                .map_err(|e| format!("TreeBuilder::new failed in icm_ref: {e:?}"))?;
+            let ref_tree = ref_plan
+                .apply_to_tree_builder(ref_tb, spr, None)
+                .build_from_state(
+                    canon_pub_state.clone(),
+                    comp_oop.clone(),
+                    comp_ip.clone(),
+                    DepthLimit::BeforeChance(Street::Flop),
+                )
+                .map_err(|e| format!("build_from_state failed in icm_ref: {e:?}"))?;
+            build_frozen_check_subgame(
+                ref_tree,
+                &canon_pub_state,
+                &comp_oop,
+                &comp_ip,
+                hero,
+                pot_scale,
+                128,
+                64,
+                Arc::clone(&leaf_eval),
+                icm_cfg,
+            )?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let mut candidate_plans: Vec<CandidatePlanSpec> = Vec::new();
     let mut pre_solved: Vec<(CandidatePlanSpec, NodeLocalCfrSolver, f32, usize, f32)> = Vec::new();
@@ -1684,6 +2269,7 @@ pub fn plan_flop_game_tree_v2_with_menu(
             Arc::clone(&leaf_eval),
             icm,
             rake,
+            None,
         )?;
         ctx = LeafProbeContext::from_solver(&base_solver, Arc::clone(&leaf_eval))?;
 
@@ -1879,6 +2465,7 @@ pub fn plan_flop_game_tree_v2_with_menu(
             Arc::clone(&leaf_eval),
             icm,
             rake,
+            None,
         )?;
         ctx = LeafProbeContext::from_solver(&r0_solver, Arc::clone(&leaf_eval))?;
 
@@ -1944,7 +2531,11 @@ pub fn plan_flop_game_tree_v2_with_menu(
         }
 
         if top_any_lcb <= 0.0 {
-            pre_solved.push((r0_cand, r0_solver, r0_ev, r0_lf, r0_sc));
+            if frozen_sub.is_some() {
+                push_unique_cand(&mut candidate_plans, &pre_solved, r0_cand);
+            } else {
+                pre_solved.push((r0_cand, r0_solver, r0_ev, r0_lf, r0_sc));
+            }
         }
 
         let mut single_peaks: Vec<(f32, BetSizeSpec, f32)> = Vec::new();
@@ -1963,6 +2554,9 @@ pub fn plan_flop_game_tree_v2_with_menu(
 
         // Propose up to 3 continuous 1-size plans + up to 2 continuous 2-size polarized pairs (max 5 trees!)
         for &(_, bs, _) in &single_peaks {
+            if matches!(bs, BetSizeSpec::AllIn) && !allow_1s_ai {
+                continue;
+            }
             push_unique_cand(
                 &mut candidate_plans,
                 &pre_solved,
@@ -2103,7 +2697,7 @@ pub fn plan_flop_game_tree_v2_with_menu(
                     hero_max_raises: cfg.max_raises,
                 },
             ];
-            if allow_flop_allin {
+            if allow_1s_ai {
                 v.push(CandidatePlanSpec {
                     name: "C:1S(AI)".into(),
                     hero_bets: vec![BetSizeSpec::AllIn],
@@ -2135,6 +2729,7 @@ pub fn plan_flop_game_tree_v2_with_menu(
     }
 
     // 2. Single parallel exact Bilevel Verification of the 2-5 continuous ACM-DO candidates!
+    let frozen_sub_ref = frozen_sub.as_ref();
     let par_solved: Result<Vec<(CandidatePlanSpec, NodeLocalCfrSolver, f32, usize, f32)>, String> =
         candidate_plans
             .into_par_iter()
@@ -2157,6 +2752,7 @@ pub fn plan_flop_game_tree_v2_with_menu(
                     Arc::clone(&leaf_eval),
                     icm,
                     rake,
+                    frozen_sub_ref,
                 )?;
                 Ok((cand, s, ev, lf, sc))
             })
@@ -2231,6 +2827,7 @@ pub fn plan_flop_game_tree_v2_with_menu(
                     Arc::clone(&leaf_eval),
                     icm,
                     rake,
+                    frozen_sub_ref,
                 )?;
                 Ok((idx, ev_new, lf_new, sc_new))
             })

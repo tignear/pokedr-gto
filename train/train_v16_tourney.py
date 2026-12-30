@@ -1081,6 +1081,7 @@ def main() -> int:
     parser.add_argument("--backbone-lr", type=float, default=1.2e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--huber-delta", type=float, default=0.05)
+    parser.add_argument("--ce-drift-penalty", type=float, default=4.0)
     parser.add_argument("--range-mean-weight", type=float, default=0.50)
     parser.add_argument("--sobolev-weight", type=float, default=0.25)
     parser.add_argument("--r-own-mask-prob", type=float, default=0.08)
@@ -1465,7 +1466,7 @@ def main() -> int:
         tn_val = eval_tourney(ema_model)
         # Composite score penalizing any ChipEV drift above baseline + prioritizing all 6 tournament regimes
         ce_drift = max(0.0, ce_val - b_ce - 0.0005)
-        score = tn_val["mae"] + 0.35 * ce_val + 4.0 * ce_drift
+        score = tn_val["mae"] + 0.35 * ce_val + args.ce_drift_penalty * ce_drift
         marker = ""
         if score < best_score:
             best_score = score

@@ -33,15 +33,22 @@ struct TomlConfigFile {
 impl Default for CoachConfig {
     fn default() -> Self {
         Self {
-            pfvn_path: discover_model("preflop_flop_avg_v3_icm_gen2.pdrpfvn")
+            pfvn_path: discover_model("preflop_flop_avg_v3_icm_gen3.pdrpfvn")
+                .or_else(|| discover_model("preflop_flop_avg_v3_icm_gen2.pdrpfvn"))
                 .or_else(|| discover_model("preflop_flop_avg_v3_icm.pdrpfvn"))
                 .or_else(|| discover_model("preflop_flop_avg_v4.pdrpfvn")),
-            flop_vnet_path: discover_model("flop_end_v16_icm_v2_ef.pdrvn")
+            flop_vnet_path: discover_model("flop_end_v161_gen1_opt.pdrvn")
+                .or_else(|| discover_model("flop_end_v161_gen1_final.pdrvn"))
+                .or_else(|| discover_model("flop_end_v16_icm_v2_ef.pdrvn"))
                 .or_else(|| discover_model("flop_end_v16_icm_c48_r2.pdrvn"))
                 .or_else(|| discover_model("flop_end_v14u_c48_r2.pdrvn")),
-            flop_critic_path: discover_model("flop_critic_v33_icm.pdrcr2")
+            flop_critic_path: discover_model("flop_critic_v35_icm.pdrcr2")
+                .or_else(|| discover_model("flop_critic_v34_icm.pdrcr2"))
+                .or_else(|| discover_model("flop_critic_v33_icm.pdrcr2"))
                 .or_else(|| discover_model("flop_critic_v31.pdrcr2")),
-            turn_critic_path: discover_model("turn_critic_v33_icm.pdrcr2")
+            turn_critic_path: discover_model("turn_critic_v35_icm.pdrcr2")
+                .or_else(|| discover_model("turn_critic_v34_icm.pdrcr2"))
+                .or_else(|| discover_model("turn_critic_v33_icm.pdrcr2"))
                 .or_else(|| discover_model("turn_critic_v31.pdrcr2")),
             safe_turn_vnet_path: discover_model("turn_root_v9_cont_c48_r2.pdrvn"),
             safe_river_vnet_path: discover_model("river_v6_r2_100k_c48.pdrvn"),

@@ -81,6 +81,9 @@ pub struct MttPreflopSpot {
     pub three_bet_mult_ip: f32,
     /// OOP 3-bet multiplier over the open size (default `3.6`).
     pub three_bet_mult_oop: f32,
+    /// Optional small ICM 3-bet multiplier over the open size (e.g. `2.05` for click-back / ~4.5BB
+    /// small 3-bets alongside the standard IP/OOP 3-bet size). `None` keeps single-size 3-bet trees.
+    pub small_three_bet_mult: Option<f32>,
     /// 4-bet multiplier over the 3-bet size (default `2.35`).
     pub four_bet_mult: f32,
     /// Allow SB limp when folded to SB (standard in modern MTT & HU).
@@ -119,6 +122,7 @@ impl MttPreflopSpot {
             open_size_bb: if avg_bb >= 28.0 { 2.2 } else { 2.0 },
             three_bet_mult_ip: 3.0,
             three_bet_mult_oop: 3.6,
+            small_three_bet_mult: None,
             four_bet_mult: 2.35,
             allow_sb_limp: true,
             allow_any_seat_limp: false,
@@ -165,6 +169,7 @@ impl MttPreflopSpot {
             open_size_bb: if eff_bb >= 28.0 { 2.2 } else { 2.0 },
             three_bet_mult_ip: 3.0,
             three_bet_mult_oop: 3.6,
+            small_three_bet_mult: None,
             four_bet_mult: 2.35,
             allow_sb_limp: true,
             allow_any_seat_limp: false,
@@ -185,6 +190,11 @@ impl MttPreflopSpot {
 
     pub fn with_stack_adaptive_3bet(mut self, enabled: bool) -> Self {
         self.stack_adaptive_3bet = enabled;
+        self
+    }
+
+    pub fn with_small_three_bet_mult(mut self, mult: Option<f32>) -> Self {
+        self.small_three_bet_mult = mult.filter(|m| m.is_finite() && *m > 1.0);
         self
     }
 
@@ -1364,7 +1374,10 @@ fn build_mtt_tree(
         } else {
             0.0
         };
-        let hu_curve = if spot.fgs_depth == 0 {
+        let hu_curve = if spot.fgs_depth <= 1 {
+            // Exact uninterpolated curve for MH-ICM (`fgs_depth == 0`) AND production FGS-1
+            // (`fgs_depth == 1`, ~1ms/leaf), eliminating 17-pt fold/elimination-kink interpolation
+            // drift on deep/3-bet Bubble FGS-1 pots!
             HuUtilityCurve::from_utility_fn(pot, oop_rem, ip_rem, |so, si| {
                 let mut st_s = base_rem.clone();
                 st_s[oop] = so.max(0.0);
@@ -1377,10 +1390,19 @@ fn build_mtt_tree(
         } else {
             let p_f = pot.max(1) as f64;
             let s_f = eff_stack as f64 / p_f;
-            let n_coarse = 17usize;
-            let mut coarse: Vec<(f64, f64, f64)> = Vec::with_capacity(n_coarse);
-            for k in 0..n_coarse {
-                let xi = -s_f + (k as f64 / (n_coarse - 1) as f64) * (1.0 + 2.0 * s_f);
+            let n_coarse = 33usize;
+            let mut xis: Vec<f64> = (0..n_coarse)
+                .map(|k| -s_f + (k as f64 / (n_coarse - 1) as f64) * (1.0 + 2.0 * s_f))
+                .collect();
+            for &anc in &[0.0f64, 0.5, 1.0] {
+                if anc >= -s_f && anc <= 1.0 + s_f {
+                    xis.push(anc);
+                }
+            }
+            xis.sort_by(|a, b| a.total_cmp(b));
+            xis.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
+            let mut coarse: Vec<(f64, f64, f64)> = Vec::with_capacity(xis.len());
+            for xi in xis {
                 let so = (oop_rem as f64 + xi * p_f).max(0.0);
                 let si = (ip_rem as f64 + (1.0 - xi) * p_f).max(0.0);
                 let mut st_s = base_rem.clone();
@@ -1630,6 +1652,22 @@ fn build_mtt_tree(
             } else {
                 three_bet_to < (eff_live as f32 * commit_frac_3b) as u32
             };
+            if let Some(small_mult) = spot.small_three_bet_mult {
+                if small_mult.is_finite() && small_mult > 1.0 {
+                    let small_to = ((st.highest_live_bet as f32 * small_mult).round() as u32
+                        + squeeze_bonus)
+                        .max(min_full_raise_to);
+                    if can_raise
+                        && other_committed_at(small_to) < max_contenders
+                        && active_allin_count + 1 < max_contenders
+                        && small_to < max_live_to
+                        && small_to < (eff_live as f32 * commit_frac_3b) as u32
+                        && small_to < three_bet_to
+                    {
+                        actions.push(MttPreflopAction::ThreeBet(small_to));
+                    }
+                }
+            }
             if can_raise
                 && other_committed_at(three_bet_to) < max_contenders
                 && active_allin_count + 1 < max_contenders
@@ -5451,5 +5489,45 @@ mod tests {
                 "Neon P2-1 flat N=4 p={p_flat} drifted off exact 0.5 uniform: CO F={f0:.6}"
             );
         }
+    }
+
+    #[test]
+    fn small_icm_three_bet_option_conserves_utility_and_passes_g6_audit() {
+        let eq_tbl = compute_preflop_equity_table(400, 2026_1231);
+        let mut pvn = PreflopFlopAvgNet::neutral_test_model(&eq_tbl);
+        pvn.version = 3;
+        pvn.icm_v3 = Some(crate::preflop_vnet::PreflopIcmAdapterV3::zero_init(
+            pvn.global_h,
+            pvn.combo_h,
+        ));
+        let spot = MttPreflopSpot::new(
+            vec![5000, 3500, 2000],
+            50,
+            100,
+            0,
+            100,
+            vec![0.65, 0.35],
+        )
+        .with_small_three_bet_mult(Some(2.05));
+        let sol =
+            solve_mtt_preflop(spot.clone(), &pvn, Some(&eq_tbl), 25).expect("solve with small 3-bet");
+        let sum_ev: f64 = sol.eq_ev.iter().sum();
+        assert!(
+            (sum_ev - 1.0).abs() < 1e-12,
+            "3-max with small 3-bet must conserve pool exactly: sum_ev={sum_ev:.15}"
+        );
+        let has_dual_3b = sol.decisions.iter().any(|d| {
+            d.actions
+                .iter()
+                .filter(|a| matches!(a, MttPreflopAction::ThreeBet(_)))
+                .count()
+                >= 2
+        });
+        assert!(
+            has_dual_3b,
+            "expected decision nodes with both small and standard 3-bet sizes"
+        );
+        audit_mtt_leaf_g6_backup(&spot, &pvn, &sol)
+            .expect("G6 audit must pass cleanly with dual 3-bet sizes");
     }
 }
