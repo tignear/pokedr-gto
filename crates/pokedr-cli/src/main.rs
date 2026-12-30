@@ -635,6 +635,8 @@ enum Command {
         iterations: u32,
         #[arg(long, default_value_t = 0.02, help = "Only display extra decision nodes with equilibrium reach >= min_reach")]
         min_reach: f64,
+        #[arg(long, help = "Optional small ICM 3-bet multiplier over open size (e.g. 2.05) alongside standard 3-bet")]
+        small_3bet_mult: Option<f32>,
     },
     #[command(about = "Generate exact 1,755-Flop-integrated preflop training samples (.pdrpfds) for PreflopFlopAvgNet")]
     GenPreflopAvgDataset {
@@ -1554,6 +1556,7 @@ fn main() -> Result<(), String> {
             fgs_depth,
             iterations,
             min_reach,
+            small_3bet_mult,
         } => {
             agent_cli::run_solve_mtt_preflop(
                 &stacks,
@@ -1566,6 +1569,7 @@ fn main() -> Result<(), String> {
                 fgs_depth,
                 iterations,
                 min_reach,
+                small_3bet_mult,
             )?;
         }
         Command::GenPreflopAvgDataset {

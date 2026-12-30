@@ -4189,6 +4189,7 @@ pub fn run_solve_mtt_preflop(
     fgs_depth: u8,
     iterations: u32,
     min_reach: f64,
+    small_3bet_mult: Option<f32>,
 ) -> Result<(), String> {
     let stacks: Vec<u32> = stacks_csv
         .split(',')
@@ -4210,7 +4211,8 @@ pub fn run_solve_mtt_preflop(
         .collect::<Result<Vec<_>, _>>()?;
     let pvn = pokedr_agent::PreflopFlopAvgNet::load_file(preflop_vnet_path)?;
     let spot = pokedr_agent::MttPreflopSpot::new(stacks, sb, bb, ante, bb_ante, payouts)
-        .with_fgs_depth(fgs_depth);
+        .with_fgs_depth(fgs_depth)
+        .with_small_three_bet_mult(small_3bet_mult);
     let sol = pokedr_agent::solve_mtt_preflop(spot, &pvn, None, iterations)?;
     print!("{}", sol.format_summary());
     println!("\nKey Post-Open / Defense Nodes (reach >= {:.1}%):", min_reach * 100.0);
