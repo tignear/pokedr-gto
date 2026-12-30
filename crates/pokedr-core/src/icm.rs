@@ -341,16 +341,23 @@ impl IcmConfig {
         )
     }
 
-    /// Scaled & baseline-shifted ICM terminal utilities `(u_oop, u_ip)` for final stacks.
+    /// Scaled & baseline-shifted terminal utilities in `f64` (including any PKO step bonuses).
     #[inline]
-    pub fn terminal_utilities(&self, oop_end_stack: f64, ip_end_stack: f64) -> (f32, f32) {
+    pub fn terminal_utilities_f64(&self, oop_end_stack: f64, ip_end_stack: f64) -> (f64, f64) {
         let (uo, ui) = self
             .raw_equities(oop_end_stack, ip_end_stack)
             .expect("validated IcmConfig cannot fail equity evaluation");
         (
-            (uo * self.utility_scale - self.oop_baseline) as f32,
-            (ui * self.utility_scale - self.ip_baseline) as f32,
+            uo * self.utility_scale - self.oop_baseline,
+            ui * self.utility_scale - self.ip_baseline,
         )
+    }
+
+    /// Scaled & baseline-shifted ICM terminal utilities `(u_oop, u_ip)` for final stacks.
+    #[inline]
+    pub fn terminal_utilities(&self, oop_end_stack: f64, ip_end_stack: f64) -> (f32, f32) {
+        let (uo, ui) = self.terminal_utilities_f64(oop_end_stack, ip_end_stack);
+        (uo as f32, ui as f32)
     }
 
     /// Compute the exact Bubble Factors `(BF_oop, BF_ip)` for a clash risking `risk_chips`
@@ -366,7 +373,8 @@ impl IcmConfig {
         if risk <= 0.0 {
             return Ok((1.0, 1.0));
         }
-        let mut base = Vec::with_capacity(2 + other_stacks.len());
+        let n_tot = 2 + other_stacks.len();
+        let mut base = Vec::with_capacity(n_tot);
         base.push(oop_stack);
         base.push(ip_stack);
         base.extend_from_slice(other_stacks);
@@ -382,8 +390,24 @@ impl IcmConfig {
         i_win[1] = ip_stack + risk;
         let eq_iw = malmuth_harville_equities(&i_win, payouts)?;
 
-        let bf_oop = (eq0[0] - eq_iw[0]) / (eq_ow[0] - eq0[0]).max(1e-12);
-        let bf_ip = (eq0[1] - eq_ow[1]) / (eq_iw[1] - eq0[1]).max(1e-12);
+        // Scale-invariant BF denominator floor (Carbon R10 P1-D): scales with prize pool and
+        // preserves exact `1.0` on flat payouts instead of collapsing to `0.0`!
+        let pool_scale = payouts.iter().take(n_tot).sum::<f64>().abs().max(1e-300);
+        let bf_eps = 1e-12 * pool_scale;
+        let loss_o = (eq0[0] - eq_iw[0]).max(0.0);
+        let gain_o = (eq_ow[0] - eq0[0]).max(0.0);
+        let bf_oop = if loss_o <= bf_eps && gain_o <= bf_eps {
+            1.0
+        } else {
+            loss_o / gain_o.max(bf_eps)
+        };
+        let loss_i = (eq0[1] - eq_ow[1]).max(0.0);
+        let gain_i = (eq_iw[1] - eq0[1]).max(0.0);
+        let bf_ip = if loss_i <= bf_eps && gain_i <= bf_eps {
+            1.0
+        } else {
+            loss_i / gain_i.max(bf_eps)
+        };
         Ok((bf_oop, bf_ip))
     }
 }
@@ -462,6 +486,21 @@ impl LeafUtilityCurve {
         ip_stack: u32,
         u_fn: impl Fn(f64, f64) -> (f64, f64),
     ) -> Self {
+        Self::from_utility_fn_with_scale(leaf_pot, oop_stack, ip_stack, u_fn, 0.0, 0.0)
+    }
+
+    /// Strictly `[Utility]`-dimensional scale-aware constructor (Carbon R10 P1-C): NEVER mixes
+    /// `[Chips]` dimension `leaf_pot` or arbitrary `1.0` into flatness detection, preserving exact
+    /// positive affine invariance `U -> a * U` at all scales AND catching centered flat `IcmConfig`
+    /// rounding noise via `scale_hint_o`/`scale_hint_i`!
+    pub fn from_utility_fn_with_scale(
+        leaf_pot: u32,
+        oop_stack: u32,
+        ip_stack: u32,
+        u_fn: impl Fn(f64, f64) -> (f64, f64),
+        scale_hint_o: f64,
+        scale_hint_i: f64,
+    ) -> Self {
         let p = leaf_pot.max(1) as f64;
         let eff = oop_stack.min(ip_stack) as f64;
         let s = eff / p;
@@ -478,6 +517,8 @@ impl LeafUtilityCurve {
         let (u_o_win, u_i_fold) = eval_raw(so0 + p, si0);
         let mut span_o = (u_o_win - u_o_fold).abs();
         let mut span_i = (u_i_win - u_i_fold).abs();
+        let mut max_abs_o = u_o_fold.abs().max(u_o_win.abs()).max(scale_hint_o);
+        let mut max_abs_i = u_i_fold.abs().max(u_i_win.abs()).max(scale_hint_i);
         for &xi in &[-s, -0.5 * s, 0.5, 1.0 + 0.5 * s, 1.0 + s] {
             let (so, si) = if (xi - (-s)).abs() < 1e-12 {
                 ((so0 - eff).max(0.0), si0 + p + eff)
@@ -489,12 +530,13 @@ impl LeafUtilityCurve {
             let (uo, ui) = eval_raw(so, si);
             span_o = span_o.max((uo - u_o_fold).abs());
             span_i = span_i.max((ui - u_i_fold).abs());
+            max_abs_o = max_abs_o.max(uo.abs());
+            max_abs_i = max_abs_i.max(ui.abs());
         }
-        // Preserve exact constant utility on flat seats (Astra R9 P2-1): never substitute fake linear ChipEV!
-        let scale_ref_o = u_o_fold.abs().max(p).max(1.0);
-        let scale_ref_i = u_i_fold.abs().max(p).max(1.0);
-        let flat_o = span_o <= 1e-12 * scale_ref_o;
-        let flat_i = span_i <= 1e-12 * scale_ref_i;
+        // Pure `[Utility]`-dimensional flatness detection (Carbon R10 P1-C & Astra R9 P2-1):
+        // preserves exact positive affine invariance AND exact constant utility on centered flat curves!
+        let flat_o = span_o == 0.0 || (max_abs_o > 0.0 && span_o <= 1e-12 * max_abs_o);
+        let flat_i = span_i == 0.0 || (max_abs_i > 0.0 && span_i <= 1e-12 * max_abs_i);
         let d_o = if flat_o {
             0.0
         } else {
@@ -633,10 +675,23 @@ impl LeafUtilityCurve {
 
     /// Precompute exact Malmuth-Harville ICM `LeafUtilityCurve` for a specific leaf node (`< 5 µs`).
     pub fn from_icm(icm: &IcmConfig, leaf_pot: u32, oop_stack: u32, ip_stack: u32) -> Self {
-        Self::from_utility_fn(leaf_pot, oop_stack, ip_stack, |so, si| {
-            let (uo, ui) = icm.terminal_utilities(so, si);
-            (uo as f64, ui as f64)
-        })
+        let base_scale = icm
+            .payouts
+            .first()
+            .copied()
+            .unwrap_or(0.0)
+            .abs()
+            * icm.utility_scale;
+        let scale_o = icm.oop_baseline.abs().max(base_scale);
+        let scale_i = icm.ip_baseline.abs().max(base_scale);
+        Self::from_utility_fn_with_scale(
+            leaf_pot,
+            oop_stack,
+            ip_stack,
+            |so, si| icm.terminal_utilities_f64(so, si),
+            scale_o,
+            scale_i,
+        )
     }
 
     /// Precompute exact Malmuth-Harville ICM `LeafUtilityCurve` at a node with total commits
@@ -2047,5 +2102,46 @@ mod tests {
         let (bf_o, bf_i) = IcmConfig::bubble_factors(1200.0, 800.0, &[], &[1.0], 800.0).unwrap();
         assert!((bf_o - 1.0).abs() < 1e-9);
         assert!((bf_i - 1.0).abs() < 1e-9);
+
+        // Carbon R10 P1-D: `IcmConfig::bubble_factors` scale invariance at `1e-13` and flat payouts `[1, 1]`!
+        let (bf_cl_1, bf_med_1) =
+            IcmConfig::bubble_factors(50.0, 30.0, &[20.0], &[0.65, 0.35], 30.0).unwrap();
+        let (bf_cl_tiny, bf_med_tiny) =
+            IcmConfig::bubble_factors(50.0, 30.0, &[20.0], &[0.65e-13, 0.35e-13], 30.0).unwrap();
+        assert!(
+            (bf_cl_tiny - bf_cl_1).abs() < 1e-9 && (bf_med_tiny - bf_med_1).abs() < 1e-9,
+            "R10 P1-D tiny-scale BF mismatch: ({bf_cl_tiny}, {bf_med_tiny}) vs ({bf_cl_1}, {bf_med_1})"
+        );
+        let (bf_fl_o, bf_fl_i) =
+            IcmConfig::bubble_factors(50.0, 30.0, &[], &[1.0, 1.0], 30.0).unwrap();
+        assert!((bf_fl_o - 1.0).abs() < 1e-12 && (bf_fl_i - 1.0).abs() < 1e-12);
+
+        // Carbon R10 P1-C: `LeafUtilityCurve` strict `[Utility]`-dimensional affine invariance & centered flat!
+        let lc_small = LeafUtilityCurve::from_utility_fn(
+            10_000,
+            50_000,
+            50_000,
+            |so, si| (1e-14 * so, 1e-14 * si),
+        );
+        assert!(
+            lc_small.is_chipev && (lc_small.delta_u_pot_oop - 1e-10).abs() < 1e-22 && (lc_small.u_max_oop - 6.0).abs() < 1e-5,
+            "R10 P1-C small-utility LeafUtilityCurve collapsed: {lc_small:?}"
+        );
+        let mut icm_big_flat =
+            IcmConfig::new(100, 500, 500, vec![], vec![1e8, 1e8]).unwrap();
+        icm_big_flat.utility_scale = 1000.0;
+        icm_big_flat.oop_baseline = 1e11;
+        icm_big_flat.ip_baseline = 1e11;
+        // Inject 1-ULP (~2e-5) interpolation noise onto a centered 1e11 flat curve!
+        icm_big_flat.custom_curve = Some(vec![
+            (0.0, 1e8, 1e8),
+            (500.0, 1e8 + 2e-8, 1e8 - 2e-8),
+            (1100.0, 1e8, 1e8),
+        ]);
+        let lc_big_flat = LeafUtilityCurve::from_icm(&icm_big_flat, 100, 500, 500);
+        assert_eq!(lc_big_flat.delta_u_pot_oop, 0.0, "R10 P1-C centered 1e11 flat LeafUtilityCurve must stay flat");
+        assert_eq!(lc_big_flat.delta_u_pot_ip, 0.0);
+        assert_eq!(lc_big_flat.u_max_oop, 0.0);
+        assert!(!lc_big_flat.is_chipev);
     }
 }

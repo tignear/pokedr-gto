@@ -1284,16 +1284,28 @@ fn build_mtt_tree(
         let u_oop_win_extra = spot.eval_terminal_equities(&s_owe)?;
         let u_ip_win_extra = spot.eval_terminal_equities(&s_iwe)?;
 
-        // Full effective-stack elimination-risk Bubble Factors (matches `tourney_sizing.rs:64`).
+        let total_pool: f64 = u_oop_win.iter().sum();
+        let pool_scale = total_pool.abs().max(1e-300);
+        let bf_eps = 1e-12 * pool_scale;
+
+        // Full effective-stack elimination-risk Bubble Factors (scale-invariant; Carbon R10 P1-D!).
         let (bf_oop_allin, bf_ip_allin) = if eff_stack > 0 {
             let u_mid_o = 0.5 * (u_ip_win[oop] + u_oop_win[oop]);
             let u_mid_i = 0.5 * (u_oop_win[ip] + u_ip_win[ip]);
-            let bf_o = ((u_mid_o - u_ip_win_extra[oop]).max(1e-9)
-                / (u_oop_win_extra[oop] - u_mid_o).max(1e-9))
-                .clamp(0.5, 25.0);
-            let bf_i = ((u_mid_i - u_oop_win_extra[ip]).max(1e-9)
-                / (u_ip_win_extra[ip] - u_mid_i).max(1e-9))
-                .clamp(0.5, 25.0);
+            let loss_o = (u_mid_o - u_ip_win_extra[oop]).max(0.0);
+            let gain_o = (u_oop_win_extra[oop] - u_mid_o).max(0.0);
+            let bf_o = if loss_o <= bf_eps && gain_o <= bf_eps {
+                1.0
+            } else {
+                (loss_o / gain_o.max(bf_eps)).clamp(0.5, 25.0)
+            };
+            let loss_i = (u_mid_i - u_oop_win_extra[ip]).max(0.0);
+            let gain_i = (u_ip_win_extra[ip] - u_mid_i).max(0.0);
+            let bf_i = if loss_i <= bf_eps && gain_i <= bf_eps {
+                1.0
+            } else {
+                (loss_i / gain_i.max(bf_eps)).clamp(0.5, 25.0)
+            };
             (bf_o, bf_i)
         } else {
             (1.0, 1.0)
@@ -1309,8 +1321,6 @@ fn build_mtt_tree(
         } else {
             0.0
         };
-
-        let total_pool: f64 = u_oop_win.iter().sum();
         let hu_curve = if spot.fgs_depth == 0 {
             HuUtilityCurve::from_utility_fn(pot, oop_rem, ip_rem, |so, si| {
                 let mut st_s = base_rem.clone();
@@ -1427,10 +1437,10 @@ fn build_mtt_tree(
     // Astra R9 P1-1 (Poker TDA Rule 49-A/B): An incomplete short all-in raise (< last_full_raise_inc)
     // does NOT reopen betting for any seat that already acted on or since `last_full_raise_bet`!
     let can_raise = (st.cannot_reopen_mask & bit) == 0;
+    // General TDA Rule 43 min-raise level (Carbon R10 P2-1): `highest_live_bet + max(last_full_raise_inc, bb)`.
     let min_full_raise_to = st
         .highest_live_bet
-        .saturating_add(bb)
-        .max(st.last_full_raise_bet.saturating_add(st.last_full_raise_inc));
+        .saturating_add(st.last_full_raise_inc.max(bb));
     let is_facing_allin_level = live_seats
         .iter()
         .any(|&p| (st.allin & (1u16 << p)) != 0 && st.live_bets[p] >= st.highest_live_bet)
@@ -1795,7 +1805,8 @@ fn current_multi_strat(regrets: &[f64], n_acts: usize) -> Vec<[f64; NUM_CLASSES_
         for a in 0..n_acts {
             s += regrets[a * NUM_CLASSES_169 + c].max(0.0);
         }
-        if s > 1e-18 {
+        // Carbon R10 P1-D: Strictly scale-invariant `s > 0.0` across all positive payout units!
+        if s > 0.0 {
             for a in 0..n_acts {
                 probs[a][c] = regrets[a * NUM_CLASSES_169 + c].max(0.0) / s;
             }
@@ -1812,7 +1823,7 @@ fn average_multi_strat(strat_sum: &[f64], n_acts: usize) -> Vec<[f64; NUM_CLASSE
         for a in 0..n_acts {
             s += strat_sum[a * NUM_CLASSES_169 + c].max(0.0);
         }
-        if s > 1e-18 {
+        if s > 0.0 {
             for a in 0..n_acts {
                 probs[a][c] = strat_sum[a * NUM_CLASSES_169 + c].max(0.0) / s;
             }
@@ -4655,5 +4666,43 @@ mod tests {
             audit_mtt_leaf_g6_backup(&sp3, &v3_nz, &bad_zreach).is_err(),
             "R9 P1-7B: near-zero leaf with exported reach_prob=1.6e-12 > 1e-12 MUST be rejected!"
         );
+
+        // 3. Carbon R10 P1-D: Positive payout scaling (`payouts -> a * payouts` at `2^-60`, `1e-10`, `1e-18`)
+        //    MUST yield identical equilibrium frequencies, normalized EVs, and NashConv on BOTH `PFVN3` and legacy `v2`!
+        let sp_sc1 = MttPreflopSpot::new(vec![5000, 3000, 2000], 50, 100, 0, 0, vec![0.65, 0.35]);
+        for &(a, ev_tol) in &[
+            (2.0_f64.powi(-60), 1e-12_f64),
+            (1e-10_f64, 1e-6_f64),
+            (1e-18_f64, 1e-6_f64),
+        ] {
+            let sp_sca = MttPreflopSpot::new(
+                vec![5000, 3000, 2000],
+                50,
+                100,
+                0,
+                0,
+                vec![0.65 * a, 0.35 * a],
+            );
+            for (tag, net) in [("PFVN3", &v3_nz), ("legacy_v2", &base_v2)] {
+                let s1 = solve_mtt_preflop(sp_sc1.clone(), net, Some(&eq_tbl), 10).unwrap();
+                let sa = solve_mtt_preflop(sp_sca.clone(), net, Some(&eq_tbl), 10).unwrap();
+                for s in 0..3 {
+                    assert!(
+                        (sa.eq_ev[s] / a - s1.eq_ev[s]).abs() < ev_tol,
+                        "R10 P1-D {tag} scale={a:.1e} seat {s}: {:.12} vs {:.12} (tol={ev_tol:.1e})",
+                        sa.eq_ev[s] / a,
+                        s1.eq_ev[s]
+                    );
+                }
+                let f1 = &s1.decision("").unwrap().action_freqs;
+                let fa = &sa.decision("").unwrap().action_freqs;
+                for (x, y) in f1.iter().zip(fa.iter()) {
+                    assert!(
+                        (x - y).abs() < 1e-5,
+                        "R10 P1-D {tag} scale={a:.1e} root freq diverged: {fa:?} vs {f1:?}"
+                    );
+                }
+            }
+        }
     }
 }

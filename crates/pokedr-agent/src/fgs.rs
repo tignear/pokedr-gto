@@ -82,7 +82,11 @@ pub fn fgs_equities(
     // or winner-take-all on 2 players, MH is already exact and blind rotation does not change equity
     // on flat tickets; still run blind rotation for 2+ non-flat payouts.
     let first_p = active_payouts[0];
-    if active_payouts.len() == n_alive && active_payouts.iter().all(|&p| (p - first_p).abs() < 1e-12) {
+    if active_payouts.len() == n_alive
+        && active_payouts
+            .iter()
+            .all(|&p| (p - first_p).abs() <= 1e-15 * first_p.abs())
+    {
         for &orig in &alive_orig {
             out[orig] = first_p;
         }
@@ -984,6 +988,23 @@ mod tests {
             let eq_icm = fgs_equities(stacks_hi, &[0.40, 0.25, 0.15, 0.10, 0.06, 0.04], 50.0, 100.0, 10.0, 0.0, 1).unwrap();
             assert!((eq_icm[1] - eq_icm[2]).abs() < 1e-12);
             assert!((eq_icm.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+        }
+
+        // Carbon R10 P1-B: `fgs_equities` flat shortcut MUST be scale-invariant (NOT `< 1e-12`)!
+        let eq_ref = fgs_equities(&[3000.0, 1500.0, 200.0], &[0.50, 0.30, 0.20], 50.0, 100.0, 0.0, 100.0, 1).unwrap();
+        let eq_tiny = fgs_equities(&[3000.0, 1500.0, 200.0], &[5e-13, 3e-13, 2e-13], 50.0, 100.0, 0.0, 100.0, 1).unwrap();
+        assert!(
+            (eq_tiny.iter().sum::<f64>() - 1e-12).abs() < 1e-24,
+            "R10 P1-B FGS tiny-scale prize pool corrupted: sum={:.6e} eq={eq_tiny:?}",
+            eq_tiny.iter().sum::<f64>()
+        );
+        for i in 0..3 {
+            assert!(
+                (eq_tiny[i] / 1e-12 - eq_ref[i]).abs() < 1e-12,
+                "R10 P1-B FGS tiny-scale seat {i}: {:.12} vs {:.12}",
+                eq_tiny[i] / 1e-12,
+                eq_ref[i]
+            );
         }
     }
 }

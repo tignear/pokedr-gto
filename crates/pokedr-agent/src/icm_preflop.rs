@@ -640,6 +640,10 @@ pub(crate) fn eval_allin2_bystander_exact(
     u_tie_s: f64,
 ) -> [f64; NUM_CLASSES_169] {
     let mut out = [0.0f64; NUM_CLASSES_169];
+    let u_scale = u_p0_wins_s.abs().max(u_p1_wins_s.abs()).max(u_tie_s.abs());
+    if u_scale == 0.0 {
+        return out;
+    }
     let du = u_p0_wins_s - u_p1_wins_s;
     let tb = u_tie_s - 0.5 * (u_p0_wins_s + u_p1_wins_s);
     // Build `W[c0 * 169 + c1] = r0[c0] * r1[c1] * U_s(c0, c1)`
@@ -746,8 +750,8 @@ pub(crate) fn eval_allin2_bystander_exact(
         }
         let pair_pq = same_hand + (all_pq - diag_pq) + (all_qp - diag_qp);
         let val = (tot_w - card_rank[rp] - card_rank[rq] + pair_pq) * INV_2OPP;
-        // Guard tiny `-1e-18` floating cancellation on impossible deals (e.g. AA/AA/AA) when utilities >= 0.
-        out[cs] = if val.abs() < 1e-17 { 0.0 } else { val };
+        // Scale-invariant guard against `-1e-18 * u_scale` floating cancellation on impossible deals (e.g. AA/AA/AA).
+        out[cs] = if val.abs() <= 1e-17 * u_scale { 0.0 } else { val };
     }
     out
 }
@@ -764,6 +768,10 @@ pub(crate) fn eval_allin2_active_3player_exact(
     u_tie: f64,
 ) -> [f64; NUM_CLASSES_169] {
     let mut out = [0.0f64; NUM_CLASSES_169];
+    let u_scale = u_self_wins.abs().max(u_opp_wins.abs()).max(u_tie.abs());
+    if u_scale == 0.0 {
+        return out;
+    }
     let s_byst = SingleSet52::from_class_reach(r_byst);
     if s_byst.tot <= 1e-18 {
         return out;
@@ -831,7 +839,7 @@ pub(crate) fn eval_allin2_active_3player_exact(
             card_ov += c1x * c2x;
         }
         let val = (w1 * w2 - card_ov + same_bonus) * INV_2OPP;
-        out[c0] = if val.abs() < 1e-17 { 0.0 } else { val };
+        out[c0] = if val.abs() <= 1e-17 * u_scale { 0.0 } else { val };
     }
     out
 }
@@ -1351,42 +1359,49 @@ fn eval_3way_showdown_with_table(
 
     // Check if utilities depend ONLY on 1st-place winner/ties across ALL seats (WTA, equal stacks, etc.):
     // `o in {0,1,9}`, `{2,3,10}`, `{4,5,11}` have identical utilities -> 7 terms instead of 13!
+    // Carbon R10 P1-A: Strictly scale-relative tolerance `1e-14 * max_abs_u` so small payout units
+    // (e.g. `1e-15`) NEVER falsely trigger `sym_first_place` on asymmetric side-pot showdowns!
+    let max_abs_u = u_outcomes
+        .iter()
+        .flat_map(|row| row.iter())
+        .fold(0.0f64, |m, &v| m.max(v.abs()));
+    let u_tol = 1e-14 * max_abs_u;
     let first_place_only = (0..n_players).all(|pk| {
-        (u_outcomes[0][pk] - u_outcomes[1][pk]).abs() <= 1e-15
-            && (u_outcomes[0][pk] - u_outcomes[9][pk]).abs() <= 1e-15
-            && (u_outcomes[2][pk] - u_outcomes[3][pk]).abs() <= 1e-15
-            && (u_outcomes[2][pk] - u_outcomes[10][pk]).abs() <= 1e-15
-            && (u_outcomes[4][pk] - u_outcomes[5][pk]).abs() <= 1e-15
-            && (u_outcomes[4][pk] - u_outcomes[11][pk]).abs() <= 1e-15
+        (u_outcomes[0][pk] - u_outcomes[1][pk]).abs() <= u_tol
+            && (u_outcomes[0][pk] - u_outcomes[9][pk]).abs() <= u_tol
+            && (u_outcomes[2][pk] - u_outcomes[3][pk]).abs() <= u_tol
+            && (u_outcomes[2][pk] - u_outcomes[10][pk]).abs() <= u_tol
+            && (u_outcomes[4][pk] - u_outcomes[5][pk]).abs() <= u_tol
+            && (u_outcomes[4][pk] - u_outcomes[11][pk]).abs() <= u_tol
     });
 
     // Check if active seats `(p0, p1, p2)` ALSO share identical symmetric 1st-place utilities
     // (ChipEV WTA, equal-stack 6-max FT, equal-stack 3-way): unlocks 3-scalar branchless kernel (~13x faster!).
     let sym_first_place = first_place_only
-        && (u_outcomes[0][p0] - u_outcomes[2][p1]).abs() <= 1e-15
-        && (u_outcomes[0][p0] - u_outcomes[4][p2]).abs() <= 1e-15
-        && (u_outcomes[2][p0] - u_outcomes[4][p0]).abs() <= 1e-15
-        && (u_outcomes[2][p0] - u_outcomes[0][p1]).abs() <= 1e-15
-        && (u_outcomes[2][p0] - u_outcomes[4][p1]).abs() <= 1e-15
-        && (u_outcomes[2][p0] - u_outcomes[0][p2]).abs() <= 1e-15
-        && (u_outcomes[2][p0] - u_outcomes[2][p2]).abs() <= 1e-15
-        && (u_outcomes[6][p0] - u_outcomes[7][p0]).abs() <= 1e-15
-        && (u_outcomes[6][p0] - u_outcomes[6][p1]).abs() <= 1e-15
-        && (u_outcomes[6][p0] - u_outcomes[8][p1]).abs() <= 1e-15
-        && (u_outcomes[6][p0] - u_outcomes[7][p2]).abs() <= 1e-15
-        && (u_outcomes[6][p0] - u_outcomes[8][p2]).abs() <= 1e-15
-        && (u_outcomes[8][p0] - u_outcomes[7][p1]).abs() <= 1e-15
-        && (u_outcomes[8][p0] - u_outcomes[6][p2]).abs() <= 1e-15
-        && (u_outcomes[12][p0] - u_outcomes[12][p1]).abs() <= 1e-15
-        && (u_outcomes[12][p0] - u_outcomes[12][p2]).abs() <= 1e-15
+        && (u_outcomes[0][p0] - u_outcomes[2][p1]).abs() <= u_tol
+        && (u_outcomes[0][p0] - u_outcomes[4][p2]).abs() <= u_tol
+        && (u_outcomes[2][p0] - u_outcomes[4][p0]).abs() <= u_tol
+        && (u_outcomes[2][p0] - u_outcomes[0][p1]).abs() <= u_tol
+        && (u_outcomes[2][p0] - u_outcomes[4][p1]).abs() <= u_tol
+        && (u_outcomes[2][p0] - u_outcomes[0][p2]).abs() <= u_tol
+        && (u_outcomes[2][p0] - u_outcomes[2][p2]).abs() <= u_tol
+        && (u_outcomes[6][p0] - u_outcomes[7][p0]).abs() <= u_tol
+        && (u_outcomes[6][p0] - u_outcomes[6][p1]).abs() <= u_tol
+        && (u_outcomes[6][p0] - u_outcomes[8][p1]).abs() <= u_tol
+        && (u_outcomes[6][p0] - u_outcomes[7][p2]).abs() <= u_tol
+        && (u_outcomes[6][p0] - u_outcomes[8][p2]).abs() <= u_tol
+        && (u_outcomes[8][p0] - u_outcomes[7][p1]).abs() <= u_tol
+        && (u_outcomes[8][p0] - u_outcomes[6][p2]).abs() <= u_tol
+        && (u_outcomes[12][p0] - u_outcomes[12][p1]).abs() <= u_tol
+        && (u_outcomes[12][p0] - u_outcomes[12][p2]).abs() <= u_tol
         && (0..n_players).all(|s| {
             s == p0
                 || s == p1
                 || s == p2
-                || ((u_outcomes[0][s] - u_outcomes[2][s]).abs() <= 1e-15
-                    && (u_outcomes[0][s] - u_outcomes[4][s]).abs() <= 1e-15
-                    && (u_outcomes[6][s] - u_outcomes[7][s]).abs() <= 1e-15
-                    && (u_outcomes[6][s] - u_outcomes[8][s]).abs() <= 1e-15)
+                || ((u_outcomes[0][s] - u_outcomes[2][s]).abs() <= u_tol
+                    && (u_outcomes[0][s] - u_outcomes[4][s]).abs() <= u_tol
+                    && (u_outcomes[6][s] - u_outcomes[7][s]).abs() <= u_tol
+                    && (u_outcomes[6][s] - u_outcomes[8][s]).abs() <= u_tol)
         });
 
     // Inverse permutation map `inv_map[po][pi]` = canonical outcome `o` that maps to player outcome `po` under `pi`.
@@ -2377,7 +2392,8 @@ fn current_binary_strat(regrets: &[f64]) -> ([f64; NUM_CLASSES_169], [f64; NUM_C
         let rf = regrets[c].max(0.0);
         let ra = regrets[NUM_CLASSES_169 + c].max(0.0);
         let s = rf + ra;
-        if s > 1e-18 {
+        // Carbon R10 P1-D: Strictly scale-invariant `s > 0.0` (never freeze small-payout regrets at `1e-18`!).
+        if s > 0.0 {
             pf[c] = rf / s;
             pa[c] = ra / s;
         }
@@ -2393,7 +2409,7 @@ fn average_binary_strat(strat_sum: &[f64]) -> ([f64; NUM_CLASSES_169], [f64; NUM
         let sf = strat_sum[c].max(0.0);
         let sa = strat_sum[NUM_CLASSES_169 + c].max(0.0);
         let s = sf + sa;
-        if s > 1e-18 {
+        if s > 0.0 {
             pf[c] = sf / s;
             pa[c] = sa / s;
         }
@@ -3483,8 +3499,9 @@ mod tests {
                 sol_all3.equilibrium_icm[i]
             );
         }
-        // Astra R9 P1-2: Scale-invariance of 3-way constant shortcut across extreme payout units (`1e-14`, `1e14`)!
-        for &p_scale in &[1e-14_f64, 1e14_f64] {
+        // Astra R9 P1-2 & Carbon R10 P1-A: Scale-invariance of 3-way constant + `first_place_only`/`sym_first_place`
+        // across extreme payout units (`1e-18`, `1e-15`, `1e-14`, `1e14`)!
+        for &p_scale in &[1e-18_f64, 1e-15_f64, 1e-14_f64, 1e14_f64] {
             let sp_sc = IcmPreflopSpot::new(vec![10, 60, 110], 50, 100, 10, 0, vec![p_scale]);
             let sol_sc = solve_icm_push_fold_with_table(&sp_sc, 1, &eq, 17).unwrap();
             for (i, &exp_chips) in [10.0f64, 60.0, 110.0].iter().enumerate() {
@@ -3492,10 +3509,23 @@ mod tests {
                 let exp_eq = exp_chips / 180.0;
                 assert!(
                     (norm_eq - exp_eq).abs() < 1e-12,
-                    "R9 P1-2 payout={p_scale:.1e} seat {i} expected {exp_eq:.12}, got {norm_eq:.12}"
+                    "R9 P1-2 / R10 P1-A payout={p_scale:.1e} seat {i} expected {exp_eq:.12}, got {norm_eq:.12}"
                 );
             }
         }
+        // Carbon R10 P1-D: 10BB HU Push/Fold at `payout = 1e-18` MUST match `payout = 1.0` (never freeze at 50/50)!
+        let sp_hu_1 = IcmPreflopSpot::new(vec![1000, 1000], 50, 100, 0, 0, vec![1.0]);
+        let sp_hu_tiny = IcmPreflopSpot::new(vec![1000, 1000], 50, 100, 0, 0, vec![1e-18]);
+        let sol_hu_1 = solve_icm_push_fold_with_table(&sp_hu_1, 80, &eq, 23).unwrap();
+        let sol_hu_tiny = solve_icm_push_fold_with_table(&sp_hu_tiny, 80, &eq, 23).unwrap();
+        assert!(
+            sol_hu_tiny.total_exploitability_pct < 0.5
+                && (sol_hu_tiny.nodes[0].push_or_call_freq - sol_hu_1.nodes[0].push_or_call_freq).abs() < 1e-6,
+            "R10 P1-D 10BB HU payout=1e-18 froze or diverged: tiny_freq={:.4} (exp={:.4}%) vs unit_freq={:.4}",
+            sol_hu_tiny.nodes[0].push_or_call_freq,
+            sol_hu_tiny.total_exploitability_pct,
+            sol_hu_1.nodes[0].push_or_call_freq
+        );
         // Astra R9 P0-1: 4-player flat tournament `[2000; 4]` payouts `[1, 1, 1, 1]` exact conservation & 0% NashConv!
         let sp_flat4 = IcmPreflopSpot::new(vec![2000; 4], 50, 100, 0, 0, vec![1.0; 4]);
         let sol_flat4 = solve_icm_push_fold_with_table(&sp_flat4, 10, &eq, 53).unwrap();
