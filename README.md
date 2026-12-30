@@ -17,9 +17,9 @@ Download the archive for your OS from [GitHub Releases](https://github.com/tigne
 Extract the archive anywhere (e.g. `~/.local/bin/`):
 
 ```bash
-tar -xzf pokedr-v0.1.0-linux-x86_64.tar.gz
-./pokedr-v0.1.0-linux-x86_64/pokedr-mcp --version
-./pokedr-v0.1.0-linux-x86_64/pokedr-cli --version
+tar -xzf pokedr-v0.2.0-linux-x86_64.tar.gz
+./pokedr-v0.2.0-linux-x86_64/pokedr-mcp --version
+./pokedr-v0.2.0-linux-x86_64/pokedr-cli --version
 ```
 
 > **macOS note:** If Gatekeeper blocks an unsigned binary downloaded from the browser, run `xattr -d com.apple.quarantine ./pokedr-mcp ./pokedr-cli`.
@@ -135,11 +135,11 @@ cargo build --release --bin pokedr-mcp --bin pokedr-cli
 
 ### Standalone build with embedded models
 
-Download and extract `pokedr-models-v0.1.0.tar.gz` from GitHub Releases into `work/models/`:
+Download and extract `pokedr-models-v0.2.0.tar.gz` from GitHub Releases into `work/models/`:
 
 ```bash
 mkdir -p work/models
-tar -xzf pokedr-models-v0.1.0.tar.gz -C work/models
+tar -xzf pokedr-models-v0.2.0.tar.gz -C work/models
 POKEDR_EMBED_MODELS_DIR="$PWD/work/models" \
   cargo build --release --features pokedr-cli/embed-models --bin pokedr-mcp --bin pokedr-cli
 ```

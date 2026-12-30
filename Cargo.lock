@@ -559,7 +559,7 @@ checksum = "19f132c84eca552bf34cab8ec81f1c1dcc229b811638f9d283dceabe58c5569e"
 
 [[package]]
 name = "pokedr-agent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "pokedr-core",
  "rayon",
@@ -567,7 +567,7 @@ dependencies = [
 
 [[package]]
 name = "pokedr-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "clap",
@@ -586,7 +586,7 @@ dependencies = [
 
 [[package]]
 name = "pokedr-coach"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "pokedr-agent",
@@ -600,7 +600,7 @@ dependencies = [
 
 [[package]]
 name = "pokedr-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rayon",
 ]
