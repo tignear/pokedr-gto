@@ -365,7 +365,19 @@ fn allocate_hu_leaf_bystander_utilities(
     let oop = meta.oop;
     let ip = meta.ip;
     let hc = &meta.hu_curve;
-    let pool_scale = meta.total_pool.abs().max(1e-30);
+    // Neon P2-1: On flat-utility leaves (`is_flat_oop && is_flat_ip`), bypass `total_pool - mean_uo - mean_ui`
+    // subtraction entirely so 1-ULP decimal-scale rounding (`0.4 - 0.1 - 0.1`) NEVER injects non-zero
+    // bystander regrets into flat tournaments!
+    if hc.is_flat_oop() && hc.is_flat_ip() {
+        for s in 0..n_players {
+            if s != oop && s != ip {
+                u_by[s] = meta.u_oop_win[s];
+            }
+        }
+        return u_by;
+    }
+    // Neon P1-3: Match `audit_mtt_leaf_g6_backup` (`pool.abs()`) with `.max(1e-300)` instead of `.max(1e-30)`!
+    let pool_scale = meta.total_pool.abs().max(1e-300);
     let b_total = (meta.total_pool - mean_uo - mean_ui).max(0.0);
     let e_bar = if !hc.is_flat_oop() {
         ((mean_uo - hc.u_fold_oop) / hc.d_eff_oop).clamp(0.0, 1.0)
@@ -799,10 +811,8 @@ pub fn audit_mtt_leaf_g6_backup(
             } else {
                 hc_exact.project_range_means_to_hull(mo_2p, mi_2p)
             }
-        } else if n == 2 {
-            hc_exact.project_range_means_to_hull(mo_2p, mi_2p)
         } else {
-            (mo_2p, mi_2p)
+            hc_exact.project_range_means_to_hull(mo_2p, mi_2p)
         };
 
         // 1. Hull feasibility check on BOTH raw 2p re-evaluated AND directly exported active means (< 1e-5, NaN-safe!)
@@ -1732,14 +1742,20 @@ fn build_mtt_tree(
             MttPreflopAction::Open(to)
             | MttPreflopAction::ThreeBet(to)
             | MttPreflopAction::FourBet(to) => {
+                let prev_highest_live = st.highest_live_bet;
                 let target_live = to.min(max_live_to);
                 let new_total = (dead_ante_seat + target_live).min(spot.stacks[seat]);
                 ns.total_commits[seat] = new_total;
                 ns.live_bets[seat] = target_live;
-                ns.highest_live_bet = ns.highest_live_bet.max(target_live);
-                let raise_inc = target_live.saturating_sub(ns.last_full_raise_bet);
-                if raise_inc >= ns.last_full_raise_inc {
-                    ns.last_full_raise_inc = raise_inc;
+                ns.highest_live_bet = prev_highest_live.max(target_live);
+                // Poker TDA Rule 43 & 49-A/B (Neon P1-2): A legal raise over `prev_highest_live`
+                // raises by `step_inc = target_live - prev_highest_live` (NEVER subtracting an earlier
+                // `last_full_raise_bet` across an incomplete short all-in, which would inflate
+                // `last_full_raise_inc` and illegally lock out subsequent full raises!).
+                let step_inc = target_live.saturating_sub(prev_highest_live);
+                let cum_inc = target_live.saturating_sub(ns.last_full_raise_bet);
+                if step_inc >= ns.last_full_raise_inc || cum_inc >= ns.last_full_raise_inc {
+                    ns.last_full_raise_inc = ns.last_full_raise_inc.max(step_inc);
                     ns.last_full_raise_bet = target_live;
                     ns.cannot_reopen_mask = bit;
                 } else {
@@ -1754,16 +1770,20 @@ fn build_mtt_tree(
                 }
             }
             MttPreflopAction::AllIn(_) => {
+                let prev_highest_live = st.highest_live_bet;
                 ns.total_commits[seat] = spot.stacks[seat];
                 ns.live_bets[seat] = max_live_to;
                 ns.allin |= bit;
-                if max_live_to > ns.highest_live_bet {
+                if max_live_to > prev_highest_live {
                     ns.highest_live_bet = max_live_to;
                     ns.acted_since_raise = bit;
+                    let step_inc = max_live_to.saturating_sub(prev_highest_live);
                     let cum_inc = max_live_to.saturating_sub(ns.last_full_raise_bet);
                     if cum_inc >= ns.last_full_raise_inc {
                         // Full (or cumulative full, TDA Rule 49-A/B) all-in raise reopens betting!
-                        ns.last_full_raise_inc = cum_inc;
+                        // New min-raise increment is `max(last_full_raise_inc, step_inc)` (never inflated
+                        // across a preceding incomplete short all-in; Neon P1-2)!
+                        ns.last_full_raise_inc = ns.last_full_raise_inc.max(step_inc);
                         ns.last_full_raise_bet = max_live_to;
                         ns.cannot_reopen_mask = bit;
                         ns.num_raises = ns.num_raises.saturating_add(1);
@@ -2327,10 +2347,55 @@ fn eval_mtt_terminals(
                         }
                         return;
                     }
-                    let mut sum_uo = 0.0f64;
-                    let mut sum_ui = 0.0f64;
+                    // Neon P2-7: Exact `f64` `conv(Gamma)` hull re-projection on `N >= 4` `HuFlop`
+                    // (matching `N == 2` and `N == 3`) so 1-ULP `f32` overshoot can never exceed
+                    // `total_pool` on dust-bystander tables!
+                    let mut sum_no = 0.0f64;
                     let mut sum_wo = 0.0f64;
+                    let mut sum_ni = 0.0f64;
                     let mut sum_wi = 0.0f64;
+                    for c in 0..NUM_CLASSES_169 {
+                        let wo = class_prob[c] * r_oop[c] * m_excl[ip][c];
+                        let wi = class_prob[c] * r_ip[c] * m_excl[oop][c];
+                        sum_no += wo * (u_oop_norm[c] as f64);
+                        sum_wo += wo;
+                        sum_ni += wi * (u_ip_norm[c] as f64);
+                        sum_wi += wi;
+                    }
+                    let (do4, di4, mean_uo, mean_ui) = if sum_wo > 1e-18 && sum_wi > 1e-18 {
+                        let mo4 = sum_no / sum_wo;
+                        let mi4 = sum_ni / sum_wi;
+                        let (po4, pi4) = hc.project_range_means_to_hull(mo4, mi4);
+                        (
+                            if hc.is_flat_oop() { 0.0 } else { po4 - mo4 },
+                            if hc.is_flat_ip() { 0.0 } else { pi4 - mi4 },
+                            if hc.is_flat_oop() {
+                                hc.u_fold_oop
+                            } else {
+                                hc.u_fold_oop + hc.d_eff_oop * po4
+                            },
+                            if hc.is_flat_ip() {
+                                hc.u_fold_ip
+                            } else {
+                                hc.u_fold_ip + hc.d_eff_ip * pi4
+                            },
+                        )
+                    } else {
+                        (
+                            0.0,
+                            0.0,
+                            if hc.is_flat_oop() {
+                                hc.u_fold_oop
+                            } else {
+                                0.5 * (meta.u_oop_win[oop] + meta.u_ip_win[oop])
+                            },
+                            if hc.is_flat_ip() {
+                                hc.u_fold_ip
+                            } else {
+                                0.5 * (meta.u_oop_win[ip] + meta.u_ip_win[ip])
+                            },
+                        )
+                    };
                     for a in 0..NUM_CLASSES_169 {
                         let mut reach_opp = 1.0f64;
                         for j in 0..n_players {
@@ -2338,11 +2403,8 @@ fn eval_mtt_terminals(
                                 reach_opp *= m_excl[j][a];
                             }
                         }
-                        let u_a = hc.u_fold_oop + hc.d_eff_oop * (u_oop_norm[a] as f64);
+                        let u_a = hc.u_fold_oop + hc.d_eff_oop * (u_oop_norm[a] as f64 + do4);
                         val_node[oop][a] = reach_opp * (u_a - u_floor[oop]);
-                        let w_a = class_prob[a] * r_oop[a] * m_excl[ip][a];
-                        sum_uo += w_a * u_a;
-                        sum_wo += w_a;
                     }
                     for b in 0..NUM_CLASSES_169 {
                         let mut reach_opp = 1.0f64;
@@ -2351,26 +2413,9 @@ fn eval_mtt_terminals(
                                 reach_opp *= m_excl[j][b];
                             }
                         }
-                        let u_b = hc.u_fold_ip + hc.d_eff_ip * (u_ip_norm[b] as f64);
+                        let u_b = hc.u_fold_ip + hc.d_eff_ip * (u_ip_norm[b] as f64 + di4);
                         val_node[ip][b] = reach_opp * (u_b - u_floor[ip]);
-                        let w_b = class_prob[b] * r_ip[b] * m_excl[oop][b];
-                        sum_ui += w_b * u_b;
-                        sum_wi += w_b;
                     }
-                    let mean_uo = if hc.is_flat_oop() {
-                        hc.u_fold_oop
-                    } else if sum_wo > 1e-18 {
-                        sum_uo / sum_wo
-                    } else {
-                        0.5 * (meta.u_oop_win[oop] + meta.u_ip_win[oop])
-                    };
-                    let mean_ui = if hc.is_flat_ip() {
-                        hc.u_fold_ip
-                    } else if sum_wi > 1e-18 {
-                        sum_ui / sum_wi
-                    } else {
-                        0.5 * (meta.u_oop_win[ip] + meta.u_ip_win[ip])
-                    };
                     let u_by = allocate_hu_leaf_bystander_utilities(
                         meta, n_players, mean_uo, mean_ui,
                     );
@@ -3107,10 +3152,10 @@ pub fn solve_mtt_preflop(
     // `N >= 4` ITM card-removal drift without altering any regret or equilibrium strategy!
     let is_flat_payouts = spot.payouts.len() >= n && {
         let p0 = spot.payouts[0];
-        let p_scale = p0.abs().max(1e-30);
+        let p_scale = p0.abs().max(1e-300);
         spot.payouts[..n]
             .iter()
-            .all(|&p| (p - p0).abs() <= 1e-12 * p_scale)
+            .all(|&p| (p - p0).abs() <= 1e-15 * p_scale)
     };
     let u_floor: Vec<f64> = if is_flat_payouts {
         vec![spot.payouts[0]; n]
@@ -4531,6 +4576,26 @@ mod tests {
             "[40,40,2000,2000] A40-A40 must offer [F, A2000] only, got {:?}",
             d_sb40.actions
         );
+        //    (e) Neon P1-2: Incomplete short all-in followed by unacted seat's legal min-raise MUST
+        //        set `last_full_raise_inc = max(inc, step_inc)` (NOT `target_live - last_full_raise_bet`),
+        //        so a subsequent legal full raise (`+110` or `+151`) DOES reopen betting (no forced AA fold)!
+        for (stacks, key_check) in [
+            (vec![140, 2000, 350, 2000], "A140-O240-A350-C"),
+            (vec![199, 2000, 450, 2000], "A199-O299-A450-C"),
+            (vec![140, 2000, 2000, 350], "A140-O240-C-A350"),
+            (vec![140, 2000, 2000, 350], "A140-O240-C-A350-C"),
+        ] {
+            let sp_n = MttPreflopSpot::new(stacks.clone(), 50, 100, 0, 0, vec![0.50, 0.30, 0.20]);
+            let sol_n = solve_mtt_preflop(sp_n, &base_v2, Some(&eq_tbl), 4).unwrap();
+            let dec = sol_n
+                .decision(key_check)
+                .unwrap_or_else(|| panic!("expected decision {key_check} on {stacks:?}"));
+            assert!(
+                dec.actions.contains(&MttPreflopAction::AllIn(2000)),
+                "Neon P1-2: legal full raise after short all-in+min-raise MUST reopen at {key_check} on {stacks:?}, got {:?}",
+                dec.actions
+            );
+        }
     }
 
     #[test]
@@ -4703,6 +4768,36 @@ mod tests {
                     );
                 }
             }
+        }
+
+        // 4. Neon P1-3 & P2-1: Ultra-small non-flat scale (`1e-45`) preserves exact equilibrium & G6,
+        //    AND flat `N=4` payouts at `0.1`, `0.3`, `1.0` stay exact uniform with ZERO 1-ULP drift!
+        let sp_4ref = MttPreflopSpot::new(vec![2000, 1500, 1000, 500], 50, 100, 0, 0, vec![0.65, 0.35]);
+        let sp_4tiny = MttPreflopSpot::new(vec![2000, 1500, 1000, 500], 50, 100, 0, 0, vec![0.65e-45, 0.35e-45]);
+        let sol_4ref = solve_mtt_preflop(sp_4ref, &v3_nz, Some(&eq_tbl), 8).unwrap();
+        let sol_4tiny = solve_mtt_preflop(sp_4tiny.clone(), &v3_nz, Some(&eq_tbl), 8).unwrap();
+        audit_mtt_leaf_g6_backup(&sp_4tiny, &v3_nz, &sol_4tiny)
+            .expect("Neon P1-3: 1e-45 4-max bubble MUST pass G6 without 1e-30 floor contradiction!");
+        for (x, y) in sol_4ref
+            .decision("")
+            .unwrap()
+            .action_freqs
+            .iter()
+            .zip(sol_4tiny.decision("").unwrap().action_freqs.iter())
+        {
+            assert!(
+                (x - y).abs() < 1e-5,
+                "Neon P1-3 1e-45 4-max bubble root freq diverged: {x:.6} vs {y:.6}"
+            );
+        }
+        for &p_flat in &[0.1_f64, 0.3_f64, 1.0_f64] {
+            let sp_fl = MttPreflopSpot::new(vec![2000; 4], 50, 100, 0, 0, vec![p_flat; 4]);
+            let sol_fl = solve_mtt_preflop(sp_fl, &v3_nz, Some(&eq_tbl), 10).unwrap();
+            let f0 = sol_fl.decision("").unwrap().action_freqs[0];
+            assert!(
+                (f0 - 0.5).abs() < 1e-9,
+                "Neon P2-1 flat N=4 p={p_flat} drifted off exact 0.5 uniform: CO F={f0:.6}"
+            );
         }
     }
 }

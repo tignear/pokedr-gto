@@ -1194,10 +1194,19 @@ impl HuUtilityCurve {
         let is_chipev = !flat_o && !flat_i && max_lin_dev < 1e-6;
 
         // Build exact 2D convex hull of `Gamma = {(u_tilde_O(xi), u_tilde_I(1 - xi))}`
-        let mut pts: Vec<(f64, f64)> = Vec::with_capacity(HU_CURVE_KNOTS + 4);
+        // Always include exact `xi in {0.0, 0.5, 1.0}` fold/tie anchors so deep-SPR 65-knot spacing
+        // NEVER clips off exact `(0, 1)` or `(1, 0)` fold endpoints (Neon P2-3)!
+        let mut pts: Vec<(f64, f64)> = Vec::with_capacity(HU_CURVE_KNOTS + 6);
         for k in 0..HU_CURVE_KNOTS {
             pts.push((u_o[k], u_i[HU_CURVE_KNOTS - 1 - k]));
         }
+        pts.push((0.0, if flat_i { 0.0 } else { (u_i_win - u_i_fold) / d_i_eff }));
+        pts.push((if flat_o { 0.0 } else { (u_o_win - u_o_fold) / d_o_eff }, 0.0));
+        let (u_o_half, u_i_half) = eval_cont(0.5);
+        pts.push((
+            if flat_o { 0.0 } else { (u_o_half - u_o_fold) / d_o_eff },
+            if flat_i { 0.0 } else { (u_i_half - u_i_fold) / d_i_eff },
+        ));
         // Include one-sided boundary limit points as well
         pts.push((u_o_bust_plus, u_i_ko_minus));
         pts.push((u_o_ko_minus, u_i_bust_plus));
@@ -1552,6 +1561,26 @@ impl HuUtilityCurve {
     }
 
     /// Project a 2D range-mean utility pair `(bar_v_O, bar_v_I)` onto the exact feasible region
+    /// Exact box-clipped feasible 2D payoff convex hull `conv(Gamma) ∩ ([0, u_max_O] x [0, u_max_I])`
+    /// in CCW order (used identically by Rust projection and `.pdrtc2` serialization; Neon P1-1!).
+    pub fn clipped_hull_2d(&self) -> Vec<(f64, f64)> {
+        if self.is_flat_oop() && self.is_flat_ip() {
+            return vec![(0.0, 0.0)];
+        }
+        let hi_o = self.u_max(true);
+        let hi_i = self.u_max(false);
+        let mut clipped = clip_polygon_to_box(&self.hull_2d, 0.0, hi_o, 0.0, hi_i);
+        clipped.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-12 && (a.1 - b.1).abs() < 1e-12);
+        if clipped.len() >= 2 {
+            let first = clipped[0];
+            let last = *clipped.last().unwrap();
+            if (first.0 - last.0).abs() < 1e-12 && (first.1 - last.1).abs() < 1e-12 {
+                clipped.pop();
+            }
+        }
+        clipped
+    }
+
     /// `K = conv(Gamma) \cap ([0, u_max_O] x [0, u_max_I])` in unweighted `(u_tilde_O, u_tilde_I)` space!
     /// - Strictly independently affine-invariant (zero dependence on `w_O, w_I`).
     /// - Reduces identically to `bar_v_O + bar_v_I = 1.0` in ChipEV!
@@ -1568,7 +1597,7 @@ impl HuUtilityCurve {
             return (xo, 1.0 - xo);
         }
         // Clip hull polygon to box `[0, hi_o] x [0, hi_i]` via Sutherland-Hodgman, then project!
-        let poly = clip_polygon_to_box(&self.hull_2d, 0.0, hi_o, 0.0, hi_i);
+        let poly = self.clipped_hull_2d();
         if poly.is_empty() {
             return (v_o.clamp(0.0, hi_o), v_i.clamp(0.0, hi_i));
         }
@@ -1783,11 +1812,24 @@ fn point_in_convex_polygon(pt: (f64, f64), poly: &[(f64, f64)]) -> bool {
     if poly.len() < 3 {
         return false;
     }
-    // Carbon R9 P1-1 / Astra R9 P2-2: Reject 1D collinear / zero-area degenerate polygons
-    // (such as one-sided flat curves or 2-player constant-sum nonlinear FGS curves after
-    // Sutherland-Hodgman box clipping!) so `nearest_point_on_polygon_boundary` clamps collinear
-    // out-of-segment points strictly to the finite segment endpoints!
+    // Carbon R9 P1-1 / Astra R9 P2-2 / Neon P2-2:
+    // 1. Reject 1D collinear / zero-area degenerate polygons (`area2.abs() <= 1e-12`),
+    // 2. Enforce exact bounding-box inclusion (prevents thin-sliver leaks like `(1.8, -0.8)`!),
+    // 3. Scale half-plane tolerance by edge length (`-1e-11 * edge_len`).
     let mut area2 = 0.0f64;
+    let mut xmin = poly[0].0;
+    let mut xmax = poly[0].0;
+    let mut ymin = poly[0].1;
+    let mut ymax = poly[0].1;
+    for &(x, y) in &poly[1..] {
+        xmin = xmin.min(x);
+        xmax = xmax.max(x);
+        ymin = ymin.min(y);
+        ymax = ymax.max(y);
+    }
+    if pt.0 < xmin - 1e-11 || pt.0 > xmax + 1e-11 || pt.1 < ymin - 1e-11 || pt.1 > ymax + 1e-11 {
+        return false;
+    }
     for i in 1..(poly.len() - 1) {
         area2 += cross_2d(poly[0], poly[i], poly[i + 1]);
     }
@@ -1797,7 +1839,8 @@ fn point_in_convex_polygon(pt: (f64, f64), poly: &[(f64, f64)]) -> bool {
     for i in 0..poly.len() {
         let a = poly[i];
         let b = poly[(i + 1) % poly.len()];
-        if cross_2d(a, b, pt) < -1e-11 {
+        let edge_len = (b.0 - a.0).hypot(b.1 - a.1).max(1e-12);
+        if cross_2d(a, b, pt) < -1e-11 * edge_len {
             return false;
         }
     }
@@ -2143,5 +2186,25 @@ mod tests {
         assert_eq!(lc_big_flat.delta_u_pot_ip, 0.0);
         assert_eq!(lc_big_flat.u_max_oop, 0.0);
         assert!(!lc_big_flat.is_chipev);
+
+        // Neon P2-2: Thin sliver polygon `area2 = 5e-12` MUST reject exterior `(1.8, -0.8)`!
+        let sliver = vec![(0.0, 1.0), (0.5, 0.5 - 5e-12), (1.0, 0.0)];
+        assert!(
+            !point_in_convex_polygon((1.8, -0.8), &sliver),
+            "Neon P2-2: thin sliver must reject exterior point (1.8, -0.8)"
+        );
+        let q_sl = nearest_point_on_polygon_boundary((1.8, -0.8), &sliver);
+        assert!((q_sl.0 - 1.0).abs() < 1e-12 && q_sl.1.abs() < 1e-12);
+
+        // Neon P2-3: Deep-SPR (`SPR=22.5`) satellite hull MUST preserve exact `(1, 0)` and `(0, 1)` fold endpoints!
+        let icm_deep_sat =
+            IcmConfig::new(200, 4500, 4500, vec![4500.0, 500.0], vec![1.0, 1.0, 1.0]).unwrap();
+        let hc_deep_sat = HuUtilityCurve::from_icm(&icm_deep_sat, 200, 4500, 4500);
+        let (po1, pi1) = hc_deep_sat.project_range_means_to_hull(1.0, 0.0);
+        let (po2, pi2) = hc_deep_sat.project_range_means_to_hull(0.0, 1.0);
+        assert!(
+            (po1 - 1.0).abs() < 1e-9 && pi1.abs() < 1e-9 && po2.abs() < 1e-9 && (pi2 - 1.0).abs() < 1e-9,
+            "Neon P2-3 deep-SPR satellite clipped fold points: ({po1}, {pi1}), ({po2}, {pi2})"
+        );
     }
 }

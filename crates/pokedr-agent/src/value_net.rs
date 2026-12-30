@@ -6096,17 +6096,37 @@ impl EquityGridDominanceModel {
                 let mut p_xr_o = [0.0f32; 64];
                 let mut ci_vs_xr = [0.0f32; 64];
                 for a in 0..3 {
-                    let ba = b_sizes[a] as f64;
-                    let ra = r_sizes[a] as f64;
+                    // Neon P2-4: Match PyTorch `eval_curve_knots_torch` (`f32` `1e-9` endpoint snap)
+                    // so extreme low-SPR (`SPR=0.10/0.03`) KO/bust boundaries agree identically!
+                    let ba_w = if (1.0f32 + b_sizes[a]) >= (1.0f32 + s - 1e-9) {
+                        1.0 + hc.spr
+                    } else {
+                        1.0 + b_sizes[a] as f64
+                    };
+                    let ba_l = if (-b_sizes[a]) <= (-s + 1e-9) {
+                        -hc.spr
+                    } else {
+                        -(b_sizes[a] as f64)
+                    };
+                    let ra_w = if (1.0f32 + r_sizes[a]) >= (1.0f32 + s - 1e-9) {
+                        1.0 + hc.spr
+                    } else {
+                        1.0 + r_sizes[a] as f64
+                    };
+                    let ra_l = if (-r_sizes[a]) <= (-s + 1e-9) {
+                        -hc.spr
+                    } else {
+                        -(r_sizes[a] as f64)
+                    };
                     let mra = mr_legal[a];
-                    let uo_bw = hc.u_tilde(true, 1.0 + ba) as f32;
-                    let uo_bl = hc.u_tilde(true, -ba) as f32;
-                    let ui_bw = hc.u_tilde(false, 1.0 + ba) as f32;
-                    let ui_bl = hc.u_tilde(false, -ba) as f32;
-                    let uo_rw = hc.u_tilde(true, 1.0 + ra) as f32;
-                    let uo_rl = hc.u_tilde(true, -ra) as f32;
-                    let ui_rw = hc.u_tilde(false, 1.0 + ra) as f32;
-                    let ui_rl = hc.u_tilde(false, -ra) as f32;
+                    let uo_bw = hc.u_tilde(true, ba_w) as f32;
+                    let uo_bl = hc.u_tilde(true, ba_l) as f32;
+                    let ui_bw = hc.u_tilde(false, ba_w) as f32;
+                    let ui_bl = hc.u_tilde(false, ba_l) as f32;
+                    let uo_rw = hc.u_tilde(true, ra_w) as f32;
+                    let uo_rl = hc.u_tilde(true, ra_l) as f32;
+                    let ui_rw = hc.u_tilde(false, ra_w) as f32;
+                    let ui_rl = hc.u_tilde(false, ra_l) as f32;
                     let du_ob = uo_bw - uo_bl;
                     let du_ib = ui_bw - ui_bl;
                     let du_or = uo_rw - uo_rl;
@@ -15261,6 +15281,51 @@ mod tests {
                 payouts: vec![0.50, 0.30, 0.20],
                 oop_range: "55+,A8s+,K9s+,Q9s+,JTs,T9s,98s,87s,ATo+,KJo+",
                 ip_range: "66+,A9s+,KTs+,QTs+,JTs,T9s,AJo+,KQo",
+                reg_tag: 5,
+            },
+            CaseSpec {
+                // Neon P1-1: Extreme asymmetric 3-max Bubble ICM forcing active boundary projection on clipped `conv(Gamma)`!
+                board: "As7d2c",
+                pot: 500,
+                oop_stack: 5000,
+                ip_stack: 3000,
+                can_donk: true,
+                pko_o: 0.0,
+                pko_i: 0.0,
+                other: vec![2000.0],
+                payouts: vec![0.65, 0.35],
+                oop_range: "AA,KK,QQ,77,22",
+                ip_range: "98s,86s,65s,54s,43s",
+                reg_tag: 1,
+            },
+            CaseSpec {
+                // Neon P1-1 + P2-4: Extreme PKO Mystery Bounty KO-boundary projection & low-SPR (`SPR=0.10`) KO-knot parity!
+                board: "Ts7h4s",
+                pot: 800,
+                oop_stack: 5400,
+                ip_stack: 1800,
+                can_donk: true,
+                pko_o: 0.25,
+                pko_i: 0.0,
+                other: vec![4200.0, 2800.0, 1200.0],
+                payouts: vec![0.50, 0.30, 0.20],
+                oop_range: "AA,KK,QQ,TT,77,44",
+                ip_range: "65o,63o,53o,32o",
+                reg_tag: 5,
+            },
+            CaseSpec {
+                // Neon P2-4: Ultra-low SPR (`SPR = 0.10`) PKO KO-knot boundary parity!
+                board: "Kd8h3c",
+                pot: 1000,
+                oop_stack: 5000,
+                ip_stack: 100,
+                can_donk: true,
+                pko_o: 0.25,
+                pko_i: 0.0,
+                other: vec![3000.0, 2000.0],
+                payouts: vec![0.65, 0.35],
+                oop_range: "77+,ATs+,KTs+,QJs,AJo+",
+                ip_range: "55+,A8s+,K9s+,Q9s+,ATo+",
                 reg_tag: 5,
             },
         ];

@@ -344,13 +344,18 @@ fn write_manifest_atomic(
         .map(|e| format!(".{e}"))
         .unwrap_or_default();
     let p_hex = sha256_hex(&sha256_file(primary_path)?);
+    // Neon P2-5: Hash any multi-GB companion sidecar BEFORE acquiring the short cross-process
+    // manifest lock so SHA-256 I/O never contends against the lock timeout!
+    let new_sc_hashed = match new_sidecar {
+        Some((sidecar_ext, s_path)) => Some((sidecar_ext, sha256_hex(&sha256_file(s_path)?))),
+        None => None,
+    };
     let manifest_path = primary_path.with_extension("pdrmanifest.json");
     let _lock = ManifestFileLock::acquire(&manifest_path)?;
 
     let mut sidecars =
         parse_manifest_sidecars_for_primary(&manifest_path, &p_hex)?.unwrap_or_default();
-    if let Some((sidecar_ext, s_path)) = new_sidecar {
-        let s_hex = sha256_hex(&sha256_file(s_path)?);
+    if let Some((sidecar_ext, s_hex)) = new_sc_hashed {
         sidecars.insert(sidecar_ext.to_string(), s_hex);
     }
 
@@ -480,10 +485,18 @@ impl HuTourneyCurveRecord {
             u_i_knots[k] = hc.u_i_knots[k] as f32;
         }
         let mut hull_pts = [[0.0f32; 2]; HU_HULL_MAX];
-        if !hc.hull_2d.is_empty() {
-            let n = hc.hull_2d.len().min(HU_HULL_MAX);
+        // Neon P1-1: Serialize the EXACT box-clipped feasible polygon `conv(Gamma) ∩ ([0, u_max_O] x [0, u_max_I])`
+        // matching Rust `HuUtilityCurve::project_range_means_to_hull` (never unclipped negative-coordinate vertices!).
+        let clipped_hull = hc.clipped_hull_2d();
+        let src_hull: &[(f64, f64)] = if !clipped_hull.is_empty() {
+            &clipped_hull
+        } else {
+            &hc.hull_2d
+        };
+        if !src_hull.is_empty() {
+            let n = src_hull.len().min(HU_HULL_MAX);
             for i in 0..n {
-                hull_pts[i] = [hc.hull_2d[i].0 as f32, hc.hull_2d[i].1 as f32];
+                hull_pts[i] = [src_hull[i].0 as f32, src_hull[i].1 as f32];
             }
             let last = hull_pts[n - 1];
             for slot in &mut hull_pts[n..HU_HULL_MAX] {

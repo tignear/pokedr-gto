@@ -84,15 +84,18 @@ def _load_optional_pdrsob(
     rp = pdrds_path.resolve()
     mp = rp.with_suffix(".pdrmanifest.json")
     sob_path = pdrds_path.with_suffix(".pdrsob")
+    # Neon P2-6: Check symlink BEFORE `.exists()` so dangling symlink manifests are rejected!
+    if mp.is_symlink():
+        raise ValueError(f"Symlink shard manifest rejected: {mp}")
     sc_map = _verify_v4_manifest_header(rp, mp) if mp.exists() else None
+    if sob_path.is_symlink():
+        raise ValueError(f"Symlink .pdrsob sidecar rejected: {sob_path}")
     if not sob_path.exists():
         if sc_map is not None and ".pdrsob" in sc_map:
             raise ValueError(
                 f"Shard manifest {mp} declares .pdrsob companion which is missing on disk for {pdrds_path}"
             )
         return np.full((expected_total,), np.nan, dtype=np.float32)
-    if sob_path.is_symlink():
-        raise ValueError(f"Symlink .pdrsob sidecar rejected: {sob_path}")
     exp_canon = rp.with_suffix(".pdrsob")
     rsob = sob_path.resolve()
     if rsob != exp_canon:
@@ -175,10 +178,54 @@ def load_weighted_shards_to_gpu(
     va_parts: list[list[np.ndarray]] = [[] for _ in range(num_cols)]
     shard_val_slices: list[tuple[str, int, int]] = []
     va_cursor = 0
+    seen_ds_paths: set[Path] = set()
+    seen_ds_digests: dict[str, Path] = {}
+    seen_eq_paths: set[Path] = set()
+    seen_eq_digests: dict[str, Path] = {}
     seen_sob_paths: set[Path] = set()
     seen_sob_digests: dict[str, Path] = {}
 
     for shard_idx, (pdrds_path, pdreq_path, sw) in enumerate(zip(pdrds_paths, pdreq_paths, weights)):
+        # Neon P2-6: Standalone `train_v4.py` duplicate shard & manifest `.pdreq` binding verification!
+        if pdrds_path.is_symlink():
+            raise ValueError(f"Symlink .pdrds shard rejected: {pdrds_path}")
+        if pdreq_path.is_symlink():
+            raise ValueError(f"Symlink .pdreq sidecar rejected: {pdreq_path}")
+        r_ds = pdrds_path.resolve()
+        r_eq = pdreq_path.resolve()
+        if r_ds in seen_ds_paths:
+            raise ValueError(f"Duplicate .pdrds shard path rejected: {pdrds_path}")
+        seen_ds_paths.add(r_ds)
+        ds_dg = _sha256_file(r_ds)
+        if ds_dg in seen_ds_digests:
+            raise ValueError(
+                f"Duplicate .pdrds shard content rejected: {pdrds_path} matches {seen_ds_digests[ds_dg]} (sha256={ds_dg[:16]})"
+            )
+        seen_ds_digests[ds_dg] = pdrds_path
+        if r_eq in seen_eq_paths:
+            raise ValueError(f"Duplicate .pdreq sidecar path rejected: {pdreq_path}")
+        seen_eq_paths.add(r_eq)
+        eq_dg = _sha256_file(r_eq)
+        if eq_dg in seen_eq_digests:
+            raise ValueError(
+                f"Duplicate .pdreq sidecar content rejected: {pdreq_path} matches {seen_eq_digests[eq_dg]} (sha256={eq_dg[:16]})"
+            )
+        seen_eq_digests[eq_dg] = pdreq_path
+        mp_ds = r_ds.with_suffix(".pdrmanifest.json")
+        if mp_ds.is_symlink():
+            raise ValueError(f"Symlink shard manifest rejected: {mp_ds}")
+        if mp_ds.exists():
+            sc_map_ds = _verify_v4_manifest_header(r_ds, mp_ds)
+            eq_ext = r_eq.suffix
+            if eq_ext not in sc_map_ds:
+                raise ValueError(
+                    f"Shard manifest {mp_ds} is missing cryptographic binding for {eq_ext!r} ({pdreq_path})"
+                )
+            if sc_map_ds[eq_ext] != eq_dg:
+                raise ValueError(
+                    f"Sidecar {pdreq_path} SHA-256 mismatch vs shard manifest {mp_ds}: "
+                    f"manifest={str(sc_map_ds[eq_ext])[:16]} != actual {eq_dg[:16]}"
+                )
         with pdrds_path.open("rb") as f:
             magic = f.read(8)
             if magic != PDRDS_MAGIC:

@@ -182,8 +182,15 @@ def project_conv_gamma_torch(
         tgt_o = torch.clamp(mean_o - diff, zero, torch.minimum(hi_o, torch.ones_like(hi_o)))
         tgt_i = 1.0 - tgt_o
     else:
-        # Differentiable nearest-point projection onto 2D convex polygon `[B, H, 2]` (CCW order,
-        # padded by repeating the last vertex so the closing edge v_{k-1} -> v_0 lives at index H-1).
+        # Neon P1-1: Exact differentiable nearest-point projection onto the INTERSECTION
+        # `conv(Gamma) ∩ ([0, hi_o] x [0, hi_i])`, matching Rust Sutherland-Hodgman
+        # `clip_polygon_to_box` + `project_range_means_to_hull` identically even when legacy
+        # `.pdrtc2` shards store unclipped negative-coordinate hull vertices!
+        #
+        # Theorem: Every boundary edge of `H ∩ B` is either (a) a Liang-Barsky box-clipped
+        # edge of `H`, OR (b) one of the 4 box sides (`y=0, y=hi_i, x=0, x=hi_o`) intersected
+        # with `H`. Projecting `P` onto all `H + 4` clipped segments yields the exact Euclidean
+        # projection onto `H ∩ B` with zero Python batch loops and zero vertex explosion!
         A = hull_pts.float()  # [B, H, 2]
         B_next = torch.roll(A, shifts=-1, dims=1)  # [B, H, 2]
         P = torch.stack([mean_o, mean_i], dim=-1)  # [B, 2]
@@ -192,24 +199,130 @@ def project_conv_gamma_torch(
         AP = P_exp - A
         ab_len2_raw = (AB * AB).sum(dim=-1)  # [B, H]
         edge_active = ab_len2_raw > 1e-14
+
+        # 1. Exact interior check: `P in H` (non-degenerate 2D area + edge-length-scaled cross + bbox) AND `P in B`.
+        v0 = A[:, 0:1, :]
+        e1 = A - v0
+        e2 = B_next - v0
+        area2 = (e1[..., 0] * e2[..., 1] - e1[..., 1] * e2[..., 0]).sum(dim=1).abs()  # [B]
         cross = AB[..., 0] * AP[..., 1] - AB[..., 1] * AP[..., 0]  # [B, H]
-        in_bbox = (
+        edge_len = torch.sqrt(ab_len2_raw.clamp_min(1e-14))
+        in_hull_bbox = (
             (P[:, 0] >= A[:, :, 0].min(dim=1).values - 1e-7)
             & (P[:, 0] <= A[:, :, 0].max(dim=1).values + 1e-7)
             & (P[:, 1] >= A[:, :, 1].min(dim=1).values - 1e-7)
             & (P[:, 1] <= A[:, :, 1].max(dim=1).values + 1e-7)
         )
-        inside = ((cross >= -1e-7) | (~edge_active)).all(dim=1) & in_bbox & edge_active.any(dim=1)
-        # Nearest point on every active edge segment
-        ab_len2 = ab_len2_raw.clamp_min(1e-12)  # [B, H]
-        t_edge = torch.clamp((AP * AB).sum(dim=-1) / ab_len2, 0.0, 1.0)  # [B, H]
-        Q_edge = A + t_edge.unsqueeze(-1) * AB  # [B, H, 2]
-        d2 = ((P_exp - Q_edge) ** 2).sum(dim=-1)  # [B, H]
-        # Fallback to vertex distance if all edges degenerate (k == 1)
-        has_edge = edge_active.any(dim=1, keepdim=True)
-        d2 = torch.where(edge_active | (~has_edge), d2, torch.full_like(d2, 1e18))
-        best_e = d2.argmin(dim=1)  # [B]
-        Q_best = Q_edge.gather(1, best_e.view(-1, 1, 1).expand(-1, 1, 2)).squeeze(1)  # [B, 2]
+        in_box = (
+            (P[:, 0] >= -1e-7)
+            & (P[:, 0] <= hi_o + 1e-7)
+            & (P[:, 1] >= -1e-7)
+            & (P[:, 1] <= hi_i + 1e-7)
+        )
+        inside = (
+            (area2 > 1e-10)
+            & ((cross >= -1e-7 * edge_len) | (~edge_active)).all(dim=1)
+            & in_hull_bbox
+            & in_box
+            & edge_active.any(dim=1)
+        )
+
+        # 2. Liang-Barsky clip every polygon edge `A + t * AB` (`t in [0, 1]`) against box `[0, hi_o] x [0, hi_i]`.
+        t_lo = torch.zeros_like(ab_len2_raw)
+        t_hi = torch.ones_like(ab_len2_raw)
+        valid_e = edge_active.clone()
+        dx = AB[..., 0]
+        dy = AB[..., 1]
+        hi_o_b = hi_o.unsqueeze(1)
+        hi_i_b = hi_i.unsqueeze(1)
+        for p_c, q_c in (
+            (-dx, A[..., 0]),
+            (dx, hi_o_b - A[..., 0]),
+            (-dy, A[..., 1]),
+            (dy, hi_i_b - A[..., 1]),
+        ):
+            par = p_c.abs() <= 1e-12
+            valid_e = valid_e & (~par | (q_c >= -1e-7))
+            safe_p = torch.where(par, torch.ones_like(p_c), p_c)
+            r = q_c / safe_p
+            t_lo = torch.where((~par) & (p_c < 0.0), torch.maximum(t_lo, r), t_lo)
+            t_hi = torch.where((~par) & (p_c > 0.0), torch.minimum(t_hi, r), t_hi)
+        valid_e = valid_e & (t_lo <= t_hi + 1e-7)
+        t_lo = torch.clamp(t_lo, 0.0, 1.0)
+        t_hi = torch.clamp(torch.maximum(t_hi, t_lo), 0.0, 1.0)
+        ab_len2 = ab_len2_raw.clamp_min(1e-12)
+        t_proj = torch.clamp((AP * AB).sum(dim=-1) / ab_len2, t_lo, t_hi)
+        Q_poly = A + t_proj.unsqueeze(-1) * AB  # [B, H, 2]
+        d2_poly = ((P_exp - Q_poly) ** 2).sum(dim=-1)  # [B, H]
+        d2_poly = torch.where(valid_e, d2_poly, torch.full_like(d2_poly, 1e18))
+
+        # 3. Intersect each of the 4 box boundary lines (`y=0`, `y=hi_i`, `x=0`, `x=hi_o`) with convex `H`.
+        box_qs = []
+        box_d2s = []
+        big_pos = torch.full_like(A[..., 0], 1e18)
+        big_neg = torch.full_like(A[..., 0], -1e18)
+        for c_val in (torch.zeros_like(hi_i_b), hi_i_b):
+            ya = A[..., 1] - c_val
+            yb = B_next[..., 1] - c_val
+            crosses = edge_active & (
+                ((ya <= 1e-7) & (yb >= -1e-7)) | ((ya >= -1e-7) & (yb <= 1e-7))
+            )
+            d_y = yb - ya
+            horiz = d_y.abs() <= 1e-12
+            safe_dy = torch.where(horiz, torch.ones_like(d_y), d_y)
+            x_hit = A[..., 0] + (-ya / safe_dy) * dx
+            x1 = torch.where(horiz, A[..., 0], x_hit)
+            x2 = torch.where(horiz, B_next[..., 0], x_hit)
+            x_min = torch.where(crosses, torch.minimum(x1, x2), big_pos).min(dim=1).values
+            x_max = torch.where(crosses, torch.maximum(x1, x2), big_neg).max(dim=1).values
+            has_hit = crosses.any(dim=1) & (x_min <= hi_o + 1e-7) & (x_max >= -1e-7)
+            x_lo = torch.clamp(x_min, zero, hi_o)
+            x_hi = torch.clamp(torch.maximum(x_max, x_lo), zero, hi_o)
+            qx = torch.clamp(P[:, 0], x_lo, x_hi)
+            qy = c_val.squeeze(1)
+            q_seg = torch.stack([qx, qy], dim=-1)  # [B, 2]
+            d2_seg = (P[:, 0] - qx) ** 2 + (P[:, 1] - qy) ** 2
+            d2_seg = torch.where(has_hit, d2_seg, torch.full_like(d2_seg, 1e18))
+            box_qs.append(q_seg)
+            box_d2s.append(d2_seg)
+
+        for c_val in (torch.zeros_like(hi_o_b), hi_o_b):
+            xa = A[..., 0] - c_val
+            xb = B_next[..., 0] - c_val
+            crosses = edge_active & (
+                ((xa <= 1e-7) & (xb >= -1e-7)) | ((xa >= -1e-7) & (xb <= 1e-7))
+            )
+            d_x = xb - xa
+            vert = d_x.abs() <= 1e-12
+            safe_dx = torch.where(vert, torch.ones_like(d_x), d_x)
+            y_hit = A[..., 1] + (-xa / safe_dx) * dy
+            y1 = torch.where(vert, A[..., 1], y_hit)
+            y2 = torch.where(vert, B_next[..., 1], y_hit)
+            y_min = torch.where(crosses, torch.minimum(y1, y2), big_pos).min(dim=1).values
+            y_max = torch.where(crosses, torch.maximum(y1, y2), big_neg).max(dim=1).values
+            has_hit = crosses.any(dim=1) & (y_min <= hi_i + 1e-7) & (y_max >= -1e-7)
+            y_lo = torch.clamp(y_min, zero, hi_i)
+            y_hi = torch.clamp(torch.maximum(y_max, y_lo), zero, hi_i)
+            qx = c_val.squeeze(1)
+            qy = torch.clamp(P[:, 1], y_lo, y_hi)
+            q_seg = torch.stack([qx, qy], dim=-1)  # [B, 2]
+            d2_seg = (P[:, 0] - qx) ** 2 + (P[:, 1] - qy) ** 2
+            d2_seg = torch.where(has_hit, d2_seg, torch.full_like(d2_seg, 1e18))
+            box_qs.append(q_seg)
+            box_d2s.append(d2_seg)
+
+        # 4. Combine all `H + 4` boundary candidates + degenerate 1-point fallback (flat hull `[(0, 0)]`).
+        Q_box = torch.stack(box_qs, dim=1)  # [B, 4, 2]
+        d2_box = torch.stack(box_d2s, dim=1)  # [B, 4]
+        Q_all = torch.cat([Q_poly, Q_box], dim=1)  # [B, H+4, 2]
+        d2_all = torch.cat([d2_poly, d2_box], dim=1)  # [B, H+4]
+        best_e = d2_all.argmin(dim=1)  # [B]
+        best_d2 = d2_all.gather(1, best_e.view(-1, 1)).squeeze(1)  # [B]
+        Q_best = Q_all.gather(1, best_e.view(-1, 1, 1).expand(-1, 1, 2)).squeeze(1)  # [B, 2]
+        Q_fb = torch.stack(
+            [torch.clamp(A[:, 0, 0], zero, hi_o), torch.clamp(A[:, 0, 1], zero, hi_i)], dim=-1
+        )
+        Q_best = torch.where((best_d2 < 1e17).unsqueeze(-1), Q_best, Q_fb)
         P_proj = torch.where(inside.unsqueeze(-1), P, Q_best)
         tgt_o = torch.clamp(P_proj[:, 0], zero, hi_o)
         tgt_i = torch.clamp(P_proj[:, 1], zero, hi_i)
