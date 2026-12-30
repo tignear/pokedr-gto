@@ -949,6 +949,14 @@ pub(crate) struct Exact3WayClassTable {
     inv_denom: Vec<f64>,
 }
 
+/// Prewarm static ICM / 3-way showdown lookup tables (`Deck52Geometry` and `Exact3WayClassTable`)
+/// once on a background thread so subsequent `solve_mtt_preflop` / `solve_icm_push_fold` calls
+/// have zero cold-table initialization latency.
+pub fn prewarm_icm_tables() {
+    let _ = Deck52Geometry::global();
+    let _ = Exact3WayClassTable::global();
+}
+
 impl Exact3WayClassTable {
     pub(crate) fn global() -> &'static Self {
         static TABLE: OnceLock<Exact3WayClassTable> = OnceLock::new();

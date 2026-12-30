@@ -910,6 +910,8 @@ struct NodeLocalNode {
     regrets: Vec<f32>,
     last_regret: Vec<f32>,
     strategy_sum: Vec<f32>,
+    /// Optional frozen action-major `[actions * acting_combos]` strategy for general Node-Locking.
+    locked_strategy: Option<Vec<f32>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1671,6 +1673,220 @@ impl NodeLocalCfrSolver {
 
     pub fn root_strategy(&self) -> Result<NodeLocalStrategySnapshot, String> {
         self.strategy_at_node(0)
+    }
+
+    /// Reset regrets, strategy sums, completed iteration counter, and node locks so the same
+    /// prebuilt tree + caches can be re-solved cleanly under a new Node-Lock or ICM curve.
+    pub fn reset_for_nodelock(&mut self) {
+        self.completed_iterations = 0;
+        for cell in &mut self.nodes {
+            let nd = cell.get_mut();
+            nd.regrets.fill(0.0);
+            nd.last_regret.fill(0.0);
+            nd.strategy_sum.fill(0.0);
+            nd.locked_strategy = None;
+        }
+    }
+
+    /// Freeze a single decision node to a normalized action-major `[actions * acting_combos]` strategy.
+    pub fn lock_node_strategy(
+        &mut self,
+        node_index: usize,
+        mut action_major: Vec<f32>,
+    ) -> Result<(), String> {
+        let node = self
+            .nodes
+            .get_mut(node_index)
+            .ok_or_else(|| format!("unknown node {node_index}"))?
+            .get_mut();
+        let NodeLocalKind::Decision { player, actions } = node.kind else {
+            return Err(format!("node {node_index} is not a decision node"));
+        };
+        let combos = match player {
+            Player::Oop => self.oop_combos.len(),
+            Player::Ip => self.ip_combos.len(),
+        };
+        if action_major.len() != actions * combos {
+            return Err(format!(
+                "lock_node_strategy len mismatch at node {node_index}: got {}, expected {}",
+                action_major.len(),
+                actions * combos
+            ));
+        }
+        // Normalize per combo so every locked distribution sums cleanly to 1.0.
+        let unif = 1.0 / actions.max(1) as f32;
+        for c in 0..combos {
+            let mut sum = 0.0f32;
+            for a in 0..actions {
+                let v = action_major[a * combos + c].max(0.0);
+                action_major[a * combos + c] = v;
+                sum += v;
+            }
+            if sum > 1e-12 {
+                let inv = 1.0 / sum;
+                for a in 0..actions {
+                    action_major[a * combos + c] *= inv;
+                }
+            } else {
+                for a in 0..actions {
+                    action_major[a * combos + c] = unif;
+                }
+            }
+        }
+        node.strategy_sum.clone_from(&action_major);
+        node.locked_strategy = Some(action_major);
+        Ok(())
+    }
+
+    /// Extract normalized average strategies `(node_index, action_major)` for every decision node of `player`.
+    pub fn extract_player_strategies(&self, player: Player) -> Vec<(usize, Vec<f32>)> {
+        let mut out = Vec::new();
+        for (nid, cell) in self.nodes.iter().enumerate() {
+            let nd = cell.get();
+            if let NodeLocalKind::Decision {
+                player: p,
+                actions,
+            } = nd.kind
+            {
+                if p == player && actions > 1 {
+                    if let Ok(snap) = self.strategy_at_node(nid) {
+                        out.push((nid, snap.action_major));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Extract shifted strategies for every decision node of `player` (coherent overfold / loose-call /
+    /// no-raise Villain lock).
+    pub fn extract_player_strategies_shifted(
+        &self,
+        player: Player,
+        fold_delta: f32,
+        call_delta: f32,
+        suppress_raises: bool,
+    ) -> Vec<(usize, Vec<f32>)> {
+        let mut out = Vec::new();
+        for (nid, cell) in self.nodes.iter().enumerate() {
+            let nd = cell.get();
+            let NodeLocalKind::Decision {
+                player: p,
+                actions,
+            } = nd.kind
+            else {
+                continue;
+            };
+            if p != player || actions <= 1 {
+                continue;
+            }
+            let Ok(snap) = self.strategy_at_node(nid) else {
+                continue;
+            };
+            let act_kinds = self.actions_at_node(nid);
+            let combos = snap.combos;
+            let mut probs = snap.action_major;
+            let fold_idx = act_kinds.iter().position(|a| matches!(a, ActionKind::Fold));
+            let call_idx = act_kinds.iter().position(|a| matches!(a, ActionKind::Call { .. }));
+            let is_raise: Vec<bool> = act_kinds
+                .iter()
+                .map(|a| matches!(a, ActionKind::Raise { .. } | ActionKind::AllIn { .. }))
+                .collect();
+            let facing_bet = fold_idx.is_some();
+
+            for c in 0..combos {
+                let mut row = vec![0.0f32; actions];
+                for a in 0..actions {
+                    row[a] = probs[a * combos + c].max(0.0);
+                }
+                if suppress_raises && facing_bet {
+                    let mut moved = 0.0f32;
+                    for a in 0..actions {
+                        if is_raise[a] {
+                            moved += row[a];
+                            row[a] = 0.0;
+                        }
+                    }
+                    if moved > 0.0 {
+                        if let Some(ci) = call_idx {
+                            row[ci] += moved;
+                        } else if let Some(fi) = fold_idx {
+                            row[fi] += moved;
+                        }
+                    }
+                }
+                if let Some(fi) = fold_idx {
+                    if fold_delta.abs() > 1e-6 {
+                        let new_f = (row[fi] + fold_delta).clamp(0.0, 1.0);
+                        let rem_old: f32 = row
+                            .iter()
+                            .enumerate()
+                            .filter(|&(i, _)| i != fi)
+                            .map(|(_, &v)| v)
+                            .sum();
+                        let rem_new = (1.0 - new_f).max(0.0);
+                        row[fi] = new_f;
+                        if rem_old > 1e-9 {
+                            let scale = rem_new / rem_old;
+                            for (i, v) in row.iter_mut().enumerate() {
+                                if i != fi {
+                                    *v *= scale;
+                                }
+                            }
+                        } else if let Some(ci) = call_idx {
+                            row[ci] = rem_new;
+                        }
+                    }
+                }
+                if let Some(ci) = call_idx {
+                    if call_delta.abs() > 1e-6 {
+                        let new_c = (row[ci] + call_delta).clamp(0.0, 1.0);
+                        let rem_old: f32 = row
+                            .iter()
+                            .enumerate()
+                            .filter(|&(i, _)| i != ci)
+                            .map(|(_, &v)| v)
+                            .sum();
+                        let rem_new = (1.0 - new_c).max(0.0);
+                        row[ci] = new_c;
+                        if rem_old > 1e-9 {
+                            let scale = rem_new / rem_old;
+                            for (i, v) in row.iter_mut().enumerate() {
+                                if i != ci {
+                                    *v *= scale;
+                                }
+                            }
+                        } else if let Some(fi) = fold_idx {
+                            row[fi] = rem_new;
+                        }
+                    }
+                }
+                let s: f32 = row.iter().sum();
+                if s > 1e-9 {
+                    for a in 0..actions {
+                        probs[a * combos + c] = row[a] / s;
+                    }
+                }
+            }
+            out.push((nid, probs));
+        }
+        out
+    }
+
+    /// Apply a batch of `(node_index, action_major)` node locks.
+    pub fn apply_node_locks(&mut self, locks: &[(usize, Vec<f32>)]) -> Result<usize, String> {
+        let mut applied = 0usize;
+        for (nid, probs) in locks {
+            self.lock_node_strategy(*nid, probs.clone())?;
+            applied += 1;
+        }
+        Ok(applied)
+    }
+
+    pub fn clear_node_locks(&mut self) {
+        for cell in &mut self.nodes {
+            cell.get_mut().locked_strategy = None;
+        }
     }
 
     /// Snapshot `(node_index, strategy_sum, regrets)` of all Flop-street decision nodes
@@ -2985,7 +3201,10 @@ impl NodeLocalCfrSolver {
                         Player::Ip => n_ip,
                     };
                     let strat = &mut node_strats[nid];
-                    if is_pcfr && node.last_regret.len() == node.regrets.len() {
+                    if let Some(ref locked) = node.locked_strategy {
+                        strat.resize(locked.len(), 0.0);
+                        strat.copy_from_slice(locked);
+                    } else if is_pcfr && node.last_regret.len() == node.regrets.len() {
                         current_strategies_predictive_action_major_into(
                             &node.regrets,
                             &node.last_regret,
@@ -3295,22 +3514,24 @@ impl NodeLocalCfrSolver {
                                 actions,
                             );
                             let node_mut = self.nodes[nid].get_mut();
-                            if is_pcfr && node_mut.last_regret.len() != node_mut.regrets.len() {
-                                node_mut.last_regret.resize(node_mut.regrets.len(), 0.0);
+                            if node_mut.locked_strategy.is_none() {
+                                if is_pcfr && node_mut.last_regret.len() != node_mut.regrets.len() {
+                                    node_mut.last_regret.resize(node_mut.regrets.len(), 0.0);
+                                }
+                                apply_node_local_updates_action_major(
+                                    &mut node_mut.regrets,
+                                    &mut node_mut.last_regret,
+                                    &mut node_mut.strategy_sum,
+                                    &sim_action_values,
+                                    &oop_vals[nid],
+                                    strat,
+                                    &oop_reaches[nid],
+                                    &self.oop_combos,
+                                    n_oop,
+                                    actions,
+                                    &factors,
+                                );
                             }
-                            apply_node_local_updates_action_major(
-                                &mut node_mut.regrets,
-                                &mut node_mut.last_regret,
-                                &mut node_mut.strategy_sum,
-                                &sim_action_values,
-                                &oop_vals[nid],
-                                strat,
-                                &oop_reaches[nid],
-                                &self.oop_combos,
-                                n_oop,
-                                actions,
-                                &factors,
-                            );
                         }
                         Player::Ip => {
                             // OOP does not act here: sum children's OOP values.
@@ -3332,22 +3553,24 @@ impl NodeLocalCfrSolver {
                                 actions,
                             );
                             let node_mut = self.nodes[nid].get_mut();
-                            if is_pcfr && node_mut.last_regret.len() != node_mut.regrets.len() {
-                                node_mut.last_regret.resize(node_mut.regrets.len(), 0.0);
+                            if node_mut.locked_strategy.is_none() {
+                                if is_pcfr && node_mut.last_regret.len() != node_mut.regrets.len() {
+                                    node_mut.last_regret.resize(node_mut.regrets.len(), 0.0);
+                                }
+                                apply_node_local_updates_action_major(
+                                    &mut node_mut.regrets,
+                                    &mut node_mut.last_regret,
+                                    &mut node_mut.strategy_sum,
+                                    &sim_action_values,
+                                    &ip_vals[nid],
+                                    strat,
+                                    &ip_reaches[nid],
+                                    &self.ip_combos,
+                                    n_ip,
+                                    actions,
+                                    &factors,
+                                );
                             }
-                            apply_node_local_updates_action_major(
-                                &mut node_mut.regrets,
-                                &mut node_mut.last_regret,
-                                &mut node_mut.strategy_sum,
-                                &sim_action_values,
-                                &ip_vals[nid],
-                                strat,
-                                &ip_reaches[nid],
-                                &self.ip_combos,
-                                n_ip,
-                                actions,
-                                &factors,
-                            );
                         }
                     }
                 }
@@ -5597,7 +5820,10 @@ impl NodeLocalCfrSolver {
                 let mut strategies = std::mem::take(&mut scratch.strategies);
                 let mut denominators = std::mem::take(&mut scratch.denominators);
                 let node_ref = self.nodes[node_index].get();
-                if matches!(config.variant, RealCfrVariant::PcfrPlus { .. })
+                if let Some(ref locked) = node_ref.locked_strategy {
+                    strategies.resize(locked.len(), 0.0);
+                    strategies.copy_from_slice(locked);
+                } else if matches!(config.variant, RealCfrVariant::PcfrPlus { .. })
                     && node_ref.last_regret.len() == node_ref.regrets.len()
                 {
                     current_strategies_predictive_action_major_into(
@@ -5938,28 +6164,30 @@ impl NodeLocalCfrSolver {
                     config.average_strategy,
                 );
                 let node_mut = self.nodes[node_index].get_mut();
-                if matches!(config.variant, RealCfrVariant::PcfrPlus { .. })
-                    && node_mut.last_regret.len() != node_mut.regrets.len()
-                {
-                    node_mut.last_regret.resize(node_mut.regrets.len(), 0.0);
+                if node_mut.locked_strategy.is_none() {
+                    if matches!(config.variant, RealCfrVariant::PcfrPlus { .. })
+                        && node_mut.last_regret.len() != node_mut.regrets.len()
+                    {
+                        node_mut.last_regret.resize(node_mut.regrets.len(), 0.0);
+                    }
+                    let root_combos = match player {
+                        Player::Oop => &self.oop_combos,
+                        Player::Ip => &self.ip_combos,
+                    };
+                    apply_node_local_updates_action_major(
+                        &mut node_mut.regrets,
+                        &mut node_mut.last_regret,
+                        &mut node_mut.strategy_sum,
+                        &action_values,
+                        out,
+                        &strategies,
+                        own_reach,
+                        root_combos,
+                        acting_combos,
+                        actions,
+                        &factors,
+                    );
                 }
-                let root_combos = match player {
-                    Player::Oop => &self.oop_combos,
-                    Player::Ip => &self.ip_combos,
-                };
-                apply_node_local_updates_action_major(
-                    &mut node_mut.regrets,
-                    &mut node_mut.last_regret,
-                    &mut node_mut.strategy_sum,
-                    &action_values,
-                    out,
-                    &strategies,
-                    own_reach,
-                    root_combos,
-                    acting_combos,
-                    actions,
-                    &factors,
-                );
                 scratch.action_values = action_values;
                 scratch.strategies = strategies;
                 scratch.denominators = denominators;
@@ -6316,6 +6544,7 @@ impl NodeLocalCfrSolver {
             regrets: Vec::new(),
             last_regret: Vec::new(),
             strategy_sum: Vec::new(),
+            locked_strategy: None,
         }));
 
         let public = self
@@ -10905,5 +11134,87 @@ mod tests {
         })
         .unwrap();
         assert!(s2.set_icm(icm).is_err());
+    }
+
+    #[test]
+    fn node_lock_freezes_strategy_and_shifts_opponent_best_response() {
+        use crate::PublicState;
+        let board = Board::from_str("AsKd7c4h2s").unwrap();
+        let oop = RangeSpec::from_str("AA,KK,QQ,JJ,TT,99").unwrap();
+        let ip = RangeSpec::from_str("AA,KK,QQ,JJ,TT,99").unwrap();
+        let state = PublicState {
+            street: Street::River,
+            board,
+            pot: 400,
+            oop_stack: 1600,
+            ip_stack: 1600,
+            oop_street_commit: 0,
+            ip_street_commit: 0,
+            last_raise_size: 100,
+            raises_this_street: 0,
+            checks_this_street: 0,
+            can_donk: true,
+            player: Player::Oop,
+        };
+        let tree = TreeBuilder::new(TreeTemplate {
+            action_abstraction: crate::ActionAbstraction::postflop_solver_basic(),
+            chance_expansion: crate::ChanceExpansion::Isomorphic,
+        })
+        .unwrap()
+        .build_from_state(state, oop.clone(), ip.clone(), crate::DepthLimit::None)
+        .unwrap();
+
+        let mut solver = NodeLocalCfrSolver::new(tree, oop, ip).unwrap();
+        let cfg = RealCfrConfig {
+            iterations: 60,
+            variant: crate::RealCfrVariant::DcfrPlus { alpha: 1.5, gamma: 2.0 },
+            average_strategy: crate::RealCfrAverageStrategy::ReachWeighted,
+        };
+        solver.run_with_progress(cfg, |_| {}).unwrap();
+        let gto_root = solver.root_strategy().unwrap();
+        let gto_oop_bet_freq: f32 = {
+            let n_combos = gto_root.combos;
+            let n_acts = gto_root.actions;
+            let mut sum = 0.0f32;
+            for a in 1..n_acts {
+                for c in 0..n_combos {
+                    sum += gto_root.action_major[a * n_combos + c];
+                }
+            }
+            sum / n_combos as f32
+        };
+
+        // Lock IP to massively overfold (+0.60 fold_delta) and suppress raises, then re-solve OOP's BR.
+        let locks = solver.extract_player_strategies_shifted(Player::Ip, 0.60, 0.0, true);
+        assert!(!locks.is_empty());
+        let first_lock_node = locks[0].0;
+        let expected_lock = locks[0].1.clone();
+        solver.reset_for_nodelock();
+        solver.apply_node_locks(&locks).unwrap();
+        solver.run_with_progress(cfg, |_| {}).unwrap();
+
+        // 1. Locked IP node must remain frozen at its exact locked strategy!
+        let snap = solver.strategy_at_node(first_lock_node).unwrap();
+        for (a, b) in snap.action_major.iter().zip(expected_lock.iter()) {
+            assert!((a - b).abs() < 1e-4, "locked strategy drifted: {a} vs {b}");
+        }
+
+        // 2. OOP exploits massive IP overfolding by betting strictly more often at root!
+        let br_root = solver.root_strategy().unwrap();
+        let br_oop_bet_freq: f32 = {
+            let n_combos = br_root.combos;
+            let n_acts = br_root.actions;
+            let mut sum = 0.0f32;
+            for a in 1..n_acts {
+                for c in 0..n_combos {
+                    sum += br_root.action_major[a * n_combos + c];
+                }
+            }
+            sum / n_combos as f32
+        };
+        assert!(
+            br_oop_bet_freq > gto_oop_bet_freq + 0.05,
+            "OOP should bet more vs overfolding IP: br={br_oop_bet_freq:.3} vs gto={gto_oop_bet_freq:.3}"
+        );
     }
 }

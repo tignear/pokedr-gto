@@ -61,12 +61,12 @@ pub use game_plan::{
 };
 pub use fgs::{fgs_equities, tournament_equities};
 pub use icm_preflop::{
-    IcmDecisionNode, IcmPreflopSolution, IcmPreflopSpot, settle_side_pots, solve_icm_push_fold,
-    solve_icm_push_fold_with_table,
+    IcmDecisionNode, IcmPreflopSolution, IcmPreflopSpot, prewarm_icm_tables, settle_side_pots,
+    solve_icm_push_fold, solve_icm_push_fold_with_table,
 };
 pub use mtt_preflop::{
-    MttDecisionSummary, MttPreflopAction, MttPreflopSolution, MttPreflopSpot, MttReachedFlopLeaf,
-    postflop_order_index, solve_mtt_preflop,
+    MttDecisionSummary, MttNodeLock, MttPreflopAction, MttPreflopSolution, MttPreflopSpot,
+    MttReachedFlopLeaf, postflop_order_index, solve_mtt_preflop, solve_mtt_preflop_locked,
 };
 pub use preflop::{
     HandClass169, PreflopDecision, preflop_strategy, preflop_strategy_with_blueprint,
@@ -95,10 +95,10 @@ pub use state::{
     HunlAction, HunlState, Seat, parse_slumbot_action_string,
 };
 pub use subgame::{
-    AgentMode, SolvedPathStep, SolvedStreetTree, SolvedSubgameRoot, SubgameConfig,
-    TournamentIcmSpec,
-    postflop_abstraction_for_spot, solve_postflop_subgame, solve_postflop_subgame_diagnostic,
-    solve_postflop_subgame_with_constraint, solve_street_anchored_subgame,
+    AgentMode, PostflopNodeLockSpec, SolvedPathStep, SolvedStreetTree, SolvedSubgameRoot,
+    SubgameConfig, TournamentIcmSpec, postflop_abstraction_for_spot, solve_postflop_subgame,
+    solve_postflop_subgame_diagnostic, solve_postflop_subgame_with_constraint,
+    solve_street_anchored_subgame,
 };
 pub use tourney_dataset::{
     PDRTC_MAGIC, PDRTC_RECORD_BYTES, TourneyCurveRecord, TourneyDatasetGenConfig,

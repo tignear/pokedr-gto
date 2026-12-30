@@ -183,6 +183,24 @@ impl TournamentIcmSpec {
     }
 }
 
+/// Optional postflop Node-Lock specification for exploitative Meta-Battle solving & human rule audits.
+#[derive(Debug, Clone)]
+pub enum PostflopNodeLockSpec {
+    /// Lock exact `(node_index, action_major_probs)` entries directly.
+    ExactNodes(Vec<(usize, Vec<f32>)>),
+    /// Solve equilibrium first, then shift & freeze `locked_player` (overfold / loose-call / no-raise)
+    /// and re-solve Hero's exact Best Response on the identical tree & utility curve!
+    ShiftPlayer {
+        locked_player: Player,
+        fold_delta: f32,
+        call_delta: f32,
+        suppress_raises: bool,
+    },
+    /// Solve ChipEV first (ignoring ICM), freeze `locked_player` to their ChipEV strategy, attach
+    /// true tournament ICM, and re-solve Hero's exact ICM Best Response against the ChipEV-brain Villain!
+    ChipEvOpponent { locked_player: Player },
+}
+
 #[derive(Debug, Clone)]
 pub struct SubgameConfig {
     pub mode: AgentMode,
@@ -269,6 +287,8 @@ pub struct SubgameConfig {
     /// When true, export exact per-action solver CFVs (`action_ev_at_node`) in `AgentDecision::action_evs`
     /// for high-precision Solver-CFV `Q-AIVAT` variance reduction in evaluation arenas (`false` by default).
     pub export_action_evs: bool,
+    /// Optional postflop Node-Locking directive for exploitative Meta-Battle evaluation (`None` by default).
+    pub postflop_node_lock: Option<PostflopNodeLockSpec>,
 }
 
 impl SubgameConfig {
@@ -331,6 +351,7 @@ impl SubgameConfig {
                 turn_sizing_prior_net: None,
                 sizing_prior_fallback_non_chipev: true,
                 export_action_evs: false,
+                postflop_node_lock: None,
             },
             AgentMode::Match => Self {
                 mode,
@@ -378,6 +399,7 @@ impl SubgameConfig {
                 turn_sizing_prior_net: None,
                 sizing_prior_fallback_non_chipev: true,
                 export_action_evs: false,
+                postflop_node_lock: None,
             },
         }
     }
@@ -1349,7 +1371,7 @@ fn solve_postflop_subgame_inner(
 
     let mut solver =
         NodeLocalCfrSolver::new_with_leaf_evaluator(tree, oop_range, ip_range, leaf_eval.clone())?;
-    if let Some(ref icm_spec) = config.icm {
+    let deferred_icm_cfg = if let Some(ref icm_spec) = config.icm {
         if leaf_eval
             .as_ref()
             .is_some_and(|e| !e.supports_utility_curve())
@@ -1360,14 +1382,25 @@ fn solve_postflop_subgame_inner(
             );
         }
         let icm_cfg = icm_spec.build_icm_config(root_pot, root_oop_stack, root_ip_stack)?;
-        solver.set_icm(icm_cfg)?;
+        if matches!(
+            config.postflop_node_lock,
+            Some(PostflopNodeLockSpec::ChipEvOpponent { .. })
+        ) {
+            Some(icm_cfg)
+        } else {
+            solver.set_icm(icm_cfg)?;
+            None
+        }
     } else if config.rake.is_raked()
         && leaf_eval
             .as_ref()
             .is_none_or(|e| e.supports_utility_curve())
     {
         solver.set_rake(config.rake)?;
-    }
+        None
+    } else {
+        None
+    };
     if leaf_eval.is_some()
         && matches!(
             depth_limit,
@@ -1527,14 +1560,86 @@ fn solve_postflop_subgame_inner(
         }
         None => budget_ms,
     };
-    let summary = solver.run_for_budget_with_deadline(
-        cfr_config,
-        Duration::from_millis(effective_budget_ms),
-        min_iters,
-        target_exp,
-        check_interval,
-        deadline,
-    )?;
+    let summary = match &config.postflop_node_lock {
+        None => solver.run_for_budget_with_deadline(
+            cfr_config,
+            Duration::from_millis(effective_budget_ms),
+            min_iters,
+            target_exp,
+            check_interval,
+            deadline,
+        )?,
+        Some(PostflopNodeLockSpec::ExactNodes(locks)) => {
+            solver.apply_node_locks(locks)?;
+            solver.run_for_budget_with_deadline(
+                cfr_config,
+                Duration::from_millis(effective_budget_ms),
+                min_iters,
+                None,
+                0,
+                deadline,
+            )?
+        }
+        Some(PostflopNodeLockSpec::ShiftPlayer {
+            locked_player,
+            fold_delta,
+            call_delta,
+            suppress_raises,
+        }) => {
+            // Pass 1: Solve baseline equilibrium on identical tree.
+            let _ = solver.run_for_budget_with_deadline(
+                cfr_config,
+                Duration::from_millis(effective_budget_ms),
+                min_iters,
+                None,
+                0,
+                deadline,
+            )?;
+            let locks = solver.extract_player_strategies_shifted(
+                *locked_player,
+                *fold_delta,
+                *call_delta,
+                *suppress_raises,
+            );
+            // Pass 2: Freeze shifted opponent & solve Hero Best Response under identical utility curve.
+            solver.reset_for_nodelock();
+            solver.apply_node_locks(&locks)?;
+            solver.run_for_budget_with_deadline(
+                cfr_config,
+                Duration::from_millis(effective_budget_ms),
+                min_iters,
+                None,
+                0,
+                deadline,
+            )?
+        }
+        Some(PostflopNodeLockSpec::ChipEvOpponent { locked_player }) => {
+            // Pass 1: Solve ChipEV strategy for `locked_player` on identical tree.
+            let _ = solver.run_for_budget_with_deadline(
+                cfr_config,
+                Duration::from_millis(effective_budget_ms),
+                min_iters,
+                None,
+                0,
+                deadline,
+            )?;
+            let locks = solver.extract_player_strategies(*locked_player);
+            // Pass 2: Reset, attach true ICM curve, lock Villain to ChipEV strategy, solve Hero BR!
+            solver.reset_for_nodelock();
+            if let Some(icm_cfg) = deferred_icm_cfg {
+                solver.set_icm(icm_cfg)?;
+            }
+            solver.apply_node_locks(&locks)?;
+            solver.run_for_budget_with_deadline(
+                cfr_config,
+                Duration::from_millis(effective_budget_ms),
+                min_iters,
+                None,
+                0,
+                deadline,
+            )?
+        }
+    };
     if std::env::var_os("POKEDR_NODE_CFR_PROFILE").is_some() {
         eprintln!(
             "  PROFILE st={street:?} fb_safe={safe_gadget_active} states={} dec={} it={} ms={:.1} term_calls={} term_ms={:.1} allin_calls={} allin_flop_ms={:.1} allin_turn_ms={:.1}",
@@ -2274,7 +2379,7 @@ pub fn solve_street_anchored_subgame_with_plan_and_deadline(
 
     let mut solver =
         NodeLocalCfrSolver::new_with_leaf_evaluator(tree, oop_range, ip_range, leaf_eval.clone())?;
-    if let Some(ref icm_spec) = config.icm {
+    let deferred_icm_cfg = if let Some(ref icm_spec) = config.icm {
         if leaf_eval
             .as_ref()
             .is_some_and(|e| !e.supports_utility_curve())
@@ -2285,14 +2390,25 @@ pub fn solve_street_anchored_subgame_with_plan_and_deadline(
             );
         }
         let icm_cfg = icm_spec.build_icm_config(root_pot, root_oop_stack, root_ip_stack)?;
-        solver.set_icm(icm_cfg)?;
+        if matches!(
+            config.postflop_node_lock,
+            Some(PostflopNodeLockSpec::ChipEvOpponent { .. })
+        ) {
+            Some(icm_cfg)
+        } else {
+            solver.set_icm(icm_cfg)?;
+            None
+        }
     } else if config.rake.is_raked()
         && leaf_eval
             .as_ref()
             .is_none_or(|e| e.supports_utility_curve())
     {
         solver.set_rake(config.rake)?;
-    }
+        None
+    } else {
+        None
+    };
     // Brown & Sandholm (NIPS-17) / DeepStack / ReBeL Exact Per-Card Safe Continual Re-Solving:
     // At a Turn or River street boundary on Hero's actual decision street, evaluate Villain's exact
     // per-chance-card continuation CFV `v_alt(board, pot, eff, ranges)` using the trained root
@@ -2535,14 +2651,86 @@ pub fn solve_street_anchored_subgame_with_plan_and_deadline(
         }
         None => adjusted_budget_ms,
     };
-    let summary = solver.run_for_budget_with_deadline(
-        cfr_config,
-        Duration::from_millis(effective_budget_ms),
-        min_iters,
-        target_exp,
-        check_interval,
-        deadline,
-    )?;
+    let summary = match &config.postflop_node_lock {
+        None => solver.run_for_budget_with_deadline(
+            cfr_config,
+            Duration::from_millis(effective_budget_ms),
+            min_iters,
+            target_exp,
+            check_interval,
+            deadline,
+        )?,
+        Some(PostflopNodeLockSpec::ExactNodes(locks)) => {
+            solver.apply_node_locks(locks)?;
+            solver.run_for_budget_with_deadline(
+                cfr_config,
+                Duration::from_millis(effective_budget_ms),
+                min_iters,
+                None,
+                0,
+                deadline,
+            )?
+        }
+        Some(PostflopNodeLockSpec::ShiftPlayer {
+            locked_player,
+            fold_delta,
+            call_delta,
+            suppress_raises,
+        }) => {
+            // Pass 1: Solve baseline equilibrium on identical tree.
+            let _ = solver.run_for_budget_with_deadline(
+                cfr_config,
+                Duration::from_millis(effective_budget_ms),
+                min_iters,
+                None,
+                0,
+                deadline,
+            )?;
+            let locks = solver.extract_player_strategies_shifted(
+                *locked_player,
+                *fold_delta,
+                *call_delta,
+                *suppress_raises,
+            );
+            // Pass 2: Freeze shifted opponent & solve Hero Best Response under identical utility curve.
+            solver.reset_for_nodelock();
+            solver.apply_node_locks(&locks)?;
+            solver.run_for_budget_with_deadline(
+                cfr_config,
+                Duration::from_millis(effective_budget_ms),
+                min_iters,
+                None,
+                0,
+                deadline,
+            )?
+        }
+        Some(PostflopNodeLockSpec::ChipEvOpponent { locked_player }) => {
+            // Pass 1: Solve ChipEV strategy for `locked_player` on identical tree.
+            let _ = solver.run_for_budget_with_deadline(
+                cfr_config,
+                Duration::from_millis(effective_budget_ms),
+                min_iters,
+                None,
+                0,
+                deadline,
+            )?;
+            let locks = solver.extract_player_strategies(*locked_player);
+            // Pass 2: Reset, attach true ICM curve, lock Villain to ChipEV strategy, solve Hero BR!
+            solver.reset_for_nodelock();
+            if let Some(icm_cfg) = deferred_icm_cfg {
+                solver.set_icm(icm_cfg)?;
+            }
+            solver.apply_node_locks(&locks)?;
+            solver.run_for_budget_with_deadline(
+                cfr_config,
+                Duration::from_millis(effective_budget_ms),
+                min_iters,
+                None,
+                0,
+                deadline,
+            )?
+        }
+    };
     if std::env::var_os("POKEDR_NODE_CFR_PROFILE").is_some() {
         eprintln!(
             "  PROFILE st={street:?} fb_safe={safe_gadget_active} states={} dec={} it={} ms={:.1} term_calls={} term_ms={:.1} allin_calls={} allin_flop_ms={:.1} allin_turn_ms={:.1}",
