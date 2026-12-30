@@ -1,0 +1,265 @@
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoachConfig {
+    pub pfvn_path: Option<PathBuf>,
+    pub flop_vnet_path: Option<PathBuf>,
+    pub flop_critic_path: Option<PathBuf>,
+    pub turn_critic_path: Option<PathBuf>,
+    pub safe_turn_vnet_path: Option<PathBuf>,
+    pub safe_river_vnet_path: Option<PathBuf>,
+    pub db_path: PathBuf,
+    pub default_preset: String,
+    pub ram_cache_capacity: usize,
+    pub threads: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TomlConfigFile {
+    pfvn_path: Option<PathBuf>,
+    flop_vnet_path: Option<PathBuf>,
+    flop_critic_path: Option<PathBuf>,
+    turn_critic_path: Option<PathBuf>,
+    safe_turn_vnet_path: Option<PathBuf>,
+    safe_river_vnet_path: Option<PathBuf>,
+    db_path: Option<PathBuf>,
+    default_preset: Option<String>,
+    ram_cache_capacity: Option<usize>,
+    threads: Option<usize>,
+}
+
+impl Default for CoachConfig {
+    fn default() -> Self {
+        Self {
+            pfvn_path: discover_model("preflop_flop_avg_v3_icm_gen2.pdrpfvn")
+                .or_else(|| discover_model("preflop_flop_avg_v3_icm.pdrpfvn"))
+                .or_else(|| discover_model("preflop_flop_avg_v4.pdrpfvn")),
+            flop_vnet_path: discover_model("flop_end_v16_icm_v2_ef.pdrvn")
+                .or_else(|| discover_model("flop_end_v16_icm_c48_r2.pdrvn"))
+                .or_else(|| discover_model("flop_end_v14u_c48_r2.pdrvn")),
+            flop_critic_path: discover_model("flop_critic_v33_icm.pdrcr2")
+                .or_else(|| discover_model("flop_critic_v31.pdrcr2")),
+            turn_critic_path: discover_model("turn_critic_v33_icm.pdrcr2")
+                .or_else(|| discover_model("turn_critic_v31.pdrcr2")),
+            safe_turn_vnet_path: discover_model("turn_root_v9_cont_c48_r2.pdrvn"),
+            safe_river_vnet_path: discover_model("river_v6_r2_100k_c48.pdrvn"),
+            db_path: default_db_path(),
+            default_preset: "legend_base".to_string(),
+            ram_cache_capacity: 64,
+            threads: None,
+        }
+    }
+}
+
+impl CoachConfig {
+    pub fn load_with_overrides(
+        toml_path: Option<&Path>,
+        db_override: Option<PathBuf>,
+        pfvn_override: Option<PathBuf>,
+        flop_vnet_override: Option<PathBuf>,
+        flop_critic_override: Option<PathBuf>,
+        turn_critic_override: Option<PathBuf>,
+        safe_turn_vnet_override: Option<PathBuf>,
+        safe_river_vnet_override: Option<PathBuf>,
+        threads_override: Option<usize>,
+    ) -> Result<Self, String> {
+        let mut cfg = Self::default();
+
+        if let Some(p) = toml_path {
+            let text = std::fs::read_to_string(p)
+                .map_err(|e| format!("failed to read config {}: {e}", p.display()))?;
+            let parsed: TomlConfigFile = toml::from_str(&text)
+                .map_err(|e| format!("failed to parse TOML {}: {e}", p.display()))?;
+            if parsed.pfvn_path.is_some() {
+                cfg.pfvn_path = parsed.pfvn_path;
+            }
+            if parsed.flop_vnet_path.is_some() {
+                cfg.flop_vnet_path = parsed.flop_vnet_path;
+            }
+            if parsed.flop_critic_path.is_some() {
+                cfg.flop_critic_path = parsed.flop_critic_path;
+            }
+            if parsed.turn_critic_path.is_some() {
+                cfg.turn_critic_path = parsed.turn_critic_path;
+            }
+            if parsed.safe_turn_vnet_path.is_some() {
+                cfg.safe_turn_vnet_path = parsed.safe_turn_vnet_path;
+            }
+            if parsed.safe_river_vnet_path.is_some() {
+                cfg.safe_river_vnet_path = parsed.safe_river_vnet_path;
+            }
+            if let Some(db) = parsed.db_path {
+                cfg.db_path = db;
+            }
+            if let Some(preset) = parsed.default_preset {
+                cfg.default_preset = preset;
+            }
+            if let Some(cap) = parsed.ram_cache_capacity {
+                cfg.ram_cache_capacity = cap.max(4);
+            }
+            if parsed.threads.is_some() {
+                cfg.threads = parsed.threads;
+            }
+        }
+
+        // Environment variable overrides
+        if let Ok(v) = std::env::var("POKEDR_COACH_DB") {
+            if !v.trim().is_empty() {
+                cfg.db_path = PathBuf::from(v);
+            }
+        }
+        if let Ok(v) = std::env::var("POKEDR_COACH_PFVN") {
+            if !v.trim().is_empty() {
+                cfg.pfvn_path = Some(PathBuf::from(v));
+            }
+        }
+        if let Ok(v) = std::env::var("POKEDR_COACH_FLOP_VNET") {
+            if !v.trim().is_empty() {
+                cfg.flop_vnet_path = Some(PathBuf::from(v));
+            }
+        }
+        if let Ok(v) = std::env::var("POKEDR_COACH_FLOP_CRITIC") {
+            if !v.trim().is_empty() {
+                cfg.flop_critic_path = Some(PathBuf::from(v));
+            }
+        }
+        if let Ok(v) = std::env::var("POKEDR_COACH_TURN_CRITIC") {
+            if !v.trim().is_empty() {
+                cfg.turn_critic_path = Some(PathBuf::from(v));
+            }
+        }
+        if let Ok(v) = std::env::var("POKEDR_COACH_SAFE_TURN_VNET") {
+            if !v.trim().is_empty() {
+                cfg.safe_turn_vnet_path = Some(PathBuf::from(v));
+            }
+        }
+        if let Ok(v) = std::env::var("POKEDR_COACH_SAFE_RIVER_VNET") {
+            if !v.trim().is_empty() {
+                cfg.safe_river_vnet_path = Some(PathBuf::from(v));
+            }
+        }
+
+        // CLI argument overrides
+        if let Some(db) = db_override {
+            cfg.db_path = db;
+        }
+        if pfvn_override.is_some() {
+            cfg.pfvn_path = pfvn_override;
+        }
+        if flop_vnet_override.is_some() {
+            cfg.flop_vnet_path = flop_vnet_override;
+        }
+        if flop_critic_override.is_some() {
+            cfg.flop_critic_path = flop_critic_override;
+        }
+        if turn_critic_override.is_some() {
+            cfg.turn_critic_path = turn_critic_override;
+        }
+        if safe_turn_vnet_override.is_some() {
+            cfg.safe_turn_vnet_path = safe_turn_vnet_override;
+        }
+        if safe_river_vnet_override.is_some() {
+            cfg.safe_river_vnet_path = safe_river_vnet_override;
+        }
+        if threads_override.is_some() {
+            cfg.threads = threads_override;
+        }
+
+        Ok(cfg)
+    }
+
+    /// Stable fingerprint of configured model files (name + byte length + mtime) for L2 cache invalidation.
+    pub fn model_fingerprint(&self) -> String {
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mix = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= b as u64;
+                *h = h.wrapping_mul(0x100000001b3);
+            }
+        };
+        let slots: [(&str, &Option<PathBuf>); 6] = [
+            ("pfvn", &self.pfvn_path),
+            ("flop", &self.flop_vnet_path),
+            ("fcrit", &self.flop_critic_path),
+            ("tcrit", &self.turn_critic_path),
+            ("sturn", &self.safe_turn_vnet_path),
+            ("sriv", &self.safe_river_vnet_path),
+        ];
+        for (tag, opt) in slots {
+            mix(&mut h, tag.as_bytes());
+            if let Some(p) = opt {
+                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                    mix(&mut h, name.as_bytes());
+                }
+                if let Ok(md) = std::fs::metadata(p) {
+                    mix(&mut h, &md.len().to_le_bytes());
+                    if let Ok(mt) = md.modified() {
+                        if let Ok(dur) = mt.duration_since(UNIX_EPOCH) {
+                            mix(&mut h, &dur.as_secs().to_le_bytes());
+                        }
+                    }
+                }
+            } else {
+                mix(&mut h, b"none");
+            }
+        }
+        format!("mf_{h:016x}")
+    }
+}
+
+fn default_db_path() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        if !xdg.trim().is_empty() {
+            return PathBuf::from(xdg).join("pokedr-coach").join("coach.db");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("pokedr-coach")
+                .join("coach.db");
+        }
+    }
+    PathBuf::from("pokedr-coach.db")
+}
+
+/// Search common relative locations (`./work/models`, `../..` for git worktrees, and env `POKEDR_MODELS_DIR`).
+pub fn discover_model(filename: &str) -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("POKEDR_MODELS_DIR") {
+        let cand = PathBuf::from(dir).join(filename);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    let rel_bases = [
+        PathBuf::from("work/models"),
+        PathBuf::from("../work/models"),
+        PathBuf::from("../../work/models"),
+        PathBuf::from("../../../work/models"),
+    ];
+    for base in &rel_bases {
+        let cand = base.join(filename);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent();
+        for _ in 0..6 {
+            if let Some(dir) = cur {
+                let cand = dir.join("work/models").join(filename);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+                cur = dir.parent();
+            } else {
+                break;
+            }
+        }
+    }
+    None
+}

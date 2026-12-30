@@ -1,0 +1,24 @@
+[package]
+name = "pokedr-coach"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "pokedr_coach"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pokedr-mcp"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.5.51", features = ["derive"] }
+pokedr-agent = { path = "../pokedr-agent" }
+pokedr-core = { path = "../pokedr-core" }
+rayon = "1.12.0"
+rusqlite = { version = "0.40.1", features = ["bundled"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"
+toml = "1.1.2"

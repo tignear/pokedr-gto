@@ -584,6 +584,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "pokedr-coach"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "pokedr-agent",
+ "pokedr-core",
+ "rayon",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "pokedr-core"
 version = "0.1.0"
 dependencies = [
