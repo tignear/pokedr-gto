@@ -4182,6 +4182,7 @@ pub fn run_solve_mtt_preflop(
     stacks_csv: &str,
     payouts_csv: &str,
     preflop_vnet_path: &std::path::Path,
+    preflop_3way_vnet_path: Option<&std::path::Path>,
     sb: u32,
     bb: u32,
     ante: u32,
@@ -4190,6 +4191,7 @@ pub fn run_solve_mtt_preflop(
     iterations: u32,
     min_reach: f64,
     small_3bet_mult: Option<f32>,
+    max_flop_players: usize,
 ) -> Result<(), String> {
     let stacks: Vec<u32> = stacks_csv
         .split(',')
@@ -4210,10 +4212,21 @@ pub fn run_solve_mtt_preflop(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let pvn = pokedr_agent::PreflopFlopAvgNet::load_file(preflop_vnet_path)?;
+    let pvn_3w = match preflop_3way_vnet_path {
+        Some(p) => Some(pokedr_agent::MultiwayPreflopFlopAvgNet::load(p)?),
+        None => None,
+    };
     let spot = pokedr_agent::MttPreflopSpot::new(stacks, sb, bb, ante, bb_ante, payouts)
         .with_fgs_depth(fgs_depth)
-        .with_small_three_bet_mult(small_3bet_mult);
-    let sol = pokedr_agent::solve_mtt_preflop(spot, &pvn, None, iterations)?;
+        .with_small_three_bet_mult(small_3bet_mult)
+        .with_max_flop_players(max_flop_players);
+    let sol = pokedr_agent::solve_mtt_preflop_with_3way_net(
+        spot,
+        &pvn,
+        pvn_3w.as_ref(),
+        None,
+        iterations,
+    )?;
     print!("{}", sol.format_summary());
     println!("\nKey Post-Open / Defense Nodes (reach >= {:.1}%):", min_reach * 100.0);
     for dec in &sol.decisions {
@@ -5156,6 +5169,262 @@ pub fn run_bench_flop_gameplan(
         kappa_leaf,
         scout_iters,
     )
+}
+
+pub fn run_gen_mw_flop_end_data(
+    samples: usize,
+    seed: u64,
+    k_turns: usize,
+    iters: usize,
+    max_combos: usize,
+    out: &std::path::Path,
+    out_tc3: &std::path::Path,
+) -> Result<(), String> {
+    let cfg = pokedr_agent::MwFlopEndGenConfig {
+        num_samples: samples,
+        seed,
+        k_turns,
+        cfr_iters: iters,
+        max_combos_per_seat: max_combos,
+    };
+    let (kept, rej, secs) = pokedr_agent::generate_mw_flop_end_dataset(out, out_tc3, &cfg)?;
+    println!(
+        "[gen-mw-flop-end-data] wrote {kept} samples (rejected={rej}, k_turns={k_turns}) in {secs:.1}s -> {} + {}",
+        out.display(),
+        out_tc3.display()
+    );
+    Ok(())
+}
+
+pub fn run_verify_mw_flop_end(
+    model: &std::path::Path,
+    data: &std::path::Path,
+    tc3: &std::path::Path,
+    parity_dump: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let (mae, max_bias, max_parity) =
+        pokedr_agent::verify_mw_flop_end_parity_and_gate_m35(model, data, tc3, parity_dump)?;
+    if parity_dump.is_some() && max_parity >= 1e-4 {
+        return Err(format!("PyTorch<->Rust parity exceeded threshold: {max_parity:.3e}"));
+    }
+    println!(
+        "[verify-mw-flop-end] OK: MAE={mae:.2}mPot max_abs_bias={max_bias:.2}mPot parity={max_parity:.2e}"
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_gen_mw_preflop_data(
+    v161_path: &std::path::Path,
+    mw_flop_end_path: &std::path::Path,
+    samples: usize,
+    seed: u64,
+    k_flops: usize,
+    flop_iters: usize,
+    exact_oracle: bool,
+    oracle_k_turns: usize,
+    out: &std::path::Path,
+    out_tc3: &std::path::Path,
+) -> Result<(), String> {
+    let cfg = pokedr_agent::Pf3WGenConfig {
+        num_samples: samples,
+        seed,
+        k_flops,
+        flop_cfr_iters: flop_iters,
+    };
+    let (kept, secs) = if exact_oracle {
+        pokedr_agent::generate_mw_preflop_exact_oracle_dataset(&cfg, oracle_k_turns, out, out_tc3)?
+    } else {
+        let v161 = Arc::new(pokedr_agent::ValueNetLeafEvaluator::load_file(v161_path)?);
+        let mw_net = Arc::new(pokedr_agent::MultiwayFlopEndNet::load(mw_flop_end_path)?);
+        let eq_tbl = pokedr_agent::compute_preflop_equity_table(4_000, 2026_1228);
+        pokedr_agent::generate_mw_preflop_dataset(v161, mw_net, &eq_tbl, out, out_tc3, &cfg)?
+    };
+    println!(
+        "[gen-mw-preflop-data] exact_oracle={exact_oracle} wrote {kept} samples (k_flops={k_flops}) in {secs:.1}s -> {} + {}",
+        out.display(),
+        out_tc3.display()
+    );
+    Ok(())
+}
+
+pub fn run_verify_mw_preflop(
+    model: &std::path::Path,
+    data: &std::path::Path,
+    tc3: &std::path::Path,
+    parity_dump: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let (mae, max_bias, max_parity, max_g1, max_spr0) =
+        pokedr_agent::verify_mw_preflop_parity_and_gate_m4(model, data, tc3, parity_dump)?;
+    if parity_dump.is_some() && max_parity >= 1e-4 {
+        return Err(format!("PyTorch<->Rust parity exceeded threshold: {max_parity:.3e}"));
+    }
+    if max_g1 >= 1e-5 {
+        return Err(format!("Gate M3 G1 drift exceeded 1e-5: {max_g1:.3e}"));
+    }
+    if max_spr0 >= 1e-5 {
+        return Err(format!("SPR_side->0 anchor drift exceeded 1e-5: {max_spr0:.3e}"));
+    }
+    println!(
+        "[verify-mw-preflop] OK: MAE={mae:.2}mPot max_abs_bias={max_bias:.2}mPot parity={max_parity:.2e} G1={max_g1:.2e} SPR0={max_spr0:.2e}"
+    );
+    Ok(())
+}
+
+/// Gate `M6` 6-Max Poker Sanity & `max_flop_players = 2` vs `3` A/B Benchmark!
+pub fn run_bench_mtt_preflop_3way(
+    preflop_vnet_path: &std::path::Path,
+    preflop_3way_vnet_path: &std::path::Path,
+    iterations: u32,
+) -> Result<(), String> {
+    use pokedr_agent::preflop_solver::class169_from_cards;
+    use pokedr_core::Card;
+    use std::str::FromStr;
+
+    let pvn = pokedr_agent::PreflopFlopAvgNet::load_file(preflop_vnet_path)?;
+    let pvn_3w = pokedr_agent::MultiwayPreflopFlopAvgNet::load(preflop_3way_vnet_path)?;
+    let eq_tbl = pokedr_agent::compute_preflop_equity_table(4_000, 2026_1228);
+
+    let cls = |a: &str, b: &str| {
+        class169_from_cards(Card::from_str(a).unwrap(), Card::from_str(b).unwrap())
+    };
+    let sc_hands = [
+        ("76s", cls("7s", "6s")),
+        ("87s", cls("8s", "7s")),
+        ("98s", cls("9s", "8s")),
+        ("55", cls("5s", "5h")),
+        ("66", cls("6s", "6h")),
+        ("77", cls("7s", "7h")),
+    ];
+    let dom_bways = [
+        ("KJo", cls("Ks", "Jh")),
+        ("QJo", cls("Qs", "Jh")),
+        ("ATo", cls("As", "Th")),
+    ];
+
+    let spots: Vec<(&str, pokedr_agent::MttPreflopSpot)> = vec![
+        (
+            "6max_100BB_Cash",
+            pokedr_agent::MttPreflopSpot::new(vec![10_000; 6], 50, 100, 0, 0, vec![1.0]),
+        ),
+        (
+            "6max_33BB_LegendSeason_FGS1",
+            pokedr_agent::MttPreflopSpot::new(
+                vec![20_000; 6],
+                300,
+                600,
+                150,
+                0,
+                vec![80.0, 55.0, 43.0, 40.0, 22.0, 0.0],
+            )
+            .with_fgs_depth(1),
+        ),
+        (
+            "6max_25BB_FT_Bubble",
+            pokedr_agent::MttPreflopSpot::new(
+                vec![2_500, 4_200, 1_800, 3_500, 1_200, 2_800],
+                50,
+                100,
+                0,
+                100,
+                vec![0.50, 0.30, 0.20],
+            ),
+        ),
+    ];
+
+    println!("=== Gate M6: 6-Max A/B Benchmark (max_flop_players = 2 vs 3) ===");
+    for (name, base_spot) in spots {
+        let sp2 = base_spot.clone().with_max_flop_players(2);
+        let sp3 = base_spot.clone().with_max_flop_players(3);
+        let sol2 = pokedr_agent::solve_mtt_preflop_with_3way_net(
+            sp2.clone(),
+            &pvn,
+            None,
+            Some(&eq_tbl),
+            iterations,
+        )?;
+        let sol3 = pokedr_agent::solve_mtt_preflop_with_3way_net(
+            sp3.clone(),
+            &pvn,
+            Some(&pvn_3w),
+            Some(&eq_tbl),
+            iterations,
+        )?;
+        let (h3, c3, s3) = pokedr_agent::audit_mtt_leaf_g6_backup_with_3way_net(
+            &sp3,
+            &pvn,
+            Some(&pvn_3w),
+            &sol3,
+        )?;
+        let pool: f64 = sp3.payouts.iter().take(sp3.num_players()).sum();
+
+        // Find CO Open key (`F-F-O...`), BTN Call (`F-F-O...-C`), SB Fold (`F-F-O...-C-F`) -> BB overcall!
+        let co_open_tag = sol3
+            .decision("F-F")
+            .and_then(|d| {
+                d.actions
+                    .iter()
+                    .find(|a| matches!(a, pokedr_agent::MttPreflopAction::Open(_)))
+                    .map(|a| a.short_tag())
+            })
+            .unwrap_or_else(|| "O220".to_string());
+        let btn_vs_co_key = format!("F-F-{co_open_tag}");
+        let bb_overcall_key = format!("F-F-{co_open_tag}-C-F");
+
+        let get_call_freq = |sol: &pokedr_agent::MttPreflopSolution, key: &str| -> f64 {
+            sol.decision(key)
+                .and_then(|d| {
+                    d.actions
+                        .iter()
+                        .position(|a| *a == pokedr_agent::MttPreflopAction::Call)
+                        .map(|i| d.action_freqs[i] * 100.0)
+                })
+                .unwrap_or(0.0)
+        };
+        let get_class_call = |sol: &pokedr_agent::MttPreflopSolution, key: &str, c_idx: usize| -> f64 {
+            sol.decision(key)
+                .and_then(|d| {
+                    d.actions
+                        .iter()
+                        .position(|a| *a == pokedr_agent::MttPreflopAction::Call)
+                        .map(|i| d.action_probs[i * 169 + c_idx] as f64 * 100.0)
+                })
+                .unwrap_or(0.0)
+        };
+
+        let btn_flat_2 = get_call_freq(&sol2, &btn_vs_co_key);
+        let btn_flat_3 = get_call_freq(&sol3, &btn_vs_co_key);
+        let bb_oc_2 = get_call_freq(&sol2, &bb_overcall_key);
+        let bb_oc_3 = get_call_freq(&sol3, &bb_overcall_key);
+        let sc_oc_3: f64 = sc_hands
+            .iter()
+            .map(|&(_, c)| get_class_call(&sol3, &bb_overcall_key, c))
+            .sum::<f64>()
+            / sc_hands.len() as f64;
+        let bway_oc_3: f64 = dom_bways
+            .iter()
+            .map(|&(_, c)| get_class_call(&sol3, &bb_overcall_key, c))
+            .sum::<f64>()
+            / dom_bways.len() as f64;
+
+        println!("\n[{name}]");
+        println!(
+            "  HU-only (max_flop=2): nodes={} exp={:.4}% elapsed={:.0}ms | BTN flat vs CO={btn_flat_2:.1}% | BB overcall={bb_oc_2:.1}%",
+            sol2.num_tree_nodes, sol2.total_exploitability_pct, sol2.elapsed_ms
+        );
+        println!(
+            "  3-Way   (max_flop=3): nodes={} flop3={} exp={:.4}% elapsed={:.0}ms | BTN flat vs CO={btn_flat_3:.1}% | BB overcall={bb_oc_3:.1}%",
+            sol3.num_tree_nodes, sol3.num_flop3_leaves, sol3.total_exploitability_pct, sol3.elapsed_ms
+        );
+        println!(
+            "  BB Overcall Hand Class Split (3-Way): SuitedConn/SmallPairs(76s-98s,55-77)={sc_oc_3:.1}% vs DomOffsuitBways(KJo/QJo/ATo)={bway_oc_3:.1}%"
+        );
+        println!(
+            "  Gate M5/G6 Conservation Audit: hull={h3:.2e} cons={c3:.2e} (rel={:.2e}) seat={s3:.2e}",
+            c3 / pool.abs().max(1e-300)
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

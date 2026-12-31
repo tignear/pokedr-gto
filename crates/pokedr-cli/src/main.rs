@@ -637,6 +637,81 @@ enum Command {
         min_reach: f64,
         #[arg(long, help = "Optional small ICM 3-bet multiplier over open size (e.g. 2.05) alongside standard 3-bet")]
         small_3bet_mult: Option<f32>,
+        #[arg(long, default_value_t = 2, help = "Max non-all-in players reaching the Flop (2=HU-only, 3=full 3-way Flop3)")]
+        max_flop_players: usize,
+        #[arg(long, help = "Optional 3-Way Preflop ValueNet (.pdrpf3w) for Flop3 leaves when --max-flop-players 3")]
+        preflop_3way_vnet: Option<PathBuf>,
+    },
+    #[command(about = "Generate Stage 1 3-way Flop-End training or Gate M3.5 exact 49x48 oracle dataset (.pdrmwfd + .pdrtc3)")]
+    GenMwFlopEndData {
+        #[arg(long, default_value_t = 2000)]
+        samples: usize,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long, default_value_t = 8, help = "Stratified Turns per Flop-End spot (8 for train, 49 for Gate M3.5 exact oracle)")]
+        k_turns: usize,
+        #[arg(long, default_value_t = 200, help = "DCFR+ iterations per Turn+48-River solve")]
+        iters: usize,
+        #[arg(long, default_value_t = 160, help = "Max active combos per seat")]
+        max_combos: usize,
+        #[arg(long, help = "Output .pdrmwfd dataset path")]
+        out: PathBuf,
+        #[arg(long, help = "Output .pdrtc3 sidecar path")]
+        out_tc3: PathBuf,
+    },
+    #[command(about = "Verify trained Stage 1 V3W_FlopEnd (.pdrmwf) Gate M3.5 accuracy & PyTorch<->Rust <1e-5 parity")]
+    VerifyMwFlopEnd {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        data: PathBuf,
+        #[arg(long)]
+        tc3: PathBuf,
+        #[arg(long)]
+        parity_dump: Option<PathBuf>,
+    },
+    #[command(about = "Generate Stage 2 3-way Preflop training (.pdrpf3d + .pdrtc3) or Gate M4 neural-free exact oracle dataset")]
+    GenMwPreflopData {
+        #[arg(long, default_value = "work/models/flop_end_v161_gen1_opt.pdrvn")]
+        v161: PathBuf,
+        #[arg(long, default_value = "work/models/mw_flop_end_v1.pdrmwf")]
+        mw_flop_end: PathBuf,
+        #[arg(long, default_value_t = 2000)]
+        samples: usize,
+        #[arg(long, default_value_t = 1001)]
+        seed: u64,
+        #[arg(long, default_value_t = 24, help = "Stratified canonical Flops per spot")]
+        k_flops: usize,
+        #[arg(long, default_value_t = 80, help = "Flop DCFR+ iterations")]
+        flop_iters: usize,
+        #[arg(long, default_value_t = false, help = "Run 100% neural-free exact 3-street (Flop + Turns + 48 Rivers) Gate M4 oracle")]
+        exact_oracle: bool,
+        #[arg(long, default_value_t = 16, help = "Stratified Turns per Flop when --exact-oracle is set")]
+        oracle_k_turns: usize,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        out_tc3: PathBuf,
+    },
+    #[command(about = "Verify trained Stage 2 PDRPFVN3_3W (.pdrpf3w) Gate M4 accuracy, PyTorch<->Rust parity, G1 & SPR0")]
+    VerifyMwPreflop {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        data: PathBuf,
+        #[arg(long)]
+        tc3: PathBuf,
+        #[arg(long)]
+        parity_dump: Option<PathBuf>,
+    },
+    #[command(about = "Run Gate M6 6-Max Poker Sanity & max_flop_players = 2 vs 3 A/B benchmark")]
+    BenchMttPreflop3Way {
+        #[arg(long, default_value = "work/models/preflop_flop_avg_v3_icm_gen3.pdrpfvn")]
+        preflop_vnet: PathBuf,
+        #[arg(long, default_value = "work/models/preflop_3way_v1.pdrpf3w")]
+        preflop_3way_vnet: PathBuf,
+        #[arg(long, default_value_t = 150)]
+        iterations: u32,
     },
     #[command(about = "Generate exact 1,755-Flop-integrated preflop training samples (.pdrpfds) for PreflopFlopAvgNet")]
     GenPreflopAvgDataset {
@@ -1557,11 +1632,14 @@ fn main() -> Result<(), String> {
             iterations,
             min_reach,
             small_3bet_mult,
+            max_flop_players,
+            preflop_3way_vnet,
         } => {
             agent_cli::run_solve_mtt_preflop(
                 &stacks,
                 &payouts,
                 &preflop_vnet,
+                preflop_3way_vnet.as_deref(),
                 sb,
                 bb,
                 ante,
@@ -1570,7 +1648,69 @@ fn main() -> Result<(), String> {
                 iterations,
                 min_reach,
                 small_3bet_mult,
+                max_flop_players,
             )?;
+        }
+        Command::GenMwFlopEndData {
+            samples,
+            seed,
+            k_turns,
+            iters,
+            max_combos,
+            out,
+            out_tc3,
+        } => {
+            agent_cli::run_gen_mw_flop_end_data(
+                samples, seed, k_turns, iters, max_combos, &out, &out_tc3,
+            )?;
+        }
+        Command::VerifyMwFlopEnd {
+            model,
+            data,
+            tc3,
+            parity_dump,
+        } => {
+            agent_cli::run_verify_mw_flop_end(&model, &data, &tc3, parity_dump.as_deref())?;
+        }
+        Command::GenMwPreflopData {
+            v161,
+            mw_flop_end,
+            samples,
+            seed,
+            k_flops,
+            flop_iters,
+            exact_oracle,
+            oracle_k_turns,
+            out,
+            out_tc3,
+        } => {
+            agent_cli::run_gen_mw_preflop_data(
+                &v161,
+                &mw_flop_end,
+                samples,
+                seed,
+                k_flops,
+                flop_iters,
+                exact_oracle,
+                oracle_k_turns,
+                &out,
+                &out_tc3,
+            )?;
+        }
+        Command::VerifyMwPreflop {
+            model,
+            data,
+            tc3,
+            parity_dump,
+        } => {
+            agent_cli::run_verify_mw_preflop(&model, &data, &tc3, parity_dump.as_deref())?;
+        }
+        Command::BenchMttPreflop3Way {
+            preflop_vnet,
+            preflop_3way_vnet,
+            iterations,
+        } => {
+            agent_cli::run_bench_mtt_preflop_3way(&preflop_vnet, &preflop_3way_vnet, iterations)?;
         }
         Command::GenPreflopAvgDataset {
             flop_root_vnet,

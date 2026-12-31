@@ -1744,6 +1744,64 @@ fn eval_3way_showdown_with_table(
 
                     if a < b && b < c {
                         // Fast unrolled 6-permutation path (98.2% of all triples!)
+                        let (w12_p0, w12_p1, w12_p2, w12_p3) = (r1b * r2c, r1c * r2b, r1a * r2c, r1c * r2a);
+                        let (w02_p0, w02_p1, w02_p2, w02_p3) = (r0a * r2c, r0c * r2a, r0b * r2c, r0c * r2b);
+                        let (w01_p0, w01_p1, w01_p2, w01_p3) = (r0a * r1c, r0c * r1a, r0b * r1c, r0c * r1b);
+                        if first_place_only {
+                            // Exact 7-term branchless fast path (100% of `Flop3` checkdowns & equal-cover AllIn3!):
+                            let pa = (e.ord[0] + e.ord[1] + e.ord[9]) as f64 * scale;
+                            let pb = (e.ord[2] + e.ord[3] + e.ord[10]) as f64 * scale;
+                            let pc = (e.ord[4] + e.ord[5] + e.ord[11]) as f64 * scale;
+                            let tab = e.ord[6] as f64 * scale;
+                            let tac = e.ord[7] as f64 * scale;
+                            let tbc = e.ord[8] as f64 * scale;
+                            let tabc = e.ord[12] as f64 * scale;
+                            #[inline(always)]
+                            fn dot7(
+                                pa: f64, pb: f64, pc: f64, tab: f64, tac: f64, tbc: f64, tabc: f64,
+                                u: &[f64; 13],
+                            ) -> f64 {
+                                pa * u[0] + pb * u[2] + pc * u[4]
+                                    + tab * u[6] + tac * u[7] + tbc * u[8] + tabc * u[12]
+                            }
+                            acc0_a += w12_p0 * dot7(pa, pb, pc, tab, tac, tbc, tabc, &u_perm[0][0])
+                                + w12_p1 * dot7(pa, pb, pc, tab, tac, tbc, tabc, &u_perm[1][0]);
+                            acc0_b += w12_p2 * dot7(pa, pb, pc, tab, tac, tbc, tabc, &u_perm[2][0])
+                                + w12_p3 * dot7(pa, pb, pc, tab, tac, tbc, tabc, &u_perm[3][0]);
+                            loc_num[0][c] += w12_0 * dot7(pa, pb, pc, tab, tac, tbc, tabc, &u_perm[4][0])
+                                + w12_1 * dot7(pa, pb, pc, tab, tac, tbc, tabc, &u_perm[5][0]);
+                            acc1_a += w02_p2 * dot7(pa, pb, pc, tab, tac, tbc, tabc, &u_perm[2][1])
+                                + w02_p3 * dot7(pa, pb, pc, tab, tac, tbc, tabc, &u_perm[4][1]);
+                            acc1_b += w02_p0 * dot7(pa, pb, pc, tab, tac, tbc, tabc, &u_perm[0][1])
+                                + w02_p1 * dot7(pa, pb, pc, tab, tac, tbc, tabc, &u_perm[5][1]);
+                            loc_num[1][c] += w02_0 * dot7(pa, pb, pc, tab, tac, tbc, tabc, &u_perm[1][1])
+                                + w02_1 * dot7(pa, pb, pc, tab, tac, tbc, tabc, &u_perm[3][1]);
+                            acc2_a += w01_p2 * dot7(pa, pb, pc, tab, tac, tbc, tabc, &u_perm[3][2])
+                                + w01_p3 * dot7(pa, pb, pc, tab, tac, tbc, tabc, &u_perm[5][2]);
+                            acc2_b += w01_p0 * dot7(pa, pb, pc, tab, tac, tbc, tabc, &u_perm[1][2])
+                                + w01_p1 * dot7(pa, pb, pc, tab, tac, tbc, tabc, &u_perm[4][2]);
+                            loc_num[2][c] += w01_0 * dot7(pa, pb, pc, tab, tac, tbc, tabc, &u_perm[0][2])
+                                + w01_1 * dot7(pa, pb, pc, tab, tac, tbc, tabc, &u_perm[2][2]);
+                            if need_bystanders {
+                                let wp0 = r0a * w12_p0;
+                                let wp1 = r0a * w12_p1;
+                                let wp2 = r0b * w12_p2;
+                                let wp3 = r0b * w12_p3;
+                                let wp4 = r0c * w12_0;
+                                let wp5 = r0c * w12_1;
+                                let ws = wp0 + wp1 + wp2 + wp3 + wp4 + wp5;
+                                if ws > 0.0 {
+                                    loc_ord[0] += (wp0 + wp1) * pa + (wp2 + wp3) * pb + (wp4 + wp5) * pc;
+                                    loc_ord[2] += (wp2 + wp4) * pa + (wp0 + wp5) * pb + (wp1 + wp3) * pc;
+                                    loc_ord[4] += (wp3 + wp5) * pa + (wp1 + wp4) * pb + (wp0 + wp2) * pc;
+                                    loc_ord[6] += (wp0 + wp2) * tab + (wp1 + wp4) * tac + (wp3 + wp5) * tbc;
+                                    loc_ord[7] += (wp1 + wp3) * tab + (wp0 + wp5) * tac + (wp2 + wp4) * tbc;
+                                    loc_ord[8] += (wp4 + wp5) * tab + (wp2 + wp3) * tac + (wp0 + wp1) * tbc;
+                                    loc_ord[12] += ws * tabc;
+                                }
+                            }
+                            continue;
+                        }
                         let p = [
                             e.ord[0] as f64 * scale,
                             e.ord[1] as f64 * scale,
@@ -1768,30 +1826,27 @@ fn eval_3way_showdown_with_table(
                             }
                             s
                         }
-                        let (w12_p0, w12_p1, w12_p2, w12_p3) = (r1b * r2c, r1c * r2b, r1a * r2c, r1c * r2a);
-                        let (w02_p0, w02_p1, w02_p2, w02_p3) = (r0a * r2c, r0c * r2a, r0b * r2c, r0c * r2b);
-                        let (w01_p0, w01_p1, w01_p2, w01_p3) = (r0a * r1c, r0c * r1a, r0b * r1c, r0c * r1b);
                         // p0 holds a (perms 0,1), b (perms 2,3), c (perms 4,5)
-                        if w12_p0 > 0.0 { acc0_a += w12_p0 * dot13(&p, &u_perm[0][0], has_ties); }
-                        if w12_p1 > 0.0 { acc0_a += w12_p1 * dot13(&p, &u_perm[1][0], has_ties); }
-                        if w12_p2 > 0.0 { acc0_b += w12_p2 * dot13(&p, &u_perm[2][0], has_ties); }
-                        if w12_p3 > 0.0 { acc0_b += w12_p3 * dot13(&p, &u_perm[3][0], has_ties); }
-                        if w12_0 > 0.0 { loc_num[0][c] += w12_0 * dot13(&p, &u_perm[4][0], has_ties); }
-                        if w12_1 > 0.0 { loc_num[0][c] += w12_1 * dot13(&p, &u_perm[5][0], has_ties); }
+                        acc0_a += w12_p0 * dot13(&p, &u_perm[0][0], has_ties)
+                            + w12_p1 * dot13(&p, &u_perm[1][0], has_ties);
+                        acc0_b += w12_p2 * dot13(&p, &u_perm[2][0], has_ties)
+                            + w12_p3 * dot13(&p, &u_perm[3][0], has_ties);
+                        loc_num[0][c] += w12_0 * dot13(&p, &u_perm[4][0], has_ties)
+                            + w12_1 * dot13(&p, &u_perm[5][0], has_ties);
                         // p1 holds a (perms 2,4), b (perms 0,5), c (perms 1,3)
-                        if w02_p2 > 0.0 { acc1_a += w02_p2 * dot13(&p, &u_perm[2][1], has_ties); }
-                        if w02_p3 > 0.0 { acc1_a += w02_p3 * dot13(&p, &u_perm[4][1], has_ties); }
-                        if w02_p0 > 0.0 { acc1_b += w02_p0 * dot13(&p, &u_perm[0][1], has_ties); }
-                        if w02_p1 > 0.0 { acc1_b += w02_p1 * dot13(&p, &u_perm[5][1], has_ties); }
-                        if w02_0 > 0.0 { loc_num[1][c] += w02_0 * dot13(&p, &u_perm[1][1], has_ties); }
-                        if w02_1 > 0.0 { loc_num[1][c] += w02_1 * dot13(&p, &u_perm[3][1], has_ties); }
+                        acc1_a += w02_p2 * dot13(&p, &u_perm[2][1], has_ties)
+                            + w02_p3 * dot13(&p, &u_perm[4][1], has_ties);
+                        acc1_b += w02_p0 * dot13(&p, &u_perm[0][1], has_ties)
+                            + w02_p1 * dot13(&p, &u_perm[5][1], has_ties);
+                        loc_num[1][c] += w02_0 * dot13(&p, &u_perm[1][1], has_ties)
+                            + w02_1 * dot13(&p, &u_perm[3][1], has_ties);
                         // p2 holds a (perms 3,5), b (perms 1,4), c (perms 0,2)
-                        if w01_p2 > 0.0 { acc2_a += w01_p2 * dot13(&p, &u_perm[3][2], has_ties); }
-                        if w01_p3 > 0.0 { acc2_a += w01_p3 * dot13(&p, &u_perm[5][2], has_ties); }
-                        if w01_p0 > 0.0 { acc2_b += w01_p0 * dot13(&p, &u_perm[1][2], has_ties); }
-                        if w01_p1 > 0.0 { acc2_b += w01_p1 * dot13(&p, &u_perm[4][2], has_ties); }
-                        if w01_0 > 0.0 { loc_num[2][c] += w01_0 * dot13(&p, &u_perm[0][2], has_ties); }
-                        if w01_1 > 0.0 { loc_num[2][c] += w01_1 * dot13(&p, &u_perm[2][2], has_ties); }
+                        acc2_a += w01_p2 * dot13(&p, &u_perm[3][2], has_ties)
+                            + w01_p3 * dot13(&p, &u_perm[5][2], has_ties);
+                        acc2_b += w01_p0 * dot13(&p, &u_perm[1][2], has_ties)
+                            + w01_p1 * dot13(&p, &u_perm[4][2], has_ties);
+                        loc_num[2][c] += w01_0 * dot13(&p, &u_perm[0][2], has_ties)
+                            + w01_1 * dot13(&p, &u_perm[2][2], has_ties);
                         if need_bystanders {
                             let wp0 = r0a * w12_p0;
                             let wp1 = r0a * w12_p1;
