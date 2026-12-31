@@ -2296,8 +2296,16 @@ fn eval_mtt_terminals(
                     return;
                 }
 
-                let m_excl: Vec<[f64; NUM_CLASSES_169]> =
-                    (0..n_players).map(compute_m_excl_for_seat).collect();
+                // `m_excl[p0]` / `m_excl[p1]` are never read below (only other seats' exclusion masses).
+                let m_excl: Vec<[f64; NUM_CLASSES_169]> = (0..n_players)
+                    .map(|j| {
+                        if j == p0 || j == p1 {
+                            [0.0f64; NUM_CLASSES_169]
+                        } else {
+                            compute_m_excl_for_seat(j)
+                        }
+                    })
+                    .collect();
                 let ext_live_for_active = prod_excl_2(p0, p1) > 1e-18;
 
                 // Active player p0 (only depends on OTHER seats' reach, NEVER zeroed by m_node[p0]!)
@@ -2361,18 +2369,27 @@ fn eval_mtt_terminals(
 
                 // Folded bystanders (`N >= 4`): exact 3-seat mutual exclusion against `(p0, p1)`!
                 if n_players > 2 && m_node[p0] > 1e-18 && m_node[p1] > 1e-18 {
+                    // The exact bystander kernel is linear in `(u_p0_wins, u_p1_wins, u_tie)`. A folded
+                    // bystander's utility is usually showdown-independent (cash / ChipEV), so evaluate
+                    // the unit kernel once and scale it instead of re-running it per bystander.
+                    let mut unit_kernel: Option<[f64; NUM_CLASSES_169]> = None;
                     for s in 0..n_players {
                         if s == p0 || s == p1 {
                             continue;
                         }
-                        let byst_exact = eval_allin2_bystander_exact(
-                            r0,
-                            r1,
-                            eq_table,
-                            u_p0_wins[s],
-                            u_p1_wins[s],
-                            u_tie[s],
-                        );
+                        let (uw0, uw1, ut) = (u_p0_wins[s], u_p1_wins[s], u_tie[s]);
+                        let byst_exact = if uw0 == uw1 && uw1 == ut {
+                            let unit = unit_kernel.get_or_insert_with(|| {
+                                eval_allin2_bystander_exact(r0, r1, eq_table, 1.0, 1.0, 1.0)
+                            });
+                            let mut scaled = [0.0f64; NUM_CLASSES_169];
+                            for a in 0..NUM_CLASSES_169 {
+                                scaled[a] = unit[a] * uw0;
+                            }
+                            scaled
+                        } else {
+                            eval_allin2_bystander_exact(r0, r1, eq_table, uw0, uw1, ut)
+                        };
                         for a in 0..NUM_CLASSES_169 {
                             let mut ext_s = 1.0f64;
                             for j in 0..n_players {
@@ -3726,6 +3743,12 @@ pub fn solve_mtt_preflop_locked(
     let iters = iterations.max(1);
     let alpha = 1.5f64;
     let gamma = 3.5f64;
+    /// Upper bound on the per-iteration decay of the opponent-mass running mean used to
+    /// normalize regrets (see the regret update).
+    const OPP_MASS_SMOOTH_MAX_DECAY: f64 = 0.5;
+    // Per-node DCFR-discounted running average of the scalar opponent reach mass
+    // `prod_{j!=seat} m[j]` as (numerator, denominator); see the regret update below.
+    let mut opp_mass_acc = vec![(0.0f64, 0.0f64); n_nodes];
 
     // Pre-resolve node locks by `nid` for zero-hash-lookup hot-loop access.
     let locked_by_nid: Vec<Option<Vec<[f64; NUM_CLASSES_169]>>> = nodes
@@ -3956,8 +3979,24 @@ pub fn solve_mtt_preflop_locked(
                         opp_mass *= masses[nid][j];
                     }
                 }
-                let inv_opp = if opp_mass > 1e-15 {
-                    1.0 / opp_mass
+                // Normalize by a DCFR-discounted running mean of the opponent mass, NOT by this
+                // iteration's `opp_mass`. Dividing each iteration's regret by its own instantaneous
+                // `opp_mass` weights iterations by `1 / pi_-i` instead of `pi_-i`: iterations where
+                // opponents rarely reach this node get amplified, so the regrets (and the current
+                // strategy) oscillate from iteration to iteration and the average strategy keeps
+                // junk hands (e.g. CO 3-betting / cold-calling 72o in a UTG-open pot). A smoothed
+                // scalar keeps the same overall scale for the shared regret tables while preserving
+                // the correct relative weighting between iterations. The memory is kept short
+                // (decay <= OPP_MASS_SMOOTH_MAX_DECAY, ~2 iterations) so it damps the
+                // iteration-to-iteration swings without lagging behind genuine reach trends
+                // (a long DCFR-length memory starved shrinking off-path 3-bet nodes).
+                let acc = &mut opp_mass_acc[nid];
+                let decay = w_avg.min(OPP_MASS_SMOOTH_MAX_DECAY);
+                acc.0 = acc.0 * decay + opp_mass;
+                acc.1 = acc.1 * decay + 1.0;
+                let smooth_mass = acc.0 / acc.1;
+                let inv_opp = if smooth_mass > 1e-15 {
+                    1.0 / smooth_mass
                 } else {
                     0.0
                 };
@@ -5898,7 +5937,9 @@ mod tests {
         spot.four_bet_mult = 2.25;
         spot.max_allin_players = 2;
 
-        let sol = solve_mtt_preflop(spot, &pvn, Some(&eq_tbl), 35).expect("6-max cash solve");
+        // 100 = coach preflop iteration cap. At ~35 iterations HJ's 3-bet is still a transient
+        // (it is ~4% from ~60 iterations on with the smoothed regret normalization).
+        let sol = solve_mtt_preflop(spot, &pvn, Some(&eq_tbl), 100).expect("6-max cash solve");
         let scale = sol.spot.total_table_chips() / sol.spot.big_blind as f64;
 
         // 1. Per-seat open sizing & exact zero bystander card-removal drift on Fold EVs
