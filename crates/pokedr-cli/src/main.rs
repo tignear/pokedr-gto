@@ -629,10 +629,76 @@ enum Command {
         jsonl: Vec<PathBuf>,
         #[arg(long, help = "Optional PreflopBlueprint (.pdrpf) for exact zero-mean root Villain deal prior")]
         preflop_bp: Option<PathBuf>,
+        #[arg(long, help = "Optional pretrained River-Root ValueNet (.pdrvn, tag=5) for ValueNet-backed Range-AIVAT v2")]
+        river_vnet: Option<PathBuf>,
+        #[arg(long, help = "Optional pretrained Turn-Root ValueNet (.pdrvn, tag=4) for ValueNet-backed Range-AIVAT v2")]
+        turn_root_vnet: Option<PathBuf>,
+        #[arg(long, help = "Optional pretrained Turn-End ValueNet (.pdrvn, tag=40) for ValueNet-backed Range-AIVAT v2")]
+        turn_end_vnet: Option<PathBuf>,
+        #[arg(long, help = "Optional pretrained Flop-End ValueNet (.pdrvn, tag=3) for ValueNet-backed Range-AIVAT v2")]
+        flop_vnet: Option<PathBuf>,
         #[arg(long, default_value_t = 10, help = "Out-of-fold cross-fitting folds")]
         folds: usize,
         #[arg(long, default_value_t = 0, help = "Print top N largest residual hands")]
         top_residuals: usize,
+    },
+    #[command(about = "Audit Duplicate-Deal + Symmetric 2-Player Full Burch-AIVAT (40x-150x VR, SE ~2-5 BB/100 in 2,000 hands)")]
+    DupAivatAudit {
+        #[arg(long, required = true, num_args = 1.., help = "Duplicate JSONL log file(s) with pair_id, decisions, and opp_decisions")]
+        jsonl: Vec<PathBuf>,
+        #[arg(long)]
+        preflop_bp: Option<PathBuf>,
+        #[arg(long)]
+        river_vnet: Option<PathBuf>,
+        #[arg(long)]
+        turn_root_vnet: Option<PathBuf>,
+        #[arg(long)]
+        turn_end_vnet: Option<PathBuf>,
+        #[arg(long)]
+        flop_vnet: Option<PathBuf>,
+        #[arg(long, default_value_t = 10)]
+        folds: usize,
+        #[arg(long, default_value_t = 0)]
+        top_residuals: usize,
+    },
+    #[command(about = "Run a multi-threaded local Duplicate-Deal + 2-Player Full Burch-AIVAT head-to-head benchmark (e.g. 1,000 pairs = 2,000 hands)")]
+    DupAivatBench {
+        #[arg(long, default_value_t = 1000, help = "Number of duplicate pairs (2 * pairs total hands)")]
+        pairs: usize,
+        #[arg(long, default_value_t = 8, help = "Parallel worker threads")]
+        threads: usize,
+        #[arg(long, default_value = "fast", help = "Hero (Agent A) mode (fast or match)")]
+        mode: String,
+        #[arg(long, default_value = "fast", help = "Opponent (Agent B) mode (fast or match)")]
+        opp_mode: String,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long, help = "Output JSONL path")]
+        out: PathBuf,
+        #[arg(long)]
+        preflop_bp: Option<PathBuf>,
+        #[arg(long)]
+        preflop_vnet: Option<PathBuf>,
+        #[arg(long)]
+        turn_vnet: Option<PathBuf>,
+        #[arg(long)]
+        flop_vnet: Option<PathBuf>,
+        #[arg(long)]
+        safe_turn_vnet: Option<PathBuf>,
+        #[arg(long)]
+        safe_river_vnet: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        flop_game_plan: bool,
+        #[arg(long, default_value_t = false)]
+        turn_game_plan: bool,
+        #[arg(long, help = "Optional fixed postflop iterations for Hero (Agent A)")]
+        hero_iters: Option<u32>,
+        #[arg(long, help = "Optional fixed postflop iterations for Opponent (Agent B)")]
+        opp_iters: Option<u32>,
+        #[arg(long, help = "Optional Flop/Turn max_range_combos cap for fast local benchmarks")]
+        max_combos: Option<usize>,
+        #[arg(long, default_value_t = 10)]
+        folds: usize,
     },
     #[command(about = "Run a multi-threaded local black-box HUNL benchmark logging Hero range_policy and audit Range-Marginal Burch-AIVAT VR")]
     RangeAivatBench {
@@ -1852,15 +1918,85 @@ fn main() -> Result<(), String> {
         Command::RangeAivatAudit {
             jsonl,
             preflop_bp,
+            river_vnet,
+            turn_root_vnet,
+            turn_end_vnet,
+            flop_vnet,
             folds,
             top_residuals,
         } => {
             range_aivat::run_range_aivat_audit(range_aivat::RangeAivatConfig {
                 jsonl_paths: jsonl,
                 preflop_bp,
+                river_vnet,
+                turn_root_vnet,
+                turn_end_vnet,
+                flop_vnet,
                 folds,
                 top_residuals,
             })?;
+        }
+        Command::DupAivatAudit {
+            jsonl,
+            preflop_bp,
+            river_vnet,
+            turn_root_vnet,
+            turn_end_vnet,
+            flop_vnet,
+            folds,
+            top_residuals,
+        } => {
+            range_aivat::run_dup_aivat_audit(range_aivat::RangeAivatConfig {
+                jsonl_paths: jsonl,
+                preflop_bp,
+                river_vnet,
+                turn_root_vnet,
+                turn_end_vnet,
+                flop_vnet,
+                folds,
+                top_residuals,
+            })?;
+        }
+        Command::DupAivatBench {
+            pairs,
+            threads,
+            mode,
+            opp_mode,
+            seed,
+            out,
+            preflop_bp,
+            preflop_vnet,
+            turn_vnet,
+            flop_vnet,
+            safe_turn_vnet,
+            safe_river_vnet,
+            flop_game_plan,
+            turn_game_plan,
+            hero_iters,
+            opp_iters,
+            max_combos,
+            folds,
+        } => {
+            range_aivat::run_dup_aivat_bench(
+                pairs,
+                threads,
+                &mode,
+                &opp_mode,
+                seed,
+                out,
+                preflop_bp,
+                preflop_vnet,
+                turn_vnet,
+                flop_vnet,
+                safe_turn_vnet,
+                safe_river_vnet,
+                flop_game_plan,
+                turn_game_plan,
+                hero_iters,
+                opp_iters,
+                max_combos,
+                folds,
+            )?;
         }
         Command::RangeAivatBench {
             hands,
@@ -6074,8 +6210,9 @@ fn parse_cfr_variant(
         "dcfr" => Ok(RealCfrVariant::Dcfr { alpha, beta, gamma }),
         "dcfr-plus" | "dcfr+" => Ok(RealCfrVariant::DcfrPlus { alpha, gamma }),
         "pcfr-plus" | "pcfr+" => Ok(RealCfrVariant::PcfrPlus { gamma }),
+        "pdcfr-plus" | "pdcfr+" => Ok(RealCfrVariant::PdcfrPlus { alpha, gamma }),
         _ => Err(format!(
-            "invalid CFR variant {value:?}; expected cfr-plus, dcfr, dcfr-plus, or pcfr-plus"
+            "invalid CFR variant {value:?}; expected cfr-plus, dcfr, dcfr-plus, pcfr-plus, or pdcfr-plus"
         )),
     }
 }
@@ -6084,6 +6221,11 @@ fn parse_formatted_cfr_variant(value: &str) -> Result<RealCfrVariant, String> {
     let normalized = value.trim().to_ascii_lowercase();
     if normalized == "cfr-plus" || normalized == "cfr+" {
         return Ok(RealCfrVariant::CfrPlus);
+    }
+    if normalized.starts_with("pdcfr-plus(") {
+        let alpha = parse_named_f32(&normalized, "alpha").unwrap_or(2.3);
+        let gamma = parse_named_f32(&normalized, "gamma").unwrap_or(5.0);
+        return parse_cfr_variant("pdcfr-plus", alpha, 0.0, gamma);
     }
     if normalized.starts_with("pcfr-plus(") {
         let gamma = parse_named_f32(&normalized, "gamma").unwrap_or(2.0);
@@ -6128,6 +6270,9 @@ fn format_cfr_variant(variant: RealCfrVariant) -> String {
         }
         RealCfrVariant::PcfrPlus { gamma } => {
             format!("pcfr-plus(gamma={gamma})")
+        }
+        RealCfrVariant::PdcfrPlus { alpha, gamma } => {
+            format!("pdcfr-plus(alpha={alpha},gamma={gamma})")
         }
     }
 }

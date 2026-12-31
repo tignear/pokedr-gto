@@ -970,6 +970,14 @@ struct PreparedLiveTarget {
     second_card: u8,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ActiveRiverOpp {
+    strength: u64,
+    reach: f64,
+    first_card: u8,
+    second_card: u8,
+}
+
 #[derive(Debug)]
 struct NodeLocalScratch {
     strategies: Vec<f32>,
@@ -978,6 +986,9 @@ struct NodeLocalScratch {
     action_values: Vec<f32>,
     next_oop: Vec<f32>,
     next_ip: Vec<f32>,
+    chance_acc: Vec<f64>,
+    chance_all_children: Vec<f32>,
+    active_river_opp: Vec<ActiveRiverOpp>,
     terminal_oop_live: Vec<f32>,
     terminal_ip_live: Vec<f32>,
     terminal_values: Vec<f32>,
@@ -3221,7 +3232,8 @@ impl NodeLocalCfrSolver {
                 // 1. Forward pass: compute current strategies & push reaches down topological order.
                 oop_reaches[0].copy_from_slice(oop_in);
                 ip_reaches[0].copy_from_slice(ip_in);
-                let is_pcfr = matches!(config.variant, RealCfrVariant::PcfrPlus { .. });
+                let is_pcfr = is_predictive_variant(config.variant);
+                let pred_discount = predictive_regret_discount(config.variant, average_weight);
                 for &nid in &topo {
                     let node = self.nodes[nid].get();
                     let NodeLocalKind::Decision { player, actions } = node.kind else {
@@ -3239,6 +3251,7 @@ impl NodeLocalCfrSolver {
                         current_strategies_predictive_action_major_into(
                             &node.regrets,
                             &node.last_regret,
+                            pred_discount,
                             acting_combos,
                             actions,
                             strat,
@@ -3673,7 +3686,8 @@ impl NodeLocalCfrSolver {
                                 RealCfrVariant::CfrPlus => (1.0, w),
                                 RealCfrVariant::Dcfr { .. }
                                 | RealCfrVariant::DcfrPlus { .. }
-                                | RealCfrVariant::PcfrPlus { .. } => {
+                                | RealCfrVariant::PcfrPlus { .. }
+                                | RealCfrVariant::PdcfrPlus { .. } => {
                                     let base = match config.average_strategy {
                                         RealCfrAverageStrategy::ReachWeighted => base_reach[i],
                                         RealCfrAverageStrategy::Local => 1.0,
@@ -3704,7 +3718,8 @@ impl NodeLocalCfrSolver {
                             RealCfrVariant::CfrPlus => (1.0, factors.iteration_weight),
                             RealCfrVariant::Dcfr { .. }
                             | RealCfrVariant::DcfrPlus { .. }
-                            | RealCfrVariant::PcfrPlus { .. } => (factors.strategy_discount, 1.0),
+                            | RealCfrVariant::PcfrPlus { .. }
+                            | RealCfrVariant::PdcfrPlus { .. } => (factors.strategy_discount, 1.0),
                         };
                         for (k, &j) in active_indices.iter().enumerate() {
                             let u_k = enter_vals[j] / hero_compat_mass[j] - u_alt[j];
@@ -6049,10 +6064,13 @@ impl NodeLocalCfrSolver {
             NodeLocalKind::Chance => {
                 let cw64 = 1.0 / (chance_divisor_for_live_pair(node.chance_concrete_events) as f64);
                 let target_len = out.len();
-                let mut acc = vec![0.0f64; target_len];
+                let mut acc = std::mem::take(&mut scratch.chance_acc);
+                acc.resize(target_len, 0.0);
+                acc.fill(0.0);
                 if should_parallel_node(node, target_len) {
                     let n_children = node.children.len();
-                    let mut all_child_values = vec![0.0f32; n_children * target_len];
+                    let mut all_child_values = std::mem::take(&mut scratch.chance_all_children);
+                    all_child_values.resize(n_children * target_len, 0.0);
                     let evals_per_child = all_child_values
                         .par_chunks_mut(target_len)
                         .enumerate()
@@ -6092,6 +6110,8 @@ impl NodeLocalCfrSolver {
                     for i in 0..target_len {
                         out[i] = (acc[i] * cw64) as f32;
                     }
+                    scratch.chance_acc = acc;
+                    scratch.chance_all_children = all_child_values;
                     return Ok(evals_per_child.into_iter().sum());
                 }
                 scratch.child_values.resize(target_len, 0.0);
@@ -6123,6 +6143,7 @@ impl NodeLocalCfrSolver {
                 for i in 0..target_len {
                     out[i] = (acc[i] * cw64) as f32;
                 }
+                scratch.chance_acc = acc;
                 Ok(terminal_evals)
             }
             NodeLocalKind::Decision { player, actions } => {
@@ -6149,12 +6170,14 @@ impl NodeLocalCfrSolver {
                 if let Some(ref locked) = node_ref.locked_strategy {
                     strategies.resize(locked.len(), 0.0);
                     strategies.copy_from_slice(locked);
-                } else if matches!(config.variant, RealCfrVariant::PcfrPlus { .. })
+                } else if is_predictive_variant(config.variant)
                     && node_ref.last_regret.len() == node_ref.regrets.len()
                 {
+                    let pred_discount = predictive_regret_discount(config.variant, average_weight);
                     current_strategies_predictive_action_major_into(
                         &node_ref.regrets,
                         &node_ref.last_regret,
+                        pred_discount,
                         acting_combos,
                         actions,
                         &mut strategies,
@@ -6171,6 +6194,10 @@ impl NodeLocalCfrSolver {
                 }
                 if player != update_player {
                     out.fill(0.0);
+                    let own_has_pos = match update_player {
+                        Player::Oop => slice_has_positive(oop_reach),
+                        Player::Ip => slice_has_positive(ip_reach),
+                    };
                     if should_parallel_node(node, target_len) {
                         let results = match player {
                             Player::Oop => (0..actions)
@@ -6188,6 +6215,9 @@ impl NodeLocalCfrSolver {
                                             actions,
                                             action,
                                         );
+                                        if !own_has_pos && !slice_has_positive(&next_oop) {
+                                            return Ok::<_, String>((child_values, 0));
+                                        }
                                         let terminal_evals = self.traverse_update_side_into(
                                             node.children[action],
                                             update_player,
@@ -6217,6 +6247,9 @@ impl NodeLocalCfrSolver {
                                             actions,
                                             action,
                                         );
+                                        if !own_has_pos && !slice_has_positive(&next_ip) {
+                                            return Ok::<_, String>((child_values, 0));
+                                        }
                                         let terminal_evals = self.traverse_update_side_into(
                                             node.children[action],
                                             update_player,
@@ -6258,6 +6291,9 @@ impl NodeLocalCfrSolver {
                                     actions,
                                     action,
                                 );
+                                if !own_has_pos && !slice_has_positive(&next_oop) {
+                                    continue;
+                                }
                                 terminal_evals += self.traverse_update_side_into(
                                     child,
                                     update_player,
@@ -6285,6 +6321,9 @@ impl NodeLocalCfrSolver {
                                     actions,
                                     action,
                                 );
+                                if !own_has_pos && !slice_has_positive(&next_ip) {
+                                    continue;
+                                }
                                 terminal_evals += self.traverse_update_side_into(
                                     child,
                                     update_player,
@@ -6491,7 +6530,7 @@ impl NodeLocalCfrSolver {
                 );
                 let node_mut = self.nodes[node_index].get_mut();
                 if node_mut.locked_strategy.is_none() {
-                    if matches!(config.variant, RealCfrVariant::PcfrPlus { .. })
+                    if is_predictive_variant(config.variant)
                         && node_mut.last_regret.len() != node_mut.regrets.len()
                     {
                         node_mut.last_regret.resize(node_mut.regrets.len(), 0.0);
@@ -7506,7 +7545,7 @@ impl NodeLocalCfrSolver {
                 let cache = &self.terminal_cache[cache_index];
                 match update_player {
                     Player::Oop => {
-                        terminal_side_river_targets_sorted_accumulate(
+                        terminal_side_river_targets_sorted_accumulate_with_scratch(
                             &cache.ip_river_targets_sorted,
                             ip_reach,
                             &cache.oop_river_targets_sorted,
@@ -7515,10 +7554,11 @@ impl NodeLocalCfrSolver {
                             net_offset,
                             tie_bonus,
                             out,
+                            &mut scratch.active_river_opp,
                         );
                     }
                     Player::Ip => {
-                        terminal_side_river_targets_sorted_accumulate(
+                        terminal_side_river_targets_sorted_accumulate_with_scratch(
                             &cache.oop_river_targets_sorted,
                             oop_reach,
                             &cache.ip_river_targets_sorted,
@@ -7527,6 +7567,7 @@ impl NodeLocalCfrSolver {
                             net_offset,
                             tie_bonus,
                             out,
+                            &mut scratch.active_river_opp,
                         );
                     }
                 }
@@ -7587,6 +7628,29 @@ fn should_parallel_node(node: &NodeLocalNode, value_len: usize) -> bool {
     node.board.cards().len() < 5 && node.children.len() > 1 && value_len >= 16
 }
 
+#[inline(always)]
+fn slice_has_positive(slice: &[f32]) -> bool {
+    slice.iter().any(|&v| v > 0.0)
+}
+
+#[inline(always)]
+fn is_predictive_variant(variant: RealCfrVariant) -> bool {
+    matches!(
+        variant,
+        RealCfrVariant::PcfrPlus { .. } | RealCfrVariant::PdcfrPlus { .. }
+    )
+}
+
+#[inline(always)]
+fn predictive_regret_discount(variant: RealCfrVariant, iteration_weight: f32) -> f32 {
+    match variant {
+        RealCfrVariant::PdcfrPlus { alpha, .. } => {
+            dcfr_discount_for_exponent(iteration_weight, alpha)
+        }
+        _ => 1.0,
+    }
+}
+
 impl NodeLocalScratch {
     fn new(solver: &NodeLocalCfrSolver) -> Self {
         if solver.profile_enabled {
@@ -7607,6 +7671,9 @@ impl NodeLocalScratch {
             action_values: Vec::new(),
             next_oop: Vec::new(),
             next_ip: Vec::new(),
+            chance_acc: Vec::new(),
+            chance_all_children: Vec::new(),
+            active_river_opp: Vec::new(),
             terminal_oop_live: vec![0.0; prepared_len],
             terminal_ip_live: vec![0.0; prepared_len],
             terminal_values: vec![0.0; prepared_len],
@@ -7619,6 +7686,7 @@ impl NodeLocalScratch {
 fn current_strategies_predictive_action_major_into(
     regrets: &[f32],
     last_regret: &[f32],
+    regret_discount: f32,
     combos: usize,
     actions: usize,
     strategies: &mut Vec<f32>,
@@ -7627,12 +7695,22 @@ fn current_strategies_predictive_action_major_into(
     strategies.resize(regrets.len(), 0.0);
     denominators.resize(combos, 0.0);
     denominators.fill(0.0);
-    for ((strategy, &regret), &pred) in strategies
-        .iter_mut()
-        .zip(regrets)
-        .zip(last_regret)
-    {
-        *strategy = (regret + pred).max(0.0);
+    if regret_discount == 1.0 {
+        for ((strategy, &regret), &pred) in strategies
+            .iter_mut()
+            .zip(regrets)
+            .zip(last_regret)
+        {
+            *strategy = (regret + pred).max(0.0);
+        }
+    } else {
+        for ((strategy, &regret), &pred) in strategies
+            .iter_mut()
+            .zip(regrets)
+            .zip(last_regret)
+        {
+            *strategy = (regret * regret_discount + pred).max(0.0);
+        }
     }
     for action in 0..actions {
         for (denominator, strategy) in denominators
@@ -7871,6 +7949,11 @@ impl NodeLocalUpdateFactors {
             RealCfrVariant::PcfrPlus { gamma } => {
                 (1.0, 1.0, dcfr_strategy_discount(iteration_weight, gamma))
             }
+            RealCfrVariant::PdcfrPlus { alpha, gamma } => (
+                dcfr_discount_for_exponent(iteration_weight, alpha),
+                1.0,
+                dcfr_strategy_discount(iteration_weight, gamma),
+            ),
         };
         Self {
             variant,
@@ -7899,6 +7982,10 @@ fn update_single_regret(current: f32, delta: f32, factors: &NodeLocalUpdateFacto
             (discounted + delta).max(0.0)
         }
         RealCfrVariant::PcfrPlus { .. } => (current + delta).max(0.0),
+        RealCfrVariant::PdcfrPlus { .. } => {
+            let discounted = current.max(0.0) * factors.positive_regret_discount;
+            (discounted + delta).max(0.0)
+        }
     }
 }
 
@@ -8043,7 +8130,8 @@ fn apply_node_local_updates_action_major(
                 }
             }
         }
-        RealCfrVariant::PcfrPlus { .. } => {
+        RealCfrVariant::PcfrPlus { .. } | RealCfrVariant::PdcfrPlus { .. } => {
+            let pos_disc = factors.positive_regret_discount;
             for action in 0..actions {
                 let offset = action * combos;
                 let regret_row = &mut regrets[offset..offset + combos];
@@ -8055,7 +8143,7 @@ fn apply_node_local_updates_action_major(
                     RealCfrAverageStrategy::ReachWeighted => {
                         for c in 0..combos {
                             let inst = action_value_row[c] - node_values[c];
-                            regret_row[c] = (regret_row[c] + inst).max(0.0);
+                            regret_row[c] = (regret_row[c] * pos_disc + inst).max(0.0);
                             last_row[c] = inst;
                             let eff_r = if root_combos[c].weight <= 0.0 {
                                 1.0
@@ -8077,7 +8165,7 @@ fn apply_node_local_updates_action_major(
                                 .zip(strategy_row)
                         {
                             let inst = action_value - node_value;
-                            *regret = (*regret + inst).max(0.0);
+                            *regret = (*regret * pos_disc + inst).max(0.0);
                             *last = inst;
                             *strategy_sum = *strategy_sum * factors.strategy_discount + strategy;
                         }
@@ -8117,6 +8205,9 @@ fn opponent_weights_for_fast_into(
         card_totals[opponent.second_card as usize] += reach;
     }
     out.fill(0.0);
+    if total == 0.0 {
+        return;
+    }
     let scale64 = scale as f64;
     for own in own_live_targets {
         let own_index = own.range_index as usize;
@@ -8271,9 +8362,13 @@ fn terminal_side_range_targets_sorted_accumulate_f64(
             &mut total_card_sums,
         );
     }
+    if total_sum <= 0.0 {
+        return;
+    }
 
     let mut less_sum = 0.0f64;
     let mut less_card_sums = [0.0f64; 52];
+    let mut equal_card_sums = [0.0f64; 52];
     let mut opponent_cursor = 0usize;
     let mut own_cursor = 0usize;
     let os64 = outcome_scale as f64;
@@ -8296,7 +8391,6 @@ fn terminal_side_range_targets_sorted_accumulate_f64(
         }
 
         let mut equal_sum = 0.0f64;
-        let mut equal_card_sums = [0.0f64; 52];
         let mut equal_cursor = opponent_cursor;
         while equal_cursor < opponent_targets_sorted.len() {
             let opponent_target = opponent_targets_sorted[equal_cursor];
@@ -8312,21 +8406,38 @@ fn terminal_side_range_targets_sorted_accumulate_f64(
             equal_cursor += 1;
         }
 
-        while own_cursor < own_targets_sorted.len()
-            && own_targets_sorted[own_cursor].strength == strength
-        {
-            let own_target = own_targets_sorted[own_cursor];
-            let own_index = own_target.range_index as usize;
-            let same_reach = same_combo_indices[own_index]
-                .map(|index| opponent_reach[index] as f64)
-                .unwrap_or(0.0);
-            let less = non_blocked_target_reach(own_target, less_sum, &less_card_sums);
-            let equal =
-                non_blocked_target_reach(own_target, equal_sum, &equal_card_sums) + same_reach;
-            let total =
-                non_blocked_target_reach(own_target, total_sum, &total_card_sums) + same_reach;
-            out[own_index] += os64 * (2.0 * less + equal - total) + no64 * total + tb64 * equal;
-            own_cursor += 1;
+        if equal_sum == 0.0 {
+            while own_cursor < own_targets_sorted.len()
+                && own_targets_sorted[own_cursor].strength == strength
+            {
+                let own_target = own_targets_sorted[own_cursor];
+                let own_index = own_target.range_index as usize;
+                let less = non_blocked_target_reach(own_target, less_sum, &less_card_sums);
+                let total = non_blocked_target_reach(own_target, total_sum, &total_card_sums);
+                out[own_index] += os64 * (2.0 * less - total) + no64 * total;
+                own_cursor += 1;
+            }
+        } else {
+            while own_cursor < own_targets_sorted.len()
+                && own_targets_sorted[own_cursor].strength == strength
+            {
+                let own_target = own_targets_sorted[own_cursor];
+                let own_index = own_target.range_index as usize;
+                let same_reach = same_combo_indices[own_index]
+                    .map(|index| opponent_reach[index] as f64)
+                    .unwrap_or(0.0);
+                let less = non_blocked_target_reach(own_target, less_sum, &less_card_sums);
+                let equal =
+                    non_blocked_target_reach(own_target, equal_sum, &equal_card_sums) + same_reach;
+                let total =
+                    non_blocked_target_reach(own_target, total_sum, &total_card_sums) + same_reach;
+                out[own_index] += os64 * (2.0 * less + equal - total) + no64 * total + tb64 * equal;
+                own_cursor += 1;
+            }
+            for t in &opponent_targets_sorted[opponent_cursor..equal_cursor] {
+                equal_card_sums[t.first_card as usize] = 0.0;
+                equal_card_sums[t.second_card as usize] = 0.0;
+            }
         }
     }
 }
@@ -8414,6 +8525,7 @@ fn terminal_side_range_targets_sorted_accumulate(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn terminal_side_river_targets_sorted_accumulate(
     opponent_targets_sorted: &[PreparedRiverTarget],
@@ -8425,73 +8537,119 @@ fn terminal_side_river_targets_sorted_accumulate(
     tie_bonus: f32,
     out: &mut [f32],
 ) {
+    let mut active_opp = Vec::with_capacity(opponent_targets_sorted.len());
+    terminal_side_river_targets_sorted_accumulate_with_scratch(
+        opponent_targets_sorted,
+        opponent_reach,
+        own_targets_sorted,
+        same_combo_indices,
+        outcome_scale,
+        net_offset,
+        tie_bonus,
+        out,
+        &mut active_opp,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn terminal_side_river_targets_sorted_accumulate_with_scratch(
+    opponent_targets_sorted: &[PreparedRiverTarget],
+    opponent_reach: &[f32],
+    own_targets_sorted: &[PreparedRiverTarget],
+    same_combo_indices: &[Option<usize>],
+    outcome_scale: f32,
+    net_offset: f32,
+    tie_bonus: f32,
+    out: &mut [f32],
+    active_opp: &mut Vec<ActiveRiverOpp>,
+) {
+    active_opp.clear();
     let mut total_sum = 0.0f64;
     let mut total_card_sums = [0.0f64; 52];
     for target in opponent_targets_sorted {
-        add_river_target_reach_to_card_sums(
-            *target,
-            opponent_reach,
-            &mut total_sum,
-            &mut total_card_sums,
-        );
+        let value = opponent_reach[target.range_index as usize] as f64;
+        if value == 0.0 {
+            continue;
+        }
+        total_sum += value;
+        total_card_sums[target.first_card as usize] += value;
+        total_card_sums[target.second_card as usize] += value;
+        active_opp.push(ActiveRiverOpp {
+            strength: target.strength,
+            reach: value,
+            first_card: target.first_card,
+            second_card: target.second_card,
+        });
+    }
+    if active_opp.is_empty() {
+        return;
     }
 
     let mut less_sum = 0.0f64;
     let mut less_card_sums = [0.0f64; 52];
+    let mut equal_card_sums = [0.0f64; 52];
     let mut opponent_cursor = 0usize;
     let mut own_cursor = 0usize;
     let os = outcome_scale as f64;
     let no = net_offset as f64;
     let tb = tie_bonus as f64;
-    while own_cursor < own_targets_sorted.len() {
+    let n_opp = active_opp.len();
+    let n_own = own_targets_sorted.len();
+    while own_cursor < n_own {
         let strength = own_targets_sorted[own_cursor].strength;
-        while opponent_cursor < opponent_targets_sorted.len() {
-            let opponent_target = opponent_targets_sorted[opponent_cursor];
-            if opponent_target.strength >= strength {
+        while opponent_cursor < n_opp {
+            let opp = active_opp[opponent_cursor];
+            if opp.strength >= strength {
                 break;
             }
-            add_river_target_reach_to_card_sums(
-                opponent_target,
-                opponent_reach,
-                &mut less_sum,
-                &mut less_card_sums,
-            );
+            less_sum += opp.reach;
+            less_card_sums[opp.first_card as usize] += opp.reach;
+            less_card_sums[opp.second_card as usize] += opp.reach;
             opponent_cursor += 1;
         }
 
         let mut equal_sum = 0.0f64;
-        let mut equal_card_sums = [0.0f64; 52];
         let mut equal_cursor = opponent_cursor;
-        while equal_cursor < opponent_targets_sorted.len() {
-            let opponent_target = opponent_targets_sorted[equal_cursor];
-            if opponent_target.strength != strength {
+        while equal_cursor < n_opp {
+            let opp = active_opp[equal_cursor];
+            if opp.strength != strength {
                 break;
             }
-            add_river_target_reach_to_card_sums(
-                opponent_target,
-                opponent_reach,
-                &mut equal_sum,
-                &mut equal_card_sums,
-            );
+            equal_sum += opp.reach;
+            equal_card_sums[opp.first_card as usize] += opp.reach;
+            equal_card_sums[opp.second_card as usize] += opp.reach;
             equal_cursor += 1;
         }
 
-        while own_cursor < own_targets_sorted.len()
-            && own_targets_sorted[own_cursor].strength == strength
-        {
-            let own_target = own_targets_sorted[own_cursor];
-            let own_index = own_target.range_index as usize;
-            let same_reach = same_combo_indices[own_index]
-                .map(|index| opponent_reach[index] as f64)
-                .unwrap_or(0.0);
-            let less = non_blocked_river_target_reach(own_target, less_sum, &less_card_sums);
-            let equal = non_blocked_river_target_reach(own_target, equal_sum, &equal_card_sums)
-                + same_reach;
-            let total = non_blocked_river_target_reach(own_target, total_sum, &total_card_sums)
-                + same_reach;
-            out[own_index] +=
-                (os * (2.0 * less + equal - total) + no * total + tb * equal) as f32;
-            own_cursor += 1;
+        if equal_sum == 0.0 {
+            while own_cursor < n_own && own_targets_sorted[own_cursor].strength == strength {
+                let own_target = own_targets_sorted[own_cursor];
+                let own_index = own_target.range_index as usize;
+                let less = non_blocked_river_target_reach(own_target, less_sum, &less_card_sums);
+                let total = non_blocked_river_target_reach(own_target, total_sum, &total_card_sums);
+                out[own_index] += (os * (2.0 * less - total) + no * total) as f32;
+                own_cursor += 1;
+            }
+        } else {
+            while own_cursor < n_own && own_targets_sorted[own_cursor].strength == strength {
+                let own_target = own_targets_sorted[own_cursor];
+                let own_index = own_target.range_index as usize;
+                let same_reach = same_combo_indices[own_index]
+                    .map(|index| opponent_reach[index] as f64)
+                    .unwrap_or(0.0);
+                let less = non_blocked_river_target_reach(own_target, less_sum, &less_card_sums);
+                let equal = non_blocked_river_target_reach(own_target, equal_sum, &equal_card_sums)
+                    + same_reach;
+                let total = non_blocked_river_target_reach(own_target, total_sum, &total_card_sums)
+                    + same_reach;
+                out[own_index] +=
+                    (os * (2.0 * less + equal - total) + no * total + tb * equal) as f32;
+                own_cursor += 1;
+            }
+            for opp in &active_opp[opponent_cursor..equal_cursor] {
+                equal_card_sums[opp.first_card as usize] = 0.0;
+                equal_card_sums[opp.second_card as usize] = 0.0;
+            }
         }
     }
 }
@@ -8512,24 +8670,6 @@ fn add_target_reach_to_card_sums(
     card_sums[target.second_card as usize] += value;
 }
 
-#[inline(always)]
-fn add_river_target_reach_to_card_sums(
-    target: PreparedRiverTarget,
-    reach: &[f32],
-    reach_sum: &mut f64,
-    card_sums: &mut [f64; 52],
-) {
-    let value = reach[target.range_index as usize] as f64;
-    if value == 0.0 {
-        return;
-    }
-    *reach_sum += value;
-    let first = target.first_card as usize;
-    let second = target.second_card as usize;
-    card_sums[first] += value;
-    card_sums[second] += value;
-}
-
 fn add_terminal_net_offset(
     opponent_reach: &[f32],
     opponent_targets: &[PreparedComboTarget],
@@ -8545,6 +8685,9 @@ fn add_terminal_net_offset(
     let mut card_sums = [0.0f64; 52];
     for target in opponent_targets {
         add_target_reach_to_card_sums(*target, opponent_reach, &mut reach_sum, &mut card_sums);
+    }
+    if reach_sum == 0.0 {
+        return;
     }
     let off64 = offset as f64;
     for target in own_targets {

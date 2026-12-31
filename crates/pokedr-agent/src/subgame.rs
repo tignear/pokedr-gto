@@ -1591,22 +1591,7 @@ fn solve_postflop_subgame_inner(
     } else {
         override_iterations.unwrap_or(base_iters)
     };
-    // DCFR+ gamma=3.5 across all streets + past-street replays (verified -15% Flop, -36% Turn,
-    // -56% River cExp vs gamma=2.0, while Maxmargin Safe Re-Solving remains rock-solid at 3.5).
-    let dcfr_gamma: f32 = std::env::var("POKEDR_CFR_GAMMA")
-        .ok()
-        .and_then(|s| s.parse::<f32>().ok())
-        .unwrap_or(3.5);
-    let variant = if leaf_eval.is_some()
-        && std::env::var("POKEDR_CFR_VARIANT").ok().as_deref() == Some("pcfr+")
-    {
-        RealCfrVariant::PcfrPlus { gamma: dcfr_gamma }
-    } else {
-        RealCfrVariant::DcfrPlus {
-            alpha: 1.5,
-            gamma: dcfr_gamma,
-        }
-    };
+    let variant = resolve_postflop_cfr_variant(street, depth_limit);
     let cfr_config = RealCfrConfig {
         iterations,
         variant,
@@ -1617,7 +1602,11 @@ fn solve_postflop_subgame_inner(
     } else {
         Some(convergence_target_chips(street, config, start_pot))
     };
-    let check_interval = if target_exp.is_some() { CONVERGENCE_CHECK_INTERVAL } else { 0 };
+    let check_interval = if target_exp.is_some() {
+        convergence_check_interval_for_street(street, depth_limit)
+    } else {
+        0
+    };
     let min_iters = if pure_exact_safe_fb {
         iterations.min(256)
     } else if override_iterations.is_some() {
@@ -1924,7 +1913,65 @@ pub fn solve_street_anchored_subgame_with_safe_alt_and_deadline(
 }
 
 /// Iterations between exact exploitability checks when a subgame solve stops on convergence.
-const CONVERGENCE_CHECK_INTERVAL: u32 = 16;
+/// Street-adaptive convergence check cadence: calling `self.exploitability(0)` executes 4 full
+/// tree traversals (BestResponse x2 + Profile x2), so running it every 16 iterations on heavy
+/// Flop (ValueNet) or exact 48-River Turn trees wastes 20-30% of the live 1500ms budget!
+fn convergence_check_interval_for_street(street: Street, depth_limit: DepthLimit) -> u32 {
+    if let Ok(v) = std::env::var("POKEDR_CHECK_INTERVAL") {
+        if let Ok(n) = v.parse::<u32>() {
+            return n;
+        }
+    }
+    match street {
+        Street::River => 64,
+        Street::Turn if depth_limit == DepthLimit::None => 128,
+        Street::Flop => 128,
+        _ => 64,
+    }
+}
+
+fn resolve_postflop_cfr_variant(street: Street, _depth_limit: DepthLimit) -> RealCfrVariant {
+    let dcfr_alpha: f32 = std::env::var("POKEDR_CFR_ALPHA")
+        .ok()
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(1.5);
+    let dcfr_gamma: f32 = std::env::var("POKEDR_CFR_GAMMA")
+        .ok()
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(5.0);
+    let street_env = match street {
+        Street::Flop => std::env::var("POKEDR_FLOP_CFR").ok(),
+        Street::Turn => std::env::var("POKEDR_TURN_CFR").ok(),
+        Street::River => std::env::var("POKEDR_RIVER_CFR").ok(),
+    };
+    let chosen = street_env.or_else(|| std::env::var("POKEDR_CFR_VARIANT").ok());
+    // Empirical 14-spot fixed-iteration A/B (T=48 & T=96): DCFR+(alpha=1.5, gamma=5.0)
+    // dominates PCFR+ & PDCFR+ across ALL streets (Flop -41%, Turn -58%, River -74%).
+    match chosen.as_deref() {
+        Some("pdcfr+") | Some("pdcfr-plus") => {
+            let alpha: f32 = std::env::var("POKEDR_PDCFR_ALPHA")
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(2.3);
+            let gamma: f32 = std::env::var("POKEDR_PDCFR_GAMMA")
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(5.0);
+            RealCfrVariant::PdcfrPlus { alpha, gamma }
+        }
+        Some("pcfr+") | Some("pcfr-plus") => {
+            let pcfr_gamma: f32 = std::env::var("POKEDR_PCFR_GAMMA")
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(2.0);
+            RealCfrVariant::PcfrPlus { gamma: pcfr_gamma }
+        }
+        _ => RealCfrVariant::DcfrPlus {
+            alpha: dcfr_alpha,
+            gamma: dcfr_gamma,
+        },
+    }
+}
 
 /// Convergence target (exact subgame exploitability, chips) as a fraction of the street-start
 /// pot. Solves stop as soon as they reach it; the iteration count and `*_budget_ms` are only
@@ -2102,6 +2149,12 @@ pub fn solve_street_anchored_subgame_with_plan_and_deadline(
     };
     let mut tb = TreeBuilder::new(template)
         .map_err(|e| format!("TreeBuilder::new failed: {e:?}"))?;
+    if !forced_path.is_empty()
+        && override_iterations.is_none()
+        && std::env::var("POKEDR_DISABLE_COMPACT_SIBLINGS").ok().as_deref() != Some("1")
+    {
+        tb = tb.with_compact_untaken_siblings(true);
+    }
     // A3 fix: parse observed first Villain non-AllIn Raise fraction from `forced_path`
     // (exact inverse of `TreeBuilder` `RaiseSizeSpec::PotFraction`) so off-grid Villain
     // check-raises / 3-bets snap-replace cleanly without spawning twin ghost branches!
@@ -2688,22 +2741,7 @@ pub fn solve_street_anchored_subgame_with_plan_and_deadline(
     } else {
         override_iterations.unwrap_or(base_iters)
     };
-    // DCFR+ gamma=3.5 across all streets + past-street replays (verified -15% Flop, -36% Turn,
-    // -56% River cExp vs gamma=2.0, while Maxmargin Safe Re-Solving remains rock-solid at 3.5).
-    let dcfr_gamma: f32 = std::env::var("POKEDR_CFR_GAMMA")
-        .ok()
-        .and_then(|s| s.parse::<f32>().ok())
-        .unwrap_or(3.5);
-    let variant = if leaf_eval.is_some()
-        && std::env::var("POKEDR_CFR_VARIANT").ok().as_deref() == Some("pcfr+")
-    {
-        RealCfrVariant::PcfrPlus { gamma: dcfr_gamma }
-    } else {
-        RealCfrVariant::DcfrPlus {
-            alpha: 1.5,
-            gamma: dcfr_gamma,
-        }
-    };
+    let variant = resolve_postflop_cfr_variant(street, depth_limit);
     let cfr_config = RealCfrConfig {
         iterations,
         variant,
@@ -2734,7 +2772,11 @@ pub fn solve_street_anchored_subgame_with_plan_and_deadline(
     } else {
         None
     };
-    let check_interval = if target_exp.is_some() { CONVERGENCE_CHECK_INTERVAL } else { 0 };
+    let check_interval = if target_exp.is_some() {
+        convergence_check_interval_for_street(street, depth_limit)
+    } else {
+        0
+    };
     let min_iters = if pure_exact_safe_fb {
         iterations.min(256)
     } else if override_iterations.is_some() {

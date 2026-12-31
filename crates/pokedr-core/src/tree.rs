@@ -208,6 +208,9 @@ pub struct TreeBuilder {
     node_action_overrides: HashMap<Vec<ActionKind>, Vec<ActionKind>>,
     /// Optional per-public-path union extra actions (for zero-rounding Continuum Reference Union trees).
     node_union_extra_actions: HashMap<Vec<ActionKind>, Vec<ActionKind>>,
+    /// When true, compact continuation depth ONLY inside already-untaken sibling branches of a
+    /// non-empty `forced_path` while preserving the 100% full high-resolution live subtree.
+    compact_untaken_siblings: bool,
 }
 
 impl Player {
@@ -351,7 +354,17 @@ impl TreeBuilder {
             player_street_max_raises: Vec::new(),
             node_action_overrides: HashMap::new(),
             node_union_extra_actions: HashMap::new(),
+            compact_untaken_siblings: false,
         })
+    }
+
+    /// Enable observed-path sibling raise compaction: untaken same-street sibling branches of a
+    /// non-empty `forced_path` cap `max_raises` to 1 (avoiding dead 3-bet/4-bet explosions on
+    /// branches that already did not happen) while preserving identical future-street structure
+    /// across all siblings (zero positional EV asymmetry) and 100% full live-subtree branching.
+    pub fn with_compact_untaken_siblings(mut self, enabled: bool) -> Self {
+        self.compact_untaken_siblings = enabled;
+        self
     }
 
     /// Override the exact legal action set at a specific public action path (bypassing
@@ -538,6 +551,7 @@ impl TreeBuilder {
             depth_limit,
             forced_path,
             true,
+            true,
             future_street_max_raises,
             &mut path_nodes,
             &mut cur_path,
@@ -558,6 +572,7 @@ impl TreeBuilder {
         depth_limit: DepthLimit,
         forced_path: &[ActionKind],
         on_forced_prefix: bool,
+        in_live_subtree: bool,
         future_street_max_raises: Option<u8>,
         path_nodes: &mut Vec<usize>,
         cur_path: &mut Vec<ActionKind>,
@@ -572,6 +587,7 @@ impl TreeBuilder {
             children: Vec::new(),
         });
 
+        let compact_sibling = self.compact_untaken_siblings && !in_live_subtree;
         let track_paths = state.street == root_street
             && (!self.node_action_overrides.is_empty()
                 || !self.node_union_extra_actions.is_empty());
@@ -590,10 +606,20 @@ impl TreeBuilder {
                     sort_and_dedup_no_call_actions(norm)
                 }
             } else {
-                self.legal_actions_with_cap(&state, root_street, future_street_max_raises)
+                self.legal_actions_with_cap(
+                    &state,
+                    root_street,
+                    future_street_max_raises,
+                    compact_sibling,
+                )
             }
         } else {
-            self.legal_actions_with_cap(&state, root_street, future_street_max_raises)
+            self.legal_actions_with_cap(
+                &state,
+                root_street,
+                future_street_max_raises,
+                compact_sibling,
+            )
         };
         if track_paths {
             if let Some(extras) = self.node_union_extra_actions.get(cur_path) {
@@ -628,6 +654,11 @@ impl TreeBuilder {
         };
         for action in actions {
             let follow_forced = matched_forced == Some(action);
+            let child_in_live = if on_forced_prefix && !forced_path.is_empty() {
+                follow_forced
+            } else {
+                in_live_subtree
+            };
             let next_forced = if follow_forced && !forced_path.is_empty() {
                 &forced_path[1..]
             } else {
@@ -649,6 +680,7 @@ impl TreeBuilder {
                         depth_limit,
                         next_forced,
                         follow_forced,
+                        child_in_live,
                         future_street_max_raises,
                         path_nodes,
                         cur_path,
@@ -669,6 +701,7 @@ impl TreeBuilder {
                         ip_range,
                         chance_permutations,
                         depth_limit,
+                        child_in_live,
                         future_street_max_raises,
                     );
                     tree.nodes[id].children.push(child);
@@ -708,6 +741,7 @@ impl TreeBuilder {
         ip_range: &RangeSpec,
         chance_permutations: &[SuitPermutation],
         depth_limit: DepthLimit,
+        in_live_subtree: bool,
         future_street_max_raises: Option<u8>,
     ) -> usize {
         let id = tree.nodes.len();
@@ -786,6 +820,7 @@ impl TreeBuilder {
                     depth_limit,
                     &[],
                     false,
+                    in_live_subtree,
                     future_street_max_raises,
                     &mut unused,
                     &mut empty_path,
@@ -801,6 +836,7 @@ impl TreeBuilder {
         state: &PublicState,
         root_street: Street,
         future_street_max_raises: Option<u8>,
+        compact_sibling: bool,
     ) -> Vec<ActionKind> {
         let to_call = to_call(state);
         let stack = stack_for(state, state.player);
@@ -811,16 +847,29 @@ impl TreeBuilder {
             future_street_max_raises
                 .unwrap_or(self.template.action_abstraction.raise.max_raises_per_street)
                 .min(self.template.action_abstraction.raise.max_raises_per_street)
+        } else if compact_sibling {
+            self.template
+                .action_abstraction
+                .raise
+                .max_raises_per_street
+                .min(1)
         } else {
             self.template.action_abstraction.raise.max_raises_per_street
         };
-        let max_raises = self
-            .player_street_max_raises
-            .iter()
-            .rev()
-            .find(|(st, pl, _)| *st == state.street && *pl == state.player)
-            .map(|(_, _, cap)| *cap)
-            .unwrap_or(base_max_raises);
+        let max_raises = {
+            let m = self
+                .player_street_max_raises
+                .iter()
+                .rev()
+                .find(|(st, pl, _)| *st == state.street && *pl == state.player)
+                .map(|(_, _, cap)| *cap)
+                .unwrap_or(base_max_raises);
+            if compact_sibling && state.street == root_street {
+                m.min(1)
+            } else {
+                m
+            }
+        };
         if to_call > 0 {
             let mut actions = vec![
                 ActionKind::Fold,

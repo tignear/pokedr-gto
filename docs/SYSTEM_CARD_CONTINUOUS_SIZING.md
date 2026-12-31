@@ -444,3 +444,48 @@ Omniscient AIVAT conditions on both $(h_H, h_V)$ at root, leaving pure Hero acti
    - **Deferred Showdown Only ($\tilde{u}$, zero CVs)**: `-90.23 ± 108.64 BB/100` (`VR = 2.33×`, `EffHands = 4,669`)
    - **Analytical Range-Burch (ZERO GBDT, ZERO training, `beta=1.0`)**: `+15.26 ± 65.25 BB/100` (`VR = 6.47×`, `EffHands = 12,942`)
    - **Backward-DP Range-Burch (`beta=1.0`, zero OLS)**: **`+21.54 ± 51.16 BB/100` (`VR = 10.53×`, `EffHands = 21,057`; SB `10.00×`, BB `11.26×`)** — a **`5.16×` further variance reduction over Omniscient AIVAT**, enabling future `15,000`-hand `--log-range-policy` Slumbot evaluations to achieve `~±4 BB/100` (`SE ≈ 2.0`) precision in ~1/10th the hands.
+
+---
+
+### 8.5 V3 Postflop Convergence Acceleration (`1500 ms` `Match` Budget)
+
+Post-match profiling of the V2 stack (`+10.74 ± 9.19 BB/100` vs Slumbot) showed that live Turn (`83% < 64 iters`, mean exploitability `49.73 bb/100`) and Flop (`19.34 bb/100`) were still materially under-converging within the `1500 ms` `Match` time budget. To close this convergence gap without altering exact `0.000000` suit symmetry, hole-card-blindness, or Exact 44-River Turn Continuum strength, we implemented four exact algorithmic and kernel optimizations across `pokedr-core` and `pokedr-agent`:
+
+1. **`DCFR+ (alpha=1.5, gamma=5.0)` Default Across All Postflop Streets (`subgame.rs`, `turn_game_plan.rs`, `cfr_config.rs`)**: Sweeps at matched live budgets (`T = 48` and `T = 96` fixed iterations, `POKEDR_DIAG_FIXED_ITERS`) established that `DCFR+ (alpha=1.5, gamma=5.0)` strictly dominates `PCFR+ (gamma=2.0)` and `PDCFR+ (alpha=2.3, gamma=5.0)` across every postflop street (`T = 96`: Flop `7.68` vs `PCFR+ 13.00`, `-41%`; Turn `23.39`; River `2.31`), while street-adaptive exploitability check intervals (`128` on Flop/Turn, `64` on River vs legacy `16`) eliminate wasted mid-solve best-response overhead.
+2. **Active-Opponent Compact River Showdown & Exact Zero-Reach Pruning (`node_cfr.rs`)**: Compacts non-zero opponent combos into a single contiguous `ActiveRiverOpp` slice inside `terminal_side_river_targets_sorted_accumulate_with_scratch` (`-55%` pure CPU/iter on Turn River showdowns: `192.7 -> 86.1 ms/iter` on `turn_srp_q442_9d5h`, `205.6 -> 133.4 ms/iter` on `turn_srp_kj78`, 100% bit-exact), eliminates per-Chance-node heap allocations via `NodeLocalScratch`, and skips exact `both_zero` dead subtrees and zero-reach Fold/terminal offsets.
+3. **Same-Street Untaken-Sibling Raise Cap (`tree.rs`, `TreeBuilder::with_compact_untaken_siblings`)**: On street-anchored live solves with a non-empty `forced_path`, caps `max_raises` to `min(max_raises, 1)` strictly on already-untaken same-street sibling branches while preserving 100% full high-resolution live subtrees and 100% symmetric future-street structure across all siblings (avoiding positional EV bias between Check and Bet branches).
+4. **Preservation of Turn River Raises (`future_max_raises = Some(1)`)**: Ablations on the zero-bias Exact 44-River Turn Continuum Oracle (`bench-turn-gameplan`, `n = 16`, live Critic `v36`) proved that stripping River raises (`Some(0)`) looked stronger on tree-internal `rExp` (`9.44 bb/100`) but degraded true 44-River Continuum strategy by `+73.5 mPot` (`342.27 -> 415.72 mPot`). Keeping `Some(1)` alongside the exact kernel speedups and `gamma = 5.0` improved both internal convergence and true 44-River Continuum loss.
+
+| Benchmark (`mode=match`, `POKEDR_DIAG_BUDGET_MS=1500` Flop/Turn, `600` River) | V2 Baseline | **V3 Accelerated** | Improvement |
+|---|---:|---:|---:|
+| **Flop `eval-exploitability` (`n=6`, mean `cExp`)** | `19.34 bb/100` | **`6.11 bb/100`** (`104–232` iters) | **`-68.4%`** |
+| **Turn `eval-exploitability` (`n=4`, full `future_max_raises=Some(1)`)** | `49.73 bb/100` | **`33.31 bb/100`** (`63–210` iters; `T=96`: **`23.39`**) | **`-33.0%`** (`-53%` at `T=96`) |
+| **Exact 44-River Turn Continuum Oracle (`bench-turn-gameplan`, `n=16`)** | `350.75 mPot` | **`342.27 mPot`** | **`-8.5 mPot`** (genuine gain) |
+| **River `eval-exploitability` (`n=4`, `600 ms`)** | `8.01 bb/100` | **`1.20 bb/100`** (`459–1024` iters) | **`-85.0%`** |
+
+- **Verified Invariants**: All `82` `pokedr-core` unit tests and all `12` `pokedr-agent` symmetry/blindness/monotonicity tests (`audit_suit_symmetry_invariance_on_offboard_suits`, `executed_public_strategy_is_hole_card_blind_and_bit_exact_all_streets`, `kill4` suit-symmetry gates, `compact_untaken_siblings`) pass with zero warnings.
+
+---
+
+### 8.6 Anytime-Valid Confidence Sequences & 2,000-Hand Local Duplicate Joint Double-Marginal 2P Burch-AIVAT
+
+To eliminate optional-stopping p-hacking on live Slumbot runs and compress local A/B validation down to ~`2,000` hands, we extended `crates/pokedr-cli/src/range_aivat.rs` with three complementary capabilities:
+
+1. **Pretrained ValueNet Baselines + Always-Valid 95% Confidence Sequences (`range-aivat-audit`)**:
+   - Integrates optional pretrained ValueNet leaf oracles (`--river-vnet`, `--turn-root-vnet`, `--turn-end-vnet`, `--flop-vnet`) with strictly $\mathcal{F}_{t-1}$-measurable preflop-blueprint Villain priors (`r_v_pf`) and multi-threaded evaluation, lifting zero-training Analytical Range-Burch VR from `6.47×` to `6.68×` on `work/range_bench_mixed_2k.jsonl` (Backward-DP remains `~10.1–10.5×`, near the theoretical black-box floor where top residuals are Villain's unknown `177–186 BB` river shoves/bluffs).
+   - Reports an **Always-Valid 95% Asymptotic Confidence Sequence** (`anytime_valid_asymp_cs_bb100`, Waudby-Smith et al., *Annals of Statistics* 2024 Thm. 2.5), guaranteeing $\mathbb{P}(\exists t \ge 1 : \mu \notin \mathrm{CS}_t) \le 0.05$ under arbitrary continuous peeking and optional stopping (`SE <= threshold` stopping rules).
+2. **Duplicate-Deal + Joint Double-Marginal 2-Player Full Burch-AIVAT (`dup-aivat-bench` / `dup-aivat-audit`)**:
+   - In local head-to-head self-play (`A` vs `B`), both agents export hole-card-blind public strategies (`decisions` + `opp_decisions`) on seat-swapped duplicate pairs (`pair_id`).
+   - `eval_joint_2p_double_marginal_aivat` keeps **both** private hands $(h_A, h_B)$ hidden until Showdown, maintains exact Bayesian reaches $r_A[1326], r_B[1326]$ and $O(1,326)$ compatible pair mass $Z(r_A, r_B)$, cancels **both** players' private deals, **both** players' actions via exact public-belief marginal action martingales $P_{\mathrm{actor}}(a \mid s_t, r_A, r_B)$, **all** board runouts via exact card-removal $P(c \mid s_t, r_A, r_B)$, and replaces Showdown with exact Double Rao-Blackwellized expectations $\tilde{u}_{\mathrm{double}}$ paired with MDF-balanced facing-bet analytical EVs and optional pretrained ValueNet public-belief EVs (unit-tested to `< 1e-11` exact zero-bias identity).
+3. **2,000-Hand (`1,000` Duplicate Pairs) Local Benchmark (`dup-aivat-bench`, `Hero=64 iters` vs `Opp=24 iters`)**:
+
+| Estimator (`n = 2,000` hands = `1,000` duplicate pairs) | Estimate ± 95% CI (`BB/100`) | `SE` | `z` | `VR` | Eff. Hands |
+|---|---:|---:|---:|---:|---:|
+| Raw Winnings | `-7.10 ± 78.37` | `39.99` | `-0.18` | `1.00×` | `2,000` |
+| Duplicate-Deal Raw Only | `-7.10 ± 63.48` | `32.39` | `-0.22` | `1.52×` | `3,048` |
+| 1-Player Range-Marginal Burch-AIVAT | `+10.90 ± 34.65` | `17.68` | `+0.62` | `5.12×` | `10,230` |
+| Symmetrized 2P Range-AIVAT (`0.5*(A - B)`) | — | `14.68` | — | `7.42×` | `14,831` |
+| **Joint Double-Marginal 2P AIVAT (No VNet, `15.5s`)** | **`+23.26 ± 17.44`** | **`8.90`** | **`+2.61`** | **`20.19×`** | **`40,378`** |
+| **Duplicate + Joint 2P + ValueNet Full Burch-AIVAT** | **`+20.99 ± 16.78`** | **`8.56`** | **`+2.45`** | **`21.82×`** | **`43,643`** |
+
+- With `VR = 21.82×` (`43,643` effective hands from just `2,000` played hands, Anytime-Valid 95% Asymp-CS `+20.99 ± 25.98 BB/100`), local solver/model A/B comparisons cleanly resolve a `+20 BB/100` convergence advantage in `2,000` hands where raw winnings (`-7.10 ± 78.37`) are completely drowned in noise.

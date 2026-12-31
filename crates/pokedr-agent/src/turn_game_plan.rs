@@ -2548,7 +2548,7 @@ pub fn run_bench_turn_gameplan_with_prior(
             iterations: if budget_ms > 0 { 1024 } else { pass2_iters },
             variant: RealCfrVariant::DcfrPlus {
                 alpha: 1.5,
-                gamma: 3.5,
+                gamma: 5.0,
             },
             average_strategy: RealCfrAverageStrategy::ReachWeighted,
         };

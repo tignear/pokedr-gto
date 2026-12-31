@@ -357,6 +357,20 @@ pub fn build_agent_config(
             cfg.decision_budget_ms = ms.saturating_mul(2).max(cfg.decision_budget_ms);
         }
     }
+    if let Ok(it_s) = std::env::var("POKEDR_DIAG_FIXED_ITERS") {
+        if let Ok(it) = it_s.parse::<u32>() {
+            if it > 0 {
+                cfg.flop_iterations = it;
+                cfg.turn_iterations = it;
+                cfg.river_iterations = it.max(256);
+                cfg.flop_budget_ms = 600_000;
+                cfg.turn_budget_ms = 600_000;
+                cfg.river_budget_ms = 600_000;
+                cfg.decision_budget_ms = 1_200_000;
+                cfg.target_exploitability_pot_frac = Some((0.0, 0.0, 0.0));
+            }
+        }
+    }
     if let Ok(cap_s) = std::env::var("POKEDR_DIAG_MAX_COMBOS") {
         if cap_s == "none" {
             cfg.max_range_combos_flop = None;
