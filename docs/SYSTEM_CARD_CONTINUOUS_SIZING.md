@@ -219,7 +219,7 @@ Solving 200BB unraked HUNL preflop equilibrium (`br_gap = 0.297 BB/100`, `SB EV 
 4. **End-to-End Unified Deployment Verified**: Both 200BB HUNL (`audit_suite.py`, 400-hand `Q-AIVAT` arena, 240-hand RB-LBR, Flop/Turn Rich Oracles) and 6-Max MTT (Layers 2A–6) are now verified end-to-end on the unified clean **`flop_end_v161_gen1_opt + Critic v3.4`** stack (`0.000000` suit symmetry across all 4 streets).
 5. **Low-SPR Convergence & Ultra-Low-SPR Robustness**: Turn street roots now default to `max_raises = 2` (unlocking Turn 3-betting in Pass 2), and an ultra-low-SPR (`SPR < 0.10`, e.g. `SPR = 0.0667` in Hyper-Turbo SNG) `clamp(0.10, spr)` panic in `PDRCR002` candidate encoding—along with short-stack `< min_bet` guards in `HuUtilityCurve` and probe actions—was fixed and regression-tested (`pdrcr002_icm_ultra_low_spr_no_panic`). Low-SPR 3BP check-raise defense spots (e.g., `9sQhTh`, `SPR=0.98`) remain sensitive to live iteration budgets (`KsQd` jam `13.3%` at `it=128` vs `45–55%` at `it=256`).
 6. **Residual Deep-SPR Neural Smoothing**: `flop_root_v17_cont` exhibits `58.38 mPot` MAE and `+4.73 / -6.08 mPot` residual signed bias on deep-SPR held-out continuous trees (`holdout_cont_root_64_k96`, `N=64`), explaining the spurious `AA` EV drop in `PFv5b`.
-7. **No 3-Way+ Postflop Support**: Postflop optimization and `HuUtilityCurve` strictly assume heads-up continuation trees.
+7. **4-Way+ Postflop Trees**: Postflop solving covers heads-up (`HuUtilityCurve`) and 3-way multiway (`MultiwayUtilitySurface3` + `PDRMWF01` / `PDRPF3W1`, Section 7); `4-way+` postflop continuation trees remain out of scope.
 
 ---
 
@@ -305,4 +305,50 @@ We unify all six regimes (ChipEV, 3..9-max MH-ICM, FGS-1/2, Extreme 4..10p Satel
 1. **Flop-End `V16.1 + u_tie` Residual Margin on Extreme OOD `G3`/`G5` vs Non-Affine `V15_gentle`**: While clean `flop_end_v161_gen1_opt` (`13,047` K=64 paired-contrast + `1,617` Sobolev) beat `V14u` 8/8 on Layer 2B (`4.28%`, TVD `0.138`), beat `V14u` on `G2_ChipEV (4.01%)`, and beat `V15_gentle` on `G4_OOD_9mFGS2 (3.39%)`, non-affine-invariant `V15_gentle` still holds lower NLockBR on `G3_OOD_Sat10` (`7.23%` vs `9.54%`) and `G5_OOD_PKO` (`0.63%` vs `3.24%`, though `V16.1` achieves `TVD = 0.048` and `B1_V16.1 = 4.01%` in `G7`).
 2. **Layer 4B Reverse Configuration & Layer 5 Live `fast`-Budget LBR**: Repaired Layer 4B proved statistically significant profitability for `[1 Tourney invading 2 ChipEVs]` (`+5.22% ± 3.38%` Martingale-VR ROI, `z=+3.03, p=0.0025`, 480 SNGs, `71.9%` ITM), whereas the reverse `[1 ChipEV invading 2 Tourneys]` configuration exceeded the 30-minute per-shard budget under exact unquantized FGS-1 preflop caching and remains open for a longer batch. In repaired Layer 5 (`800` hands paired, `3-Max Bubble [50,30,20]`), live `fast`-budget 2-step LBR still exploits both `V16.1` (`+89.37 ± 83.76`) and `V14u` (`+44.92 ± 63.60 %pool/100h`, paired diff `-44.45 ± 89.77, p=0.33`).
 3. **`N >= 4` Non-Flat External Card-Removal Residual (`~0.3%–0.6%`) & 3-Max Bubble Push/Fold Ref**: All 2p/3p games and all `N=2..=9` flat-payout games conserve exact utility to `< 1e-12 * Pool`, and per-leaf G6 conservation holds to `10⁻¹³–10⁻¹⁶` across all 4 audited tables (including 99-leaf `9Max_WSOP_FT` and exact uninterpolated `3max_Bubble_FGS1`). On `N >= 4` non-flat games, external folded seats retain factorized pairwise `m_excl` card removal (`~0.3%–0.6%` root sum residual). On Layer 2A's `[50,30,20]` 3-max Bubble, postflop-aware `PFVN3 Gen-3` (`45.2%` BTN open+jam) still differs from push/fold-only HRC estimates (`~70–95%`) because `50BB` BTN itself faces `BF = 1.31` against `30BB` SB while `20BB` BB receives `21.4%` pot odds to flat.
-4. **No 3-Way+ Postflop Trees**: Multiway (`3-way+`) postflop ICM subgames remain explicitly out of scope.
+4. **3-Way Multiway Postflop Now Supported (`4-Way+` Out of Scope)**: Full 3-way non-zero-sum postflop and preflop `Flop3` solving is now certified in Section 7; `4-way+` postflop subgames remain explicitly out of scope.
+
+---
+
+## 7. 3-Way Multiway Postflop & Preflop Solver Stack (`PDRMWF01` + `PDRPF3W1` + `mtt_preflop Flop3`)
+
+To eliminate the structural distortion of HU-only preflop abstractions (where cold-calling and BB overcalling are forbidden because `max_flop_players = 2` forces every 3rd entrant to fold or squeeze), we implement an end-to-end 3-player non-zero-sum multiway solver spanning all six utility regimes (ChipEV, MH-ICM, FGS-1, Satellite, PKO, and Capped Rake).
+
+### 7.1 Exact 3-Player Utility Surface & Postflop DCFR+ Core (Gates `M1`–`M3`)
+
+- **`MultiwayUtilitySurface3` (`pokedr-core/src/multiway_icm.rs`)**: Exact 13-outcome 3-way side-pot settlement (`settle_side_pots_3way_exact`), per-seat independent positive-affine normalization $\tilde{u}_p \in [u_{\min,p}, u_{\max,p}]$, `81`-dim (`3 × 27`) affine-invariant risk descriptor $\kappa$, global-scaled cover-only PKO jump tensor $\Delta_{\text{KO}}$, and exact 3D feasible payoff convex hull $\operatorname{conv}(\Gamma_3)$ projection (with exact flat-seat bypass).
+- **Exact $O(K \log K + 47 K)$ 3-Way & Frozen-3rd HU River Kernels (`pokedr-core/src/multiway_cfr.rs`)**: Dual-pass inclusion-exclusion showdown kernels with single-`PairMeasure52` shifted reverse sweep, sparse active-combo tiers, and exact `d`-regular 6-bucket suit-stratified Flop runout anchors (`147`-runout 6-regular for Stage 1 training; `49`-runout 2-regular for inner-loop Stage 2 CFR, achieving `sum = 1.000025` on ChipEV across 6 diverse board textures).
+- **Core Gates Certified**:
+  - **Gate `M1`**: 3-way showdown (`eval_3way_river_showdown_exact`, `eval_3way_river_showdown_dual_with_mass`) and frozen-3rd HU showdown match brute-force $O(K^3)$ to **`< 1e-13`** across royal-flush, quads, double-paired, straight/flush, and dry boards.
+  - **Gate `M2`**: Turn→River `(1/42)` constant-payoff telescoping exact to **`< 1e-12`**; Turn + 48-River alternating DCFR+ reaches **`NashConv_max < 0.005`** on ChipEV (`sum = 1.000000`) and ICM.
+  - **Gate `M3`**: Independent positive affine utility invariance `G1` verified to **`< 1e-5`** under `(1e-6, 3.7, 1e6)` scaling + shifts.
+
+### 7.2 Stage 1 `V3W_FlopEnd` (`mw_flop_end_v1.pdrmwf`, Gate `M3.5`) & `V161HuFlopBridge`
+
+- **`MultiwayFlopEndNet` (`PDRMWF01`, `221,607` params, 886 KB)**: Exact `SPR_side -> 0` check-down anchor, `22`-dim Flop combo features (including exact 5-card made-hand structure), 3-seat Equity-Dominance Transformer with exact joint-weighted pairwise anti-symmetric transfer ($\sum_p \mathbb{E}_{\text{joint}}[T_p] \equiv 0$), zero-init bias-free 81-dim 3-way ICM risk adapter, cover-only PKO head, and exact $\operatorname{conv}(\Gamma_3)$ 3D projection.
+- **Training & Gate `M3.5` Certification**: Trained on `13,996` clean 6-regime `8-Turn × 48-River` control-variate spots (`NashConv_max < 0.005`) and verified on **`160` held-out FULL `49-Turn × 48-River` exact oracle spots**:
+  - **Gate `M3.5` Oracle (`n = 160`)**: **`meanMAE = 11.00 mPot`**, **`comboMAE = 26.11 mPot`** (`FGS-1: 22.4`, `MH-ICM: 23.2`, `Sat: 24.0`, `Raked: 24.7`, `ChipEV: 29.6 [+0.0 bias]`, `PKO: 32.4`), `bias = [-2.75, -0.29, -2.81] mPot`, Rust↔PyTorch parity **`raw = 4.77e-7, proj = 1.31e-6`** (`< 1e-5`).
+- **`V161HuFlopBridge`**: Routes the ~70% HU Flop-End leaves inside 3-way Flop CFR directly to certified `flop_end_v161_gen1_opt.pdrvn` with folded-3rd-player marginal card-removal reweighting, exact bystander ladder EV allocation, root-active `FlopActivePlan` caching, and Astra P0-5 `r_f = 0` single-seat zero-reach fallback.
+
+### 7.3 Stage 2 `PDRPFVN3_3W` (`preflop_3way_v1.pdrpf3w`, Gates `M4a` & `M4b`)
+
+- **`MultiwayPreflopFlopAvgNet` (`PDRPF3W1`, `280,231` params, 1.24 MB)**: Anchored at `SPR_side -> 0` to exact 52-card `Exact3WayClassTable` 13-outcome check-down utility, with dual-opponent 13-rank split blocker hypergraphs, 48-token 3-seat Equity-Dominance Transformer + exact anti-symmetric transfer, 81-dim `G1`-exact ICM adapter, cover-only PKO head, and exact $\operatorname{conv}(\Gamma_3)$ 3D projection.
+- **Unbiased All-1,755-Flop PPS Dataset**: Trained on **`6,000` independent 6-regime spots**, where each spot draws its own `k_flops = 8` Fisher-Yates PPS-stratified canonical flops across all 1,755 flops (eliminating fixed-flop rank memorization and yielding a smooth monotonic pocket-pair EQR curve from `22 (+35.6 mPot)` through `AA (+515.2 mPot)`).
+- **Gate `M4` Certification (Zero-Touch Held-Out Oracles + Parity/Invariance)**:
+  - **Gate `M4a` (100% Neural-Free Exact 3-Street CFR Oracle, `18` unseen spots × `6 Flops × 4 Turns × 48 Rivers`, matched 4-Turn CV)**: `MH-ICM meanMAE = 6.5 mPot (b = -2.3)`, `Raked meanMAE = 8.7 mPot (b = -7.8)`, `ChipEV meanMAE = 13.3 mPot (b = -6.7)`, `FGS-1 meanMAE = 15.9 mPot`, `Sat meanMAE = 20.5 mPot (b = +2.1)`, `PKO meanMAE = 43.5 mPot`.
+  - **Gate `M4b` (High-Precision `120` Unseen Spots × `64` Random Stratified Flops = `7,680` Unseen Flops, 64-flop ChipEV `mean_sum_y = 1.00100`)**:
+    - Overall **`MAE = 21.58 mPot`**, seat bias **`[-2.34, -2.24, -1.90] mPot`** (`max |bias| = 2.34 mPot < 5.0 mPot` gate!).
+    - Per-regime `(classMAE / meanMAE / bias mPot)`: **`ChipEV 22.0 / 4.0 / -0.3`**, **`MH-ICM 15.2 / 4.8 / -0.5`**, **`FGS-1 15.1 / 5.4 / -1.5`**, **`Satellite 16.9 / 7.6 / -2.4`**, **`Raked 22.0 / 5.3 / -0.4`**, **`PKO 54.7 / 28.0 / -13.7`**.
+  - **Exact Cross-Language & Invariance Checks**: Rust↔PyTorch parity **`raw = 3.58e-7, proj = 1.31e-6`**, Gate `M3` **`G1 = 0.00e0`**, **`SPR0 = 0.00e0`**.
+
+### 7.4 6-Max Multiway Preflop Integration (`mtt_preflop.rs Flop3`, Gates `M5` & `M6`)
+
+Enabling `max_flop_players = 3` in `mtt_preflop.rs` (with Universal Prior-Investor Reservation guaranteeing zero AA-call lockouts, parallel `Flop3LeafMeta` construction, exact $\operatorname{conv}(\Gamma_3)$ leaf evaluation, and exact `N >= 4` bystander prize-pool allocation) was audited end-to-end across `200`-iteration 6-max A/B benchmarks (`bench-mtt-preflop3-way`):
+
+| 6-Max Spot (`200` iters) | HU-Only (`max_flop=2`) | 3-Way (`max_flop=3`) | BB Overcall Hand-Class Split (`3-Way`) | Gate `M5`/`G6` Conservation |
+|---|---|---|---|---|
+| **100BB Cash** (`[100]*6`) | `exp=0.0058%`, BTN flat `3.9%`, BB overcall `0.0%` | `105` `Flop3`, `exp=0.0104%`, BTN flat `5.9%`, **BB overcall `28.2%`** | `SuitedConn/SmallPairs 74.9%` **>** `DomOffsuitBways 73.2%` | `rel = 8.88e-16`, `seat = 5.27e-16` |
+| **33BB Season Rate FGS-1** (`BF=2.39`) | `exp=0.0111%`, BTN flat `8.9%`, BB overcall `0.0%` | `105` `Flop3`, `exp=0.0127%`, **BTN flat `7.6% (-1.3%)`**, **BB overcall `17.0%`** | **`SuitedConn/SmallPairs 52.1%` >> `DomOffsuitBways 33.2%` (`+18.9%`)** | `rel = 7.11e-16`, `hull = 0.00e0` |
+| **25BB FT Bubble** (`[60,45,30,22,15,8]`) | `exp=0.0198%`, BTN flat `2.4%`, BB overcall `0.0%` | `83` `Flop3`, `exp=0.0186%`, BTN flat `2.6%`, **BB overcall `25.3%`** | **`SuitedConn/SmallPairs 72.0%` >> `DomOffsuitBways 51.5%` (`+20.5%`)** | `rel = 1.55e-15`, `hull = 0.00e0` |
+
+- **Verified Multiway Findings**: Across all `3/3` 6-max structures, unlocking 3-way `Flop3` leaves opens genuine BB overcalling (`17.0%–28.2%`, tighter under symmetric high-BF `BF=2.39` ICM than 100BB Cash), tightens BTN flatting under symmetric high-BF FGS-1 (`8.9% → 7.6%`), and autonomously reproduces the textbook 3-way **reverse-implied-odds / nutted-potential hand-class inversion** favoring suited connectors & small pocket pairs (`76s–98s, 55–77`) over dominated offsuit broadways (`KJo/QJo/ATo`) by up to **`+20.5%`**, while conserving total prize-pool utility to **`10⁻¹⁵–10⁻¹⁶`**.
+- **Honest Multiway Limitations**: (1) 3-way PKO carries higher residual variance (`54.7 mPot` on `M4b`, `43.5 mPot` meanMAE on `M4a`) due to sparse 3-way knockout discontinuities; (2) `max_flop_players = 3` expands 6-max preflop trees ~3× (`83–105` `Flop3` leaves, ~3–4× solve time vs `max_flop_players = 2`); (3) `4-way+` postflop continuation trees remain out of scope.

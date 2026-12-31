@@ -9,6 +9,8 @@ pub mod game_plan;
 pub mod icm_preflop;
 pub mod lbr;
 pub mod mtt_preflop;
+pub mod multiway_flop_vnet;
+pub mod multiway_preflop_vnet;
 pub mod preflop;
 pub mod preflop_solver;
 pub mod preflop_vnet;
@@ -68,7 +70,25 @@ pub use icm_preflop::{
 };
 pub use mtt_preflop::{
     MttDecisionSummary, MttNodeLock, MttPreflopAction, MttPreflopSolution, MttPreflopSpot,
-    MttReachedFlopLeaf, postflop_order_index, solve_mtt_preflop, solve_mtt_preflop_locked,
+    MttReachedFlop3Leaf, MttReachedFlopLeaf, audit_mtt_leaf_g6_backup,
+    audit_mtt_leaf_g6_backup_with_3way_net, postflop_order_index, solve_mtt_preflop,
+    solve_mtt_preflop_locked, solve_mtt_preflop_locked_with_3way_net,
+    solve_mtt_preflop_with_3way_net,
+};
+pub use multiway_flop_vnet::{
+    EncodedMwFlopEnd, Flop3WAnchorBoard, Flop3WAnchorCache, MWF_COMBO_DIM, MWF_GLOBAL_DIM,
+    MWF_MAX_ACTIVE_COMBOS, MWF_RISK_DIM, MultiwayDominanceBlock3, MultiwayFlopEndNet,
+    MultiwayIcmAdapter3, MwFlopEndGenConfig, PDRMWF_MAGIC, PDRMWFD_MAGIC, PDRMWFQ_MAGIC,
+    PDRTC3_MAGIC, V161HuFlopBridge, cached_flop_3w_anchor, encode_mw_flop_end_features,
+    eval_3way_flop_anchor_48, eval_3way_flop_checkdown_exact_1176, generate_mw_flop_end_dataset,
+    solve_flop_end_3way_turns_cv, stratified_turns_for_flop, verify_mw_flop_end_parity_and_gate_m35,
+};
+pub use multiway_preflop_vnet::{
+    EncodedPf3W, MultiwayPreflopFlopAvgNet, PDRPF3W_MAGIC, PDRPF3WD_MAGIC, PDRPF3WQ_MAGIC,
+    PF3W_CLASS_DIM, PF3W_GLOBAL_DIM, PF3W_RISK_DIM, Pf3WGenConfig,
+    compute_3way_preflop_exact_anchor, encode_pf3w_features, generate_mw_preflop_dataset,
+    generate_mw_preflop_exact_oracle_dataset, solve_preflop_3way_flops_cv,
+    stratified_canonical_flops, verify_mw_preflop_parity_and_gate_m4,
 };
 pub use preflop::{
     HandClass169, PreflopDecision, preflop_strategy, preflop_strategy_with_blueprint,

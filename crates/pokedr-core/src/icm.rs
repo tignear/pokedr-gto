@@ -1060,7 +1060,7 @@ impl HuUtilityCurve {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn from_utility_fn_with_jumps_and_scale(
+    pub fn from_utility_fn_with_jumps_and_scale(
         leaf_pot: u32,
         oop_stack: u32,
         ip_stack: u32,
@@ -1071,6 +1071,35 @@ impl HuUtilityCurve {
         bust_drop_i: f64,
         scale_hint_o: f64,
         scale_hint_i: f64,
+    ) -> Self {
+        Self::from_utility_fn_with_jumps_and_scale_ex(
+            leaf_pot,
+            oop_stack,
+            ip_stack,
+            u_fn,
+            ko_jump_o,
+            ko_jump_i,
+            bust_drop_o,
+            bust_drop_i,
+            scale_hint_o,
+            scale_hint_i,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_utility_fn_with_jumps_and_scale_ex(
+        leaf_pot: u32,
+        oop_stack: u32,
+        ip_stack: u32,
+        u_fn: impl Fn(f64, f64) -> (f64, f64),
+        ko_jump_o: f64,
+        ko_jump_i: f64,
+        bust_drop_o: f64,
+        bust_drop_i: f64,
+        scale_hint_o: f64,
+        scale_hint_i: f64,
+        coarse_grid: bool,
     ) -> Self {
         let p = leaf_pot.max(1) as f64;
         let eff = oop_stack.min(ip_stack) as f64;
@@ -1093,7 +1122,9 @@ impl HuUtilityCurve {
         let mut span_o = (u_o_win - u_o_fold).abs();
         let mut span_i = (u_i_win - u_i_fold).abs();
 
-        for k in 0..HU_CURVE_KNOTS {
+        let stride = if coarse_grid { 4usize } else { 1usize };
+        let mut k = 0usize;
+        loop {
             let (uo, ui) = if k == 0 {
                 // Exact bust endpoint `xi_o = -s`: zero float cancellation dust on OOP stack!
                 u_fn((so0 - eff).max(0.0), si0 + p + eff)
@@ -1109,6 +1140,28 @@ impl HuUtilityCurve {
             raw_i[HU_CURVE_KNOTS - 1 - k] = ui;
             span_o = span_o.max((uo - u_o_fold).abs());
             span_i = span_i.max((ui - u_i_fold).abs());
+            if k == HU_CURVE_KNOTS - 1 {
+                break;
+            }
+            k = (k + stride).min(HU_CURVE_KNOTS - 1);
+        }
+        if stride > 1 {
+            let mut a = 0usize;
+            while a < HU_CURVE_KNOTS - 1 {
+                let b = (a + stride).min(HU_CURVE_KNOTS - 1);
+                let den = (b - a) as f64;
+                let (ao, bo) = (raw_o[a], raw_o[b]);
+                let (ai, bi) = (
+                    raw_i[HU_CURVE_KNOTS - 1 - a],
+                    raw_i[HU_CURVE_KNOTS - 1 - b],
+                );
+                for m in (a + 1)..b {
+                    let t = (m - a) as f64 / den;
+                    raw_o[m] = ao + t * (bo - ao);
+                    raw_i[HU_CURVE_KNOTS - 1 - m] = ai + t * (bi - ai);
+                }
+                a = b;
+            }
         }
         // Record continuous one-sided limits before applying boundary jumps
         let raw_o_bust_plus = raw_o[0];
