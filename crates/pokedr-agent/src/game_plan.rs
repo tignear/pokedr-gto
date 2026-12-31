@@ -665,9 +665,12 @@ struct CandidatePlanSpec {
 
 fn candidate_hero_plans(hero: Player, can_donk: bool, spr: f32) -> Vec<CandidatePlanSpec> {
     let std_raise = if spr <= 4.5 {
-        vec![RaiseSizeSpec::PotFraction(0.85), RaiseSizeSpec::AllIn]
+        vec![RaiseSizeSpec::PotFraction(0.50), RaiseSizeSpec::AllIn]
     } else {
-        vec![RaiseSizeSpec::PotFraction(0.85)]
+        vec![
+            RaiseSizeSpec::PotFraction(0.50),
+            RaiseSizeSpec::PotFraction(1.00),
+        ]
     };
     let big_bet = if spr <= 3.0 {
         BetSizeSpec::AllIn
@@ -1912,9 +1915,12 @@ pub fn plan_flop_game_tree_v2_with_menu(
     let min_bet = tmpl.action_abstraction.min_bet;
 
     let std_raise = if spr <= 4.5 {
-        vec![RaiseSizeSpec::PotFraction(0.85), RaiseSizeSpec::AllIn]
+        vec![RaiseSizeSpec::PotFraction(0.50), RaiseSizeSpec::AllIn]
     } else {
-        vec![RaiseSizeSpec::PotFraction(0.85)]
+        vec![
+            RaiseSizeSpec::PotFraction(0.50),
+            RaiseSizeSpec::PotFraction(1.00),
+        ]
     };
     let make_raise_vec = |r: RaiseSizeSpec| -> Vec<RaiseSizeSpec> {
         if spr <= 4.5 && !matches!(r, RaiseSizeSpec::AllIn) {

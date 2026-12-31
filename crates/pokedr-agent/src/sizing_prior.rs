@@ -1329,6 +1329,17 @@ pub fn build_flop_critic_menu_v2(
                 std_r(rf),
             ));
         }
+        if spr > 5.0 {
+            out.push((
+                "OOP-Q:NoDonk+XR(0.50,1.25)".into(),
+                Vec::new(),
+                true,
+                vec![
+                    RaiseSizeSpec::PotFraction(0.50),
+                    RaiseSizeSpec::PotFraction(1.25),
+                ],
+            ));
+        }
         for df in [0.18f32, 0.28, 0.45, 0.70, 1.00] {
             if df < spr * 0.92 {
                 for rf in [0.55f32, 0.85, 1.25] {
@@ -1353,7 +1364,16 @@ pub fn build_flop_critic_menu_v2(
     }
 
     let tag = if hero == Player::Ip { "IP-Q" } else { "OOP-Q" };
-    let r85 = std_r(0.85);
+    // Unlock standard 3.0x (`0.50p`) Flop raising alongside polarized `1.00p` / `AllIn` for IP
+    // and OOP `!can_donk` (fixing 3BP IP Flop raise starvation where `0.85p` forced 4.4x raises!).
+    let r_ip: Vec<RaiseSizeSpec> = if spr <= 4.5 || (is_coercer && spr <= 7.5) {
+        vec![RaiseSizeSpec::PotFraction(0.50), RaiseSizeSpec::AllIn]
+    } else {
+        vec![
+            RaiseSizeSpec::PotFraction(0.50),
+            RaiseSizeSpec::PotFraction(1.00),
+        ]
+    };
     let mut push_bets = |bets: Vec<BetSizeSpec>| {
         let cb = dedup_bets(bets, spr);
         if cb.is_empty() {
@@ -1362,7 +1382,7 @@ pub fn build_flop_critic_menu_v2(
         let lbl = cb.iter().map(|&b| fmt_bet(b)).collect::<Vec<_>>().join(",");
         let name = format!("{tag}:{}S({lbl})", cb.len());
         if !out.iter().any(|(n, _, _, _)| n == &name) {
-            out.push((name, cb, false, r85.clone()));
+            out.push((name, cb, false, r_ip.clone()));
         }
     };
 
@@ -1467,7 +1487,14 @@ fn build_flop_critic_menu(
     }
 
     let tag = if hero == Player::Ip { "IP-Q" } else { "OOP-Q" };
-    let r85 = std_r(0.85);
+    let r_ip: Vec<RaiseSizeSpec> = if spr <= 4.5 {
+        vec![RaiseSizeSpec::PotFraction(0.50), RaiseSizeSpec::AllIn]
+    } else {
+        vec![
+            RaiseSizeSpec::PotFraction(0.50),
+            RaiseSizeSpec::PotFraction(1.00),
+        ]
+    };
     let mut push_bets = |bets: Vec<BetSizeSpec>| {
         let cb = dedup_bets(bets, spr);
         if cb.is_empty() {
@@ -1476,7 +1503,7 @@ fn build_flop_critic_menu(
         let lbl = cb.iter().map(|&b| fmt_bet(b)).collect::<Vec<_>>().join(",");
         let name = format!("{tag}:{}S({lbl})", cb.len());
         if !out.iter().any(|(n, _, _, _)| n == &name) {
-            out.push((name, cb, false, r85.clone()));
+            out.push((name, cb, false, r_ip.clone()));
         }
     };
 

@@ -2470,10 +2470,18 @@ pub fn run_bench_turn_gameplan_with_prior(
         let spr = eff as f32 / pub_st.pot.max(1) as f32;
         let min_bet = (pub_st.pot / 20).clamp(10, 100);
         let river_bets = if spr <= 3.5 {
-            vec![BetSizeSpec::PotFraction(0.75), BetSizeSpec::AllIn]
+            vec![
+                BetSizeSpec::PotFraction(0.50),
+                BetSizeSpec::PotFraction(1.25),
+                BetSizeSpec::AllIn,
+            ]
         } else {
-            vec![BetSizeSpec::PotFraction(0.75)]
+            vec![
+                BetSizeSpec::PotFraction(0.45),
+                BetSizeSpec::PotFraction(1.35),
+            ]
         };
+        let bench_fut_raises = Some(1u8);
         let abs = ActionAbstraction {
             min_bet,
             flop: StreetTemplate {
@@ -2527,7 +2535,7 @@ pub fn run_bench_turn_gameplan_with_prior(
                 ip_r.clone(),
                 DepthLimit::None,
                 &[],
-                Some(0),
+                bench_fut_raises,
             )
             .map_err(|e| format!("build_from_state(bench): {e:?}"))?;
         let mut solver = NodeLocalCfrSolver::new(tree, oop_r.clone(), ip_r.clone())?;

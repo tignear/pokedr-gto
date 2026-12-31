@@ -1006,27 +1006,30 @@ pub fn postflop_abstraction_for_spot(street: Street, mode: AgentMode, spr: f32) 
     };
     let river_bets_match = if spr <= 2.2 {
         vec![
-            BetSizeSpec::PotFraction(0.33),
-            BetSizeSpec::PotFraction(0.75),
-            BetSizeSpec::PotFraction(1.25),
+            BetSizeSpec::PotFraction(0.25),
+            BetSizeSpec::PotFraction(0.55),
+            BetSizeSpec::PotFraction(1.00),
+            BetSizeSpec::PotFraction(1.50),
             BetSizeSpec::AllIn,
         ]
-    } else if spr <= 3.5 {
+    } else if spr <= 4.0 {
         vec![
-            BetSizeSpec::PotFraction(0.33),
-            BetSizeSpec::PotFraction(0.75),
-            BetSizeSpec::PotFraction(1.50),
+            BetSizeSpec::PotFraction(0.25),
+            BetSizeSpec::PotFraction(0.55),
+            BetSizeSpec::PotFraction(1.00),
+            BetSizeSpec::PotFraction(1.75),
             BetSizeSpec::AllIn,
         ]
     } else {
-        // Above SPR 3.5, replace direct 4x-12x pot open-shoves (which amplify tiny Flop/Turn
-        // belief errors by O(B) and went 2W/20L when called across 72k Slumbot hands) with a
-        // 2.50p polarized overbet that captures >98% of true equilibrium EV safely.
+        // Above SPR 4.0, cover block (0.25p), thin value (0.55p), pot (1.00p), and two
+        // polarized overbets (1.75p, 2.75p) while avoiding reckless 12x-pot belief-amplified
+        // open-shoves.
         vec![
-            BetSizeSpec::PotFraction(0.33),
-            BetSizeSpec::PotFraction(0.75),
-            BetSizeSpec::PotFraction(1.50),
-            BetSizeSpec::PotFraction(2.50),
+            BetSizeSpec::PotFraction(0.25),
+            BetSizeSpec::PotFraction(0.55),
+            BetSizeSpec::PotFraction(1.00),
+            BetSizeSpec::PotFraction(1.75),
+            BetSizeSpec::PotFraction(2.75),
         ]
     };
     let river_bets_fast = if spr <= 2.2 {
@@ -1064,18 +1067,25 @@ pub fn postflop_abstraction_for_spot(street: Street, mode: AgentMode, spr: f32) 
                 donk_bet_sizes: Vec::new(),
             },
             river: StreetTemplate {
-                first_bet_sizes: river_bets_match,
-                donk_bet_sizes: vec![
-                    BetSizeSpec::PotFraction(0.50),
-                    BetSizeSpec::PotFraction(1.00),
-                ],
+                first_bet_sizes: river_bets_match.clone(),
+                donk_bet_sizes: river_bets_match,
             },
             raise: RaisePolicy {
                 raise_multiplier: 2.5,
-                raise_sizes: if spr <= 3.5 {
-                    vec![RaiseSizeSpec::PreviousBetMultiplier(2.5), RaiseSizeSpec::AllIn]
+                raise_sizes: if spr <= 2.2 {
+                    vec![RaiseSizeSpec::PotFraction(0.50), RaiseSizeSpec::AllIn]
+                } else if spr <= 4.5 {
+                    vec![
+                        RaiseSizeSpec::PotFraction(0.50),
+                        RaiseSizeSpec::PotFraction(1.25),
+                        RaiseSizeSpec::AllIn,
+                    ]
                 } else {
-                    vec![RaiseSizeSpec::PreviousBetMultiplier(2.5)]
+                    vec![
+                        RaiseSizeSpec::PotFraction(0.50),
+                        RaiseSizeSpec::PotFraction(1.15),
+                        RaiseSizeSpec::PotFraction(2.25),
+                    ]
                 },
                 max_raises_per_street: 2,
                 shove_spr_threshold: 0.0,
@@ -1096,15 +1106,18 @@ pub fn postflop_abstraction_for_spot(street: Street, mode: AgentMode, spr: f32) 
                 donk_bet_sizes: Vec::new(),
             },
             river: StreetTemplate {
-                first_bet_sizes: river_bets_fast,
-                donk_bet_sizes: vec![BetSizeSpec::PotFraction(0.50), BetSizeSpec::PotFraction(1.00)],
+                first_bet_sizes: river_bets_fast.clone(),
+                donk_bet_sizes: river_bets_fast,
             },
             raise: RaisePolicy {
                 raise_multiplier: 2.5,
                 raise_sizes: if spr <= 3.5 {
-                    vec![RaiseSizeSpec::PreviousBetMultiplier(2.5), RaiseSizeSpec::AllIn]
+                    vec![RaiseSizeSpec::PotFraction(0.50), RaiseSizeSpec::AllIn]
                 } else {
-                    vec![RaiseSizeSpec::PreviousBetMultiplier(2.5)]
+                    vec![
+                        RaiseSizeSpec::PotFraction(0.50),
+                        RaiseSizeSpec::PotFraction(1.25),
+                    ]
                 },
                 max_raises_per_street: 2,
                 shove_spr_threshold: 0.0,
@@ -1114,39 +1127,49 @@ pub fn postflop_abstraction_for_spot(street: Street, mode: AgentMode, spr: f32) 
                 merging_threshold: 0.15,
             },
         },
-        (Street::Turn, AgentMode::Match) | (Street::Turn, AgentMode::FastEval) => ActionAbstraction {
-            min_bet: 100,
-            flop: StreetTemplate {
-                first_bet_sizes: vec![BetSizeSpec::PotFraction(0.5)],
-                donk_bet_sizes: Vec::new(),
-            },
-            turn: StreetTemplate {
-                first_bet_sizes: turn_bets,
-                donk_bet_sizes: vec![BetSizeSpec::PotFraction(0.50)],
-            },
-            // Lean River continuation inside no-ValueNet Turn exact solving (production SOTA uses
-            // `turn_end_v7_r2_100k_c48.pdrvn` = 0.0056 pot trained from FULL 4-size River, and actual
-            // River is always re-solved full-width in ~4ms): keeps all 48 river subtrees compact so
-            // fallback exact Turn DCFR+ gets 2.5x more iterations within the 400ms online budget!
-            river: StreetTemplate {
-                first_bet_sizes: if spr <= 3.5 {
-                    vec![BetSizeSpec::PotFraction(0.75), BetSizeSpec::AllIn]
-                } else {
-                    vec![BetSizeSpec::PotFraction(0.75)]
+        (Street::Turn, AgentMode::Match) | (Street::Turn, AgentMode::FastEval) => {
+            // Polarized 2-size River continuation inside exact 48-River Turn solving (beats
+            // legacy single `[0.75p]` by -118.7 mPot [-26.3%] on 16-spot 44-River Continuum
+            // benchmark with `future_max_raises = Some(1)` in Match mode, and -40.9 mPot with
+            // `Some(0)` in FastEval!).
+            let turn_riv_bets = if spr <= 3.5 {
+                vec![
+                    BetSizeSpec::PotFraction(0.50),
+                    BetSizeSpec::PotFraction(1.25),
+                    BetSizeSpec::AllIn,
+                ]
+            } else {
+                vec![
+                    BetSizeSpec::PotFraction(0.45),
+                    BetSizeSpec::PotFraction(1.35),
+                ]
+            };
+            ActionAbstraction {
+                min_bet: 100,
+                flop: StreetTemplate {
+                    first_bet_sizes: vec![BetSizeSpec::PotFraction(0.5)],
+                    donk_bet_sizes: Vec::new(),
                 },
-                donk_bet_sizes: Vec::new(),
-            },
-            raise: RaisePolicy {
-                raise_multiplier: 2.5,
-                raise_sizes: vec![RaiseSizeSpec::PreviousBetMultiplier(2.5)],
-                max_raises_per_street: 2,
-                shove_spr_threshold: 0.0,
-                shove_commit_fraction: 1.0,
-                add_all_in_threshold: 2.0,
-                force_all_in_threshold: 0.20,
-                merging_threshold: 0.15,
-            },
-        },
+                turn: StreetTemplate {
+                    first_bet_sizes: turn_bets,
+                    donk_bet_sizes: vec![BetSizeSpec::PotFraction(0.50)],
+                },
+                river: StreetTemplate {
+                    first_bet_sizes: turn_riv_bets,
+                    donk_bet_sizes: Vec::new(),
+                },
+                raise: RaisePolicy {
+                    raise_multiplier: 2.5,
+                    raise_sizes: vec![RaiseSizeSpec::PreviousBetMultiplier(2.5)],
+                    max_raises_per_street: 2,
+                    shove_spr_threshold: 0.0,
+                    shove_commit_fraction: 1.0,
+                    add_all_in_threshold: 2.0,
+                    force_all_in_threshold: 0.20,
+                    merging_threshold: 0.15,
+                },
+            }
+        }
         _ => ActionAbstraction {
             min_bet: 100,
             flop: StreetTemplate {
@@ -1417,10 +1440,12 @@ fn solve_postflop_subgame_inner(
         abstraction.raise.raise_sizes.push(RaiseSizeSpec::AllIn);
     }
     let future_max_raises = if street == Street::Turn && depth_limit == DepthLimit::None {
-        if override_iterations.is_some() || spr > 3.5 {
+        if override_iterations.is_some() {
             Some(0)
-        } else {
+        } else if config.mode == AgentMode::Match || spr <= 3.5 {
             Some(1)
+        } else {
+            Some(0)
         }
     } else {
         None
@@ -2051,10 +2076,12 @@ pub fn solve_street_anchored_subgame_with_plan_and_deadline(
         abstraction.raise.max_raises_per_street.max(needed_raises);
 
     let future_max_raises = if street == Street::Turn && depth_limit == DepthLimit::None {
-        if override_iterations.is_some() || spr > 3.5 {
+        if override_iterations.is_some() {
             Some(0)
-        } else {
+        } else if config.mode == AgentMode::Match || spr <= 3.5 {
             Some(1)
+        } else {
+            Some(0)
         }
     } else {
         None

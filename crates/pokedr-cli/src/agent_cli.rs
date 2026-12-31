@@ -351,6 +351,7 @@ pub fn build_agent_config(
         if let Ok(ms) = ms_s.parse::<u64>() {
             cfg.flop_budget_ms = ms;
             cfg.turn_budget_ms = ms;
+            cfg.river_budget_ms = (ms / 2).clamp(300, 600);
             cfg.decision_budget_ms = ms.saturating_mul(2).max(cfg.decision_budget_ms);
         }
     }
