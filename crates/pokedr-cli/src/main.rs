@@ -1,6 +1,7 @@
 mod agent_cli;
 mod aivat_audit;
 mod gbdt_aivat;
+mod policy_tree_aivat;
 
 use axum::{
     Json, Router,

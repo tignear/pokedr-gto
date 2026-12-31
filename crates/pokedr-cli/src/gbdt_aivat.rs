@@ -11,6 +11,8 @@
 
 pub const N_CARD_FEATS: usize = 28;
 pub const N_ACT_FEATS: usize = 22;
+pub const N_POL_UNOPEN_FEATS: usize = 16;
+pub const N_POL_FACING_FEATS: usize = 19;
 const N_BINS: usize = 32;
 
 #[derive(Clone, Copy)]
@@ -249,6 +251,148 @@ impl HistGbdt {
 
         Self { base, trees }
     }
+
+    /// Exact Newton-Raphson binary log-loss (logistic) GBDT supporting both hard (`{0,1}`)
+    /// and soft (`[0,1]`) probability labels! Predicts log-odds; call `predict_prob` for `(0, 1)`.
+    pub fn fit_logistic<const D: usize>(
+        xs: &[[f32; D]],
+        ys: &[f64],
+        ws: &[f64],
+        params: GbdtParams,
+    ) -> Self {
+        let n = xs.len();
+        debug_assert_eq!(n, ys.len());
+        debug_assert_eq!(n, ws.len());
+        let mut sum_w = 0.0f64;
+        let mut sum_wy = 0.0f64;
+        for i in 0..n {
+            let w = ws[i].max(0.0);
+            sum_w += w;
+            sum_wy += w * ys[i].clamp(0.0, 1.0);
+        }
+        let p0 = if sum_w > 1e-12 {
+            (sum_wy / sum_w).clamp(1e-4, 1.0 - 1e-4)
+        } else {
+            0.5
+        };
+        let base = (p0 / (1.0 - p0)).ln();
+        if n < params.min_leaf * 2 || sum_w <= 1e-12 {
+            return Self::constant(base);
+        }
+
+        let w_scale = (n as f64) / sum_w;
+        let wn: Vec<f64> = ws.iter().map(|&w| w.max(0.0) * w_scale).collect();
+
+        let mut edges = [[0.0f32; N_BINS - 1]; D];
+        let mut n_edges = [0usize; D];
+        let mut col = Vec::with_capacity(n);
+        for f in 0..D {
+            col.clear();
+            for row in xs {
+                col.push(row[f]);
+            }
+            col.sort_unstable_by(|a, b| a.total_cmp(b));
+            let mut k = 0usize;
+            let mut prev = f32::NEG_INFINITY;
+            for b in 1..N_BINS {
+                let pos = (b * n) / N_BINS;
+                let v = col[pos.min(n - 1)];
+                if v > prev + 1e-7 {
+                    edges[f][k] = v;
+                    prev = v;
+                    k += 1;
+                }
+            }
+            n_edges[f] = k;
+        }
+
+        let mut binned = vec![[0u8; D]; n];
+        for (i, row) in xs.iter().enumerate() {
+            for f in 0..D {
+                let k = n_edges[f];
+                let v = row[f];
+                let e = &edges[f][..k];
+                let mut lo = 0usize;
+                let mut hi = k;
+                while lo < hi {
+                    let mid = (lo + hi) >> 1;
+                    if v <= e[mid] {
+                        hi = mid;
+                    } else {
+                        lo = mid + 1;
+                    }
+                }
+                binned[i][f] = lo as u8;
+            }
+        }
+
+        let mut rng = FastRng::new(params.seed);
+        let mut raw_f: Vec<f64> = vec![base; n];
+        let mut grad: Vec<f64> = vec![0.0; n];
+        let mut hess: Vec<f64> = vec![0.0; n];
+        let mut trees = Vec::with_capacity(params.n_trees);
+        let mut indices: Vec<usize> = Vec::with_capacity(n);
+        let use_row_sub = params.row_subsample < 0.999;
+        let use_col_sub = params.col_subsample < 0.999;
+
+        for _ in 0..params.n_trees {
+            indices.clear();
+            for i in 0..n {
+                let f_clamped = raw_f[i].clamp(-12.0, 12.0);
+                let p = 1.0 / (1.0 + (-f_clamped).exp());
+                let y = ys[i].clamp(0.0, 1.0);
+                grad[i] = wn[i] * (y - p);
+                hess[i] = wn[i] * (p * (1.0 - p)).max(1e-4);
+                if !use_row_sub || rng.next_f64() < params.row_subsample {
+                    indices.push(i);
+                }
+            }
+            if indices.len() < params.min_leaf * 2 {
+                indices.clear();
+                indices.extend(0..n);
+            }
+            let mut feat_mask = [true; D];
+            if use_col_sub {
+                let mut active = 0usize;
+                for f in 0..D {
+                    let keep = rng.next_f64() < params.col_subsample;
+                    feat_mask[f] = keep;
+                    if keep {
+                        active += 1;
+                    }
+                }
+                if active == 0 {
+                    feat_mask[0] = true;
+                }
+            }
+            let mut nodes: Vec<TreeNode> = Vec::with_capacity(1 << (params.max_depth + 1));
+            build_node::<D>(
+                &binned,
+                &grad,
+                &hess,
+                &edges,
+                &n_edges,
+                &feat_mask,
+                &mut indices,
+                0,
+                params,
+                &mut nodes,
+            );
+            let tree = RegTree { nodes };
+            for i in 0..n {
+                raw_f[i] = (raw_f[i] + tree.predict(&xs[i])).clamp(-12.0, 12.0);
+            }
+            trees.push(tree);
+        }
+
+        Self { base, trees }
+    }
+
+    #[inline]
+    pub fn predict_prob(&self, x: &[f32]) -> f64 {
+        let f = self.predict(x).clamp(-12.0, 12.0);
+        1.0 / (1.0 + (-f).exp())
+    }
 }
 
 /// Ensemble of `n_bags` deterministically subsampled `HistGbdt` models averaged together.
@@ -284,6 +428,34 @@ impl BaggedGbdt {
             s += m.predict(x);
         }
         s / (self.models.len().max(1) as f64)
+    }
+
+    pub fn fit_logistic<const D: usize>(
+        xs: &[[f32; D]],
+        ys: &[f64],
+        ws: &[f64],
+        params: GbdtParams,
+        n_bags: usize,
+    ) -> Self {
+        let nb = n_bags.max(1);
+        let mut models = Vec::with_capacity(nb);
+        for b in 0..nb {
+            let mut p = params;
+            p.seed = params
+                .seed
+                .wrapping_add((b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            models.push(HistGbdt::fit_logistic(xs, ys, ws, p));
+        }
+        Self { models }
+    }
+
+    #[inline]
+    pub fn predict_prob(&self, x: &[f32]) -> f64 {
+        let mut s = 0.0f64;
+        for m in &self.models {
+            s += m.predict_prob(x);
+        }
+        (s / (self.models.len().max(1) as f64)).clamp(1e-4, 1.0 - 1e-4)
     }
 }
 

@@ -1,4 +1,8 @@
 use crate::gbdt_aivat::{BaggedGbdt, GbdtParams, N_ACT_FEATS, N_CARD_FEATS};
+use crate::policy_tree_aivat::{
+    FacingObs, PolicyActionCand, PolicyBoardCand, PolicyTreeBundle, UnopenObs,
+    build_pol_facing_feat, build_pol_unopen_feat, flush_blocker_indicator,
+};
 use pokedr_agent::{
     BeliefState, HandOutcome, HandStreet, HunlAction, HunlState, NUM_CLASSES_169,
     PreflopBlueprint, Seat, all_1326_combos, class169_combo_count, class169_from_cards,
@@ -161,6 +165,15 @@ struct ProcessedAuditHand {
     turn_cand: Option<(usize, Vec<[f32; N_CARD_FEATS]>)>,
     /// River candidates for OOF GBDT: `(real_idx, all 44 rem_river feature vectors)`.
     riv_cand: Option<(usize, Vec<[f32; N_CARD_FEATS]>)>,
+    /// Factorized 1D Policy-Tree candidates: Flop (0=real, 1..=32=shadow), Turn (real_idx, 45), River (real_idx, 44).
+    pol_flop_cand: Option<Vec<PolicyBoardCand>>,
+    pol_turn_cand: Option<(usize, Vec<PolicyBoardCand>)>,
+    pol_riv_cand: Option<(usize, Vec<PolicyBoardCand>)>,
+    /// Observed 1D postflop policy actions (Hero + Villain) for strictly OOF policy-tree fitting.
+    pol_unopen_obs: Vec<UnopenObs>,
+    pol_facing_obs: Vec<FacingObs>,
+    /// Hero postflop mixed-decision snapshots for exact policy-product `Q_pol(a | h_H, h_V)`.
+    pol_act_cands: Vec<PolicyActionCand>,
     /// Hero decision records for OOF Action GBDT (both pure & mixed for training; mixed for martingale).
     act_cands: Vec<ActCandRecord>,
     allin_street: Option<u8>,
@@ -1984,7 +1997,12 @@ fn compute_river_chance_martingales(
     river_solver_min_pot: u32,
     river_solver_combos: usize,
     river_solver_iters: u32,
-) -> ([f64; 11], StreetRealInfo, Option<(usize, Vec<[f32; N_CARD_FEATS]>)>) {
+) -> (
+    [f64; 11],
+    StreetRealInfo,
+    Option<(usize, Vec<[f32; N_CARD_FEATS]>)>,
+    Option<(usize, Vec<PolicyBoardCand>)>,
+) {
     let default_info = StreetRealInfo {
         q_h: 0.5,
         q_v: 0.5,
@@ -2005,7 +2023,7 @@ fn compute_river_chance_martingales(
     }
     let m = rem.len();
     if m == 0 || oop_fast.is_empty() || ip_fast.is_empty() {
-        return ([0.0; 11], default_info, None);
+        return ([0.0; 11], default_info, None, None);
     }
     let pot_f = pot_u32 as f64;
     let stack_f = eff_stack_u32 as f64;
@@ -2013,12 +2031,27 @@ fn compute_river_chance_martingales(
     let cap_c3 = stack_f.min(4.0 * pot_f);
     let cap_c8 = stack_f.min(18.0 * pot_f);
     let (_, turn_max_suit, _) = board_texture_stats(&turn_board);
+    let (q_oop_prev, q_ip_prev) = if hero_is_sb {
+        (q_v_prev, q_h_prev)
+    } else {
+        (q_h_prev, q_v_prev)
+    };
+    let aggr_oop = if hero_is_sb { -last_st_bet_hero } else { last_st_bet_hero };
     let oop_holes: Vec<(Card, Card)> = oop_fast.iter().map(|c| (c.first, c.second)).collect();
     let ip_holes: Vec<(Card, Card)> = ip_fast.iter().map(|c| (c.first, c.second)).collect();
     let mut oop_ranks = vec![0u32; oop_holes.len()];
     let mut ip_ranks = vec![0u32; ip_holes.len()];
 
-    let mut eval_fast_card = |r: Card| -> (f64, f64, f64, f64, f64, StreetRealInfo, [f32; N_CARD_FEATS]) {
+    let mut eval_fast_card = |r: Card| -> (
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        StreetRealInfo,
+        [f32; N_CARD_FEATS],
+        PolicyBoardCand,
+    ) {
         let b5 = [turn_board[0], turn_board[1], turn_board[2], turn_board[3], r];
         evaluate_7_cards_batch(b5, &oop_holes, &mut oop_ranks);
         evaluate_7_cards_batch(b5, &ip_holes, &mut ip_ranks);
@@ -2042,6 +2075,7 @@ fn compute_river_chance_martingales(
         let (b_paired, b_suit, b_conn) = board_texture_stats(&b5);
         let r_pairs = if turn_board.iter().any(|c| c.rank == r.rank) { 1.0 } else { 0.0 };
         let r_flush = if b_suit >= 3.0 && b_suit > turn_max_suit { 1.0 } else { 0.0 };
+        let scare = r_pairs + 2.0 * r_flush + 0.05 * (r.rank.index() as f32);
         let feat = build_card_feat(
             pot_f,
             stack_f,
@@ -2067,8 +2101,19 @@ fn compute_river_chance_martingales(
             r_flush,
             ev_hero,
         );
+        let pol_c = PolicyBoardCand {
+            eq_oop: eq_bb,
+            oop_unopen: build_pol_unopen_feat(
+                3, false, pot_f, stack_f, can_donk, aggr_oop, prev_raises, q_bb, q_oop_prev,
+                0.0, cat_bb, flush_blocker_indicator(bb_hand, &b5), b_paired, b_suit, b_conn, scare,
+            ),
+            ip_unopen: build_pol_unopen_feat(
+                3, true, pot_f, stack_f, false, -aggr_oop, prev_raises, q_sb, q_ip_prev,
+                0.0, cat_sb, flush_blocker_indicator(sb_hand, &b5), b_paired, b_suit, b_conn, scare,
+            ),
+        };
         let info = StreetRealInfo { q_h, q_v, cat_h, cat_v };
-        (q_h, q_v, c3, c8, ev_hero, info, feat)
+        (q_h, q_v, c3, c8, ev_hero, info, feat, pol_c)
     };
 
     let mut sum_qh = 0.0f64;
@@ -2080,6 +2125,7 @@ fn compute_river_chance_martingales(
     let mut real_info = default_info;
     let mut real_idx = None;
     let mut cands = Vec::with_capacity(m);
+    let mut pol_cands = Vec::with_capacity(m);
     for (idx, &r) in rem.iter().enumerate() {
         let v = eval_fast_card(r);
         sum_qh += v.0;
@@ -2088,6 +2134,7 @@ fn compute_river_chance_martingales(
         sum_c8 += v.3;
         sum_1v1 += v.4;
         cands.push(v.6);
+        pol_cands.push(v.7);
         if r == real_river {
             real_vals = (v.0, v.1, v.2, v.3, v.4);
             real_info = v.5;
@@ -2280,11 +2327,16 @@ fn compute_river_chance_martingales(
         }
     }
 
-    (out, real_info, real_idx.map(|ri| (ri, cands)))
+    (
+        out,
+        real_info,
+        real_idx.map(|ri| (ri, cands)),
+        real_idx.map(|ri| (ri, pol_cands)),
+    )
 }
 
 /// Evaluate exact 45-turn fast cooler/range-strength + 2-street geometric 1v1 GTO game + optional Turn ValueNet
-/// + exact 45-card GBDT feature vectors.
+/// + exact 45-card GBDT & Policy-Tree feature vectors.
 #[allow(clippy::too_many_arguments)]
 fn compute_turn_chance_martingales(
     hand_idx: usize,
@@ -2309,7 +2361,12 @@ fn compute_turn_chance_martingales(
     ip_vn: &[ComboWeight],
     turn_vnet: Option<&dyn LeafValueEvaluator>,
     turn_vnet_samples: usize,
-) -> ([f64; 9], StreetRealInfo, Option<(usize, Vec<[f32; N_CARD_FEATS]>)>) {
+) -> (
+    [f64; 9],
+    StreetRealInfo,
+    Option<(usize, Vec<[f32; N_CARD_FEATS]>)>,
+    Option<(usize, Vec<PolicyBoardCand>)>,
+) {
     let default_info = StreetRealInfo {
         q_h: 0.5,
         q_v: 0.5,
@@ -2318,7 +2375,7 @@ fn compute_turn_chance_martingales(
     };
     let m = rem_turns.len();
     if m == 0 || oop_fast.is_empty() || ip_fast.is_empty() {
-        return ([0.0; 9], default_info, None);
+        return ([0.0; 9], default_info, None, None);
     }
     let pot_f = pot_u32 as f64;
     let stack_f = eff_stack_u32 as f64;
@@ -2326,6 +2383,12 @@ fn compute_turn_chance_martingales(
     let cap_c3 = stack_f.min(5.0 * pot_f);
     let cap_c8 = stack_f.min(24.0 * pot_f);
     let (_, flop_max_suit, _) = board_texture_stats(&flop);
+    let (q_oop_prev, q_ip_prev) = if hero_is_sb {
+        (q_v_prev, q_h_prev)
+    } else {
+        (q_h_prev, q_v_prev)
+    };
+    let aggr_oop = if hero_is_sb { -last_st_bet_hero } else { last_st_bet_hero };
     let oop_holes: Vec<(Card, Card)> = oop_fast.iter().map(|c| (c.first, c.second)).collect();
     let ip_holes: Vec<(Card, Card)> = ip_fast.iter().map(|c| (c.first, c.second)).collect();
     let mut oop_ranks = vec![0u32; oop_holes.len()];
@@ -2340,6 +2403,7 @@ fn compute_turn_chance_martingales(
     let mut real_info = default_info;
     let mut real_idx = None;
     let mut cands = Vec::with_capacity(m);
+    let mut pol_cands = Vec::with_capacity(m);
 
     for (idx, &t) in rem_turns.iter().enumerate() {
         let b4 = [flop[0], flop[1], flop[2], t];
@@ -2368,6 +2432,7 @@ fn compute_turn_chance_martingales(
         let (b_paired, b_suit, b_conn) = board_texture_stats(&b4);
         let t_pairs = if flop.iter().any(|c| c.rank == t.rank) { 1.0 } else { 0.0 };
         let t_flush = if b_suit >= 3.0 && b_suit > flop_max_suit { 1.0 } else { 0.0 };
+        let scare = t_pairs + 2.0 * t_flush + 0.05 * (t.rank.index() as f32);
         cands.push(build_card_feat(
             pot_f,
             stack_f,
@@ -2393,6 +2458,17 @@ fn compute_turn_chance_martingales(
             t_flush,
             ev_hero,
         ));
+        pol_cands.push(PolicyBoardCand {
+            eq_oop: eq_bb,
+            oop_unopen: build_pol_unopen_feat(
+                2, false, pot_f, stack_f, can_donk, aggr_oop, prev_raises, q_bb, q_oop_prev,
+                d_bb, cat_bb, flush_blocker_indicator(bb_hand, &b4), b_paired, b_suit, b_conn, scare,
+            ),
+            ip_unopen: build_pol_unopen_feat(
+                2, true, pot_f, stack_f, false, -aggr_oop, prev_raises, q_sb, q_ip_prev,
+                d_sb, cat_sb, flush_blocker_indicator(sb_hand, &b4), b_paired, b_suit, b_conn, scare,
+            ),
+        });
         sum_qh += q_h;
         sum_qv += q_v;
         sum_c3 += c3;
@@ -2505,11 +2581,16 @@ fn compute_turn_chance_martingales(
         }
     }
 
-    (out, real_info, real_idx.map(|ri| (ri, cands)))
+    (
+        out,
+        real_info,
+        real_idx.map(|ri| (ri, cands)),
+        real_idx.map(|ri| (ri, pol_cands)),
+    )
 }
 
-/// Evaluate strictly unbiased Flop chance martingales using `M_FLOP = 24` independent shadow flops
-/// and 3-street geometric 1v1 GTO game (`streets_left = 3`) + 25 GBDT feature vectors (0=real, 1..=24=shadow).
+/// Evaluate strictly unbiased Flop chance martingales using `M_FLOP = 32` independent shadow flops
+/// and 3-street geometric 1v1 GTO game (`streets_left = 3`) + 33 GBDT & Policy-Tree feature vectors.
 #[allow(clippy::too_many_arguments)]
 fn compute_flop_chance_martingales(
     hand_idx: usize,
@@ -2532,7 +2613,12 @@ fn compute_flop_chance_martingales(
     ip_vn: &[ComboWeight],
     flop_vnet: Option<&dyn LeafValueEvaluator>,
     flop_vnet_samples: usize,
-) -> ([f64; 8], StreetRealInfo, Option<Vec<[f32; N_CARD_FEATS]>>) {
+) -> (
+    [f64; 8],
+    StreetRealInfo,
+    Option<Vec<[f32; N_CARD_FEATS]>>,
+    Option<Vec<PolicyBoardCand>>,
+) {
     let default_info = StreetRealInfo {
         q_h: 0.5,
         q_v: 0.5,
@@ -2540,7 +2626,7 @@ fn compute_flop_chance_martingales(
         cat_v: 0,
     };
     if oop_fast.is_empty() || ip_fast.is_empty() {
-        return ([0.0; 8], default_info, None);
+        return ([0.0; 8], default_info, None, None);
     }
     let mut rem48: Vec<Card> = Vec::with_capacity(48);
     for c in Card::deck() {
@@ -2554,12 +2640,27 @@ fn compute_flop_chance_martingales(
     let g_lo = low_spr_gate(pot_f, stack_f);
     let cap_c3 = stack_f.min(6.0 * pot_f);
     let cap_c8 = stack_f.min(30.0 * pot_f);
+    let (q_oop_prev, q_ip_prev) = if hero_is_sb {
+        (q_v_prev, q_h_prev)
+    } else {
+        (q_h_prev, q_v_prev)
+    };
+    let aggr_oop = if hero_is_sb { -last_st_bet_hero } else { last_st_bet_hero };
     let oop_holes: Vec<(Card, Card)> = oop_fast.iter().map(|c| (c.first, c.second)).collect();
     let ip_holes: Vec<(Card, Card)> = ip_fast.iter().map(|c| (c.first, c.second)).collect();
     let mut oop_ranks = vec![0u32; oop_holes.len()];
     let mut ip_ranks = vec![0u32; ip_holes.len()];
 
-    let mut eval_fast_flop = |b3: [Card; 3], eq_sb_opt: Option<f64>| -> (f64, f64, f64, f64, f64, StreetRealInfo, [f32; N_CARD_FEATS]) {
+    let mut eval_fast_flop = |b3: [Card; 3], eq_sb_opt: Option<f64>| -> (
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        StreetRealInfo,
+        [f32; N_CARD_FEATS],
+        PolicyBoardCand,
+    ) {
         evaluate_5_cards_batch(b3, &oop_holes, &mut oop_ranks);
         evaluate_5_cards_batch(b3, &ip_holes, &mut ip_ranks);
         let r_bb = evaluate_5_cards([bb_hand.0, bb_hand.1, b3[0], b3[1], b3[2]]) as u32;
@@ -2582,6 +2683,8 @@ fn compute_flop_chance_martingales(
         let mx = q_h.max(q_v);
         let (b_paired, b_suit, b_conn) = board_texture_stats(&b3);
         let hi_rank = b3[0].rank.index().max(b3[1].rank.index()).max(b3[2].rank.index()) as f32;
+        let f_flush = if b_suit >= 3.0 { 1.0 } else { 0.0 };
+        let scare = b_paired + 2.0 * f_flush + 0.05 * hi_rank;
         let feat = build_card_feat(
             pot_f,
             stack_f,
@@ -2604,11 +2707,22 @@ fn compute_flop_chance_martingales(
             b_conn,
             hi_rank,
             b_paired,
-            if b_suit >= 3.0 { 1.0 } else { 0.0 },
+            f_flush,
             ev_hero,
         );
+        let pol_c = PolicyBoardCand {
+            eq_oop: eq_bb,
+            oop_unopen: build_pol_unopen_feat(
+                1, false, pot_f, stack_f, can_donk, aggr_oop, prev_raises, q_bb, q_oop_prev,
+                d_bb, cat_bb, flush_blocker_indicator(bb_hand, &b3), b_paired, b_suit, b_conn, scare,
+            ),
+            ip_unopen: build_pol_unopen_feat(
+                1, true, pot_f, stack_f, false, -aggr_oop, prev_raises, q_sb, q_ip_prev,
+                d_sb, cat_sb, flush_blocker_indicator(sb_hand, &b3), b_paired, b_suit, b_conn, scare,
+            ),
+        };
         let info = StreetRealInfo { q_h, q_v, cat_h, cat_v };
-        (q_h, q_v, (mn.powi(3) + 0.65 * mx.powi(8) * mn) * sign, mn.powi(8) * sign, ev_hero, info, feat)
+        (q_h, q_v, (mn.powi(3) + 0.65 * mx.powi(8) * mn) * sign, mn.powi(8) * sign, ev_hero, info, feat, pol_c)
     };
 
     const M_FLOP_FAST: usize = 32;
@@ -2628,7 +2742,9 @@ fn compute_flop_chance_martingales(
 
     let real_v = eval_fast_flop(real_flop, Some(real_eq_flop_sb));
     let mut cands = Vec::with_capacity(M_FLOP_FAST + 1);
+    let mut pol_cands = Vec::with_capacity(M_FLOP_FAST + 1);
     cands.push(real_v.6);
+    pol_cands.push(real_v.7);
     let mut sum_qh = 0.0f64;
     let mut sum_qv = 0.0f64;
     let mut sum_c3 = 0.0f64;
@@ -2637,6 +2753,7 @@ fn compute_flop_chance_martingales(
     for &sf in &shadow_flops[..M_FLOP_FAST] {
         let v = eval_fast_flop(sf, None);
         cands.push(v.6);
+        pol_cands.push(v.7);
         sum_qh += v.0;
         sum_qv += v.1;
         sum_c3 += v.2;
@@ -2697,7 +2814,7 @@ fn compute_flop_chance_martingales(
         }
     }
 
-    (out, real_v.5, Some(cands))
+    (out, real_v.5, Some(cands), Some(pol_cands))
 }
 
 fn process_slumbot_audit_hand(
@@ -2984,6 +3101,10 @@ fn process_slumbot_audit_hand(
     let mut flop_cand: Option<Vec<[f32; N_CARD_FEATS]>> = None;
     let mut turn_cand: Option<(usize, Vec<[f32; N_CARD_FEATS]>)> = None;
     let mut riv_cand: Option<(usize, Vec<[f32; N_CARD_FEATS]>)> = None;
+    let mut pol_flop_cand: Option<Vec<PolicyBoardCand>> = None;
+    let mut pol_turn_cand: Option<(usize, Vec<PolicyBoardCand>)> = None;
+    let mut pol_riv_cand: Option<(usize, Vec<PolicyBoardCand>)> = None;
+    let mut pol_real_by_street: [Option<PolicyBoardCand>; 4] = [None; 4];
 
     // Build strictly F_0-measurable public preflop ranges (passing empty board so ZERO flop leakage!)
     // Use 128 combos for ultra-crisp exact range-strength & 1v1 GTO street game, and `ctx.vnet_combos` for neural ValueNet.
@@ -3020,7 +3141,7 @@ fn process_slumbot_audit_hand(
             classic[6] = cvs[6];
             classic[7] = cvs[7];
 
-            let (f_m, f_info, f_cands) = compute_flop_chance_martingales(
+            let (f_m, f_info, f_cands, f_pol) = compute_flop_chance_martingales(
                 hand_idx,
                 hero_is_sb,
                 sb_hand,
@@ -3045,6 +3166,12 @@ fn process_slumbot_audit_hand(
             cvs[8..16].copy_from_slice(&f_m);
             street_info[1] = Some(f_info);
             flop_cand = f_cands;
+            if let Some(ref pc) = f_pol {
+                if !pc.is_empty() {
+                    pol_real_by_street[1] = Some(pc[0]);
+                }
+            }
+            pol_flop_cand = f_pol;
         }
     }
 
@@ -3099,7 +3226,7 @@ fn process_slumbot_audit_hand(
 
             if let Some((ref rem_t, ref per_t)) = rem_turns_cache {
                 let (qh_f, qv_f) = street_info[1].map(|x| (x.q_h, x.q_v)).unwrap_or((sh, so));
-                let (t_m, t_info, t_cands) = compute_turn_chance_martingales(
+                let (t_m, t_info, t_cands, t_pol) = compute_turn_chance_martingales(
                     hand_idx,
                     hero_is_sb,
                     sb_hand,
@@ -3126,6 +3253,12 @@ fn process_slumbot_audit_hand(
                 cvs[18..27].copy_from_slice(&t_m);
                 street_info[2] = Some(t_info);
                 turn_cand = t_cands;
+                if let Some((ri, ref pc)) = t_pol {
+                    if ri < pc.len() {
+                        pol_real_by_street[2] = Some(pc[ri]);
+                    }
+                }
+                pol_turn_cand = t_pol;
             }
         }
     }
@@ -3169,7 +3302,7 @@ fn process_slumbot_audit_hand(
                 .or(street_info[1])
                 .map(|x| (x.q_h, x.q_v))
                 .unwrap_or((sh, so));
-            let (r_m, r_info, r_cands) = compute_river_chance_martingales(
+            let (r_m, r_info, r_cands, r_pol) = compute_river_chance_martingales(
                 hand_idx,
                 hero_is_sb,
                 sb_hand,
@@ -3198,10 +3331,132 @@ fn process_slumbot_audit_hand(
             cvs[29..40].copy_from_slice(&r_m);
             street_info[3] = Some(r_info);
             riv_cand = r_cands;
+            if let Some((ri, ref pc)) = r_pol {
+                if ri < pc.len() {
+                    pol_real_by_street[3] = Some(pc[ri]);
+                }
+            }
+            pol_riv_cand = r_pol;
         }
     }
 
-    // 3. Strictly Unbiased Omniscient Hero Mixed-Strategy Action-Node Martingales (40..46) + GBDT Action Records
+    // 2b. Collect observed 1D postflop policy actions for BOTH Hero and Villain (for strictly OOF Policy-Tree!)
+    let mut pol_unopen_obs: Vec<UnopenObs> = Vec::with_capacity(6);
+    let mut pol_facing_obs: Vec<FacingObs> = Vec::with_capacity(6);
+    for s_idx in 1..=3usize {
+        let (Some(st_start), Some(acts), Some(p_cand)) = (
+            street_start_states[s_idx].as_ref(),
+            street_actions.get(s_idx),
+            pol_real_by_street[s_idx],
+        ) else {
+            continue;
+        };
+        let mut st = st_start.clone();
+        let mut raises_here = 0u32;
+        for &act in acts {
+            if st.outcome != HandOutcome::Ongoing {
+                break;
+            }
+            let actor = st.to_act;
+            let clamped = st.clamp_action(act);
+            let is_hero = actor == hero_seat;
+            let base = if actor == Seat::Bb {
+                p_cand.oop_unopen
+            } else {
+                p_cand.ip_unopen
+            };
+            let pot_now = (st.pot as f64).max(1.0);
+            let eff_now = st.sb_stack.min(st.bb_stack) as f64;
+            let to_call_now = st.to_call() as f64;
+            let w_obs = pot_now.powf(0.5);
+            if to_call_now <= 0.0 {
+                let mut f_u = base;
+                f_u[2] = pot_now as f32;
+                f_u[3] = (eff_now / pot_now).min(100.0) as f32;
+                match clamped {
+                    HunlAction::Check => {
+                        pol_unopen_obs.push(UnopenObs {
+                            is_hero,
+                            street: s_idx as u8,
+                            feat: f_u,
+                            y_bet: 0.0,
+                            y_ge_med: None,
+                            y_big: None,
+                            weight: w_obs,
+                        });
+                    }
+                    HunlAction::BetTo(target) => {
+                        let add = target
+                            .saturating_sub(st.street_commit(actor))
+                            .min(st.stack(actor)) as f64;
+                        let frac = add / pot_now;
+                        let is_allin = add + 0.5 >= (st.stack(actor) as f64);
+                        let ge_med = frac >= 0.55 || is_allin;
+                        let is_big = frac >= 1.15 || is_allin;
+                        pol_unopen_obs.push(UnopenObs {
+                            is_hero,
+                            street: s_idx as u8,
+                            feat: f_u,
+                            y_bet: 1.0,
+                            y_ge_med: Some(if ge_med { 1.0 } else { 0.0 }),
+                            y_big: ge_med.then_some(if is_big { 1.0 } else { 0.0 }),
+                            weight: w_obs,
+                        });
+                        raises_here += 1;
+                    }
+                    _ => {}
+                }
+            } else {
+                let f_f = build_pol_facing_feat(
+                    &base,
+                    pot_now,
+                    eff_now,
+                    to_call_now,
+                    (raises_here.max(1)) as f32,
+                );
+                match clamped {
+                    HunlAction::Fold => {
+                        pol_facing_obs.push(FacingObs {
+                            is_hero,
+                            street: s_idx as u8,
+                            feat: f_f,
+                            y_defend: 0.0,
+                            y_raise: None,
+                            weight: w_obs,
+                        });
+                    }
+                    HunlAction::Call => {
+                        let can_raise = (st.stack(actor) as f64) > to_call_now + 0.20 * pot_now;
+                        pol_facing_obs.push(FacingObs {
+                            is_hero,
+                            street: s_idx as u8,
+                            feat: f_f,
+                            y_defend: 1.0,
+                            y_raise: can_raise.then_some(0.0),
+                            weight: w_obs,
+                        });
+                    }
+                    HunlAction::BetTo(_) => {
+                        pol_facing_obs.push(FacingObs {
+                            is_hero,
+                            street: s_idx as u8,
+                            feat: f_f,
+                            y_defend: 1.0,
+                            y_raise: Some(1.0),
+                            weight: w_obs,
+                        });
+                        raises_here += 1;
+                    }
+                    _ => {}
+                }
+            }
+            if st.apply_action(clamped).is_err() {
+                break;
+            }
+        }
+    }
+
+    // 3. Strictly Unbiased Omniscient Hero Mixed-Strategy Action-Node Martingales (40..46) + GBDT & Policy Action Records
     let mut decisions_checked = 0usize;
     let mut mixed_decisions = 0usize;
     let mut outside_purified = 0usize;
@@ -3211,6 +3466,7 @@ fn process_slumbot_audit_hand(
     let mut classic_act_pre = 0.0f64;
     let mut classic_act_post = 0.0f64;
     let mut act_cands: Vec<ActCandRecord> = Vec::with_capacity(rec.decisions.len());
+    let mut pol_act_cands: Vec<PolicyActionCand> = Vec::with_capacity(rec.decisions.len());
 
     for dec in &rec.decisions {
         if dec.dist.is_empty() || dec.incr.is_empty() {
@@ -3347,6 +3603,63 @@ fn process_slumbot_audit_hand(
         }
         mixed_decisions += 1;
 
+        if st_i >= 1 {
+            if let Some(p_cand) = pol_real_by_street[st_i] {
+                let (hero_base, vil_base) = if hero_is_sb {
+                    (p_cand.ip_unopen, p_cand.oop_unopen)
+                } else {
+                    (p_cand.oop_unopen, p_cand.ip_unopen)
+                };
+                let encode_opt = |a: HunlAction| -> (u8, f64, f64) {
+                    let cl = d_state.clamp_action(a);
+                    match cl {
+                        HunlAction::Fold => (0, 0.0, 0.0),
+                        HunlAction::Check => (1, 0.0, 0.0),
+                        HunlAction::Call => {
+                            let add = d_state.to_call().min(d_state.stack(hero_seat)) as f64;
+                            (2, add, 0.0)
+                        }
+                        HunlAction::BetTo(target) => {
+                            let add = target
+                                .saturating_sub(d_state.street_commit(hero_seat))
+                                .min(d_state.stack(hero_seat)) as f64;
+                            let opp_m = target
+                                .saturating_sub(d_state.street_commit(hero_seat.other()))
+                                .min(d_state.stack(hero_seat.other())) as f64;
+                            (3, add, opp_m)
+                        }
+                    }
+                };
+                let mut p_opts: Vec<(f64, u8, f64, f64)> = Vec::with_capacity(samp.len() + 1);
+                for &(a_opt, p) in &samp {
+                    let (k, add, om) = encode_opt(a_opt);
+                    p_opts.push((p, k, add, om));
+                }
+                let p_chosen_idx = match chosen_pos {
+                    Some(idx) => idx,
+                    None => {
+                        let (k, add, om) = encode_opt(chosen);
+                        let idx = p_opts.len();
+                        p_opts.push((0.0, k, add, om));
+                        idx
+                    }
+                };
+                pol_act_cands.push(PolicyActionCand {
+                    street: st_i as u8,
+                    hero_is_sb,
+                    pot: d_state.pot as f64,
+                    own_commit,
+                    eff_stack: d_state.sb_stack.min(d_state.bb_stack) as f64,
+                    raises_this_street: raises_this_st,
+                    eq_hero: actor_eq,
+                    hero_base,
+                    vil_base,
+                    chosen_idx: p_chosen_idx,
+                    options: p_opts,
+                });
+            }
+        }
+
         // Range-aware omniscient action CV
         let v_chosen = range_aware_omniscient_action_value(&d_state, hero_seat, chosen, actor_eq, qv_opt);
         let mut v_exp = 0.0f64;
@@ -3469,6 +3782,12 @@ fn process_slumbot_audit_hand(
         flop_cand,
         turn_cand,
         riv_cand,
+        pol_flop_cand,
+        pol_turn_cand,
+        pol_riv_cand,
+        pol_unopen_obs,
+        pol_facing_obs,
+        pol_act_cands,
         act_cands,
         allin_street: allin_board_len.map(|b| b as u8),
         decisions_checked,
@@ -3531,7 +3850,8 @@ fn solve_small_ridge<const D: usize>(xtx: &[[f64; D]; D], xty: &[f64; D], lam: f
 }
 
 const NUM_GBDT_CVS: usize = 8;
-const NUM_COMPACT_CVS: usize = NUM_GBDT_CVS + 10;
+const NUM_POL_CVS: usize = 5;
+const NUM_COMPACT_CVS: usize = NUM_GBDT_CVS + NUM_POL_CVS + 10;
 
 const COMPACT_CV_NAMES: [&str; NUM_COMPACT_CVS] = [
     "gbdt_flop_pot",
@@ -3542,6 +3862,11 @@ const COMPACT_CV_NAMES: [&str; NUM_COMPACT_CVS] = [
     "gbdt_riv_stk",
     "gbdt_act_early",
     "gbdt_act_riv",
+    "pol_flop",
+    "pol_turn",
+    "pol_riv",
+    "pol_act_early",
+    "pol_act_riv",
     "bp_pair_ev",
     "bp_pair_stk",
     "pre_cool_q",
@@ -3563,6 +3888,7 @@ struct GbdtBundle {
     v_riv_stk: BaggedGbdt,
     q_act_early: BaggedGbdt,
     q_act_riv: BaggedGbdt,
+    pol_tree: PolicyTreeBundle,
 }
 
 fn fit_gbdt_bundle(
@@ -3570,6 +3896,7 @@ fn fit_gbdt_bundle(
     train_idx: &[usize],
     seed_base: u64,
     n_bags: usize,
+    pol_bags: usize,
 ) -> GbdtBundle {
     let params_pot = GbdtParams {
         n_trees: 65,
@@ -3633,8 +3960,13 @@ fn fit_gbdt_bundle(
     let mut y_ar = Vec::new();
     let mut w_ar = Vec::new();
 
+    let mut pol_u = Vec::with_capacity(train_idx.len() * 3);
+    let mut pol_f = Vec::with_capacity(train_idx.len() * 3);
+
     for &i in train_idx {
         let h = &hands[i];
+        pol_u.extend_from_slice(&h.pol_unopen_obs);
+        pol_f.extend_from_slice(&h.pol_facing_obs);
         // Exact 2-head Pot + Stack decomposition: y_tot == y_pot_chips + y_stk_chips IDENTICALLY!
         // Weight stack-excess head by `(pot * stk)^0.85` so big-pot stack-offs get 10-25x proper weight
         // instead of being drowned out by 200-chip limped pots with 19,900 behind!
@@ -3717,11 +4049,16 @@ fn fit_gbdt_bundle(
         v_riv_stk: BaggedGbdt::fit_weighted(&x_rs, &y_rs, &w_rs, params_stk, n_bags),
         q_act_early: BaggedGbdt::fit_weighted(&x_ae, &y_ae, &w_ae, params_act, n_bags),
         q_act_riv: BaggedGbdt::fit_weighted(&x_ar, &y_ar, &w_ar, params_act, n_bags),
+        pol_tree: PolicyTreeBundle::fit(&pol_u, &pol_f, seed_base ^ 0xF0F0_1234, pol_bags),
     }
 }
 
-fn eval_gbdt_bundle_hand(bundle: &GbdtBundle, h: &ProcessedAuditHand) -> [f64; NUM_GBDT_CVS] {
+fn eval_gbdt_bundle_hand(
+    bundle: &GbdtBundle,
+    h: &ProcessedAuditHand,
+) -> ([f64; NUM_GBDT_CVS], [f64; NUM_POL_CVS]) {
     let mut out = [0.0f64; NUM_GBDT_CVS];
+    let mut pout = [0.0f64; NUM_POL_CVS];
 
     if let Some(ref cands) = h.flop_cand {
         if cands.len() >= 2 && h.pot_streets[1] > 0.0 {
@@ -3796,23 +4133,83 @@ fn eval_gbdt_bundle_hand(bundle: &GbdtBundle, h: &ProcessedAuditHand) -> [f64; N
         }
     }
 
-    out
+    // Strictly zero-bias Factorized Policy-Product Game-Tree martingales (`pol_flop`, `pol_turn`, `pol_riv`, `pol_act_early`, `pol_act_riv`)
+    if let Some(ref pc) = h.pol_flop_cand {
+        if pc.len() >= 2 && h.pot_streets[1] > 0.0 {
+            let pot = h.pot_streets[1];
+            let stk = h.stack_streets[1];
+            let v_real = bundle.pol_tree.eval_street_hero(h.hero_is_sb, 1, pot, stk, &pc[0]);
+            let mut v_sum = 0.0f64;
+            for c in &pc[1..] {
+                v_sum += bundle.pol_tree.eval_street_hero(h.hero_is_sb, 1, pot, stk, c);
+            }
+            pout[0] = v_real - v_sum / ((pc.len() - 1) as f64);
+        }
+    }
+    if let Some((ri, ref pc)) = h.pol_turn_cand {
+        if !pc.is_empty() && ri < pc.len() && h.pot_streets[2] > 0.0 {
+            let pot = h.pot_streets[2];
+            let stk = h.stack_streets[2];
+            let mut v_real = 0.0f64;
+            let mut v_sum = 0.0f64;
+            for (idx, c) in pc.iter().enumerate() {
+                let v = bundle.pol_tree.eval_street_hero(h.hero_is_sb, 2, pot, stk, c);
+                v_sum += v;
+                if idx == ri {
+                    v_real = v;
+                }
+            }
+            pout[1] = v_real - v_sum / (pc.len() as f64);
+        }
+    }
+    if let Some((ri, ref pc)) = h.pol_riv_cand {
+        if !pc.is_empty() && ri < pc.len() && h.pot_streets[3] > 0.0 {
+            let pot = h.pot_streets[3];
+            let stk = h.stack_streets[3];
+            let mut v_real = 0.0f64;
+            let mut v_sum = 0.0f64;
+            for (idx, c) in pc.iter().enumerate() {
+                let v = bundle.pol_tree.eval_street_hero(h.hero_is_sb, 3, pot, stk, c);
+                v_sum += v;
+                if idx == ri {
+                    v_real = v;
+                }
+            }
+            pout[2] = v_real - v_sum / (pc.len() as f64);
+        }
+    }
+    for pac in &h.pol_act_cands {
+        let d = bundle.pol_tree.eval_action_martingale(pac);
+        if pac.street == 3 {
+            pout[4] += d;
+        } else {
+            pout[3] += d;
+        }
+    }
+
+    (out, pout)
 }
 
 #[inline]
-fn build_compact_row(h: &ProcessedAuditHand, g: &[f64; NUM_GBDT_CVS]) -> [f64; NUM_COMPACT_CVS] {
+fn build_compact_row(
+    h: &ProcessedAuditHand,
+    g: &[f64; NUM_GBDT_CVS],
+    p: &[f64; NUM_POL_CVS],
+) -> [f64; NUM_COMPACT_CVS] {
     let mut row = [0.0f64; NUM_COMPACT_CVS];
     row[..NUM_GBDT_CVS].copy_from_slice(g);
-    row[8] = h.cvs[2];   // bp_pair_ev
-    row[9] = h.cvs[3];   // bp_pair_stk
-    row[10] = h.cvs[5];  // pre_cool_q
-    row[11] = h.cvs[10]; // flop_cool_3
-    row[12] = h.cvs[11]; // flop_cool_8
-    row[13] = h.cvs[20]; // turn_cool_3
-    row[14] = h.cvs[23]; // turn_1v1_lo
-    row[15] = h.cvs[32]; // riv_cool_8
-    row[16] = h.cvs[33]; // riv_1v1
-    row[17] = h.cvs[45]; // act_riv_nash
+    row[NUM_GBDT_CVS..(NUM_GBDT_CVS + NUM_POL_CVS)].copy_from_slice(p);
+    let base = NUM_GBDT_CVS + NUM_POL_CVS;
+    row[base] = h.cvs[2];      // bp_pair_ev
+    row[base + 1] = h.cvs[3];  // bp_pair_stk
+    row[base + 2] = h.cvs[5];  // pre_cool_q
+    row[base + 3] = h.cvs[10]; // flop_cool_3
+    row[base + 4] = h.cvs[11]; // flop_cool_8
+    row[base + 5] = h.cvs[20]; // turn_cool_3
+    row[base + 6] = h.cvs[23]; // turn_1v1_lo
+    row[base + 7] = h.cvs[32]; // riv_cool_8
+    row[base + 8] = h.cvs[33]; // riv_1v1
+    row[base + 9] = h.cvs[45]; // act_riv_nash
     row
 }
 
@@ -3877,22 +4274,21 @@ fn fit_ridge_on_rows<const D: usize>(
 }
 
 struct NestedGbdtResult {
-    /// Pure 2-Head Bagged Burch-GBDT adjusted chips (`beta = 1.0` on all 9 GBDT martingales, ZERO Ridge!).
+    /// Pure 2-Head Bagged Burch-GBDT adjusted chips (`beta = 1.0` postflop + OOF Preflop Ridge).
     pure_gbdt: Vec<f64>,
-    /// Strictly zero-leakage Compact Prior-Centered Nested-GBDT (13 orthogonal CVs) adjusted chips.
+    /// Pure Factorized Policy-Product Tree AIVAT (`beta = 1.0` postflop, ZERO postflop payoff fitting!).
+    pure_pol: Vec<f64>,
+    /// Frozen 18-CV Compact Nested-GBDT (no Policy-Tree, exact `b6e9bb6` baseline).
+    compact_18: Vec<f64>,
+    /// Strictly zero-leakage FULL Policy-Tree + 2-Head GBDT Nested AIVAT (23 orthogonal CVs).
     compact_gbdt: Vec<f64>,
-    /// Strictly out-of-fold 13-CV rows per hand (for exact zero-bias audit!).
+    /// Strictly out-of-fold 23-CV rows per hand (for exact zero-bias audit!).
     oof_compact_cvs: Vec<[f64; NUM_COMPACT_CVS]>,
     avg_beta_sb: [f64; NUM_COMPACT_CVS],
     avg_beta_bb: [f64; NUM_COMPACT_CVS],
 }
 
-/// Strictly zero-leakage K-fold Nested Cross-Fitted 2-Head Bagged GBDT Burch-AIVAT.
-/// For every outer fold `f`:
-///   1. Fits outer 4-bag `GbdtBundle` strictly on `train(-f)` (`i % K != f`) -> computes exact OOF 9 GBDT CVs on `test(f)`.
-///   2. Splits `train(-f)` into 2 inner folds `(in_a, in_b)` -> computes strictly OOF inner 9 GBDT CVs on `train(-f)`.
-///   3. Fits Prior-Centered Compact Ridge (`beta = beta_prior + delta_beta`, `beta_prior = 1.0` on the 9 GBDT CVs)
-///      strictly on `train(-f)` with ZERO contact with `test(f)`!
+/// Strictly zero-leakage K-fold Nested Cross-Fitted Factorized Policy-Tree + 2-Head Bagged GBDT Burch-AIVAT.
 fn kfold_nested_gbdt_aivat(
     hands: &[ProcessedAuditHand],
     has_solver: bool,
@@ -3901,21 +4297,34 @@ fn kfold_nested_gbdt_aivat(
 ) -> NestedGbdtResult {
     let n = hands.len();
     let k_folds = folds.max(2).min(n.max(2));
-    let mut mask_compact = [true; NUM_COMPACT_CVS];
+    let solver_col = NUM_COMPACT_CVS - 1;
+    let mut mask_full23 = [true; NUM_COMPACT_CVS];
     if !has_solver {
-        mask_compact[17] = false;
+        mask_full23[solver_col] = false;
+    }
+    let mut mask_base18 = mask_full23;
+    for a in NUM_GBDT_CVS..(NUM_GBDT_CVS + NUM_POL_CVS) {
+        mask_base18[a] = false;
     }
     let mut mask_pre = [false; NUM_AUDIT_CVS];
     for a in 0..6 {
         mask_pre[a] = true;
     }
-    let mut beta_prior = [0.0f64; NUM_COMPACT_CVS];
+    // Prior-centered Ridge anchored at 0.5*GBDT + 0.5*PolicyTree for 23-CV, and 1.0*GBDT for 18-CV
+    let mut prior_18 = [0.0f64; NUM_COMPACT_CVS];
     for a in 0..NUM_GBDT_CVS {
-        beta_prior[a] = 1.0;
+        prior_18[a] = 1.0;
+    }
+    let mut prior_23 = [0.0f64; NUM_COMPACT_CVS];
+    for a in 0..NUM_GBDT_CVS {
+        prior_23[a] = 0.5;
+    }
+    for a in NUM_GBDT_CVS..(NUM_GBDT_CVS + NUM_POL_CVS) {
+        prior_23[a] = 0.5;
     }
 
     let fold_outputs: Vec<(
-        Vec<(usize, f64, f64, [f64; NUM_COMPACT_CVS])>,
+        Vec<(usize, f64, f64, f64, f64, [f64; NUM_COMPACT_CVS])>,
         [f64; NUM_COMPACT_CVS],
         [f64; NUM_COMPACT_CVS],
     )> = std::thread::scope(|s| {
@@ -3933,8 +4342,8 @@ fn kfold_nested_gbdt_aivat(
                 }
 
                 let seed_f = (f as u64 + 1).wrapping_mul(0xD1B5_4A32_D192_ED03);
-                // 1. Outer 3-bag GBDT bundle strictly on `train_idx`
-                let outer_bundle = fit_gbdt_bundle(hands, &train_idx, seed_f, 3);
+                // 1. Outer 3-bag GBDT + 2-bag Policy-Tree bundle strictly on `train_idx`
+                let outer_bundle = fit_gbdt_bundle(hands, &train_idx, seed_f, 3, 2);
 
                 // 2. Strictly zero-leakage inner 2-fold split inside `train_idx`
                 let mut in_a = Vec::with_capacity(train_idx.len() / 2 + 1);
@@ -3946,55 +4355,68 @@ fn kfold_nested_gbdt_aivat(
                         in_b.push(idx);
                     }
                 }
-                let bundle_a = fit_gbdt_bundle(hands, &in_a, seed_f ^ 0xA1A1, 2);
-                let bundle_b = fit_gbdt_bundle(hands, &in_b, seed_f ^ 0xB2B2, 2);
+                let bundle_a = fit_gbdt_bundle(hands, &in_a, seed_f ^ 0xA1A1, 2, 1);
+                let bundle_b = fit_gbdt_bundle(hands, &in_b, seed_f ^ 0xB2B2, 2, 1);
 
-                // Prior-Centered Ridge: fit `delta_beta` against `y_resid = ev_chips - prior_cv`
-                let mut sb_y_res = Vec::new();
+                let mut sb_y_res23 = Vec::new();
+                let mut sb_y_res18 = Vec::new();
                 let mut sb_y_raw = Vec::new();
                 let mut sb_x = Vec::new();
                 let mut sb_pre_x = Vec::new();
-                let mut bb_y_res = Vec::new();
+                let mut bb_y_res23 = Vec::new();
+                let mut bb_y_res18 = Vec::new();
                 let mut bb_y_raw = Vec::new();
                 let mut bb_x = Vec::new();
                 let mut bb_pre_x = Vec::new();
 
                 for (pos, &idx) in train_idx.iter().enumerate() {
                     let h = &hands[idx];
-                    let g_inner = if pos % 2 == 0 {
+                    let (g_in, p_in) = if pos % 2 == 0 {
                         eval_gbdt_bundle_hand(&bundle_b, h)
                     } else {
                         eval_gbdt_bundle_hand(&bundle_a, h)
                     };
-                    let row = build_compact_row(h, &g_inner);
-                    let mut prior_cv = 0.0f64;
+                    let row = build_compact_row(h, &g_in, &p_in);
+                    let mut p18 = 0.0f64;
+                    let mut p23 = 0.0f64;
                     for a in 0..NUM_COMPACT_CVS {
-                        prior_cv += beta_prior[a] * row[a];
+                        p18 += prior_18[a] * row[a];
+                        p23 += prior_23[a] * row[a];
                     }
-                    let y_res = h.ev_chips - prior_cv;
                     if h.hero_is_sb {
-                        sb_y_res.push(y_res);
+                        sb_y_res18.push(h.ev_chips - p18);
+                        sb_y_res23.push(h.ev_chips - p23);
                         sb_y_raw.push(h.ev_chips);
                         sb_x.push(row);
                         sb_pre_x.push(h.cvs);
                     } else {
-                        bb_y_res.push(y_res);
+                        bb_y_res18.push(h.ev_chips - p18);
+                        bb_y_res23.push(h.ev_chips - p23);
                         bb_y_raw.push(h.ev_chips);
                         bb_x.push(row);
                         bb_pre_x.push(h.cvs);
                     }
                 }
 
-                let d_sb = fit_ridge_on_rows(&sb_y_res, &sb_x, mask_compact, ridge_lam);
-                let d_bb = fit_ridge_on_rows(&bb_y_res, &bb_x, mask_compact, ridge_lam);
+                let d18_sb = fit_ridge_on_rows(&sb_y_res18, &sb_x, mask_base18, ridge_lam);
+                let d18_bb = fit_ridge_on_rows(&bb_y_res18, &bb_x, mask_base18, ridge_lam);
+                let d23_sb = fit_ridge_on_rows(&sb_y_res23, &sb_x, mask_full23, ridge_lam);
+                let d23_bb = fit_ridge_on_rows(&bb_y_res23, &bb_x, mask_full23, ridge_lam);
                 let beta_pre_sb = fit_ridge_on_rows(&sb_y_raw, &sb_pre_x, mask_pre, 16.0);
                 let beta_pre_bb = fit_ridge_on_rows(&bb_y_raw, &bb_pre_x, mask_pre, 16.0);
-                let mut beta_sb = beta_prior;
-                let mut beta_bb = beta_prior;
+
+                let mut b18_sb = prior_18;
+                let mut b18_bb = prior_18;
+                let mut b23_sb = prior_23;
+                let mut b23_bb = prior_23;
                 for a in 0..NUM_COMPACT_CVS {
-                    if mask_compact[a] {
-                        beta_sb[a] += d_sb[a];
-                        beta_bb[a] += d_bb[a];
+                    if mask_base18[a] {
+                        b18_sb[a] += d18_sb[a];
+                        b18_bb[a] += d18_bb[a];
+                    }
+                    if mask_full23[a] {
+                        b23_sb[a] += d23_sb[a];
+                        b23_bb[a] += d23_bb[a];
                     }
                 }
 
@@ -4002,30 +4424,32 @@ fn kfold_nested_gbdt_aivat(
                 let mut recs = Vec::with_capacity(test_idx.len());
                 for &idx in &test_idx {
                     let h = &hands[idx];
-                    let g_oof = eval_gbdt_bundle_hand(&outer_bundle, h);
-                    let row = build_compact_row(h, &g_oof);
+                    let (g_oof, p_oof) = eval_gbdt_bundle_hand(&outer_bundle, h);
+                    let row = build_compact_row(h, &g_oof, &p_oof);
 
-                    // Pure 2-Head Bagged Burch-GBDT (`beta = 1.0` postflop + OOF Preflop Ridge)
                     let bp = if h.hero_is_sb { &beta_pre_sb } else { &beta_pre_bb };
                     let mut pre_cv = 0.0f64;
                     for a in 0..6 {
                         pre_cv += bp[a] * h.cvs[a];
                     }
-                    let pure_cv: f64 = g_oof.iter().sum();
-                    let pure_adj = h.ev_chips - pre_cv - pure_cv;
+                    let pure_g_adj = h.ev_chips - pre_cv - g_oof.iter().sum::<f64>();
+                    let pure_p_adj = h.ev_chips - pre_cv - p_oof.iter().sum::<f64>();
 
-                    // Compact Prior-Centered Nested-GBDT (18 orthogonal CVs)
-                    let bh = if h.hero_is_sb { &beta_sb } else { &beta_bb };
-                    let mut cmp_cv = 0.0f64;
+                    let bh18 = if h.hero_is_sb { &b18_sb } else { &b18_bb };
+                    let bh23 = if h.hero_is_sb { &b23_sb } else { &b23_bb };
+                    let mut cv18 = 0.0f64;
+                    let mut cv23 = 0.0f64;
                     for a in 0..NUM_COMPACT_CVS {
-                        if mask_compact[a] {
-                            cmp_cv += bh[a] * row[a];
+                        if mask_base18[a] {
+                            cv18 += bh18[a] * row[a];
+                        }
+                        if mask_full23[a] {
+                            cv23 += bh23[a] * row[a];
                         }
                     }
-                    let cmp_adj = h.ev_chips - cmp_cv;
-                    recs.push((idx, pure_adj, cmp_adj, row));
+                    recs.push((idx, pure_g_adj, pure_p_adj, h.ev_chips - cv18, h.ev_chips - cv23, row));
                 }
-                (recs, beta_sb, beta_bb)
+                (recs, b23_sb, b23_bb)
             }));
         }
         handles
@@ -4035,6 +4459,8 @@ fn kfold_nested_gbdt_aivat(
     });
 
     let mut pure_gbdt = vec![0.0f64; n];
+    let mut pure_pol = vec![0.0f64; n];
+    let mut compact_18 = vec![0.0f64; n];
     let mut compact_gbdt = vec![0.0f64; n];
     let mut oof_compact_cvs = vec![[0.0f64; NUM_COMPACT_CVS]; n];
     let mut avg_beta_sb = [0.0f64; NUM_COMPACT_CVS];
@@ -4046,15 +4472,19 @@ fn kfold_nested_gbdt_aivat(
             avg_beta_sb[a] += b_sb[a] * inv_k;
             avg_beta_bb[a] += b_bb[a] * inv_k;
         }
-        for (idx, p_adj, c_adj, row) in recs {
-            pure_gbdt[idx] = p_adj;
-            compact_gbdt[idx] = c_adj;
+        for (idx, pg, pp, c18, c23, row) in recs {
+            pure_gbdt[idx] = pg;
+            pure_pol[idx] = pp;
+            compact_18[idx] = c18;
+            compact_gbdt[idx] = c23;
             oof_compact_cvs[idx] = row;
         }
     }
 
     NestedGbdtResult {
         pure_gbdt,
+        pure_pol,
+        compact_18,
         compact_gbdt,
         oof_compact_cvs,
         avg_beta_sb,
@@ -4392,14 +4822,22 @@ pub fn run_aivat_audit(cfg: AivatAuditConfig) -> Result<(), String> {
 
     let mut sb_pure_g = Vec::with_capacity(sb_raw.len());
     let mut bb_pure_g = Vec::with_capacity(bb_raw.len());
+    let mut sb_pure_p = Vec::with_capacity(sb_raw.len());
+    let mut bb_pure_p = Vec::with_capacity(bb_raw.len());
+    let mut sb_c18 = Vec::with_capacity(sb_raw.len());
+    let mut bb_c18 = Vec::with_capacity(bb_raw.len());
     let mut sb_hyb = Vec::with_capacity(sb_raw.len());
     let mut bb_hyb = Vec::with_capacity(bb_raw.len());
     for (i, h) in processed.iter().enumerate() {
         if h.hero_is_sb {
             sb_pure_g.push(gbdt_res.pure_gbdt[i]);
+            sb_pure_p.push(gbdt_res.pure_pol[i]);
+            sb_c18.push(gbdt_res.compact_18[i]);
             sb_hyb.push(gbdt_res.compact_gbdt[i]);
         } else {
             bb_pure_g.push(gbdt_res.pure_gbdt[i]);
+            bb_pure_p.push(gbdt_res.pure_pol[i]);
+            bb_c18.push(gbdt_res.compact_18[i]);
             bb_hyb.push(gbdt_res.compact_gbdt[i]);
         }
     }
@@ -4416,6 +4854,8 @@ pub fn run_aivat_audit(cfg: AivatAuditConfig) -> Result<(), String> {
     let all_rc = combine(&sb_rc, &bb_rc);
     let all_full_lin = combine(&sb_full_lin, &bb_full_lin);
     let all_pure_g = combine(&sb_pure_g, &bb_pure_g);
+    let all_pure_p = combine(&sb_pure_p, &bb_pure_p);
+    let all_c18 = combine(&sb_c18, &bb_c18);
     let all_full = combine(&sb_hyb, &bb_hyb);
 
     let (_, raw_ci, _, _) = chips_summary(&all_raw);
@@ -4482,8 +4922,10 @@ pub fn run_aivat_audit(cfg: AivatAuditConfig) -> Result<(), String> {
 
     let fast_label = format!("Multi-St 1v1+SPR AIVAT ({active_fast_count} CVs)");
     let full_lin_label = format!("Exact-Solver Linear AIVAT ({active_full_count} CVs)");
+    let c18_cnt = if has_solver { 18 } else { 17 };
+    let c18_label = format!("Compact Nested-GBDT AIVAT ({c18_cnt} CVs)");
     let compact_cnt = if has_solver { NUM_COMPACT_CVS } else { NUM_COMPACT_CVS - 1 };
-    let hyb_label = format!("Compact Nested-GBDT AIVAT ({compact_cnt} CVs)");
+    let hyb_label = format!("FULL Policy+GBDT AIVAT ({compact_cnt} CVs)");
     let mut rows: Vec<(&str, &Vec<f64>)> = vec![
         ("Raw Winnings", &all_raw),
         ("All-In EV Only", &all_ev),
@@ -4494,6 +4936,8 @@ pub fn run_aivat_audit(cfg: AivatAuditConfig) -> Result<(), String> {
         rows.push((full_lin_label.as_str(), &all_full_lin));
     }
     rows.push(("Pure 2-Head Bagged GBDT (beta=1.0)", &all_pure_g));
+    rows.push(("Pure Policy-Tree AIVAT (beta=1.0)", &all_pure_p));
+    rows.push((c18_label.as_str(), &all_c18));
     rows.push((hyb_label.as_str(), &all_full));
     for (name, vals) in rows {
         let (m, ci, se, z) = chips_summary(vals);
@@ -4628,7 +5072,7 @@ pub fn run_aivat_audit(cfg: AivatAuditConfig) -> Result<(), String> {
     );
     println!("    {}", "-".repeat(68));
     for k in 0..NUM_COMPACT_CVS {
-        if k == 17 && !has_solver {
+        if k == (NUM_COMPACT_CVS - 1) && !has_solver {
             continue;
         }
         let col: Vec<f64> = gbdt_res.oof_compact_cvs.iter().map(|r| r[k]).collect();
@@ -4684,7 +5128,7 @@ mod tests {
             if r == sb_hand.0 || r == sb_hand.1 || r == bb_hand.0 || r == bb_hand.1 || turn_board.contains(&r) {
                 continue;
             }
-            let (m, _, rc) = compute_river_chance_martingales(
+            let (m, _, rc, _) = compute_river_chance_martingales(
                 42, true, sb_hand, bb_hand, turn_board, r, 2600, 18700, true, 1.0, 1.0, 2.0, 0.85, 0.70,
                 &oop_pub, &ip_pub, &oop_pub, &ip_pub, None, 0,
                 44, 600, 24, 16,
@@ -4743,7 +5187,7 @@ mod tests {
         assert_eq!(rem_t.len(), 45);
         let mut sum_turn = [0.0f64; 6];
         for &t in &rem_t {
-            let (m, _, _) = compute_turn_chance_martingales(
+            let (m, _, _, _) = compute_turn_chance_martingales(
                 42, true, sb_hand, bb_hand, flop, t, &rem_t, &per_t, 1000, 19500, true, 1.0, 1.0, 1.0, 0.75, 0.65,
                 &oop_pub, &ip_pub, &oop_pub, &ip_pub, None, 0,
             );
