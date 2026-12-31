@@ -34,7 +34,7 @@ use pokedr_core::{
 };
 use rayon::prelude::*;
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Action kinds inside the multi-position MTT preflop tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4521,6 +4521,55 @@ pub fn solve_mtt_preflop_with_3way_net(
     solve_mtt_preflop_locked_with_3way_net(spot, pvn, pvn_3w, eq_table, iterations, None)
 }
 
+/// Stopping criteria for [`solve_mtt_preflop_with_stop`].
+///
+/// Convergence is measured by exact total `NashConv` (`% of prize pool`, summed over unlocked
+/// seats). `max_iterations` and `max_elapsed` serve as real-time safety upper bounds.
+#[derive(Debug, Clone, Copy)]
+pub struct MttPreflopStopConfig {
+    /// Safety upper bound on CFR iterations.
+    pub max_iterations: u32,
+    /// Minimum CFR iterations before convergence or wall-clock early stop may trigger.
+    pub min_iterations: u32,
+    /// Stop when exact unlocked `NashConv` (`% of prize pool`) <= target. `None` runs fixed iters.
+    pub target_exploitability_pct: Option<f64>,
+    /// Iterations between exact `NashConv` checks (`0` disables periodic checks).
+    pub check_interval: u32,
+    /// Optional wall-clock safety cap (checked after `min_iterations`).
+    pub max_elapsed: Option<Duration>,
+}
+
+impl MttPreflopStopConfig {
+    /// Fixed iteration count (no early stop).
+    pub fn fixed(iterations: u32) -> Self {
+        let iters = iterations.max(1);
+        Self {
+            max_iterations: iters,
+            min_iterations: iters,
+            target_exploitability_pct: None,
+            check_interval: 0,
+            max_elapsed: None,
+        }
+    }
+
+    /// Stop once exact total `NashConv` (`% of prize pool`) <= `target_exploitability_pct`,
+    /// bounded by `max_iterations` and optional `max_elapsed` for real-time responsiveness.
+    pub fn until_converged(
+        target_exploitability_pct: f64,
+        max_iterations: u32,
+        max_elapsed: Option<Duration>,
+    ) -> Self {
+        let max_iters = max_iterations.max(1);
+        Self {
+            max_iterations: max_iters,
+            min_iterations: 20.min(max_iters),
+            target_exploitability_pct: Some(target_exploitability_pct),
+            check_interval: 20,
+            max_elapsed,
+        }
+    }
+}
+
 /// Unified `N`-player (`2..=9`) MTT preflop solver supporting BOTH optional 3-way multiway Flop
 /// leaves (`PDRPFVN3_3W`) AND optional per-node strategy locks (`MttNodeLock`).
 pub fn solve_mtt_preflop_locked_with_3way_net(
@@ -4529,6 +4578,26 @@ pub fn solve_mtt_preflop_locked_with_3way_net(
     pvn_3w: Option<&MultiwayPreflopFlopAvgNet>,
     eq_table: Option<&PreflopEquityTable>,
     iterations: u32,
+    node_lock: Option<&MttNodeLock>,
+) -> Result<MttPreflopSolution, String> {
+    solve_mtt_preflop_with_stop(
+        spot,
+        pvn,
+        pvn_3w,
+        eq_table,
+        MttPreflopStopConfig::fixed(iterations),
+        node_lock,
+    )
+}
+
+/// Unified `N`-player (`2..=9`) MTT preflop solver with convergence-based stopping
+/// (`MttPreflopStopConfig`), optional 3-way multiway Flop leaves, and optional node locks.
+pub fn solve_mtt_preflop_with_stop(
+    spot: MttPreflopSpot,
+    pvn: &PreflopFlopAvgNet,
+    pvn_3w: Option<&MultiwayPreflopFlopAvgNet>,
+    eq_table: Option<&PreflopEquityTable>,
+    stop: MttPreflopStopConfig,
     node_lock: Option<&MttNodeLock>,
 ) -> Result<MttPreflopSolution, String> {
     let t0 = Instant::now();
@@ -4716,7 +4785,9 @@ pub fn solve_mtt_preflop_locked_with_3way_net(
     let mut masses = vec![vec![1.0f64; n]; n_nodes];
     let mut vals = vec![vec![[0.0f64; NUM_CLASSES_169]; n]; n_nodes];
 
-    let iters = iterations.max(1);
+    let iters = stop.max_iterations.max(1);
+    let min_iters = stop.min_iterations.clamp(1, iters);
+    let pool: f64 = spot.payouts.iter().take(n).sum::<f64>().max(1e-300);
     let alpha = 1.5f64;
     let gamma = 3.5f64;
     /// Upper bound on the per-iteration decay of the opponent-mass running mean used to
@@ -4837,14 +4908,150 @@ pub fn solve_mtt_preflop_locked_with_3way_net(
         })
         .collect();
 
+    let mut seat_has_lock = vec![false; n];
+    for (nid, lk) in locked_by_nid.iter().enumerate() {
+        if lk.is_some() {
+            if let MttNodeKind::Decision { seat, .. } = nodes[nid].kind {
+                seat_has_lock[seat] = true;
+            }
+        }
+    }
+    let has_any_unlocked_seat = seat_has_lock.iter().any(|&locked| !locked);
+
+    // Closure evaluating the current average strategy, exact per-player Best-Response, and
+    // NashConv (`% of prize pool`). Reuses `reaches`, `masses`, `vals` in place so a converging
+    // periodic check avoids a duplicate final pass.
+    let eval_avg_and_nashconv = |nodes: &[MttTreeNode],
+                                 reaches: &mut [Vec<[f64; NUM_CLASSES_169]>],
+                                 masses: &mut [Vec<f64>],
+                                 vals: &mut [Vec<[f64; NUM_CLASSES_169]>]| {
+        for s in 0..n {
+            reaches[0][s].fill(1.0);
+            masses[0][s] = 1.0;
+        }
+        let mut avg_strats: Vec<Option<Vec<[f64; NUM_CLASSES_169]>>> = vec![None; n_nodes];
+        for nid in 0..n_nodes {
+            if let MttNodeKind::Decision {
+                seat,
+                ref children,
+                ..
+            } = nodes[nid].kind
+            {
+                let n_acts = children.len();
+                let strat = match &locked_by_nid[nid] {
+                    Some(lk) => lk.clone(),
+                    None => average_multi_strat(&nodes[nid].strat_sum, n_acts),
+                };
+                for (a, &cid) in children.iter().enumerate() {
+                    for s in 0..n {
+                        if s == seat {
+                            let mut m = 0.0f64;
+                            for c in 0..NUM_CLASSES_169 {
+                                let rc = reaches[nid][seat][c] * strat[a][c];
+                                reaches[cid][seat][c] = rc;
+                                m += class_prob[c] * rc;
+                            }
+                            masses[cid][seat] = m;
+                        } else {
+                            reaches[cid][s] = reaches[nid][s];
+                            masses[cid][s] = masses[nid][s];
+                        }
+                    }
+                }
+                avg_strats[nid] = Some(strat);
+            }
+        }
+
+        eval_mtt_terminals(
+            nodes, reaches, masses, eq_table, pvn, pvn_3w, &u_floor, vals,
+        );
+
+        let mut br_vals = vals.to_vec();
+        for nid in (0..n_nodes).rev() {
+            if let MttNodeKind::Decision {
+                seat,
+                ref children,
+                ..
+            } = nodes[nid].kind
+            {
+                let strat = avg_strats[nid].as_ref().unwrap();
+                for s in 0..n {
+                    vals[nid][s].fill(0.0);
+                    if s != seat {
+                        br_vals[nid][s].fill(0.0);
+                    } else {
+                        br_vals[nid][seat].fill(f64::NEG_INFINITY);
+                    }
+                }
+                for (a, &cid) in children.iter().enumerate() {
+                    for s in 0..n {
+                        if s == seat {
+                            for c in 0..NUM_CLASSES_169 {
+                                vals[nid][seat][c] += strat[a][c] * vals[cid][seat][c];
+                                if br_vals[cid][seat][c] > br_vals[nid][seat][c] {
+                                    br_vals[nid][seat][c] = br_vals[cid][seat][c];
+                                }
+                            }
+                        } else {
+                            for c in 0..NUM_CLASSES_169 {
+                                vals[nid][s][c] += vals[cid][s][c];
+                                br_vals[nid][s][c] += br_vals[cid][s][c];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut eq_ev = vec![0.0f64; n];
+        let mut br_ev = vec![0.0f64; n];
+        let mut exp_pct = vec![0.0f64; n];
+        let mut unlocked_exp_pct = 0.0f64;
+        for s in 0..n {
+            let mut d_eq = 0.0f64;
+            let mut d_br = 0.0f64;
+            for c in 0..NUM_CLASSES_169 {
+                d_eq += class_prob[c] * vals[0][s][c];
+                d_br += class_prob[c] * br_vals[0][s][c];
+            }
+            eq_ev[s] = u_floor[s] + d_eq;
+            br_ev[s] = u_floor[s] + d_br;
+            exp_pct[s] = ((br_ev[s] - eq_ev[s]).max(0.0) / pool) * 100.0;
+            if !seat_has_lock[s] {
+                unlocked_exp_pct += exp_pct[s];
+            }
+        }
+        let total_exploitability_pct: f64 = exp_pct.iter().sum();
+        (
+            avg_strats,
+            br_vals,
+            eq_ev,
+            br_ev,
+            exp_pct,
+            total_exploitability_pct,
+            unlocked_exp_pct,
+        )
+    };
+
+    // When stopping on convergence, keep the exploration tremble phase short and independent of
+    // the `max_iterations` safety cap so large caps don't delay equilibrium convergence.
+    let tremble_end = if stop.target_exploitability_pct.is_some() {
+        (iters / 2).min(30)
+    } else {
+        iters / 2
+    };
+    let mut completed_iters = 0u32;
+    let mut final_eval = None;
+
     for iter in 1..=iters {
+        completed_iters = iter;
         let t = iter as f64;
         let w_pos = t.powf(alpha) / (t.powf(alpha) + 1.0);
         let w_avg = (t / (t + 1.0)).powf(gamma);
         // Decaying trembling-hand exploration floor on forward reaches (never added to `strat_sum`):
         // guarantees downstream defenders behind 3-bets/squeezes always receive realistic strong-biased
         // reach so they converge to realistic ~95% folds instead of freezing at 50%+ cold-4bet jams!
-        let tremble = if iter <= iters / 2 {
+        let tremble = if iter <= tremble_end {
             0.03 / (1.0 + 0.12 * t)
         } else {
             0.0
@@ -4995,104 +5202,32 @@ pub fn solve_mtt_preflop_locked_with_3way_net(
                 }
             }
         }
+
+        if iter >= min_iters {
+            if let Some(limit) = stop.max_elapsed {
+                if t0.elapsed() >= limit {
+                    break;
+                }
+            }
+            if let Some(target) = stop.target_exploitability_pct {
+                if has_any_unlocked_seat
+                    && stop.check_interval > 0
+                    && iter % stop.check_interval == 0
+                    && iter < iters
+                {
+                    let res = eval_avg_and_nashconv(&nodes, &mut reaches, &mut masses, &mut vals);
+                    if res.6 <= target {
+                        final_eval = Some(res);
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     // Final forward pass with average strategies to compute equilibrium EVs, reaches & exact NashConv!
-    for s in 0..n {
-        reaches[0][s].fill(1.0);
-        masses[0][s] = 1.0;
-    }
-    let mut avg_strats: Vec<Option<Vec<[f64; NUM_CLASSES_169]>>> = vec![None; n_nodes];
-    for nid in 0..n_nodes {
-        if let MttNodeKind::Decision {
-            seat,
-            ref children,
-            ..
-        } = nodes[nid].kind
-        {
-            let n_acts = children.len();
-            let strat = match &locked_by_nid[nid] {
-                Some(lk) => lk.clone(),
-                None => average_multi_strat(&nodes[nid].strat_sum, n_acts),
-            };
-            for (a, &cid) in children.iter().enumerate() {
-                for s in 0..n {
-                    if s == seat {
-                        let mut m = 0.0f64;
-                        for c in 0..NUM_CLASSES_169 {
-                            let rc = reaches[nid][seat][c] * strat[a][c];
-                            reaches[cid][seat][c] = rc;
-                            m += class_prob[c] * rc;
-                        }
-                        masses[cid][seat] = m;
-                    } else {
-                        reaches[cid][s] = reaches[nid][s];
-                        masses[cid][s] = masses[nid][s];
-                    }
-                }
-            }
-            avg_strats[nid] = Some(strat);
-        }
-    }
-
-    eval_mtt_terminals(
-        &nodes, &reaches, &masses, eq_table, pvn, pvn_3w, &u_floor, &mut vals,
-    );
-
-    // Equilibrium backup + exact per-player unilateral Best-Response backup!
-    let mut br_vals = vals.clone();
-    for nid in (0..n_nodes).rev() {
-        if let MttNodeKind::Decision {
-            seat,
-            ref children,
-            ..
-        } = nodes[nid].kind
-        {
-            let strat = avg_strats[nid].as_ref().unwrap();
-            for s in 0..n {
-                vals[nid][s].fill(0.0);
-                if s != seat {
-                    br_vals[nid][s].fill(0.0);
-                } else {
-                    br_vals[nid][seat].fill(f64::NEG_INFINITY);
-                }
-            }
-            for (a, &cid) in children.iter().enumerate() {
-                for s in 0..n {
-                    if s == seat {
-                        for c in 0..NUM_CLASSES_169 {
-                            vals[nid][seat][c] += strat[a][c] * vals[cid][seat][c];
-                            if br_vals[cid][seat][c] > br_vals[nid][seat][c] {
-                                br_vals[nid][seat][c] = br_vals[cid][seat][c];
-                            }
-                        }
-                    } else {
-                        for c in 0..NUM_CLASSES_169 {
-                            vals[nid][s][c] += vals[cid][s][c];
-                            br_vals[nid][s][c] += br_vals[cid][s][c];
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let pool: f64 = spot.payouts.iter().take(n).sum::<f64>().max(1e-300);
-    let mut eq_ev = vec![0.0f64; n];
-    let mut br_ev = vec![0.0f64; n];
-    let mut exp_pct = vec![0.0f64; n];
-    for s in 0..n {
-        let mut d_eq = 0.0f64;
-        let mut d_br = 0.0f64;
-        for c in 0..NUM_CLASSES_169 {
-            d_eq += class_prob[c] * vals[0][s][c];
-            d_br += class_prob[c] * br_vals[0][s][c];
-        }
-        eq_ev[s] = u_floor[s] + d_eq;
-        br_ev[s] = u_floor[s] + d_br;
-        exp_pct[s] = ((br_ev[s] - eq_ev[s]).max(0.0) / pool) * 100.0;
-    }
-    let total_exploitability_pct: f64 = exp_pct.iter().sum();
+    let (avg_strats, _br_vals, eq_ev, br_ev, exp_pct, total_exploitability_pct, _) = final_eval
+        .unwrap_or_else(|| eval_avg_and_nashconv(&nodes, &mut reaches, &mut masses, &mut vals));
 
     let seat_names = spot.seat_names();
     let starting_equities = spot.eval_equities(
@@ -5778,7 +5913,7 @@ pub fn solve_mtt_preflop_locked_with_3way_net(
 
     Ok(MttPreflopSolution {
         spot,
-        iterations: iters,
+        iterations: completed_iters,
         num_tree_nodes: n_nodes,
         num_decision_nodes: decisions.len(),
         num_hu_flop_leaves: flop_leaves.len(),
@@ -7714,5 +7849,36 @@ mod tests {
                 "Gate M3 G1 drift on Flop3 root: {a} vs {b}"
             );
         }
+    }
+
+    #[test]
+    fn preflop_stop_config_stops_early_on_nashconv_target() {
+        let eq_tbl = compute_preflop_equity_table(400, 2026_1231);
+        let pvn = PreflopFlopAvgNet::neutral_test_model(&eq_tbl);
+        // Compact 3-max 15BB spot converges rapidly well below max_iterations=200.
+        let spot = MttPreflopSpot::new(
+            vec![1_500, 1_500, 1_500],
+            50,
+            100,
+            0,
+            100,
+            vec![0.5, 0.3, 0.2],
+        );
+        let target = 0.05; // 0.05% of prize pool
+        let stop = MttPreflopStopConfig::until_converged(target, 200, Some(Duration::from_secs(30)));
+        let sol =
+            solve_mtt_preflop_with_stop(spot, &pvn, None, Some(&eq_tbl), stop, None).unwrap();
+        assert!(
+            sol.iterations < 200,
+            "expected early stop before 200 iters, ran {} (exp={:.4}%)",
+            sol.iterations,
+            sol.total_exploitability_pct
+        );
+        assert!(
+            sol.total_exploitability_pct <= target,
+            "stopped with exp={:.4}% > target={:.4}%",
+            sol.total_exploitability_pct,
+            target
+        );
     }
 }

@@ -289,6 +289,10 @@ pub struct SubgameConfig {
     pub export_action_evs: bool,
     /// Optional postflop Node-Locking directive for exploitative Meta-Battle evaluation (`None` by default).
     pub postflop_node_lock: Option<PostflopNodeLockSpec>,
+    /// Optional per-street convergence target `(flop, turn, river)` as a fraction of the
+    /// street-start pot (exact subgame exploitability). When `None`, defaults to mode-appropriate
+    /// pot fractions (`Match`: 0.30%/0.25%/0.05%, `FastEval`: 0.60%/0.50%/0.15%).
+    pub target_exploitability_pot_frac: Option<(f32, f32, f32)>,
 }
 
 impl SubgameConfig {
@@ -352,6 +356,7 @@ impl SubgameConfig {
                 sizing_prior_fallback_non_chipev: true,
                 export_action_evs: false,
                 postflop_node_lock: None,
+                target_exploitability_pot_frac: None,
             },
             AgentMode::Match => Self {
                 mode,
@@ -400,6 +405,7 @@ impl SubgameConfig {
                 sizing_prior_fallback_non_chipev: true,
                 export_action_evs: false,
                 postflop_node_lock: None,
+                target_exploitability_pot_frac: None,
             },
         }
     }
@@ -1257,6 +1263,7 @@ fn solve_postflop_subgame_inner(
     deadline: Option<std::time::Instant>,
 ) -> Result<SolvedSubgameRoot, String> {
     let pub_state = state.to_postflop_public_state()?;
+    let start_pot = pub_state.pot;
     let street = pub_state.street;
     let eff_stack = pub_state.oop_stack.min(pub_state.ip_stack);
     let spr = eff_stack as f32 / pub_state.pot.max(1) as f32;
@@ -1509,28 +1516,10 @@ fn solve_postflop_subgame_inner(
     };
     let target_exp = if safe_alt_by_combo1326.is_some() {
         None
-    } else if street == Street::River {
-        Some(if config.mode == AgentMode::Match {
-            0.20
-        } else {
-            0.25
-        })
-    } else if street == Street::Turn && depth_limit == DepthLimit::BeforeChance(Street::Turn) {
-        Some(if config.mode == AgentMode::Match {
-            0.25
-        } else {
-            0.35
-        })
-    } else if street == Street::Flop && depth_limit == DepthLimit::BeforeChance(Street::Flop) {
-        Some(if config.mode == AgentMode::Match {
-            0.35
-        } else {
-            0.50
-        })
     } else {
-        None
+        Some(convergence_target_chips(street, config, start_pot))
     };
-    let check_interval = if target_exp.is_some() { 32 } else { 0 };
+    let check_interval = if target_exp.is_some() { CONVERGENCE_CHECK_INTERVAL } else { 0 };
     let min_iters = if pure_exact_safe_fb {
         iterations.min(256)
     } else if override_iterations.is_some() {
@@ -1836,6 +1825,30 @@ pub fn solve_street_anchored_subgame_with_safe_alt_and_deadline(
     )
 }
 
+/// Iterations between exact exploitability checks when a subgame solve stops on convergence.
+const CONVERGENCE_CHECK_INTERVAL: u32 = 16;
+
+/// Convergence target (exact subgame exploitability, chips) as a fraction of the street-start
+/// pot. Solves stop as soon as they reach it; the iteration count and `*_budget_ms` are only
+/// upper bounds (real-time safety), not the stopping rule. Flop/Turn subgames (and past-street
+/// belief replays) need ~0.3% of pot for stable downstream beliefs; River trees are cheap and
+/// decide the final action directly, so they target a tighter 0.05%.
+fn convergence_target_chips(street: Street, config: &SubgameConfig, pot: u32) -> f32 {
+    let (flop_f, turn_f, river_f) = config.target_exploitability_pot_frac.unwrap_or_else(|| {
+        if config.mode == AgentMode::Match {
+            (0.003, 0.0025, 0.0005)
+        } else {
+            (0.006, 0.005, 0.0015)
+        }
+    });
+    let frac = match street {
+        Street::Flop => flop_f,
+        Street::Turn => turn_f,
+        Street::River => river_f,
+    };
+    (pot.max(1) as f32) * frac
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn solve_street_anchored_subgame_with_plan_and_deadline(
     street_start_state: &HunlState,
@@ -1854,6 +1867,7 @@ pub fn solve_street_anchored_subgame_with_plan_and_deadline(
     deadline: Option<std::time::Instant>,
 ) -> Result<SolvedStreetTree, String> {
     let pub_state = street_start_state.to_postflop_public_state()?;
+    let start_pot = pub_state.pot;
     let street = pub_state.street;
     let eff_stack = pub_state.oop_stack.min(pub_state.ip_stack);
     let spr = eff_stack as f32 / pub_state.pot.max(1) as f32;
@@ -2595,35 +2609,32 @@ pub fn solve_street_anchored_subgame_with_plan_and_deadline(
         variant,
         average_strategy: RealCfrAverageStrategy::ReachWeighted,
     };
-    // Astra R4 Q1.1 fix: when solving a River street with observed actions (`!street_actions.is_empty()`),
-    // do NOT early-stop on diluted street-root `rExp <= 0.20` while a 0.5%-3% facing-bet branch still
-    // has `cExp = 8-48 bb/100`! Run up to `river_iterations` (`1024`) within `river_budget_ms`.
+    // Stop on convergence (exact root exploitability, plus conditional exploitability at the
+    // target node when `!street_actions.is_empty()` so low-reach facing-bet branches never stop
+    // early behind a diluted street-root exploitability). `iterations` and `effective_budget_ms`
+    // remain upper bounds for real-time safety.
     let target_exp = if safe_gadget_active {
         None
-    } else if street == Street::River && street_actions.is_empty() {
-        Some(if config.mode == AgentMode::Match {
-            0.20
-        } else {
-            0.25
-        })
-    } else if street == Street::River {
-        None
-    } else if street == Street::Turn && depth_limit == DepthLimit::BeforeChance(Street::Turn) {
-        Some(if config.mode == AgentMode::Match {
-            0.25
-        } else {
-            0.35
-        })
-    } else if street == Street::Flop && depth_limit == DepthLimit::BeforeChance(Street::Flop) {
-        Some(if config.mode == AgentMode::Match {
-            0.35
-        } else {
-            0.50
-        })
+    } else {
+        Some(convergence_target_chips(street, config, start_pot))
+    };
+    let check_node_target = if target_exp.is_some() && !street_actions.is_empty() {
+        let target_step_idx = street_actions.len().min(path_nodes.len().saturating_sub(1));
+        path_nodes
+            .get(target_step_idx)
+            .copied()
+            .filter(|&nid| nid > 0)
+            .map(|nid| {
+                let node_pot = step_states
+                    .get(target_step_idx)
+                    .map(|st| st.pot)
+                    .unwrap_or(start_pot);
+                (nid, convergence_target_chips(street, config, node_pot))
+            })
     } else {
         None
     };
-    let check_interval = if target_exp.is_some() { 32 } else { 0 };
+    let check_interval = if target_exp.is_some() { CONVERGENCE_CHECK_INTERVAL } else { 0 };
     let min_iters = if pure_exact_safe_fb {
         iterations.min(256)
     } else if override_iterations.is_some() {
@@ -2654,13 +2665,14 @@ pub fn solve_street_anchored_subgame_with_plan_and_deadline(
         None => adjusted_budget_ms,
     };
     let summary = match &config.postflop_node_lock {
-        None => solver.run_for_budget_with_deadline(
+        None => solver.run_for_budget_with_deadline_and_check_node(
             cfr_config,
             Duration::from_millis(effective_budget_ms),
             min_iters,
             target_exp,
             check_interval,
             deadline,
+            check_node_target,
         )?,
         Some(PostflopNodeLockSpec::ExactNodes(locks)) => {
             solver.apply_node_locks(locks)?;

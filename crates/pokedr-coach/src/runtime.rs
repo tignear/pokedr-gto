@@ -4,9 +4,9 @@ use crate::spot::CanonicalSpot;
 use crate::store::{CoachStore, DbStats};
 use pokedr_agent::{
     AcmSizingPriorNet, ExactEquityFeatures, FlopDrawTable, FlopGamePlan, HunlState,
-    MttPreflopSolution, MttPreflopSpot, PreflopEquityTable, PreflopFlopAvgNet, SolvedSubgameRoot,
-    TurnGamePlan, compute_preflop_equity_table, load_leaf_evaluator, prewarm_icm_tables,
-    solve_mtt_preflop,
+    MttPreflopSolution, MttPreflopSpot, MttPreflopStopConfig, PreflopEquityTable,
+    PreflopFlopAvgNet, SolvedSubgameRoot, TurnGamePlan, compute_preflop_equity_table,
+    load_leaf_evaluator, prewarm_icm_tables, solve_mtt_preflop_with_stop,
 };
 use pokedr_core::{IcmConfig, LeafValueEvaluator};
 use serde::{Deserialize, Serialize};
@@ -428,17 +428,37 @@ impl CoachRuntime {
         spot: MttPreflopSpot,
         iterations: u32,
     ) -> Result<Arc<MttPreflopSolution>, String> {
+        self.solve_or_get_preflop_tree_with_stop(spot, MttPreflopStopConfig::fixed(iterations))
+    }
+
+    /// Convergence-aware version of [`Self::solve_or_get_preflop_tree`]. Reuses a cached solution
+    /// when it already satisfies `stop.target_exploitability_pct` (or ran `>= stop.max_iterations`).
+    pub fn solve_or_get_preflop_tree_with_stop(
+        &self,
+        spot: MttPreflopSpot,
+        stop: MttPreflopStopConfig,
+    ) -> Result<Arc<MttPreflopSolution>, String> {
         let key = preflop_tree_cache_key(&spot);
         if let Ok(mut g) = self.preflop_tree_cache.lock() {
             if let Some(cached) = g.get(&key) {
-                if cached.iterations >= iterations {
+                let converged = stop
+                    .target_exploitability_pct
+                    .is_some_and(|t| cached.total_exploitability_pct <= t);
+                if converged || cached.iterations >= stop.max_iterations {
                     return Ok(cached);
                 }
             }
         }
         let eq_table = self.eq_table()?;
         let pvn = self.pfvn()?;
-        let sol = Arc::new(solve_mtt_preflop(spot, &pvn, Some(&eq_table), iterations)?);
+        let sol = Arc::new(solve_mtt_preflop_with_stop(
+            spot,
+            &pvn,
+            None,
+            Some(&eq_table),
+            stop,
+            None,
+        )?);
         if let Ok(mut g) = self.preflop_tree_cache.lock() {
             g.insert(key, Arc::clone(&sol));
         }

@@ -1,11 +1,12 @@
 use crate::preset::{PayoutPreset, blind_level};
 use pokedr_agent::{
-    HandClass169, HunlAction, MttPreflopAction, MttPreflopSpot, class169_from_cards,
-    class169_index, class169_label,
+    HandClass169, HunlAction, MttPreflopAction, MttPreflopSpot, MttPreflopStopConfig,
+    class169_from_cards, class169_index, class169_label,
 };
 use pokedr_core::{Board, Card, RakeConfig, Rank, Suit};
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -17,11 +18,28 @@ pub enum Precision {
 }
 
 impl Precision {
+    /// Safety upper bound on preflop CFR iterations (prefer [`Self::preflop_stop_config`]).
     pub fn preflop_iterations(self) -> u32 {
         match self {
-            Self::Fast => 80,
-            Self::Standard => 160,
-            Self::Deep => 350,
+            Self::Fast => 160,
+            Self::Standard => 240,
+            Self::Deep => 400,
+        }
+    }
+
+    /// Convergence-based preflop stopping config: stop once exact total NashConv (`% of prize
+    /// pool`) drops below the tier's target, with iteration and wall-clock safety upper bounds.
+    pub fn preflop_stop_config(self) -> MttPreflopStopConfig {
+        match self {
+            Self::Fast => {
+                MttPreflopStopConfig::until_converged(0.03, 160, Some(Duration::from_secs(15)))
+            }
+            Self::Standard => {
+                MttPreflopStopConfig::until_converged(0.01, 240, Some(Duration::from_secs(45)))
+            }
+            Self::Deep => {
+                MttPreflopStopConfig::until_converged(0.004, 400, Some(Duration::from_secs(120)))
+            }
         }
     }
 
@@ -32,11 +50,31 @@ impl Precision {
         }
     }
 
+    /// Per-street `(flop, turn, river)` convergence target as a fraction of the street-start pot.
+    pub fn postflop_target_pot_fracs(self) -> (f32, f32, f32) {
+        match self {
+            Self::Fast => (0.006, 0.005, 0.0015),
+            Self::Standard => (0.003, 0.0025, 0.0005),
+            Self::Deep => (0.0015, 0.001, 0.0002),
+        }
+    }
+
+    /// Safety upper bound on `(flop, turn, river)` CFR iterations; solves stop earlier as soon as
+    /// [`Self::postflop_target_pot_fracs`] or [`Self::postflop_budgets_ms`] is reached.
     pub fn postflop_fixed_iters(self) -> (u32, u32, u32) {
         match self {
-            Self::Fast => (128, 48, 256),
-            Self::Standard => (256, 96, 512),
-            Self::Deep => (512, 192, 1024),
+            Self::Fast => (256, 256, 512),
+            Self::Standard => (512, 512, 1024),
+            Self::Deep => (1024, 1024, 2048),
+        }
+    }
+
+    /// Safety upper bound on past-street belief replay iterations (stops earlier on convergence).
+    pub fn postflop_replay_max_iters(self) -> u32 {
+        match self {
+            Self::Fast => 128,
+            Self::Standard => 320,
+            Self::Deep => 640,
         }
     }
 

@@ -582,31 +582,35 @@ fn analyze_preflop(
     include_meta_matrix: bool,
     node_lock_override: Option<&NodeLockOverride>,
 ) -> Result<FactSheet, String> {
-    let iters = precision.preflop_iterations();
+    let pf_stop = precision.preflop_stop_config();
+    let iters = pf_stop.max_iterations;
     let max_allin = precision.preflop_max_allin();
 
-    // Reuse cached GTO solve if already solved at >= same iterations
+    // Reuse cached GTO solve if already converged to target (or solved to max_iterations)
     let base_gto: Arc<MttPreflopSolution> =
         if let Some(cached) = rt.get_cached_solve(&canonical.spot_id) {
             if let Some(s) = cached.preflop_solution {
-                if s.iterations >= iters && s.spot.max_allin_players >= max_allin {
+                let converged = pf_stop
+                    .target_exploitability_pct
+                    .is_some_and(|t| s.total_exploitability_pct <= t);
+                if (converged || s.iterations >= iters) && s.spot.max_allin_players >= max_allin {
                     s
                 } else {
-                    rt.solve_or_get_preflop_tree(
+                    rt.solve_or_get_preflop_tree_with_stop(
                         canonical.build_mtt_spot(None, None, Some(max_allin)),
-                        iters,
+                        pf_stop,
                     )?
                 }
             } else {
-                rt.solve_or_get_preflop_tree(
+                rt.solve_or_get_preflop_tree_with_stop(
                     canonical.build_mtt_spot(None, None, Some(max_allin)),
-                    iters,
+                    pf_stop,
                 )?
             }
         } else {
-            rt.solve_or_get_preflop_tree(
+            rt.solve_or_get_preflop_tree_with_stop(
                 canonical.build_mtt_spot(None, None, Some(max_allin)),
-                iters,
+                pf_stop,
             )?
         };
 
@@ -817,12 +821,13 @@ fn analyze_preflop(
 
     // Contrastive diffs (compare ICM OR raked cash against unraked ChipEV baseline)
     let diff_iters = iters.min(80);
+    let diff_stop = Precision::Fast.preflop_stop_config();
     let cev_sol_opt = if (include_chipev_diff || include_meta_matrix)
         && (!canonical.preset.is_chipev || canonical.rake.is_raked())
     {
         let cev_preset = PayoutPreset::chipev();
         let cev_spot = canonical.build_mtt_spot(Some(&cev_preset), Some(0), Some(2));
-        rt.solve_or_get_preflop_tree(cev_spot, diff_iters).ok()
+        rt.solve_or_get_preflop_tree_with_stop(cev_spot, diff_stop).ok()
     } else {
         None
     };
@@ -864,7 +869,7 @@ fn analyze_preflop(
 
     let vs_static_icm = if include_static_icm_diff && !canonical.preset.is_chipev && canonical.fgs_depth > 0 {
         let static_spot = canonical.build_mtt_spot(None, Some(0), Some(2));
-        if let Ok(st_sol) = rt.solve_or_get_preflop_tree(static_spot, diff_iters) {
+        if let Ok(st_sol) = rt.solve_or_get_preflop_tree_with_stop(static_spot, diff_stop) {
             st_sol.decision(&node_key).map(|sd| {
                 build_preflop_contrastive_diff(
                     "static_icm_fgs0",
@@ -1075,10 +1080,10 @@ fn analyze_postflop(
         .as_ref()
         .ok_or_else(|| "postflop analysis requires postflop spec".to_string())?;
 
-    // Step 1: Solve (or reuse cached) preflop tree to obtain exact HU Flop leaf ranges & table stacks!
-    let pf_sol = rt.solve_or_get_preflop_tree(
+    // Step 1: Solve (or reuse cached) preflop tree to convergence to obtain HU Flop leaf ranges!
+    let pf_sol = rt.solve_or_get_preflop_tree_with_stop(
         canonical.build_mtt_spot(None, None, Some(2)),
-        precision.preflop_iterations().min(100),
+        precision.preflop_stop_config(),
     )?;
     let (pf_key, _, _) = walk_preflop_history(&pf_sol, canonical)?;
     let leaf: &MttReachedFlopLeaf = pf_sol
@@ -1224,6 +1229,7 @@ fn analyze_postflop(
     cfg.turn_budget_ms = turn_budget_ms;
     cfg.river_budget_ms = river_budget_ms;
     cfg.decision_budget_ms = flop_budget_ms.max(turn_budget_ms).max(river_budget_ms) * 2;
+    cfg.target_exploitability_pot_frac = Some(precision.postflop_target_pot_fracs());
     cfg.rake = norm_rake;
     cfg.flop_leaf_evaluator = rt.flop_vnet()?;
     if cfg.flop_leaf_evaluator.is_some() {
@@ -1288,17 +1294,13 @@ fn analyze_postflop(
         }
     }
 
-    // Past-street belief replay iterations. 48 left the flop/turn replay unconverged: on close
-    // river spots the river answer flipped between 48 and 300 replay iterations with identical
-    // preflop ranges, while 160 matched 400 (ranges and EV loss) at ~+8s per decision.
-    let replay_iters = match precision {
-        Precision::Fast => 48,
-        Precision::Standard | Precision::Deep => 160,
-    };
+    // Past-street belief replay stops on `cfg.target_exploitability_pot_frac` (or `*_budget_ms`);
+    // `replay_max_iters` is only a safety upper bound.
+    let replay_max_iters = precision.postflop_replay_max_iters();
     // Advance Flop if target street is Turn or River
     if board.cards().len() >= 4 {
         let flop_hunl = parse_street_actions(&state, &flop_acts_in, canonical.bb)?;
-        advance_street_belief(&mut state, &mut belief, &flop_hunl, &cfg, replay_iters)?;
+        advance_street_belief(&mut state, &mut belief, &flop_hunl, &cfg, replay_max_iters)?;
         let turn_board = Board::new(board.cards()[0..4].to_vec())?;
         state.set_board(turn_board.cards().to_vec())?;
         belief.remove_board_conflicts(&turn_board);
@@ -1306,7 +1308,7 @@ fn analyze_postflop(
     // Advance Turn if target street is River
     if board.cards().len() >= 5 {
         let turn_hunl = parse_street_actions(&state, &turn_acts_in, canonical.bb)?;
-        advance_street_belief(&mut state, &mut belief, &turn_hunl, &cfg, replay_iters)?;
+        advance_street_belief(&mut state, &mut belief, &turn_hunl, &cfg, replay_max_iters)?;
         state.set_board(board.cards().to_vec())?;
         belief.remove_board_conflicts(board);
     }
@@ -1610,6 +1612,7 @@ fn solve_postflop_target(
     local_cfg.turn_budget_ms = tb;
     local_cfg.river_budget_ms = rb;
     local_cfg.decision_budget_ms = fb.max(tb).max(rb) * 2;
+    local_cfg.target_exploitability_pot_frac = Some(precision.postflop_target_pot_fracs());
 
     let solved_tree = solve_street_anchored_subgame_with_plan_and_deadline(
         street_start_state,

@@ -70,10 +70,10 @@ pub use icm_preflop::{
 };
 pub use mtt_preflop::{
     MttDecisionSummary, MttNodeLock, MttPreflopAction, MttPreflopSolution, MttPreflopSpot,
-    MttReachedFlop3Leaf, MttReachedFlopLeaf, audit_mtt_leaf_g6_backup,
+    MttPreflopStopConfig, MttReachedFlop3Leaf, MttReachedFlopLeaf, audit_mtt_leaf_g6_backup,
     audit_mtt_leaf_g6_backup_with_3way_net, postflop_order_index, solve_mtt_preflop,
     solve_mtt_preflop_locked, solve_mtt_preflop_locked_with_3way_net,
-    solve_mtt_preflop_with_3way_net,
+    solve_mtt_preflop_with_3way_net, solve_mtt_preflop_with_stop,
 };
 pub use multiway_flop_vnet::{
     EncodedMwFlopEnd, Flop3WAnchorBoard, Flop3WAnchorCache, MWF_COMBO_DIM, MWF_GLOBAL_DIM,

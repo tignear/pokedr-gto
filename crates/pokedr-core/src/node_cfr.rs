@@ -2959,7 +2959,7 @@ impl NodeLocalCfrSolver {
         config: RealCfrConfig,
         mut progress: impl FnMut(NodeLocalCfrIterationSummary),
     ) -> Result<NodeLocalCfrSummary, String> {
-        self.run_internal(config, None, None, config.iterations, None, 0, &mut progress)
+        self.run_internal(config, None, None, config.iterations, None, 0, None, &mut progress)
     }
 
     pub fn run_for_budget(
@@ -2989,13 +2989,36 @@ impl NodeLocalCfrSolver {
         check_interval: u32,
         hard_deadline: Option<Instant>,
     ) -> Result<NodeLocalCfrSummary, String> {
+        self.run_for_budget_with_deadline_and_check_node(
+            config,
+            max_elapsed,
+            min_iterations,
+            target_exploitability_bb100,
+            check_interval,
+            hard_deadline,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_for_budget_with_deadline_and_check_node(
+        &mut self,
+        config: RealCfrConfig,
+        max_elapsed: Duration,
+        min_iterations: u32,
+        target_exploitability_chips: Option<f32>,
+        check_interval: u32,
+        hard_deadline: Option<Instant>,
+        check_node_target: Option<(usize, f32)>,
+    ) -> Result<NodeLocalCfrSummary, String> {
         self.run_internal(
             config,
             Some(max_elapsed),
             hard_deadline,
             min_iterations.min(config.iterations),
-            target_exploitability_bb100,
+            target_exploitability_chips,
             check_interval,
+            check_node_target,
             &mut |_| {},
         )
     }
@@ -3007,8 +3030,9 @@ impl NodeLocalCfrSolver {
         max_elapsed: Option<Duration>,
         hard_deadline: Option<Instant>,
         min_iterations: u32,
-        target_exploitability_bb100: Option<f32>,
+        target_exploitability_chips: Option<f32>,
         check_interval: u32,
+        check_node_target: Option<(usize, f32)>,
         progress: &mut impl FnMut(NodeLocalCfrIterationSummary),
     ) -> Result<NodeLocalCfrSummary, String> {
         if self.profile_enabled {
@@ -3710,12 +3734,21 @@ impl NodeLocalCfrSolver {
             });
             if iteration >= min_iterations {
                 if let (Some(target), true) = (
-                    target_exploitability_bb100,
+                    target_exploitability_chips,
                     check_interval > 0 && iteration % check_interval == 0,
                 ) {
                     if let Ok(exp) = self.exploitability(0) {
-                        if exp.exploitability_bb_per_100 <= target {
-                            break;
+                        if exp.exploitability_chips <= target {
+                            let node_ok = match check_node_target {
+                                Some((nid, node_target)) if nid > 0 => self
+                                    .conditional_node_exploitability(nid)
+                                    .map(|ce| ce <= node_target)
+                                    .unwrap_or(false),
+                                _ => true,
+                            };
+                            if node_ok {
+                                break;
+                            }
                         }
                     }
                 }
@@ -11223,5 +11256,63 @@ mod tests {
             br_oop_bet_freq > gto_oop_bet_freq + 0.05,
             "OOP should bet more vs overfolding IP: br={br_oop_bet_freq:.3} vs gto={gto_oop_bet_freq:.3}"
         );
+    }
+
+    #[test]
+    fn convergence_early_stop_checks_root_and_target_node() {
+        use crate::PublicState;
+        let board = Board::from_str("AsKd7c4h2s").unwrap();
+        let oop = RangeSpec::from_str("AA,KK,QQ,JJ,TT,99").unwrap();
+        let ip = RangeSpec::from_str("AA,KK,QQ,JJ,TT,99").unwrap();
+        let state = PublicState {
+            street: Street::River,
+            board,
+            pot: 400,
+            oop_stack: 1600,
+            ip_stack: 1600,
+            oop_street_commit: 0,
+            ip_street_commit: 0,
+            last_raise_size: 100,
+            raises_this_street: 0,
+            checks_this_street: 0,
+            can_donk: true,
+            player: Player::Oop,
+        };
+        let tree = TreeBuilder::new(TreeTemplate {
+            action_abstraction: crate::ActionAbstraction::postflop_solver_basic(),
+            chance_expansion: crate::ChanceExpansion::Isomorphic,
+        })
+        .unwrap()
+        .build_from_state(state, oop.clone(), ip.clone(), crate::DepthLimit::None)
+        .unwrap();
+
+        let mut solver = NodeLocalCfrSolver::new(tree, oop, ip).unwrap();
+        let target_chips = 400.0 * 0.005; // 0.5% of pot
+        let child_nid = solver.child_at_node(0, 1).expect("bet child");
+        let cfg = RealCfrConfig {
+            iterations: 400,
+            variant: crate::RealCfrVariant::DcfrPlus { alpha: 1.5, gamma: 3.5 },
+            average_strategy: crate::RealCfrAverageStrategy::ReachWeighted,
+        };
+        let summary = solver
+            .run_for_budget_with_deadline_and_check_node(
+                cfg,
+                Duration::from_secs(10),
+                16,
+                Some(target_chips),
+                16,
+                None,
+                Some((child_nid, target_chips)),
+            )
+            .unwrap();
+        assert!(
+            summary.iterations < 400,
+            "expected early stop on convergence, ran full {} iterations",
+            summary.iterations
+        );
+        let root_exp = solver.exploitability(0).unwrap().exploitability_chips;
+        let child_exp = solver.conditional_node_exploitability(child_nid).unwrap();
+        assert!(root_exp <= target_chips, "root_exp={root_exp} > {target_chips}");
+        assert!(child_exp <= target_chips, "child_exp={child_exp} > {target_chips}");
     }
 }

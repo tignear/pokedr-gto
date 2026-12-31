@@ -1460,3 +1460,28 @@ retrying similar ideas, so attempts stay in chronological order.
   decisions (e.g. AhTh on 5h6h9sQd9c flips Check/All-in between 48 and 300
   replay iterations with identical preflop ranges); an external exact river
   solve on pokedr's river beliefs reproduces pokedr's river answer.
+
+## 2026-12-30: Convergence-based stopping for preflop and postflop CFR
+
+- Diagnosis (postflop): `subgame.rs` previously passed hardcoded `target_exp = 0.20..0.50`
+  assuming `bb/100`, while `NodeLocalCfrSolver::exploitability()` returns chips (`pot = 2750`,
+  so `0.20` chips = `0.007%` of pot — essentially never triggering). Exact Turn
+  (`DepthLimit::None`) and non-root River nodes had `target_exp = None`, so all solves ran to
+  fixed iteration caps or wall-clock budgets.
+- Diagnosis (preflop): `solve_mtt_preflop*` only accepted fixed `iterations` with no periodic
+  NashConv check or wall-clock cap; coach truncated postflop-seeding preflop solves at `.min(100)`.
+- Fix (kept):
+  - Postflop (`node_cfr.rs`, `subgame.rs`, `spot.rs`, `factsheet.rs`): target exact exploitability
+    as a fraction of the street-start pot (`Standard`: 0.30% Flop / 0.25% Turn / 0.05% River;
+    `Fast`: 0.60%/0.50%/0.15%; `Deep`: 0.15%/0.10%/0.02%) checked every 16 iterations, plus
+    `conditional_node_exploitability(target_node_id)` on non-root nodes so low-reach facing-bet
+    branches never stop early behind a diluted root exploitability. `iterations` and `*_budget_ms`
+    / `hard_deadline` remain upper bounds for real-time safety.
+  - Preflop (`mtt_preflop.rs`, `runtime.rs`, `spot.rs`, `factsheet.rs`): added
+    `MttPreflopStopConfig` / `solve_mtt_preflop_with_stop` checking exact unlocked-seat NashConv
+    every 20 iterations (`Fast`: 0.03%/15s, `Standard`: 0.01%/45s, `Deep`: 0.004%/120s), reusing
+    the converged evaluation as the final pass and decoupling the tremble phase (`<= 30` iters)
+    from `max_iterations`. Cache hits check `total_exploitability_pct <= target || iterations >= max`.
+- Result on `t4_normal` river hand (`5h6h9sQd9c`, `standard`): Flop replay stops at 160 iters
+  (4.09s), Turn replay at 144 iters (0.93s), River root at 224 iters (0.40s vs 512 iters / 0.99s),
+  River facing-bet at 256 iters (0.54s vs 512 iters / ~1.1s).
