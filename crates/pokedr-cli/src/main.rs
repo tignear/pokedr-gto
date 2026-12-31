@@ -1,5 +1,6 @@
 mod agent_cli;
 mod aivat_audit;
+mod gbdt_aivat;
 
 use axum::{
     Json, Router,
@@ -607,6 +608,14 @@ enum Command {
         turn_vnet_samples: usize,
         #[arg(long, default_value_t = 12, help = "Flop ValueNet shadow flops drawn independently from 48 remaining cards")]
         flop_vnet_samples: usize,
+        #[arg(long, default_value_t = 12, help = "Exact River Nash 1v1 solver shadow cards drawn without replacement from 44 cards (0=off, 44=exact all 44)")]
+        river_solver_samples: usize,
+        #[arg(long, default_value_t = 600, help = "Strictly F_2-measurable minimum entering River pot (chips) for Exact River Nash 1v1 solver")]
+        river_solver_min_pot: u32,
+        #[arg(long, default_value_t = 36, help = "Stratified public range combos per seat for Exact River Nash 1v1 solver")]
+        river_solver_combos: usize,
+        #[arg(long, default_value_t = 20, help = "DCFR+ iterations for Exact River Nash 1v1 solver")]
+        river_solver_iters: u32,
         #[arg(long, default_value_t = 0, help = "Print top N largest residual hands for forensic variance diagnosis")]
         top_residuals: usize,
     },
@@ -1762,6 +1771,10 @@ fn main() -> Result<(), String> {
             river_vnet_samples,
             turn_vnet_samples,
             flop_vnet_samples,
+            river_solver_samples,
+            river_solver_min_pot,
+            river_solver_combos,
+            river_solver_iters,
             top_residuals,
         } => {
             aivat_audit::run_aivat_audit(aivat_audit::AivatAuditConfig {
@@ -1775,6 +1788,10 @@ fn main() -> Result<(), String> {
                 river_vnet_samples,
                 turn_vnet_samples,
                 flop_vnet_samples,
+                river_solver_samples,
+                river_solver_min_pot,
+                river_solver_combos,
+                river_solver_iters,
                 top_residuals,
             })?;
         }

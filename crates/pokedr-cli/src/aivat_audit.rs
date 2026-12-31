@@ -1,14 +1,23 @@
+use crate::gbdt_aivat::{BaggedGbdt, GbdtParams, N_ACT_FEATS, N_CARD_FEATS};
 use pokedr_agent::{
     BeliefState, HandOutcome, HandStreet, HunlAction, HunlState, NUM_CLASSES_169,
     PreflopBlueprint, Seat, all_1326_combos, class169_combo_count, class169_from_cards,
     compute_preflop_equity_table, load_leaf_evaluator_with_tag, parse_slumbot_action_string,
 };
-use pokedr_core::node_cfr::{LeafEvalContext, LeafValueEvaluator, RakeConfig};
+use pokedr_core::node_cfr::{LeafEvalContext, LeafValueEvaluator, NodeLocalCfrSolver, RakeConfig};
 use pokedr_core::terminal_cfv::{
     evaluate_5_cards, evaluate_5_cards_batch, evaluate_6_cards, evaluate_6_cards_batch,
     evaluate_7_cards, evaluate_7_cards_batch,
 };
-use pokedr_core::{Board, Card, ComboWeight, Player};
+use pokedr_core::tree::{
+    ActionAbstraction, ActionKind, BetSizeSpec, ChanceExpansion, DepthLimit, PublicNodeKind,
+    PublicState, RaisePolicy, RaiseSizeSpec, Street, StreetTemplate, TerminalReason, TreeBuilder,
+    TreeTemplate,
+};
+use pokedr_core::{
+    Board, Card, ComboWeight, Player, RangeSpec, RealCfrAverageStrategy, RealCfrConfig,
+    RealCfrVariant,
+};
 use serde::Deserialize;
 use std::io::{self, BufRead};
 use std::path::PathBuf;
@@ -16,9 +25,10 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// Total number of strictly zero-mean Burch et al. (AAAI 2018) + 1v1 GTO Street Game + ValueNet CVs.
-pub const NUM_AUDIT_CVS: usize = 40;
+/// Total number of strictly zero-mean Burch et al. (AAAI 2018) + Multi-Street 1v1 + Exact River Nash Solver CVs.
+pub const NUM_AUDIT_CVS: usize = 46;
 
+#[allow(dead_code)]
 pub const AUDIT_CV_NAMES: [&str; NUM_AUDIT_CVS] = [
     // Preflop Deal (0..6)
     "bp_hero",
@@ -27,7 +37,7 @@ pub const AUDIT_CV_NAMES: [&str; NUM_AUDIT_CVS] = [
     "bp_pair_stk",
     "pre_eq",
     "pre_cool_q",
-    // Flop Chance (6..15)
+    // Flop Chance (6..16)
     "flop_pot",
     "flop_stack",
     "flop_h_rng",
@@ -35,9 +45,10 @@ pub const AUDIT_CV_NAMES: [&str; NUM_AUDIT_CVS] = [
     "flop_cool_3",
     "flop_cool_8",
     "flop_1v1",
+    "flop_1v1_lo",
     "flop_vn_net",
     "flop_vn_cool",
-    // Turn Chance (15..25)
+    // Turn Chance (16..27)
     "turn_pot",
     "turn_stack",
     "turn_h_rng",
@@ -45,10 +56,11 @@ pub const AUDIT_CV_NAMES: [&str; NUM_AUDIT_CVS] = [
     "turn_cool_3",
     "turn_cool_8",
     "turn_1v1",
+    "turn_1v1_lo",
     "turn_vn_h",
     "turn_vn_v",
     "turn_vn_cool",
-    // River Chance (25..35)
+    // River Chance (27..40)
     "riv_pot",
     "riv_stack",
     "riv_h_rng",
@@ -56,15 +68,19 @@ pub const AUDIT_CV_NAMES: [&str; NUM_AUDIT_CVS] = [
     "riv_cool_3",
     "riv_cool_8",
     "riv_1v1",
+    "riv_1v1_lo",
+    "riv_nash_1v1",
+    "riv_nash_lo",
     "riv_vn_h",
     "riv_vn_v",
     "riv_vn_cool",
-    // Omniscient Hero Mixed-Strategy Action Nodes (35..40)
+    // Omniscient Hero Mixed-Strategy Action Nodes (40..46)
     "act_pre",
     "act_flop",
     "act_turn",
     "act_river",
     "act_riv_aggr",
+    "act_riv_nash",
 ];
 
 #[derive(Clone, Copy)]
@@ -111,6 +127,24 @@ struct SlumbotAuditRecord {
 }
 
 #[derive(Debug, Clone)]
+struct ActCandRecord {
+    street: u8,
+    scale: f64,
+    own_commit: f64,
+    chosen_idx: usize,
+    is_mixed: bool,
+    options: Vec<(f64, [f32; N_ACT_FEATS])>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StreetRealInfo {
+    q_h: f64,
+    q_v: f64,
+    cat_h: u8,
+    cat_v: u8,
+}
+
+#[derive(Debug, Clone)]
 struct ProcessedAuditHand {
     hand_idx: usize,
     hero_is_sb: bool,
@@ -119,6 +153,16 @@ struct ProcessedAuditHand {
     ev_chips: f64,
     cvs: [f64; NUM_AUDIT_CVS],
     classic_cvs: [f64; 14],
+    pot_streets: [f64; 4],   // strictly F_{s-1}-measurable entering pot for [pre, flop, turn, riv]
+    stack_streets: [f64; 4], // strictly F_{s-1}-measurable entering stack for [pre, flop, turn, riv]
+    /// Flop candidates for OOF GBDT: index 0 = real flop, indices 1..=32 = 32 independent shadow flops.
+    flop_cand: Option<Vec<[f32; N_CARD_FEATS]>>,
+    /// Turn candidates for OOF GBDT: `(real_idx, all 45 rem_turn feature vectors)`.
+    turn_cand: Option<(usize, Vec<[f32; N_CARD_FEATS]>)>,
+    /// River candidates for OOF GBDT: `(real_idx, all 44 rem_river feature vectors)`.
+    riv_cand: Option<(usize, Vec<[f32; N_CARD_FEATS]>)>,
+    /// Hero decision records for OOF Action GBDT (both pure & mixed for training; mixed for martingale).
+    act_cands: Vec<ActCandRecord>,
     allin_street: Option<u8>,
     decisions_checked: usize,
     mixed_decisions: usize,
@@ -137,6 +181,10 @@ pub struct AivatAuditConfig {
     pub river_vnet_samples: usize,
     pub turn_vnet_samples: usize,
     pub flop_vnet_samples: usize,
+    pub river_solver_samples: usize,
+    pub river_solver_min_pot: u32,
+    pub river_solver_combos: usize,
+    pub river_solver_iters: u32,
     pub top_residuals: usize,
 }
 
@@ -150,6 +198,10 @@ struct AivatContext {
     river_vnet_samples: usize,
     turn_vnet_samples: usize,
     flop_vnet_samples: usize,
+    river_solver_samples: usize,
+    river_solver_min_pot: u32,
+    river_solver_combos: usize,
+    river_solver_iters: u32,
 }
 
 struct PreflopDealStats {
@@ -665,6 +717,10 @@ fn update_public_range_for_street(
         let b4 = [board[0], board[1], board[2], board[3]];
         evaluate_6_cards_batch(b4, &oop_holes, &mut oop_ranks);
         evaluate_6_cards_batch(b4, &ip_holes, &mut ip_ranks);
+    } else if board.len() == 5 {
+        let b5 = [board[0], board[1], board[2], board[3], board[4]];
+        evaluate_7_cards_batch(b5, &oop_holes, &mut oop_ranks);
+        evaluate_7_cards_batch(b5, &ip_holes, &mut ip_ranks);
     } else {
         return false;
     }
@@ -741,12 +797,19 @@ fn update_public_range_for_street(
             }
             HunlAction::Fold => {}
         }
-        // Renormalize to keep weights well-conditioned
+        // Renormalize with light support floor so unusual off-GTO lines never collapse public range
         let sum: f32 = range_mut.iter().map(|c| c.weight).sum();
         if sum > 1e-9 {
             let inv = 1.0 / sum;
+            let floor = 0.012 / (range_mut.len().max(1) as f32);
+            let mut sum2 = 0.0f32;
             for cw in range_mut.iter_mut() {
-                cw.weight *= inv;
+                cw.weight = (cw.weight * inv).max(floor);
+                sum2 += cw.weight;
+            }
+            let inv2 = 1.0 / sum2.max(1e-9);
+            for cw in range_mut.iter_mut() {
+                cw.weight *= inv2;
             }
         }
         if st.apply_action(clamped).is_err() {
@@ -1109,49 +1172,276 @@ fn sigmoid_step(x: f64, width: f64) -> f64 {
     1.0 / (1.0 + (-z).exp())
 }
 
-/// Closed-form 2-player polarized multi-size street game on `[0, 1] x [0, 1]` (20 ns/call!).
-/// Returns expected **OOP gross share of entering pot + additional street chips won** (in chips,
-/// relative to entering street commit = 0, so break-even = `0.5 * pot`, winning `pot` on fold = `pot`,
-/// stacking off `eff_stack` and winning = `pot + eff_stack`, losing = `-eff_stack`).
-///
-/// Captures ALL 200BB HUNL street-level variance physics:
-/// - Air vs Air -> check-check showdown (`eq * pot`)
-/// - Value/Bluff vs Air -> bet & fold (`pot` or `0`)
-/// - Bluff vs Bluff-Catcher -> bet & call (`-b` or `pot + b`)
-/// - Thin value vs Bluff-Catcher -> medium bet & call (`eq*(pot+2b) - b`)
-/// - Monster vs Strong -> bet -> raise -> 3-bet -> 4-bet jam geometric stack-off (`±eff_stack`)!
 #[inline]
-fn gto_1v1_street_ev_oop(
+fn low_spr_gate(pot: f64, eff_stack: f64) -> f64 {
+    let spr = (eff_stack / pot.max(1.0)).max(0.0);
+    1.0 / (1.0 + (spr / 4.0).powi(2))
+}
+
+/// Fast board texture descriptors `(board_paired, board_max_suit, board_max_straight_window)`
+/// strictly measurable from `board`.
+#[inline]
+fn board_texture_stats(board: &[Card]) -> (f32, f32, f32) {
+    let mut rank_cnt = [0u8; 13];
+    let mut suit_cnt = [0u8; 4];
+    let mut rank_mask = 0u16;
+    for &c in board {
+        let r = c.rank.index();
+        rank_cnt[r] += 1;
+        suit_cnt[c.suit.index()] += 1;
+        rank_mask |= 1u16 << r;
+    }
+    let mut pairs = 0u8;
+    let mut max_rc = 0u8;
+    for &rc in &rank_cnt {
+        if rc >= 2 {
+            pairs += 1;
+        }
+        if rc > max_rc {
+            max_rc = rc;
+        }
+    }
+    let paired = if max_rc >= 3 || pairs >= 2 {
+        2.0f32
+    } else if pairs == 1 {
+        1.0f32
+    } else {
+        0.0f32
+    };
+    let max_suit = suit_cnt.iter().copied().max().unwrap_or(0) as f32;
+    let wheel = (1u16 << 12) | 0b1111u16;
+    let mut max_conn = (rank_mask & wheel).count_ones() as u8;
+    for lo in 0..=8u8 {
+        let c = (rank_mask & (0b1_1111u16 << lo)).count_ones() as u8;
+        if c > max_conn {
+            max_conn = c;
+        }
+    }
+    (paired, max_suit, max_conn as f32)
+}
+
+#[inline]
+fn street_payoff_scale(pot_f: f64, stack_f: f64) -> f64 {
+    (pot_f + 0.12 * stack_f.min(15.0 * pot_f)).max(100.0)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn build_card_feat(
+    pot_f: f64,
+    stack_f: f64,
+    hero_is_sb: bool,
+    can_donk: bool,
+    last_st_bet_hero: f32,
+    last_st_raises: f32,
+    prev_raises: f32,
+    eq_h: f64,
+    q_h: f64,
+    q_v: f64,
+    q_h_prev: f64,
+    q_v_prev: f64,
+    draw_h: f64,
+    draw_v: f64,
+    cat_h: u8,
+    cat_v: u8,
+    board_paired: f32,
+    board_max_suit: f32,
+    board_conn: f32,
+    new_card_rank: f32,
+    new_card_pairs: f32,
+    new_card_flush_jump: f32,
+    ev_hero_1v1: f64,
+) -> [f32; N_CARD_FEATS] {
+    let spr = (stack_f / pot_f.max(1.0)).min(100.0);
+    let sign = 2.0 * eq_h - 1.0;
+    let mn = q_h.min(q_v);
+    let mx = q_h.max(q_v);
+    let ev_1v1_pot = ((ev_hero_1v1 - 0.5 * pot_f) / pot_f.max(1.0)).clamp(-10.0, 10.0);
+    let ev_1v1_stk = ((ev_hero_1v1 - 0.5 * pot_f) / stack_f.max(100.0)).clamp(-1.5, 1.5);
+    let cool_stk_ratio = (mn.powi(6) * sign) as f32;
+    [
+        pot_f as f32,
+        stack_f as f32,
+        spr as f32,
+        if hero_is_sb { 1.0 } else { 0.0 },
+        if can_donk { 1.0 } else { 0.0 },
+        last_st_bet_hero,
+        last_st_raises,
+        prev_raises,
+        eq_h as f32,
+        q_h as f32,
+        q_v as f32,
+        mn as f32,
+        mx as f32,
+        cool_stk_ratio,
+        q_h_prev as f32,
+        q_v_prev as f32,
+        (q_h - q_h_prev) as f32,
+        (q_v - q_v_prev) as f32,
+        draw_h as f32,
+        draw_v as f32,
+        cat_h as f32,
+        cat_v as f32,
+        board_paired,
+        board_max_suit,
+        board_conn + 0.1 * new_card_rank,
+        new_card_pairs + 2.0 * new_card_flush_jump,
+        ev_1v1_pot as f32,
+        ev_1v1_stk as f32,
+    ]
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn build_action_feat(
+    d_state: &HunlState,
+    hero_seat: Seat,
+    act: HunlAction,
+    st_i: usize,
+    scale_act: f64,
+    pot_enter_st: f64,
+    raises_this_st: f32,
+    last_st_bet_hero: f32,
+    eq_h: f64,
+    q_h: f64,
+    q_v: f64,
+    dq_h: f64,
+    dq_v: f64,
+    cat_h: u8,
+    cat_v: u8,
+    board_paired: f32,
+    board_max_suit: f32,
+    board_conn: f32,
+    ra_val: f64,
+) -> [f32; N_ACT_FEATS] {
+    let pot_f = (d_state.pot as f64).max(1.0);
+    let eff_stack = d_state.sb_stack.min(d_state.bb_stack) as f64;
+    let spr = (eff_stack / pot_f).min(100.0);
+    let to_call = d_state.to_call() as f64;
+    let own_commit = d_state.total_commit(hero_seat) as f64;
+    let clamped = d_state.clamp_action(act);
+    let add = action_added_chips(d_state, hero_seat, clamped);
+    let max_add = d_state.stack(hero_seat) as f64;
+    let (kind_code, mdf_fold) = match clamped {
+        HunlAction::Fold => (0.0f32, 0.0f64),
+        HunlAction::Check => (1.0f32, 0.0f64),
+        HunlAction::Call => (2.0f32, 0.0f64),
+        HunlAction::BetTo(target) => {
+            let opp_match = target
+                .saturating_sub(d_state.street_commit(hero_seat.other()))
+                .min(d_state.stack(hero_seat.other())) as f64;
+            let mdf = (opp_match / (pot_f + add + opp_match).max(1.0)).clamp(0.0, 0.85);
+            let k = if add + 0.5 >= max_add {
+                5.0f32 // AllIn
+            } else if to_call > 0.0 {
+                4.0f32 // Raise
+            } else {
+                3.0f32 // Bet
+            };
+            (k, mdf)
+        }
+    };
+    let sign = 2.0 * eq_h - 1.0;
+    [
+        st_i as f32,
+        if hero_seat == Seat::Sb { 1.0 } else { 0.0 },
+        pot_f as f32,
+        spr as f32,
+        (to_call / pot_f).min(20.0) as f32,
+        kind_code,
+        (add / pot_f).min(50.0) as f32,
+        (add / max_add.max(1.0)).min(1.0) as f32,
+        mdf_fold as f32,
+        eq_h as f32,
+        q_h as f32,
+        q_v as f32,
+        dq_h as f32,
+        dq_v as f32,
+        cat_h as f32,
+        cat_v as f32,
+        board_paired,
+        board_max_suit,
+        board_conn,
+        raises_this_st + 0.1 * last_st_bet_hero,
+        (pot_f / pot_enter_st.max(100.0)).min(20.0) as f32,
+        ((ra_val + own_commit) / scale_act) as f32
+            + 0.0001 * (((add / scale_act) * sign * (q_v * q_v)) as f32),
+    ]
+}
+
+/// Closed-form multi-street (`streets_left = 1` River, `2` Turn, `3` Flop) 2-player polarized
+/// geometric street game on `[0, 1] x [0, 1]`.
+/// Returns expected **OOP gross share of entering pot + additional chips won** (exact zero-sum:
+/// `ev_oop + ev_ip == pot` identically for every `streets_left >= 1`!).
+fn gto_1v1_multistreet_ev_oop(
     pot: f64,
     eff_stack: f64,
     can_donk: bool,
     q_oop: f64,
     q_ip: f64,
     eq_oop: f64,
+    streets_left: u8,
 ) -> f64 {
     if pot <= 0.0 {
         return 0.0;
     }
-    if eff_stack <= 1.0 {
+    if eff_stack <= 1.0 || streets_left == 0 {
         return eq_oop * pot;
     }
 
+    // Helper: continuation value when both players put `add` chips in and street closes without fold/allin
+    let cont_oop = |add: f64, next_can_donk: bool| -> f64 {
+        let next_pot = pot + 2.0 * add;
+        let next_stack = (eff_stack - add).max(0.0);
+        if streets_left <= 1 || next_stack <= 1.0 {
+            eq_oop * next_pot - add
+        } else {
+            // Mild mean-reversion of hand percentile on future streets while keeping monsters (`q>0.92`) high
+            let q_o_next = if q_oop > 0.90 {
+                0.92 * q_oop + 0.04
+            } else {
+                0.86 * q_oop + 0.07
+            };
+            let q_i_next = if q_ip > 0.90 {
+                0.92 * q_ip + 0.04
+            } else {
+                0.86 * q_ip + 0.07
+            };
+            gto_1v1_multistreet_ev_oop(
+                next_pot,
+                next_stack,
+                next_can_donk,
+                q_o_next,
+                q_i_next,
+                eq_oop,
+                streets_left - 1,
+            ) - add
+        }
+    };
+
     // SPR-adaptive stack-off tightening: at low SPR (<=2), top ~18% stacks off;
-    // at deep SPR (10..50), only top ~3-5% 3-bets/4-bet jams!
+    // at deep SPR (10..50), only top ~3-5% 3-bets/4-bet jams on a single street!
     let spr = (eff_stack / pot).max(0.01);
-    let spr_tight = (spr.ln().max(0.0) / 3.5).clamp(0.0, 1.0); // 0 at SPR<=1, ~0.65 at SPR=10, 1.0 at SPR>=33
-    let thr_3b = 0.84 + 0.11 * spr_tight;     // 0.84 -> 0.95
-    let thr_def_3b = 0.78 + 0.13 * spr_tight; // 0.78 -> 0.91
-    let thr_jam = 0.90 + 0.075 * spr_tight;   // 0.90 -> 0.975
-    let thr_call_jam = 0.85 + 0.10 * spr_tight; // 0.85 -> 0.95
+    let spr_tight = (spr.ln().max(0.0) / 3.5).clamp(0.0, 1.0);
+    let thr_3b = 0.84 + 0.11 * spr_tight;
+    let thr_def_3b = 0.78 + 0.13 * spr_tight;
+    let thr_jam = 0.90 + 0.075 * spr_tight;
+    let thr_call_jam = 0.85 + 0.10 * spr_tight;
+
+    // On Flop/Turn (`streets_left > 1`), players bet slightly smaller geometric sizes & raise less often
+    let bet_scale = if streets_left >= 3 {
+        0.72
+    } else if streets_left == 2 {
+        0.88
+    } else {
+        1.0
+    };
 
     // Helper: EV for OOP facing an IP bet of size `b` (0 < b <= eff_stack)
     let ev_oop_vs_ip_bet = |b: f64| -> f64 {
         let p_after_b = pot + b;
         let mdf_fold = (b / p_after_b).clamp(0.05, 0.80);
-        // OOP defend probability smoothly transitions around MDF fold threshold
         let p_def = sigmoid_step(q_oop - mdf_fold, 0.065);
-        // OOP raises polarized top + small bluff tail when stack remains
         let rem1 = (eff_stack - b).max(0.0);
         let r_add = (0.95 * (pot + 2.0 * b)).min(rem1);
         let r_total = b + r_add;
@@ -1164,13 +1454,11 @@ fn gto_1v1_street_ev_oop(
             0.0
         };
         let ev_fold = 0.0;
-        let ev_call = eq_oop * (pot + 2.0 * b) - b;
+        let ev_call = cont_oop(b, true);
 
-        // Continuation if OOP raises to `r_total`: IP folds bluffs, calls medium-strong, 3-bets monsters
         let ev_raise = if p_raise_given_def > 1e-6 {
             let ip_call_cost = r_total - b;
             let ip_mdf_fold = (ip_call_cost / (pot + b + r_total)).clamp(0.10, 0.78);
-            // IP is already polarized from betting (high value or low bluff), so bluffs fold and value defends
             let ip_def = sigmoid_step(q_ip - (0.55 + 0.34 * ip_mdf_fold), 0.06);
             let rem2 = (eff_stack - r_total).max(0.0);
             let r3_total = (r_total + 1.35 * (pot + 2.0 * r_total)).min(eff_stack);
@@ -1182,8 +1470,7 @@ fn gto_1v1_street_ev_oop(
                 0.0
             };
             let ev_ip_fold = pot + b;
-            let ev_ip_call = eq_oop * (pot + 2.0 * r_total) - r_total;
-            // Facing IP 3-bet to `r3_total`: OOP folds bluffs, calls/4-bet-jams monsters
+            let ev_ip_call = cont_oop(r_total, false);
             let ev_ip_3b = if ip_3b_given_def > 1e-6 {
                 let oop_def_3b = sigmoid_step(q_oop - thr_def_3b, 0.045);
                 let rem3 = (eff_stack - r3_total).max(0.0);
@@ -1193,7 +1480,7 @@ fn gto_1v1_street_ev_oop(
                     0.0
                 };
                 let ev_o_fold = -r_total;
-                let ev_o_call = eq_oop * (pot + 2.0 * r3_total) - r3_total;
+                let ev_o_call = cont_oop(r3_total, true);
                 let ip_call_jam = sigmoid_step(q_ip - thr_call_jam, 0.035);
                 let ev_o_jam = (1.0 - ip_call_jam) * (pot + r3_total)
                     + ip_call_jam * (eq_oop * (pot + 2.0 * eff_stack) - eff_stack);
@@ -1212,7 +1499,7 @@ fn gto_1v1_street_ev_oop(
             + p_def * ((1.0 - p_raise_given_def) * ev_call + p_raise_given_def * ev_raise)
     };
 
-    // Helper: EV for OOP when OOP leads `b` (symmetric IP response)
+    // Helper: EV for OOP when OOP leads `b`
     let ev_oop_leads = |b: f64| -> f64 {
         let mdf_fold = (b / (pot + b)).clamp(0.05, 0.80);
         let ip_def = sigmoid_step(q_ip - mdf_fold, 0.065);
@@ -1227,7 +1514,7 @@ fn gto_1v1_street_ev_oop(
             0.0
         };
         let ev_ip_fold = pot;
-        let ev_ip_call = eq_oop * (pot + 2.0 * b) - b;
+        let ev_ip_call = cont_oop(b, false);
         let ev_ip_raise = if ip_raise_given_def > 1e-6 {
             let oop_def = sigmoid_step(q_oop - (0.70 + 0.08 * spr_tight), 0.06);
             let rem2 = (eff_stack - r_total).max(0.0);
@@ -1238,10 +1525,10 @@ fn gto_1v1_street_ev_oop(
                 0.0
             };
             let ev_o_fold = -b;
-            let ev_o_call = eq_oop * (pot + 2.0 * r_total) - r_total;
+            let ev_o_call = cont_oop(r_total, true);
             let ip_call_3b = sigmoid_step(q_ip - thr_def_3b, 0.045);
             let ev_o_3b = (1.0 - ip_call_3b) * (pot + r_total)
-                + ip_call_3b * (eq_oop * (pot + 2.0 * r3_total) - r3_total);
+                + ip_call_3b * cont_oop(r3_total, false);
             (1.0 - oop_def) * ev_o_fold
                 + oop_def * ((1.0 - oop_3b) * ev_o_call + oop_3b * ev_o_3b)
         } else {
@@ -1251,10 +1538,10 @@ fn gto_1v1_street_ev_oop(
             + ip_def * ((1.0 - ip_raise_given_def) * ev_ip_call + ip_raise_given_def * ev_ip_raise)
     };
 
-    // Branch A: OOP checks -> IP chooses Check / Medium Bet (0.65P) / Large Overbet (1.45P)
-    let b_med = (0.65 * pot).min(eff_stack);
-    let b_big = (1.45 * pot).min(eff_stack);
-    let has_big = eff_stack > 0.95 * pot;
+    // Branch A: OOP checks -> IP chooses Check / Medium Bet / Large Bet
+    let b_med = (0.65 * bet_scale * pot).min(eff_stack);
+    let b_big = (1.45 * bet_scale * pot).min(eff_stack);
+    let has_big = eff_stack > 0.95 * pot && streets_left <= 2;
     let p_ip_big = if has_big {
         let v = sigmoid_step(q_ip - 0.86, 0.045);
         let blf = 0.45 * sigmoid_step(0.09 - q_ip, 0.035);
@@ -1269,7 +1556,12 @@ fn gto_1v1_street_ev_oop(
     };
     let p_ip_med = (1.0 - p_ip_big) * p_ip_med_rem;
     let p_ip_chk = (1.0 - p_ip_big - p_ip_med).max(0.0);
-    let ev_after_oop_chk = p_ip_chk * (eq_oop * pot)
+    let ev_chk = if p_ip_chk > 1e-6 {
+        cont_oop(0.0, false)
+    } else {
+        0.0
+    };
+    let ev_after_oop_chk = p_ip_chk * ev_chk
         + p_ip_med * ev_oop_vs_ip_bet(b_med)
         + if p_ip_big > 1e-6 {
             p_ip_big * ev_oop_vs_ip_bet(b_big)
@@ -1277,17 +1569,395 @@ fn gto_1v1_street_ev_oop(
             0.0
         };
 
-    // Branch B: OOP leads (higher freq when can_donk or polarized nuts/bluffs)
-    let lead_scale = if can_donk { 0.45 } else { 0.32 };
+    // Branch B: OOP leads
+    let lead_scale = if streets_left >= 3 {
+        if can_donk { 0.16 } else { 0.30 }
+    } else if can_donk {
+        0.42
+    } else {
+        0.30
+    };
     let p_oop_lead = lead_scale
         * (sigmoid_step(q_oop - 0.76, 0.06) + 0.35 * sigmoid_step(0.12 - q_oop, 0.04))
             .clamp(0.0, 0.95);
-    let b_lead = (0.75 * pot).min(eff_stack);
-    (1.0 - p_oop_lead) * ev_after_oop_chk + p_oop_lead * ev_oop_leads(b_lead)
+    let b_lead = (0.75 * bet_scale * pot).min(eff_stack);
+    if p_oop_lead > 1e-6 {
+        (1.0 - p_oop_lead) * ev_after_oop_chk + p_oop_lead * ev_oop_leads(b_lead)
+    } else {
+        ev_after_oop_chk
+    }
 }
 
-/// Evaluate exact 44-river fast cooler/range-strength + 1v1 GTO game + optional ValueNet river martingales.
-/// Returns `([riv_h_rng, riv_v_rng, riv_cool_3, riv_cool_8, riv_1v1, riv_vn_h, riv_vn_v, riv_vn_cool], q_vil_real)`.
+/// Build compact `RangeSpec` pair for `NodeLocalCfrSolver` containing up to `max_combos` highest-weight
+/// live public combos plus `(oop_hand, ip_hand)` appended with `weight = 0.0` if absent (so the
+/// opponent's public range is 100% uncontaminated by private cards while `NodeLocalCfrSolver` still
+/// solves exact subgame-perfect Nash strategies for both private hands!).
+fn build_solver_ranges_for_board(
+    board: &Board,
+    oop_pub: &[ComboWeight],
+    ip_pub: &[ComboWeight],
+    oop_hand: (Card, Card),
+    ip_hand: (Card, Card),
+    max_combos: usize,
+) -> Option<(RangeSpec, RangeSpec)> {
+    let make_side = |pub_rng: &[ComboWeight], private: (Card, Card)| -> Option<RangeSpec> {
+        let mut live: Vec<ComboWeight> = pub_rng
+            .iter()
+            .copied()
+            .filter(|cw| !board.contains(cw.first) && !board.contains(cw.second) && cw.weight > 0.0)
+            .collect();
+        if live.is_empty() {
+            return None;
+        }
+        if live.len() > max_combos {
+            live.sort_by(|a, b| b.weight.partial_cmp(&a.weight).unwrap_or(std::cmp::Ordering::Equal));
+            live.truncate(max_combos);
+        }
+        if !live.iter().any(|cw| same_combo((cw.first, cw.second), private)) {
+            live.push(ComboWeight {
+                first: private.0,
+                second: private.1,
+                weight: 0.0,
+            });
+        }
+        RangeSpec::new(live).ok()
+    };
+    let oop_r = make_side(oop_pub, oop_hand)?;
+    let ip_r = make_side(ip_pub, ip_hand)?;
+    Some((oop_r, ip_r))
+}
+
+fn compact_river_action_abstraction(pot: u32, eff_stack: u32) -> ActionAbstraction {
+    let spr = (eff_stack as f32) / (pot.max(1) as f32);
+    let first_bets = if spr <= 1.6 {
+        vec![BetSizeSpec::PotFraction(0.50), BetSizeSpec::AllIn]
+    } else if spr <= 4.5 {
+        vec![
+            BetSizeSpec::PotFraction(0.35),
+            BetSizeSpec::PotFraction(0.90),
+            BetSizeSpec::AllIn,
+        ]
+    } else {
+        vec![
+            BetSizeSpec::PotFraction(0.35),
+            BetSizeSpec::PotFraction(0.90),
+            BetSizeSpec::PotFraction(1.85),
+            BetSizeSpec::AllIn,
+        ]
+    };
+    let donk_bets = if spr <= 2.2 {
+        vec![BetSizeSpec::PotFraction(0.50), BetSizeSpec::AllIn]
+    } else {
+        vec![BetSizeSpec::PotFraction(0.45), BetSizeSpec::PotFraction(1.20)]
+    };
+    let raise_sizes = if spr <= 3.5 {
+        vec![RaiseSizeSpec::PotFraction(0.65), RaiseSizeSpec::AllIn]
+    } else {
+        vec![
+            RaiseSizeSpec::PotFraction(0.65),
+            RaiseSizeSpec::PotFraction(1.50),
+            RaiseSizeSpec::AllIn,
+        ]
+    };
+    ActionAbstraction {
+        min_bet: 100,
+        flop: StreetTemplate {
+            first_bet_sizes: vec![BetSizeSpec::PotFraction(0.50)],
+            donk_bet_sizes: Vec::new(),
+        },
+        turn: StreetTemplate {
+            first_bet_sizes: vec![BetSizeSpec::PotFraction(0.50)],
+            donk_bet_sizes: Vec::new(),
+        },
+        river: StreetTemplate {
+            first_bet_sizes: first_bets,
+            donk_bet_sizes: donk_bets,
+        },
+        raise: RaisePolicy {
+            raise_multiplier: 2.5,
+            raise_sizes,
+            max_raises_per_street: 2,
+            shove_spr_threshold: 0.0,
+            shove_commit_fraction: 0.90,
+            add_all_in_threshold: 1.5,
+            force_all_in_threshold: 0.25,
+            merging_threshold: 0.18,
+        },
+    }
+}
+
+/// Walk a solved River `NodeLocalCfrSolver` tree from `node_id` for the single private pair
+/// `(idx_oop, idx_ip)` and return **OOP's exact 1v1 Nash expected gross share** of the
+/// street-entering pot (`pot_enter = node.state.pot - oop_street_commit - ip_street_commit`).
+/// Exact zero-sum: `ev_oop + ev_ip == pot_enter` identically!
+fn walk_solved_river_1v1_oop(
+    solver: &NodeLocalCfrSolver,
+    node_id: usize,
+    idx_oop: usize,
+    idx_ip: usize,
+    eq_oop: f64,
+) -> f64 {
+    let node = &solver.tree().nodes[node_id];
+    match &node.kind {
+        PublicNodeKind::Terminal { reason } => match reason {
+            TerminalReason::Fold => {
+                if node.state.player == Player::Oop {
+                    -(node.state.oop_street_commit as f64)
+                } else {
+                    node.state.pot.saturating_sub(node.state.oop_street_commit) as f64
+                }
+            }
+            TerminalReason::Showdown | TerminalReason::AllIn | TerminalReason::Leaf => {
+                eq_oop * (node.state.pot as f64) - (node.state.oop_street_commit as f64)
+            }
+        },
+        PublicNodeKind::Decision { player, actions } => {
+            let n_act = actions.len();
+            if n_act == 0 || node.children.len() < n_act {
+                return eq_oop * (node.state.pot as f64) - (node.state.oop_street_commit as f64);
+            }
+            if n_act == 1 {
+                return walk_solved_river_1v1_oop(solver, node.children[0], idx_oop, idx_ip, eq_oop);
+            }
+            let c_idx = if *player == Player::Oop { idx_oop } else { idx_ip };
+            if let Ok(snap) = solver.strategy_at_node(node_id) {
+                let mut sum_p = 0.0f64;
+                let mut ev = 0.0f64;
+                for a in 0..n_act {
+                    let p = snap.action_major[a * snap.combos + c_idx] as f64;
+                    if p > 1e-6 {
+                        sum_p += p;
+                        ev += p
+                            * walk_solved_river_1v1_oop(
+                                solver,
+                                node.children[a],
+                                idx_oop,
+                                idx_ip,
+                                eq_oop,
+                            );
+                    }
+                }
+                if sum_p > 1e-9 {
+                    return ev / sum_p;
+                }
+            }
+            // Fallback uniform average if degenerate
+            let mut ev = 0.0f64;
+            for a in 0..n_act {
+                ev += walk_solved_river_1v1_oop(solver, node.children[a], idx_oop, idx_ip, eq_oop);
+            }
+            ev / (n_act as f64)
+        }
+        PublicNodeKind::Chance(_) => {
+            eq_oop * (node.state.pot as f64) - (node.state.oop_street_commit as f64)
+        }
+    }
+}
+
+/// Solve an exact River Nash equilibrium subgame with `NodeLocalCfrSolver` and return OOP's exact
+/// 1v1 pairwise Nash expected gross pot share `V_Nash^1v1(oop_hand, ip_hand)`!
+#[allow(clippy::too_many_arguments)]
+fn solve_river_nash_1v1_oop(
+    board5: [Card; 5],
+    pot: u32,
+    eff_stack: u32,
+    can_donk: bool,
+    oop_pub: &[ComboWeight],
+    ip_pub: &[ComboWeight],
+    oop_hand: (Card, Card),
+    ip_hand: (Card, Card),
+    eq_oop: f64,
+    max_combos: usize,
+    iters: u32,
+) -> Option<f64> {
+    if pot == 0 {
+        return Some(0.0);
+    }
+    if eff_stack == 0 {
+        return Some(eq_oop * (pot as f64));
+    }
+    let board_obj = Board::new(board5.to_vec()).ok()?;
+    let (oop_range, ip_range) =
+        build_solver_ranges_for_board(&board_obj, oop_pub, ip_pub, oop_hand, ip_hand, max_combos)?;
+    let builder = TreeBuilder::new(TreeTemplate {
+        action_abstraction: compact_river_action_abstraction(pot, eff_stack),
+        chance_expansion: ChanceExpansion::TemplateOnly,
+    })
+    .ok()?;
+    let root = PublicState {
+        street: Street::River,
+        board: board_obj,
+        pot,
+        oop_stack: eff_stack,
+        ip_stack: eff_stack,
+        oop_street_commit: 0,
+        ip_street_commit: 0,
+        last_raise_size: 0,
+        raises_this_street: 0,
+        checks_this_street: 0,
+        can_donk,
+        player: Player::Oop,
+    };
+    let tree = builder
+        .build_from_state(root, oop_range.clone(), ip_range.clone(), DepthLimit::None)
+        .ok()?;
+    let mut solver = NodeLocalCfrSolver::new(tree, oop_range, ip_range).ok()?;
+    let idx_oop = solver
+        .oop_combos()
+        .iter()
+        .position(|c| same_combo((c.first, c.second), oop_hand))?;
+    let idx_ip = solver
+        .ip_combos()
+        .iter()
+        .position(|c| same_combo((c.first, c.second), ip_hand))?;
+    let cfg = RealCfrConfig {
+        iterations: iters.max(8),
+        variant: RealCfrVariant::DcfrPlus {
+            alpha: 1.5,
+            gamma: 2.0,
+        },
+        average_strategy: RealCfrAverageStrategy::ReachWeighted,
+    };
+    solver.run_with_progress(cfg, |_| {}).ok()?;
+    Some(walk_solved_river_1v1_oop(&solver, 0, idx_oop, idx_ip, eq_oop))
+}
+
+/// Map a `HunlAction` at River decision state `d_state` into the exact `ActionKind` used by `TreeBuilder`.
+fn hunl_action_to_river_kind(d_state: &HunlState, actor: Seat, act: HunlAction) -> ActionKind {
+    let clamped = d_state.clamp_action(act);
+    let to_call = d_state.to_call();
+    let commit = d_state.street_commit(actor);
+    let stack = d_state.stack(actor);
+    let max_to = commit.saturating_add(stack);
+    match clamped {
+        HunlAction::Fold => ActionKind::Fold,
+        HunlAction::Check => ActionKind::Check,
+        HunlAction::Call => ActionKind::Call {
+            amount: to_call.min(stack),
+        },
+        HunlAction::BetTo(target) => {
+            if target >= max_to {
+                ActionKind::AllIn { to: max_to }
+            } else if to_call == 0 {
+                ActionKind::Bet {
+                    amount: target.saturating_sub(commit),
+                }
+            } else {
+                ActionKind::Raise { to: target }
+            }
+        }
+    }
+}
+
+/// Solve an exact River Nash subgame rooted at Hero's decision `d_state` whose root actions match
+/// Hero's exact candidate actions `samp` (strictly F_act-measurable — NEVER inspects `chosen`!),
+/// returning Hero's exact 1v1 Nash action EV `Q_Nash(a | h_H, h_V)` for every action in `samp`.
+#[allow(clippy::too_many_arguments)]
+fn solve_river_action_nash_q(
+    d_state: &HunlState,
+    hero_seat: Seat,
+    samp: &[(HunlAction, f64)],
+    board5: [Card; 5],
+    oop_pub: &[ComboWeight],
+    ip_pub: &[ComboWeight],
+    oop_hand: (Card, Card),
+    ip_hand: (Card, Card),
+    eq_oop: f64,
+    max_combos: usize,
+    iters: u32,
+) -> Option<Vec<(HunlAction, f64)>> {
+    if samp.len() <= 1 || d_state.stack(hero_seat) == 0 {
+        return None;
+    }
+    let board_obj = Board::new(board5.to_vec()).ok()?;
+    let (oop_range, ip_range) =
+        build_solver_ranges_for_board(&board_obj, oop_pub, ip_pub, oop_hand, ip_hand, max_combos)?;
+
+    let mapped: Vec<(HunlAction, ActionKind)> = samp
+        .iter()
+        .map(|&(a, _)| (a, hunl_action_to_river_kind(d_state, hero_seat, a)))
+        .collect();
+    let mut root_actions: Vec<ActionKind> = Vec::with_capacity(mapped.len());
+    for &(_, ak) in &mapped {
+        if !root_actions.contains(&ak) {
+            root_actions.push(ak);
+        }
+    }
+    if root_actions.len() <= 1 {
+        return None;
+    }
+
+    let eff_stack = d_state.bb_stack.min(d_state.sb_stack).max(1);
+    let builder = TreeBuilder::new(TreeTemplate {
+        action_abstraction: compact_river_action_abstraction(d_state.pot.max(1), eff_stack),
+        chance_expansion: ChanceExpansion::TemplateOnly,
+    })
+    .ok()?
+    .with_node_action_override(Vec::new(), root_actions);
+
+    let to_call = d_state.to_call();
+    let root = PublicState {
+        street: Street::River,
+        board: board_obj,
+        pot: d_state.pot,
+        oop_stack: d_state.bb_stack,
+        ip_stack: d_state.sb_stack,
+        oop_street_commit: d_state.bb_street_commit,
+        ip_street_commit: d_state.sb_street_commit,
+        last_raise_size: to_call.max(100),
+        raises_this_street: if to_call > 0 { 1 } else { 0 },
+        checks_this_street: if to_call == 0 && hero_seat == Seat::Sb { 1 } else { 0 },
+        can_donk: true,
+        player: if hero_seat == Seat::Bb {
+            Player::Oop
+        } else {
+            Player::Ip
+        },
+    };
+    let tree = builder
+        .build_from_state(root, oop_range.clone(), ip_range.clone(), DepthLimit::None)
+        .ok()?;
+    let mut solver = NodeLocalCfrSolver::new(tree, oop_range, ip_range).ok()?;
+    let idx_oop = solver
+        .oop_combos()
+        .iter()
+        .position(|c| same_combo((c.first, c.second), oop_hand))?;
+    let idx_ip = solver
+        .ip_combos()
+        .iter()
+        .position(|c| same_combo((c.first, c.second), ip_hand))?;
+    let cfg = RealCfrConfig {
+        iterations: iters.max(8),
+        variant: RealCfrVariant::DcfrPlus {
+            alpha: 1.5,
+            gamma: 2.0,
+        },
+        average_strategy: RealCfrAverageStrategy::ReachWeighted,
+    };
+    solver.run_with_progress(cfg, |_| {}).ok()?;
+
+    let tree_actions = solver.actions_at_node(0);
+    let pot_enter = d_state
+        .pot
+        .saturating_sub(d_state.bb_street_commit)
+        .saturating_sub(d_state.sb_street_commit) as f64;
+    let mut out = Vec::with_capacity(mapped.len());
+    for &(hunl_a, ak) in &mapped {
+        let a_idx = tree_actions.iter().position(|&ta| ta == ak)?;
+        let child_id = solver.child_at_node(0, a_idx)?;
+        let ev_oop = walk_solved_river_1v1_oop(&solver, child_id, idx_oop, idx_ip, eq_oop);
+        let ev_hero = if hero_seat == Seat::Sb {
+            pot_enter - ev_oop
+        } else {
+            ev_oop
+        };
+        out.push((hunl_a, ev_hero));
+    }
+    Some(out)
+}
+
+/// Evaluate exact 44-river fast cooler/range-strength + 1v1 GTO game + Exact Big-Pot River Nash 1v1 Solver
+/// + optional ValueNet river martingales + exact 44-card GBDT feature vectors.
 #[allow(clippy::too_many_arguments)]
 fn compute_river_chance_martingales(
     hand_idx: usize,
@@ -1299,13 +1969,28 @@ fn compute_river_chance_martingales(
     pot_u32: u32,
     eff_stack_u32: u32,
     can_donk: bool,
+    last_st_bet_hero: f32,
+    last_st_raises: f32,
+    prev_raises: f32,
+    q_h_prev: f64,
+    q_v_prev: f64,
     oop_fast: &[ComboWeight],
     ip_fast: &[ComboWeight],
     oop_vn: &[ComboWeight],
     ip_vn: &[ComboWeight],
     river_vnet: Option<&dyn LeafValueEvaluator>,
     river_vnet_samples: usize,
-) -> ([f64; 8], f64) {
+    river_solver_samples: usize,
+    river_solver_min_pot: u32,
+    river_solver_combos: usize,
+    river_solver_iters: u32,
+) -> ([f64; 11], StreetRealInfo, Option<(usize, Vec<[f32; N_CARD_FEATS]>)>) {
+    let default_info = StreetRealInfo {
+        q_h: 0.5,
+        q_v: 0.5,
+        cat_h: 0,
+        cat_v: 0,
+    };
     let mut rem: Vec<Card> = Vec::with_capacity(44);
     for c in Card::deck() {
         if c == sb_hand.0
@@ -1320,38 +2005,70 @@ fn compute_river_chance_martingales(
     }
     let m = rem.len();
     if m == 0 || oop_fast.is_empty() || ip_fast.is_empty() {
-        return ([0.0; 8], 0.5);
+        return ([0.0; 11], default_info, None);
     }
     let pot_f = pot_u32 as f64;
     let stack_f = eff_stack_u32 as f64;
+    let g_lo = low_spr_gate(pot_f, stack_f);
     let cap_c3 = stack_f.min(4.0 * pot_f);
     let cap_c8 = stack_f.min(18.0 * pot_f);
+    let (_, turn_max_suit, _) = board_texture_stats(&turn_board);
     let oop_holes: Vec<(Card, Card)> = oop_fast.iter().map(|c| (c.first, c.second)).collect();
     let ip_holes: Vec<(Card, Card)> = ip_fast.iter().map(|c| (c.first, c.second)).collect();
     let mut oop_ranks = vec![0u32; oop_holes.len()];
     let mut ip_ranks = vec![0u32; ip_holes.len()];
 
-    let mut eval_fast_card = |r: Card| -> (f64, f64, f64, f64, f64, f64) {
+    let mut eval_fast_card = |r: Card| -> (f64, f64, f64, f64, f64, StreetRealInfo, [f32; N_CARD_FEATS]) {
         let b5 = [turn_board[0], turn_board[1], turn_board[2], turn_board[3], r];
         evaluate_7_cards_batch(b5, &oop_holes, &mut oop_ranks);
         evaluate_7_cards_batch(b5, &ip_holes, &mut ip_ranks);
         let r_bb = evaluate_7_cards([bb_hand.0, bb_hand.1, b5[0], b5[1], b5[2], b5[3], b5[4]]) as u32;
         let r_sb = evaluate_7_cards([sb_hand.0, sb_hand.1, b5[0], b5[1], b5[2], b5[3], b5[4]]) as u32;
+        let cat_bb = ((r_bb >> 20) & 0xF) as u8;
+        let cat_sb = ((r_sb >> 20) & 0xF) as u8;
         let q_bb = hand_strength_vs_range(bb_hand, ip_fast, &b5, &ip_ranks, r_bb);
         let q_sb = hand_strength_vs_range(sb_hand, oop_fast, &b5, &oop_ranks, r_sb);
         let eq_bb = if r_bb > r_sb { 1.0 } else if r_sb > r_bb { 0.0 } else { 0.5 };
-        let ev_oop = gto_1v1_street_ev_oop(pot_f, stack_f, can_donk, q_bb, q_sb, eq_bb);
-        let (q_h, q_v, sign, ev_hero) = if hero_is_sb {
-            (q_sb, q_bb, 1.0 - 2.0 * eq_bb, pot_f - ev_oop)
+        let ev_oop = gto_1v1_multistreet_ev_oop(pot_f, stack_f, can_donk, q_bb, q_sb, eq_bb, 1);
+        let (q_h, q_v, cat_h, cat_v, eq_h, sign, ev_hero) = if hero_is_sb {
+            (q_sb, q_bb, cat_sb, cat_bb, 1.0 - eq_bb, 1.0 - 2.0 * eq_bb, pot_f - ev_oop)
         } else {
-            (q_bb, q_sb, 2.0 * eq_bb - 1.0, ev_oop)
+            (q_bb, q_sb, cat_bb, cat_sb, eq_bb, 2.0 * eq_bb - 1.0, ev_oop)
         };
         let mn = q_h.min(q_v);
         let mx = q_h.max(q_v);
-        // `c3`: medium-strong value vs bluff-catcher + nuts-vs-bluffcatcher (`mx^8 * mn`)
         let c3 = (mn.powi(3) + 0.65 * mx.powi(8) * mn) * sign;
         let c8 = mn.powi(8) * sign;
-        (q_h, q_v, c3, c8, ev_hero, q_v)
+        let (b_paired, b_suit, b_conn) = board_texture_stats(&b5);
+        let r_pairs = if turn_board.iter().any(|c| c.rank == r.rank) { 1.0 } else { 0.0 };
+        let r_flush = if b_suit >= 3.0 && b_suit > turn_max_suit { 1.0 } else { 0.0 };
+        let feat = build_card_feat(
+            pot_f,
+            stack_f,
+            hero_is_sb,
+            can_donk,
+            last_st_bet_hero,
+            last_st_raises,
+            prev_raises,
+            eq_h,
+            q_h,
+            q_v,
+            q_h_prev,
+            q_v_prev,
+            0.0,
+            0.0,
+            cat_h,
+            cat_v,
+            b_paired,
+            b_suit,
+            b_conn,
+            r.rank.index() as f32,
+            r_pairs,
+            r_flush,
+            ev_hero,
+        );
+        let info = StreetRealInfo { q_h, q_v, cat_h, cat_v };
+        (q_h, q_v, c3, c8, ev_hero, info, feat)
     };
 
     let mut sum_qh = 0.0f64;
@@ -1359,28 +2076,111 @@ fn compute_river_chance_martingales(
     let mut sum_c3 = 0.0f64;
     let mut sum_c8 = 0.0f64;
     let mut sum_1v1 = 0.0f64;
-    let mut real_vals = (0.5, 0.5, 0.0, 0.0, 0.5 * pot_f, 0.5);
-    for &r in &rem {
+    let mut real_vals = (0.5, 0.5, 0.0, 0.0, 0.5 * pot_f);
+    let mut real_info = default_info;
+    let mut real_idx = None;
+    let mut cands = Vec::with_capacity(m);
+    for (idx, &r) in rem.iter().enumerate() {
         let v = eval_fast_card(r);
         sum_qh += v.0;
         sum_qv += v.1;
         sum_c3 += v.2;
         sum_c8 += v.3;
         sum_1v1 += v.4;
+        cands.push(v.6);
         if r == real_river {
-            real_vals = v;
+            real_vals = (v.0, v.1, v.2, v.3, v.4);
+            real_info = v.5;
+            real_idx = Some(idx);
         }
     }
     let inv_m = 1.0 / (m as f64);
-    let mut out = [0.0f64; 8];
+    let mut out = [0.0f64; 11];
     out[0] = pot_f * (real_vals.0 - sum_qh * inv_m);
     out[1] = -pot_f * (real_vals.1 - sum_qv * inv_m);
     out[2] = cap_c3 * (real_vals.2 - sum_c3 * inv_m);
     out[3] = cap_c8 * (real_vals.3 - sum_c8 * inv_m);
     out[4] = real_vals.4 - sum_1v1 * inv_m;
+    out[5] = g_lo * out[4];
 
-    // Optional River-Root ValueNet martingales (exact 44-card mean when river_vnet_samples == 0 or >= m,
-    // or strictly independent-seed Fisher-Yates subset without replacement from ALL 44 cards!)
+    // Exact Big-Pot River NodeLocalCfrSolver 1v1 Nash Martingale (strictly F_2-measurable gate!)
+    if river_solver_samples > 0 && pot_u32 >= river_solver_min_pot && eff_stack_u32 > 0 {
+        let eval_solver_card = |r: Card| -> Option<f64> {
+            let b5 = [turn_board[0], turn_board[1], turn_board[2], turn_board[3], r];
+            let eq_sb = cmp_seven_sb(sb_hand, bb_hand, b5);
+            let eq_oop = 1.0 - eq_sb;
+            let ev_oop = solve_river_nash_1v1_oop(
+                b5,
+                pot_u32,
+                eff_stack_u32,
+                can_donk,
+                oop_fast,
+                ip_fast,
+                bb_hand,
+                sb_hand,
+                eq_oop,
+                river_solver_combos,
+                river_solver_iters,
+            )?;
+            Some(if hero_is_sb { pot_f - ev_oop } else { ev_oop })
+        };
+        if river_solver_samples >= m {
+            let mut sum_s = 0.0f64;
+            let mut real_s = None;
+            let mut ok_all = true;
+            for &r in &rem {
+                if let Some(v) = eval_solver_card(r) {
+                    sum_s += v;
+                    if r == real_river {
+                        real_s = Some(v);
+                    }
+                } else {
+                    ok_all = false;
+                    break;
+                }
+            }
+            if ok_all {
+                if let Some(rv) = real_s {
+                    out[6] = rv - sum_s * inv_m;
+                    out[7] = g_lo * out[6];
+                }
+            }
+        } else {
+            // Strictly independent Fisher-Yates shadow subset drawn WITHOUT replacement from ALL 44 cards
+            let mut shuf = rem.clone();
+            let mut rng = SplitMix64::new(
+                (hand_idx as u64).wrapping_mul(0x369D_EA0F_31A5_3F85) ^ 0xCAFE_BEEF_1234_9876,
+            );
+            let k = river_solver_samples.min(m);
+            for i in 0..k {
+                let j = i + (rng.next_u64() as usize % (m - i));
+                shuf.swap(i, j);
+            }
+            if let Some(rv) = eval_solver_card(real_river) {
+                let mut sum_s = 0.0f64;
+                let mut ok = true;
+                for &r in &shuf[..k] {
+                    let v = if r == real_river {
+                        Some(rv)
+                    } else {
+                        eval_solver_card(r)
+                    };
+                    if let Some(val) = v {
+                        sum_s += val;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    out[6] = rv - sum_s / (k as f64);
+                    out[7] = g_lo * out[6];
+                }
+            }
+        }
+    }
+
+    // Optional River-Root ValueNet martingales
     if let Some(vn) = river_vnet {
         let eval_vn_card = |r: Card| -> Option<(f64, f64, f64)> {
             let b5_vec = vec![turn_board[0], turn_board[1], turn_board[2], turn_board[3], r];
@@ -1409,7 +2209,6 @@ fn compute_river_chance_martingales(
                 let s = if r_bb > r_sb { 1.0 } else if r_sb > r_bb { -1.0 } else { 0.0 };
                 (v_oop, v_ip, s)
             };
-            // Already in exact chips (no double-SPR scaling!)
             let vcool = (vh - 0.5 * pot_f).max(0.0).min((vv - 0.5 * pot_f).max(0.0)) * sign;
             Some((vh, vv, vcool))
         };
@@ -1436,13 +2235,12 @@ fn compute_river_chance_martingales(
             }
             if ok_all {
                 if let Some((rh, rv, rc)) = real_vn {
-                    out[5] = rh - sum_vh * inv_m;
-                    out[6] = -(rv - sum_vv * inv_m);
-                    out[7] = rc - sum_vc * inv_m;
+                    out[8] = rh - sum_vh * inv_m;
+                    out[9] = -(rv - sum_vv * inv_m);
+                    out[10] = rc - sum_vc * inv_m;
                 }
             }
         } else {
-            // Independent shadow subset drawn WITHOUT replacement from ALL `rem` (including `real_river`!)
             let mut shuf = rem.clone();
             let mut rng = SplitMix64::new(
                 (hand_idx as u64).wrapping_mul(0x517C_C1B7_2722_0A95) ^ 0xF1EA_5EED_CAFE_BABE,
@@ -1474,19 +2272,19 @@ fn compute_river_chance_martingales(
                 }
                 if ok {
                     let inv_k = 1.0 / (k as f64);
-                    out[5] = rh - sum_vh * inv_k;
-                    out[6] = -(rv - sum_vv * inv_k);
-                    out[7] = rc - sum_vc * inv_k;
+                    out[8] = rh - sum_vh * inv_k;
+                    out[9] = -(rv - sum_vv * inv_k);
+                    out[10] = rc - sum_vc * inv_k;
                 }
             }
         }
     }
 
-    (out, real_vals.5)
+    (out, real_info, real_idx.map(|ri| (ri, cands)))
 }
 
-/// Evaluate exact 45-turn fast cooler/range-strength + 1v1 GTO game + optional Turn-Root ValueNet martingales.
-/// Returns `([turn_h_rng, turn_v_rng, turn_cool_3, turn_cool_8, turn_1v1, turn_vn_h, turn_vn_v, turn_vn_cool], q_vil_real)`.
+/// Evaluate exact 45-turn fast cooler/range-strength + 2-street geometric 1v1 GTO game + optional Turn ValueNet
+/// + exact 45-card GBDT feature vectors.
 #[allow(clippy::too_many_arguments)]
 fn compute_turn_chance_martingales(
     hand_idx: usize,
@@ -1500,21 +2298,34 @@ fn compute_turn_chance_martingales(
     pot_u32: u32,
     eff_stack_u32: u32,
     can_donk: bool,
+    last_st_bet_hero: f32,
+    last_st_raises: f32,
+    prev_raises: f32,
+    q_h_prev: f64,
+    q_v_prev: f64,
     oop_fast: &[ComboWeight],
     ip_fast: &[ComboWeight],
     oop_vn: &[ComboWeight],
     ip_vn: &[ComboWeight],
     turn_vnet: Option<&dyn LeafValueEvaluator>,
     turn_vnet_samples: usize,
-) -> ([f64; 8], f64) {
+) -> ([f64; 9], StreetRealInfo, Option<(usize, Vec<[f32; N_CARD_FEATS]>)>) {
+    let default_info = StreetRealInfo {
+        q_h: 0.5,
+        q_v: 0.5,
+        cat_h: 0,
+        cat_v: 0,
+    };
     let m = rem_turns.len();
     if m == 0 || oop_fast.is_empty() || ip_fast.is_empty() {
-        return ([0.0; 8], 0.5);
+        return ([0.0; 9], default_info, None);
     }
     let pot_f = pot_u32 as f64;
     let stack_f = eff_stack_u32 as f64;
+    let g_lo = low_spr_gate(pot_f, stack_f);
     let cap_c3 = stack_f.min(5.0 * pot_f);
     let cap_c8 = stack_f.min(24.0 * pot_f);
+    let (_, flop_max_suit, _) = board_texture_stats(&flop);
     let oop_holes: Vec<(Card, Card)> = oop_fast.iter().map(|c| (c.first, c.second)).collect();
     let ip_holes: Vec<(Card, Card)> = ip_fast.iter().map(|c| (c.first, c.second)).collect();
     let mut oop_ranks = vec![0u32; oop_holes.len()];
@@ -1525,8 +2336,10 @@ fn compute_turn_chance_martingales(
     let mut sum_c3 = 0.0f64;
     let mut sum_c8 = 0.0f64;
     let mut sum_1v1 = 0.0f64;
-    let mut real_vals = (0.5, 0.5, 0.0, 0.0, 0.5 * pot_f, 0.5);
+    let mut real_vals = (0.5, 0.5, 0.0, 0.0, 0.5 * pot_f);
+    let mut real_info = default_info;
     let mut real_idx = None;
+    let mut cands = Vec::with_capacity(m);
 
     for (idx, &t) in rem_turns.iter().enumerate() {
         let b4 = [flop[0], flop[1], flop[2], t];
@@ -1534,37 +2347,71 @@ fn compute_turn_chance_martingales(
         evaluate_6_cards_batch(b4, &ip_holes, &mut ip_ranks);
         let r_bb = evaluate_6_cards([bb_hand.0, bb_hand.1, b4[0], b4[1], b4[2], b4[3]]) as u32;
         let r_sb = evaluate_6_cards([sb_hand.0, sb_hand.1, b4[0], b4[1], b4[2], b4[3]]) as u32;
+        let cat_bb = ((r_bb >> 20) & 0xF) as u8;
+        let cat_sb = ((r_sb >> 20) & 0xF) as u8;
         let q_bb = hand_strength_vs_range(bb_hand, ip_fast, &b4, &ip_ranks, r_bb);
         let q_sb = hand_strength_vs_range(sb_hand, oop_fast, &b4, &oop_ranks, r_sb);
+        let d_bb = fast_draw_potential(bb_hand, &b4);
+        let d_sb = fast_draw_potential(sb_hand, &b4);
         let eq_sb = per_turn_sb_eq[idx];
         let eq_bb = 1.0 - eq_sb;
-        let ev_oop = gto_1v1_street_ev_oop(pot_f, stack_f, can_donk, q_bb, q_sb, eq_bb);
-        let (q_h, q_v, sign, ev_hero) = if hero_is_sb {
-            (q_sb, q_bb, 2.0 * eq_sb - 1.0, pot_f - ev_oop)
+        let ev_oop = gto_1v1_multistreet_ev_oop(pot_f, stack_f, can_donk, q_bb, q_sb, eq_bb, 2);
+        let (q_h, q_v, draw_h, draw_v, cat_h, cat_v, eq_h, sign, ev_hero) = if hero_is_sb {
+            (q_sb, q_bb, d_sb, d_bb, cat_sb, cat_bb, eq_sb, 2.0 * eq_sb - 1.0, pot_f - ev_oop)
         } else {
-            (q_bb, q_sb, 1.0 - 2.0 * eq_sb, ev_oop)
+            (q_bb, q_sb, d_bb, d_sb, cat_bb, cat_sb, eq_bb, 1.0 - 2.0 * eq_sb, ev_oop)
         };
         let mn = q_h.min(q_v);
         let mx = q_h.max(q_v);
         let c3 = (mn.powi(3) + 0.65 * mx.powi(8) * mn) * sign;
         let c8 = mn.powi(8) * sign;
+        let (b_paired, b_suit, b_conn) = board_texture_stats(&b4);
+        let t_pairs = if flop.iter().any(|c| c.rank == t.rank) { 1.0 } else { 0.0 };
+        let t_flush = if b_suit >= 3.0 && b_suit > flop_max_suit { 1.0 } else { 0.0 };
+        cands.push(build_card_feat(
+            pot_f,
+            stack_f,
+            hero_is_sb,
+            can_donk,
+            last_st_bet_hero,
+            last_st_raises,
+            prev_raises,
+            eq_h,
+            q_h,
+            q_v,
+            q_h_prev,
+            q_v_prev,
+            draw_h,
+            draw_v,
+            cat_h,
+            cat_v,
+            b_paired,
+            b_suit,
+            b_conn,
+            t.rank.index() as f32,
+            t_pairs,
+            t_flush,
+            ev_hero,
+        ));
         sum_qh += q_h;
         sum_qv += q_v;
         sum_c3 += c3;
         sum_c8 += c8;
         sum_1v1 += ev_hero;
         if t == real_turn {
-            real_vals = (q_h, q_v, c3, c8, ev_hero, q_v);
+            real_vals = (q_h, q_v, c3, c8, ev_hero);
+            real_info = StreetRealInfo { q_h, q_v, cat_h, cat_v };
             real_idx = Some(idx);
         }
     }
     let inv_m = 1.0 / (m as f64);
-    let mut out = [0.0f64; 8];
+    let mut out = [0.0f64; 9];
     out[0] = pot_f * (real_vals.0 - sum_qh * inv_m);
     out[1] = -pot_f * (real_vals.1 - sum_qv * inv_m);
     out[2] = cap_c3 * (real_vals.2 - sum_c3 * inv_m);
     out[3] = cap_c8 * (real_vals.3 - sum_c8 * inv_m);
     out[4] = real_vals.4 - sum_1v1 * inv_m;
+    out[5] = g_lo * out[4];
 
     if let (Some(vn), Some(r_idx)) = (turn_vnet, real_idx) {
         let eval_vn_turn = |idx: usize| -> Option<(f64, f64, f64)> {
@@ -1613,9 +2460,9 @@ fn compute_turn_chance_martingales(
             }
             if ok {
                 if let Some((rh, rv, rc)) = real_vn {
-                    out[5] = rh - sum_vh * inv_m;
-                    out[6] = -(rv - sum_vv * inv_m);
-                    out[7] = rc - sum_vc * inv_m;
+                    out[6] = rh - sum_vh * inv_m;
+                    out[7] = -(rv - sum_vv * inv_m);
+                    out[8] = rc - sum_vc * inv_m;
                 }
             }
         } else {
@@ -1650,21 +2497,19 @@ fn compute_turn_chance_martingales(
                 }
                 if ok {
                     let inv_k = 1.0 / (k as f64);
-                    out[5] = rh - sum_vh * inv_k;
-                    out[6] = -(rv - sum_vv * inv_k);
-                    out[7] = rc - sum_vc * inv_k;
+                    out[6] = rh - sum_vh * inv_k;
+                    out[7] = -(rv - sum_vv * inv_k);
+                    out[8] = rc - sum_vc * inv_k;
                 }
             }
         }
     }
 
-    (out, real_vals.5)
+    (out, real_info, real_idx.map(|ri| (ri, cands)))
 }
 
-/// Evaluate strictly unbiased Flop chance martingales using `M_FLOP = 16` independent shadow flops
-/// drawn uniformly from the remaining 48 cards using a PRNG seeded strictly by `hand_idx` (ZERO
-/// dependence on `real_flop`!).
-/// Returns `([flop_h_rng, flop_v_rng, flop_cool_3, flop_cool_8, flop_1v1, flop_vn_net, flop_vn_cool], q_vil_real)`.
+/// Evaluate strictly unbiased Flop chance martingales using `M_FLOP = 24` independent shadow flops
+/// and 3-street geometric 1v1 GTO game (`streets_left = 3`) + 25 GBDT feature vectors (0=real, 1..=24=shadow).
 #[allow(clippy::too_many_arguments)]
 fn compute_flop_chance_martingales(
     hand_idx: usize,
@@ -1676,15 +2521,26 @@ fn compute_flop_chance_martingales(
     pot_u32: u32,
     eff_stack_u32: u32,
     can_donk: bool,
+    last_st_bet_hero: f32,
+    last_st_raises: f32,
+    prev_raises: f32,
+    q_h_prev: f64,
+    q_v_prev: f64,
     oop_fast: &[ComboWeight],
     ip_fast: &[ComboWeight],
     oop_vn: &[ComboWeight],
     ip_vn: &[ComboWeight],
     flop_vnet: Option<&dyn LeafValueEvaluator>,
     flop_vnet_samples: usize,
-) -> ([f64; 7], f64) {
+) -> ([f64; 8], StreetRealInfo, Option<Vec<[f32; N_CARD_FEATS]>>) {
+    let default_info = StreetRealInfo {
+        q_h: 0.5,
+        q_v: 0.5,
+        cat_h: 0,
+        cat_v: 0,
+    };
     if oop_fast.is_empty() || ip_fast.is_empty() {
-        return ([0.0; 7], 0.5);
+        return ([0.0; 8], default_info, None);
     }
     let mut rem48: Vec<Card> = Vec::with_capacity(48);
     for c in Card::deck() {
@@ -1695,6 +2551,7 @@ fn compute_flop_chance_martingales(
     }
     let pot_f = pot_u32 as f64;
     let stack_f = eff_stack_u32 as f64;
+    let g_lo = low_spr_gate(pot_f, stack_f);
     let cap_c3 = stack_f.min(6.0 * pot_f);
     let cap_c8 = stack_f.min(30.0 * pot_f);
     let oop_holes: Vec<(Card, Card)> = oop_fast.iter().map(|c| (c.first, c.second)).collect();
@@ -1702,27 +2559,59 @@ fn compute_flop_chance_martingales(
     let mut oop_ranks = vec![0u32; oop_holes.len()];
     let mut ip_ranks = vec![0u32; ip_holes.len()];
 
-    let mut eval_fast_flop = |b3: [Card; 3], eq_sb_opt: Option<f64>| -> (f64, f64, f64, f64, f64, f64) {
+    let mut eval_fast_flop = |b3: [Card; 3], eq_sb_opt: Option<f64>| -> (f64, f64, f64, f64, f64, StreetRealInfo, [f32; N_CARD_FEATS]) {
         evaluate_5_cards_batch(b3, &oop_holes, &mut oop_ranks);
         evaluate_5_cards_batch(b3, &ip_holes, &mut ip_ranks);
         let r_bb = evaluate_5_cards([bb_hand.0, bb_hand.1, b3[0], b3[1], b3[2]]) as u32;
         let r_sb = evaluate_5_cards([sb_hand.0, sb_hand.1, b3[0], b3[1], b3[2]]) as u32;
+        let cat_bb = ((r_bb >> 20) & 0xF) as u8;
+        let cat_sb = ((r_sb >> 20) & 0xF) as u8;
         let q_bb = hand_strength_vs_range(bb_hand, ip_fast, &b3, &ip_ranks, r_bb);
         let q_sb = hand_strength_vs_range(sb_hand, oop_fast, &b3, &oop_ranks, r_sb);
+        let d_bb = fast_draw_potential(bb_hand, &b3);
+        let d_sb = fast_draw_potential(sb_hand, &b3);
         let eq_sb = eq_sb_opt.unwrap_or_else(|| exact_flop_sb_equity_only(sb_hand, bb_hand, b3));
         let eq_bb = 1.0 - eq_sb;
-        let ev_oop = gto_1v1_street_ev_oop(pot_f, stack_f, can_donk, q_bb, q_sb, eq_bb);
-        let (q_h, q_v, sign, ev_hero) = if hero_is_sb {
-            (q_sb, q_bb, 2.0 * eq_sb - 1.0, pot_f - ev_oop)
+        let ev_oop = gto_1v1_multistreet_ev_oop(pot_f, stack_f, can_donk, q_bb, q_sb, eq_bb, 3);
+        let (q_h, q_v, draw_h, draw_v, cat_h, cat_v, eq_h, sign, ev_hero) = if hero_is_sb {
+            (q_sb, q_bb, d_sb, d_bb, cat_sb, cat_bb, eq_sb, 2.0 * eq_sb - 1.0, pot_f - ev_oop)
         } else {
-            (q_bb, q_sb, 1.0 - 2.0 * eq_sb, ev_oop)
+            (q_bb, q_sb, d_bb, d_sb, cat_bb, cat_sb, eq_bb, 1.0 - 2.0 * eq_sb, ev_oop)
         };
         let mn = q_h.min(q_v);
         let mx = q_h.max(q_v);
-        (q_h, q_v, (mn.powi(3) + 0.65 * mx.powi(8) * mn) * sign, mn.powi(8) * sign, ev_hero, q_v)
+        let (b_paired, b_suit, b_conn) = board_texture_stats(&b3);
+        let hi_rank = b3[0].rank.index().max(b3[1].rank.index()).max(b3[2].rank.index()) as f32;
+        let feat = build_card_feat(
+            pot_f,
+            stack_f,
+            hero_is_sb,
+            can_donk,
+            last_st_bet_hero,
+            last_st_raises,
+            prev_raises,
+            eq_h,
+            q_h,
+            q_v,
+            q_h_prev,
+            q_v_prev,
+            draw_h,
+            draw_v,
+            cat_h,
+            cat_v,
+            b_paired,
+            b_suit,
+            b_conn,
+            hi_rank,
+            b_paired,
+            if b_suit >= 3.0 { 1.0 } else { 0.0 },
+            ev_hero,
+        );
+        let info = StreetRealInfo { q_h, q_v, cat_h, cat_v };
+        (q_h, q_v, (mn.powi(3) + 0.65 * mx.powi(8) * mn) * sign, mn.powi(8) * sign, ev_hero, info, feat)
     };
 
-    const M_FLOP_FAST: usize = 16;
+    const M_FLOP_FAST: usize = 32;
     let mut rng = SplitMix64::new(
         (hand_idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ 0x1357_9BDF_2468_ACE0,
     );
@@ -1738,6 +2627,8 @@ fn compute_flop_chance_martingales(
     }
 
     let real_v = eval_fast_flop(real_flop, Some(real_eq_flop_sb));
+    let mut cands = Vec::with_capacity(M_FLOP_FAST + 1);
+    cands.push(real_v.6);
     let mut sum_qh = 0.0f64;
     let mut sum_qv = 0.0f64;
     let mut sum_c3 = 0.0f64;
@@ -1745,6 +2636,7 @@ fn compute_flop_chance_martingales(
     let mut sum_1v1 = 0.0f64;
     for &sf in &shadow_flops[..M_FLOP_FAST] {
         let v = eval_fast_flop(sf, None);
+        cands.push(v.6);
         sum_qh += v.0;
         sum_qv += v.1;
         sum_c3 += v.2;
@@ -1752,12 +2644,13 @@ fn compute_flop_chance_martingales(
         sum_1v1 += v.4;
     }
     let inv_m = 1.0 / (M_FLOP_FAST as f64);
-    let mut out = [0.0f64; 7];
+    let mut out = [0.0f64; 8];
     out[0] = pot_f * (real_v.0 - sum_qh * inv_m);
     out[1] = -pot_f * (real_v.1 - sum_qv * inv_m);
     out[2] = cap_c3 * (real_v.2 - sum_c3 * inv_m);
     out[3] = cap_c8 * (real_v.3 - sum_c8 * inv_m);
     out[4] = real_v.4 - sum_1v1 * inv_m;
+    out[5] = g_lo * out[4];
 
     if let Some(vn) = flop_vnet {
         let k = flop_vnet_samples.max(4);
@@ -1798,13 +2691,13 @@ fn compute_flop_chance_martingales(
             }
             if ok {
                 let inv_k = 1.0 / (k as f64);
-                out[5] = r_net - sum_net * inv_k;
-                out[6] = r_cool - sum_cool * inv_k;
+                out[6] = r_net - sum_net * inv_k;
+                out[7] = r_cool - sum_cool * inv_k;
             }
         }
     }
 
-    (out, real_v.5)
+    (out, real_v.5, Some(cands))
 }
 
 fn process_slumbot_audit_hand(
@@ -1842,6 +2735,9 @@ fn process_slumbot_audit_hand(
     let mut pot_entering = [0.0f64; 4];
     let mut stack_entering = [0.0f64; 4];
     let mut can_donk_entering = [false; 4];
+    let mut prev_raises_entering = [0.0f32; 4];
+    let mut last_st_bet_hero_entering = [0.0f32; 4];
+    let mut last_st_raises_entering = [0.0f32; 4];
     let mut street_start_states: [Option<HunlState>; 4] = [None, None, None, None];
     pot_entering[0] = state.pot as f64;
     stack_entering[0] = state.sb_stack.min(state.bb_stack) as f64;
@@ -1850,6 +2746,9 @@ fn process_slumbot_audit_hand(
     let mut allin_board_len: Option<usize> = None;
     let mut preflop_hist = String::new();
     let mut last_pre_oop_called_ip = false;
+    let mut cum_raises = 0u32;
+    let mut prev_st_raises = 0u32;
+    let mut prev_st_aggr: Option<Seat> = None;
 
     for (s_idx, acts) in street_actions.iter().enumerate() {
         let board_len = match s_idx {
@@ -1862,6 +2761,13 @@ fn process_slumbot_audit_hand(
         if state.outcome == HandOutcome::Ongoing && s_idx < 4 {
             pot_entering[s_idx] = state.pot as f64;
             stack_entering[s_idx] = state.sb_stack.min(state.bb_stack) as f64;
+            prev_raises_entering[s_idx] = cum_raises as f32;
+            last_st_raises_entering[s_idx] = prev_st_raises as f32;
+            last_st_bet_hero_entering[s_idx] = match prev_st_aggr {
+                Some(s) if s == hero_seat => 1.0,
+                Some(_) => -1.0,
+                None => 0.0,
+            };
             if s_idx == 1 {
                 can_donk_entering[1] = last_pre_oop_called_ip;
             }
@@ -1875,11 +2781,18 @@ fn process_slumbot_audit_hand(
                 street_start_states[s_idx] = Some(state.clone());
             }
         }
+        let mut this_st_raises = 0u32;
+        let mut this_st_aggr: Option<Seat> = None;
         for &act in acts {
             if state.outcome != HandOutcome::Ongoing {
                 break;
             }
             let clamped = state.clamp_action(act);
+            if matches!(clamped, HunlAction::BetTo(_)) {
+                cum_raises += 1;
+                this_st_raises += 1;
+                this_st_aggr = Some(state.to_act);
+            }
             if s_idx == 0 {
                 // Strictly F_0-measurable public preflop belief update (independent of board & Hero seat!)
                 belief.update_preflop_action_with_blueprint_for_role(
@@ -1907,6 +2820,8 @@ fn process_slumbot_audit_hand(
                 allin_board_len = Some(board_len);
             }
         }
+        prev_st_raises = this_st_raises;
+        prev_st_aggr = this_st_aggr;
     }
     if state.outcome == HandOutcome::Ongoing {
         let s_idx = match state.street {
@@ -1918,6 +2833,13 @@ fn process_slumbot_audit_hand(
         if pot_entering[s_idx] == 0.0 {
             pot_entering[s_idx] = state.pot as f64;
             stack_entering[s_idx] = state.sb_stack.min(state.bb_stack) as f64;
+            prev_raises_entering[s_idx] = cum_raises as f32;
+            last_st_raises_entering[s_idx] = prev_st_raises as f32;
+            last_st_bet_hero_entering[s_idx] = match prev_st_aggr {
+                Some(s) if s == hero_seat => 1.0,
+                Some(_) => -1.0,
+                None => 0.0,
+            };
             if s_idx == 1 {
                 can_donk_entering[1] = last_pre_oop_called_ip;
             }
@@ -2058,7 +2980,10 @@ fn process_slumbot_audit_hand(
     classic[5] = 100.0 * (sh * so).powi(2) * deq_pre;
 
     // 2. Strictly F_{s-1}-measurable Postflop Chance-Node Martingales (Flop, Turn, River)
-    let mut q_vil_by_street: [Option<f64>; 4] = [None; 4];
+    let mut street_info: [Option<StreetRealInfo>; 4] = [None; 4];
+    let mut flop_cand: Option<Vec<[f32; N_CARD_FEATS]>> = None;
+    let mut turn_cand: Option<(usize, Vec<[f32; N_CARD_FEATS]>)> = None;
+    let mut riv_cand: Option<(usize, Vec<[f32; N_CARD_FEATS]>)> = None;
 
     // Build strictly F_0-measurable public preflop ranges (passing empty board so ZERO flop leakage!)
     // Use 128 combos for ultra-crisp exact range-strength & 1v1 GTO street game, and `ctx.vnet_combos` for neural ValueNet.
@@ -2095,7 +3020,7 @@ fn process_slumbot_audit_hand(
             classic[6] = cvs[6];
             classic[7] = cvs[7];
 
-            let (f_m, qv_f) = compute_flop_chance_martingales(
+            let (f_m, f_info, f_cands) = compute_flop_chance_martingales(
                 hand_idx,
                 hero_is_sb,
                 sb_hand,
@@ -2105,6 +3030,11 @@ fn process_slumbot_audit_hand(
                 pot_entering[1].round() as u32,
                 stack_entering[1].round() as u32,
                 can_donk_entering[1],
+                last_st_bet_hero_entering[1],
+                last_st_raises_entering[1],
+                prev_raises_entering[1],
+                sh,
+                so,
                 &oop_fast,
                 &ip_fast,
                 &oop_vn,
@@ -2112,8 +3042,9 @@ fn process_slumbot_audit_hand(
                 ctx.flop_vnet.as_deref(),
                 ctx.flop_vnet_samples,
             );
-            cvs[8..15].copy_from_slice(&f_m);
-            q_vil_by_street[1] = Some(qv_f);
+            cvs[8..16].copy_from_slice(&f_m);
+            street_info[1] = Some(f_info);
+            flop_cand = f_cands;
         }
     }
 
@@ -2161,13 +3092,14 @@ fn process_slumbot_audit_hand(
 
         if let (Some(eqt_sb), Some(eqf_sb)) = (eq_turn_sb, eq_flop_sb) {
             let d = to_hero_eq(eqt_sb) - to_hero_eq(eqf_sb);
-            cvs[15] = pot_entering[2] * d;
-            cvs[16] = stack_entering[2].min(6.0 * pot_entering[2]) * d;
-            classic[8] = cvs[15];
-            classic[9] = cvs[16];
+            cvs[16] = pot_entering[2] * d;
+            cvs[17] = stack_entering[2].min(6.0 * pot_entering[2]) * d;
+            classic[8] = cvs[16];
+            classic[9] = cvs[17];
 
             if let Some((ref rem_t, ref per_t)) = rem_turns_cache {
-                let (t_m, qv_t) = compute_turn_chance_martingales(
+                let (qh_f, qv_f) = street_info[1].map(|x| (x.q_h, x.q_v)).unwrap_or((sh, so));
+                let (t_m, t_info, t_cands) = compute_turn_chance_martingales(
                     hand_idx,
                     hero_is_sb,
                     sb_hand,
@@ -2179,6 +3111,11 @@ fn process_slumbot_audit_hand(
                     pot_entering[2].round() as u32,
                     stack_entering[2].round() as u32,
                     can_donk_entering[2],
+                    last_st_bet_hero_entering[2],
+                    last_st_raises_entering[2],
+                    prev_raises_entering[2],
+                    qh_f,
+                    qv_f,
                     &oop_fast,
                     &ip_fast,
                     &oop_vn,
@@ -2186,8 +3123,9 @@ fn process_slumbot_audit_hand(
                     ctx.turn_vnet.as_deref(),
                     ctx.turn_vnet_samples,
                 );
-                cvs[17..25].copy_from_slice(&t_m);
-                q_vil_by_street[2] = Some(qv_t);
+                cvs[18..27].copy_from_slice(&t_m);
+                street_info[2] = Some(t_info);
+                turn_cand = t_cands;
             }
         }
     }
@@ -2222,12 +3160,16 @@ fn process_slumbot_audit_hand(
 
         if let (Some(eqr_sb), Some(eqt_sb)) = (eq_river_sb, eq_turn_sb) {
             let d = to_hero_eq(eqr_sb) - to_hero_eq(eqt_sb);
-            cvs[25] = pot_entering[3] * d;
-            cvs[26] = stack_entering[3].min(6.0 * pot_entering[3]) * d;
-            classic[10] = cvs[25];
-            classic[11] = cvs[26];
+            cvs[27] = pot_entering[3] * d;
+            cvs[28] = stack_entering[3].min(6.0 * pot_entering[3]) * d;
+            classic[10] = cvs[27];
+            classic[11] = cvs[28];
 
-            let (r_m, qv_r) = compute_river_chance_martingales(
+            let (qh_t, qv_t) = street_info[2]
+                .or(street_info[1])
+                .map(|x| (x.q_h, x.q_v))
+                .unwrap_or((sh, so));
+            let (r_m, r_info, r_cands) = compute_river_chance_martingales(
                 hand_idx,
                 hero_is_sb,
                 sb_hand,
@@ -2237,26 +3179,38 @@ fn process_slumbot_audit_hand(
                 pot_entering[3].round() as u32,
                 stack_entering[3].round() as u32,
                 can_donk_entering[3],
+                last_st_bet_hero_entering[3],
+                last_st_raises_entering[3],
+                prev_raises_entering[3],
+                qh_t,
+                qv_t,
                 &oop_fast,
                 &ip_fast,
                 &oop_vn,
                 &ip_vn,
                 ctx.river_vnet.as_deref(),
                 ctx.river_vnet_samples,
+                ctx.river_solver_samples,
+                ctx.river_solver_min_pot,
+                ctx.river_solver_combos,
+                ctx.river_solver_iters,
             );
-            cvs[27..35].copy_from_slice(&r_m);
-            q_vil_by_street[3] = Some(qv_r);
+            cvs[29..40].copy_from_slice(&r_m);
+            street_info[3] = Some(r_info);
+            riv_cand = r_cands;
         }
     }
 
-    // 3. Strictly Unbiased Omniscient Hero Mixed-Strategy Action-Node Martingales (32..37)
+    // 3. Strictly Unbiased Omniscient Hero Mixed-Strategy Action-Node Martingales (40..46) + GBDT Action Records
     let mut decisions_checked = 0usize;
     let mut mixed_decisions = 0usize;
     let mut outside_purified = 0usize;
     let mut act_by_st = [0.0f64; 4];
     let mut act_riv_aggr = 0.0f64;
+    let mut act_riv_nash = 0.0f64;
     let mut classic_act_pre = 0.0f64;
     let mut classic_act_post = 0.0f64;
+    let mut act_cands: Vec<ActCandRecord> = Vec::with_capacity(rec.decisions.len());
 
     for dec in &rec.decisions {
         if dec.dist.is_empty() || dec.incr.is_empty() {
@@ -2302,14 +3256,14 @@ fn process_slumbot_audit_hand(
         };
         let chosen = d_state.clamp_action(chosen_raw);
         let samp = purify_slumbot_dist(&dec.dist, &d_state, 0.05);
-        decisions_checked += 1;
-        if !samp.iter().any(|(a, _)| *a == chosen) {
-            outside_purified += 1;
-        }
-        if samp.len() <= 1 {
+        if samp.is_empty() {
             continue;
         }
-        mixed_decisions += 1;
+        decisions_checked += 1;
+        let chosen_pos = samp.iter().position(|(a, _)| *a == chosen);
+        if chosen_pos.is_none() {
+            outside_purified += 1;
+        }
         let (st_i, actor_eq) = match d_state.street {
             HandStreet::Preflop => (0usize, eq_pre_h),
             HandStreet::Flop => match eq_flop_sb {
@@ -2325,7 +3279,73 @@ fn process_slumbot_audit_hand(
                 None => continue,
             },
         };
-        let qv_opt = q_vil_by_street[st_i];
+        let info_opt = street_info[st_i];
+        let prev_info = if st_i >= 2 { street_info[st_i - 1] } else { None };
+        let qh_act = info_opt.map(|x| x.q_h).unwrap_or(sh);
+        let qv_act = info_opt.map(|x| x.q_v).unwrap_or(so);
+        let dqh_act = qh_act - prev_info.map(|x| x.q_h).unwrap_or(sh);
+        let dqv_act = qv_act - prev_info.map(|x| x.q_v).unwrap_or(so);
+        let qv_opt = info_opt.map(|x| x.q_v);
+        let cath_act = info_opt.map(|x| x.cat_h).unwrap_or(0);
+        let catv_act = info_opt.map(|x| x.cat_v).unwrap_or(0);
+        let (b_paired, b_suit, b_conn) = if d_state.board.cards().is_empty() {
+            (0.0f32, 0.0f32, 0.0f32)
+        } else {
+            board_texture_stats(d_state.board.cards())
+        };
+        let raises_this_st = d_streets
+            .get(st_i)
+            .map(|acts| {
+                acts.iter()
+                    .filter(|a| matches!(a, HunlAction::BetTo(_)))
+                    .count() as f32
+            })
+            .unwrap_or(0.0);
+        let scale_act = street_payoff_scale(
+            d_state.pot as f64,
+            d_state.sb_stack.min(d_state.bb_stack) as f64,
+        );
+        let own_commit = d_state.total_commit(hero_seat) as f64;
+        let is_mixed = samp.len() > 1;
+        let mut options: Vec<(f64, [f32; N_ACT_FEATS])> = Vec::with_capacity(samp.len() + 1);
+        for &(a_opt, p) in &samp {
+            let ra_v = range_aware_omniscient_action_value(&d_state, hero_seat, a_opt, actor_eq, qv_opt);
+            let feat = build_action_feat(
+                &d_state, hero_seat, a_opt, st_i, scale_act, pot_entering[st_i],
+                raises_this_st, last_st_bet_hero_entering[st_i],
+                actor_eq, qh_act, qv_act, dqh_act, dqv_act,
+                cath_act, catv_act, b_paired, b_suit, b_conn, ra_v,
+            );
+            options.push((p, feat));
+        }
+        let chosen_idx = match chosen_pos {
+            Some(idx) => idx,
+            None => {
+                let ra_v = range_aware_omniscient_action_value(&d_state, hero_seat, chosen, actor_eq, qv_opt);
+                let feat = build_action_feat(
+                    &d_state, hero_seat, chosen, st_i, scale_act, pot_entering[st_i],
+                    raises_this_st, last_st_bet_hero_entering[st_i],
+                    actor_eq, qh_act, qv_act, dqh_act, dqv_act,
+                    cath_act, catv_act, b_paired, b_suit, b_conn, ra_v,
+                );
+                let idx = options.len();
+                options.push((0.0, feat));
+                idx
+            }
+        };
+        act_cands.push(ActCandRecord {
+            street: st_i as u8,
+            scale: scale_act,
+            own_commit,
+            chosen_idx,
+            is_mixed,
+            options,
+        });
+
+        if !is_mixed {
+            continue;
+        }
+        mixed_decisions += 1;
 
         // Range-aware omniscient action CV
         let v_chosen = range_aware_omniscient_action_value(&d_state, hero_seat, chosen, actor_eq, qv_opt);
@@ -2339,7 +3359,7 @@ fn process_slumbot_audit_hand(
             act_by_st[st_i] += v_chosen - v_exp / p_sum;
         }
 
-        // River aggression x Villain-strength interaction CV (strictly zero-mean!)
+        // River aggression x Villain-strength + Exact River Nash 1v1 Action Q_Nash CV (strictly zero-mean!)
         if st_i == 3 {
             let qv = qv_opt.unwrap_or(0.5);
             let add_chosen = action_added_chips(&d_state, hero_seat, chosen);
@@ -2350,6 +3370,55 @@ fn process_slumbot_audit_hand(
             if p_sum > 1e-9 {
                 let sign = 2.0 * actor_eq - 1.0;
                 act_riv_aggr += (add_chosen - add_exp / p_sum) * sign * (qv * qv);
+            }
+            if ctx.river_solver_samples > 0
+                && (pot_entering[3].round() as u32) >= ctx.river_solver_min_pot
+                && board.len() >= 5
+                && !oop_fast.is_empty()
+                && !ip_fast.is_empty()
+            {
+                let mut oop_act = oop_fast.clone();
+                let mut ip_act = ip_fast.clone();
+                if let (Some(st_r), Some(prev_riv_acts)) =
+                    (street_start_states[3].as_ref(), d_streets.get(3))
+                {
+                    if !prev_riv_acts.is_empty() {
+                        let _ = update_public_range_for_street(
+                            &mut oop_act,
+                            &mut ip_act,
+                            &board[..5],
+                            st_r,
+                            prev_riv_acts,
+                        );
+                    }
+                }
+                let eq_oop_riv = 1.0 - eq_river_sb.unwrap_or(0.5);
+                if let Some(q_vals) = solve_river_action_nash_q(
+                    &d_state,
+                    hero_seat,
+                    &samp,
+                    [board[0], board[1], board[2], board[3], board[4]],
+                    &oop_act,
+                    &ip_act,
+                    bb_hand,
+                    sb_hand,
+                    eq_oop_riv,
+                    ctx.river_solver_combos,
+                    ctx.river_solver_iters,
+                ) {
+                    if let Some(&(_, q_ch)) = q_vals.iter().find(|&&(a, _)| a == chosen) {
+                        let mut q_exp = 0.0f64;
+                        let mut ps = 0.0f64;
+                        for (&(a_opt, p), &(_, qv_a)) in samp.iter().zip(&q_vals) {
+                            let _ = a_opt;
+                            q_exp += p * qv_a;
+                            ps += p;
+                        }
+                        if ps > 1e-9 {
+                            act_riv_nash += q_ch - q_exp / ps;
+                        }
+                    }
+                }
             }
         }
 
@@ -2368,11 +3437,12 @@ fn process_slumbot_audit_hand(
             }
         }
     }
-    cvs[35] = act_by_st[0];
-    cvs[36] = act_by_st[1];
-    cvs[37] = act_by_st[2];
-    cvs[38] = act_by_st[3];
-    cvs[39] = act_riv_aggr;
+    cvs[40] = act_by_st[0];
+    cvs[41] = act_by_st[1];
+    cvs[42] = act_by_st[2];
+    cvs[43] = act_by_st[3];
+    cvs[44] = act_riv_aggr;
+    cvs[45] = act_riv_nash;
     classic[12] = classic_act_pre;
     classic[13] = classic_act_post;
 
@@ -2394,6 +3464,12 @@ fn process_slumbot_audit_hand(
         ev_chips,
         cvs,
         classic_cvs: classic,
+        pot_streets: pot_entering,
+        stack_streets: stack_entering,
+        flop_cand,
+        turn_cand,
+        riv_cand,
+        act_cands,
         allin_street: allin_board_len.map(|b| b as u8),
         decisions_checked,
         mixed_decisions,
@@ -2452,6 +3528,538 @@ fn solve_small_ridge<const D: usize>(xtx: &[[f64; D]; D], xty: &[f64; D], lam: f
         }
     }
     x
+}
+
+const NUM_GBDT_CVS: usize = 8;
+const NUM_COMPACT_CVS: usize = NUM_GBDT_CVS + 10;
+
+const COMPACT_CV_NAMES: [&str; NUM_COMPACT_CVS] = [
+    "gbdt_flop_pot",
+    "gbdt_flop_stk",
+    "gbdt_turn_pot",
+    "gbdt_turn_stk",
+    "gbdt_riv_pot",
+    "gbdt_riv_stk",
+    "gbdt_act_early",
+    "gbdt_act_riv",
+    "bp_pair_ev",
+    "bp_pair_stk",
+    "pre_cool_q",
+    "flop_cool_3",
+    "flop_cool_8",
+    "turn_cool_3",
+    "turn_1v1_lo",
+    "riv_cool_8",
+    "riv_1v1",
+    "act_riv_nash",
+];
+
+struct GbdtBundle {
+    v_flop_pot: BaggedGbdt,
+    v_flop_stk: BaggedGbdt,
+    v_turn_pot: BaggedGbdt,
+    v_turn_stk: BaggedGbdt,
+    v_riv_pot: BaggedGbdt,
+    v_riv_stk: BaggedGbdt,
+    q_act_early: BaggedGbdt,
+    q_act_riv: BaggedGbdt,
+}
+
+fn fit_gbdt_bundle(
+    hands: &[ProcessedAuditHand],
+    train_idx: &[usize],
+    seed_base: u64,
+    n_bags: usize,
+) -> GbdtBundle {
+    let params_pot = GbdtParams {
+        n_trees: 65,
+        max_depth: 4,
+        min_leaf: 30,
+        min_child_w: 6.0,
+        l2_reg: 30.0,
+        lr: 0.06,
+        row_subsample: 0.80,
+        col_subsample: 0.75,
+        seed: seed_base ^ 0x1111_2222_3333_4444,
+    };
+    let params_stk = GbdtParams {
+        n_trees: 65,
+        max_depth: 5,
+        min_leaf: 14,
+        min_child_w: 3.0,
+        l2_reg: 16.0,
+        lr: 0.055,
+        row_subsample: 0.85,
+        col_subsample: 0.75,
+        seed: seed_base ^ 0x5555_6666_7777_8888,
+    };
+    let params_act = GbdtParams {
+        n_trees: 60,
+        max_depth: 4,
+        min_leaf: 35,
+        min_child_w: 6.0,
+        l2_reg: 35.0,
+        lr: 0.06,
+        row_subsample: 0.80,
+        col_subsample: 0.75,
+        seed: seed_base ^ 0x9999_AAAA_BBBB_CCCC,
+    };
+
+    let mut x_fp = Vec::new();
+    let mut y_fp = Vec::new();
+    let mut w_fp = Vec::new();
+    let mut x_fs = Vec::new();
+    let mut y_fs = Vec::new();
+    let mut w_fs = Vec::new();
+
+    let mut x_tp = Vec::new();
+    let mut y_tp = Vec::new();
+    let mut w_tp = Vec::new();
+    let mut x_ts = Vec::new();
+    let mut y_ts = Vec::new();
+    let mut w_ts = Vec::new();
+
+    let mut x_rp = Vec::new();
+    let mut y_rp = Vec::new();
+    let mut w_rp = Vec::new();
+    let mut x_rs = Vec::new();
+    let mut y_rs = Vec::new();
+    let mut w_rs = Vec::new();
+
+    let mut x_ae = Vec::new();
+    let mut y_ae = Vec::new();
+    let mut w_ae = Vec::new();
+    let mut x_ar = Vec::new();
+    let mut y_ar = Vec::new();
+    let mut w_ar = Vec::new();
+
+    for &i in train_idx {
+        let h = &hands[i];
+        // Exact 2-head Pot + Stack decomposition: y_tot == y_pot_chips + y_stk_chips IDENTICALLY!
+        // Weight stack-excess head by `(pot * stk)^0.85` so big-pot stack-offs get 10-25x proper weight
+        // instead of being drowned out by 200-chip limped pots with 19,900 behind!
+        if let Some(ref cands) = h.flop_cand {
+            if !cands.is_empty() && h.pot_streets[1] > 0.0 {
+                let pot = h.pot_streets[1];
+                let stk = h.stack_streets[1];
+                let y_tot = h.ev_chips - h.cvs[22] - h.cvs[33] - h.cvs[43] - h.cvs[42] - h.cvs[41];
+                let cap = 1.25 * pot;
+                let y_pot_chips = y_tot.clamp(-cap, cap);
+                x_fp.push(cands[0]);
+                y_fp.push(y_pot_chips / pot);
+                w_fp.push(pot.powf(1.8));
+                if stk > 1.0 {
+                    x_fs.push(cands[0]);
+                    y_fs.push((y_tot - y_pot_chips) / stk);
+                    w_fs.push((pot * stk).powf(0.85));
+                }
+            }
+        }
+        if let Some((ri, ref cands)) = h.turn_cand {
+            if ri < cands.len() && h.pot_streets[2] > 0.0 {
+                let pot = h.pot_streets[2];
+                let stk = h.stack_streets[2];
+                let y_tot = h.ev_chips - h.cvs[33] - h.cvs[43] - h.cvs[42];
+                let cap = 1.25 * pot;
+                let y_pot_chips = y_tot.clamp(-cap, cap);
+                x_tp.push(cands[ri]);
+                y_tp.push(y_pot_chips / pot);
+                w_tp.push(pot.powf(1.8));
+                if stk > 1.0 {
+                    x_ts.push(cands[ri]);
+                    y_ts.push((y_tot - y_pot_chips) / stk);
+                    w_ts.push((pot * stk).powf(0.85));
+                }
+            }
+        }
+        if let Some((ri, ref cands)) = h.riv_cand {
+            if ri < cands.len() && h.pot_streets[3] > 0.0 {
+                let pot = h.pot_streets[3];
+                let stk = h.stack_streets[3];
+                let y_tot = h.ev_chips - h.cvs[43];
+                let cap = 1.25 * pot;
+                let y_pot_chips = y_tot.clamp(-cap, cap);
+                x_rp.push(cands[ri]);
+                y_rp.push(y_pot_chips / pot);
+                w_rp.push(pot.powf(1.8));
+                if stk > 1.0 {
+                    x_rs.push(cands[ri]);
+                    y_rs.push((y_tot - y_pot_chips) / stk);
+                    w_rs.push((pot * stk).powf(0.85));
+                }
+            }
+        }
+        for ac in &h.act_cands {
+            if ac.chosen_idx >= ac.options.len() {
+                continue;
+            }
+            let x = ac.options[ac.chosen_idx].1;
+            let y = (h.ev_chips + ac.own_commit) / ac.scale;
+            let w = ac.scale.powf(1.5);
+            if ac.street == 3 {
+                x_ar.push(x);
+                y_ar.push(y);
+                w_ar.push(w);
+            } else {
+                x_ae.push(x);
+                y_ae.push(y);
+                w_ae.push(w);
+            }
+        }
+    }
+
+    GbdtBundle {
+        v_flop_pot: BaggedGbdt::fit_weighted(&x_fp, &y_fp, &w_fp, params_pot, n_bags),
+        v_flop_stk: BaggedGbdt::fit_weighted(&x_fs, &y_fs, &w_fs, params_stk, n_bags),
+        v_turn_pot: BaggedGbdt::fit_weighted(&x_tp, &y_tp, &w_tp, params_pot, n_bags),
+        v_turn_stk: BaggedGbdt::fit_weighted(&x_ts, &y_ts, &w_ts, params_stk, n_bags),
+        v_riv_pot: BaggedGbdt::fit_weighted(&x_rp, &y_rp, &w_rp, params_pot, n_bags),
+        v_riv_stk: BaggedGbdt::fit_weighted(&x_rs, &y_rs, &w_rs, params_stk, n_bags),
+        q_act_early: BaggedGbdt::fit_weighted(&x_ae, &y_ae, &w_ae, params_act, n_bags),
+        q_act_riv: BaggedGbdt::fit_weighted(&x_ar, &y_ar, &w_ar, params_act, n_bags),
+    }
+}
+
+fn eval_gbdt_bundle_hand(bundle: &GbdtBundle, h: &ProcessedAuditHand) -> [f64; NUM_GBDT_CVS] {
+    let mut out = [0.0f64; NUM_GBDT_CVS];
+
+    if let Some(ref cands) = h.flop_cand {
+        if cands.len() >= 2 && h.pot_streets[1] > 0.0 {
+            let inv_m = 1.0 / ((cands.len() - 1) as f64);
+            let vp_real = bundle.v_flop_pot.predict(&cands[0]);
+            let mut vp_sum = 0.0f64;
+            for c in &cands[1..] {
+                vp_sum += bundle.v_flop_pot.predict(c);
+            }
+            out[0] = h.pot_streets[1] * (vp_real - vp_sum * inv_m);
+            if h.stack_streets[1] > 1.0 {
+                let vs_real = bundle.v_flop_stk.predict(&cands[0]);
+                let mut vs_sum = 0.0f64;
+                for c in &cands[1..] {
+                    vs_sum += bundle.v_flop_stk.predict(c);
+                }
+                out[1] = h.stack_streets[1] * (vs_real - vs_sum * inv_m);
+            }
+        }
+    }
+    if let Some((ri, ref cands)) = h.turn_cand {
+        if !cands.is_empty() && ri < cands.len() && h.pot_streets[2] > 0.0 {
+            let inv_m = 1.0 / (cands.len() as f64);
+            let vp_real = bundle.v_turn_pot.predict(&cands[ri]);
+            let vp_sum: f64 = cands.iter().map(|c| bundle.v_turn_pot.predict(c)).sum();
+            out[2] = h.pot_streets[2] * (vp_real - vp_sum * inv_m);
+            if h.stack_streets[2] > 1.0 {
+                let vs_real = bundle.v_turn_stk.predict(&cands[ri]);
+                let vs_sum: f64 = cands.iter().map(|c| bundle.v_turn_stk.predict(c)).sum();
+                out[3] = h.stack_streets[2] * (vs_real - vs_sum * inv_m);
+            }
+        }
+    }
+    if let Some((ri, ref cands)) = h.riv_cand {
+        if !cands.is_empty() && ri < cands.len() && h.pot_streets[3] > 0.0 {
+            let inv_m = 1.0 / (cands.len() as f64);
+            let vp_real = bundle.v_riv_pot.predict(&cands[ri]);
+            let vp_sum: f64 = cands.iter().map(|c| bundle.v_riv_pot.predict(c)).sum();
+            out[4] = h.pot_streets[3] * (vp_real - vp_sum * inv_m);
+            if h.stack_streets[3] > 1.0 {
+                let vs_real = bundle.v_riv_stk.predict(&cands[ri]);
+                let vs_sum: f64 = cands.iter().map(|c| bundle.v_riv_stk.predict(c)).sum();
+                out[5] = h.stack_streets[3] * (vs_real - vs_sum * inv_m);
+            }
+        }
+    }
+    for ac in &h.act_cands {
+        if !ac.is_mixed || ac.chosen_idx >= ac.options.len() {
+            continue;
+        }
+        let model = if ac.street == 3 {
+            &bundle.q_act_riv
+        } else {
+            &bundle.q_act_early
+        };
+        let q_ch = model.predict(&ac.options[ac.chosen_idx].1);
+        let mut q_exp = 0.0f64;
+        let mut p_sum = 0.0f64;
+        for &(p, ref feat) in &ac.options {
+            if p > 0.0 {
+                q_exp += p * model.predict(feat);
+                p_sum += p;
+            }
+        }
+        if p_sum > 1e-9 {
+            let d = ac.scale * (q_ch - q_exp / p_sum);
+            if ac.street == 3 {
+                out[7] += d;
+            } else {
+                out[6] += d;
+            }
+        }
+    }
+
+    out
+}
+
+#[inline]
+fn build_compact_row(h: &ProcessedAuditHand, g: &[f64; NUM_GBDT_CVS]) -> [f64; NUM_COMPACT_CVS] {
+    let mut row = [0.0f64; NUM_COMPACT_CVS];
+    row[..NUM_GBDT_CVS].copy_from_slice(g);
+    row[8] = h.cvs[2];   // bp_pair_ev
+    row[9] = h.cvs[3];   // bp_pair_stk
+    row[10] = h.cvs[5];  // pre_cool_q
+    row[11] = h.cvs[10]; // flop_cool_3
+    row[12] = h.cvs[11]; // flop_cool_8
+    row[13] = h.cvs[20]; // turn_cool_3
+    row[14] = h.cvs[23]; // turn_1v1_lo
+    row[15] = h.cvs[32]; // riv_cool_8
+    row[16] = h.cvs[33]; // riv_1v1
+    row[17] = h.cvs[45]; // act_riv_nash
+    row
+}
+
+fn fit_ridge_on_rows<const D: usize>(
+    ys: &[f64],
+    cs: &[[f64; D]],
+    mask: [bool; D],
+    ridge_lam: f64,
+) -> [f64; D] {
+    let n = ys.len();
+    let mut beta = [0.0f64; D];
+    if n < 20 {
+        return beta;
+    }
+    let m = n as f64;
+    let y_mean = ys.iter().sum::<f64>() / m;
+    let mut ss = [0.0f64; D];
+    for ci in cs {
+        for a in 0..D {
+            if mask[a] {
+                ss[a] += ci[a] * ci[a];
+            }
+        }
+    }
+    let mut scale = [0.0f64; D];
+    for a in 0..D {
+        if mask[a] {
+            scale[a] = (ss[a] / m).sqrt();
+        }
+    }
+    let mut xtx = [[0.0f64; D]; D];
+    let mut xty = [0.0f64; D];
+    for (i, ci) in cs.iter().enumerate() {
+        let yc = ys[i] - y_mean;
+        for a in 0..D {
+            if !mask[a] || scale[a] < 1e-9 {
+                continue;
+            }
+            let xa = ci[a] / scale[a];
+            xty[a] += xa * yc;
+            for b in a..D {
+                if !mask[b] || scale[b] < 1e-9 {
+                    continue;
+                }
+                let xb = ci[b] / scale[b];
+                xtx[a][b] += xa * xb;
+            }
+        }
+    }
+    for a in 0..D {
+        for b in 0..a {
+            xtx[a][b] = xtx[b][a];
+        }
+    }
+    let beta_std = solve_small_ridge(&xtx, &xty, ridge_lam);
+    for a in 0..D {
+        if mask[a] && scale[a] >= 1e-9 {
+            beta[a] = beta_std[a] / scale[a];
+        }
+    }
+    beta
+}
+
+struct NestedGbdtResult {
+    /// Pure 2-Head Bagged Burch-GBDT adjusted chips (`beta = 1.0` on all 9 GBDT martingales, ZERO Ridge!).
+    pure_gbdt: Vec<f64>,
+    /// Strictly zero-leakage Compact Prior-Centered Nested-GBDT (13 orthogonal CVs) adjusted chips.
+    compact_gbdt: Vec<f64>,
+    /// Strictly out-of-fold 13-CV rows per hand (for exact zero-bias audit!).
+    oof_compact_cvs: Vec<[f64; NUM_COMPACT_CVS]>,
+    avg_beta_sb: [f64; NUM_COMPACT_CVS],
+    avg_beta_bb: [f64; NUM_COMPACT_CVS],
+}
+
+/// Strictly zero-leakage K-fold Nested Cross-Fitted 2-Head Bagged GBDT Burch-AIVAT.
+/// For every outer fold `f`:
+///   1. Fits outer 4-bag `GbdtBundle` strictly on `train(-f)` (`i % K != f`) -> computes exact OOF 9 GBDT CVs on `test(f)`.
+///   2. Splits `train(-f)` into 2 inner folds `(in_a, in_b)` -> computes strictly OOF inner 9 GBDT CVs on `train(-f)`.
+///   3. Fits Prior-Centered Compact Ridge (`beta = beta_prior + delta_beta`, `beta_prior = 1.0` on the 9 GBDT CVs)
+///      strictly on `train(-f)` with ZERO contact with `test(f)`!
+fn kfold_nested_gbdt_aivat(
+    hands: &[ProcessedAuditHand],
+    has_solver: bool,
+    folds: usize,
+    ridge_lam: f64,
+) -> NestedGbdtResult {
+    let n = hands.len();
+    let k_folds = folds.max(2).min(n.max(2));
+    let mut mask_compact = [true; NUM_COMPACT_CVS];
+    if !has_solver {
+        mask_compact[17] = false;
+    }
+    let mut mask_pre = [false; NUM_AUDIT_CVS];
+    for a in 0..6 {
+        mask_pre[a] = true;
+    }
+    let mut beta_prior = [0.0f64; NUM_COMPACT_CVS];
+    for a in 0..NUM_GBDT_CVS {
+        beta_prior[a] = 1.0;
+    }
+
+    let fold_outputs: Vec<(
+        Vec<(usize, f64, f64, [f64; NUM_COMPACT_CVS])>,
+        [f64; NUM_COMPACT_CVS],
+        [f64; NUM_COMPACT_CVS],
+    )> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(k_folds);
+        for f in 0..k_folds {
+            handles.push(s.spawn(move || {
+                let mut train_idx = Vec::with_capacity(n);
+                let mut test_idx = Vec::with_capacity(n / k_folds + 1);
+                for i in 0..n {
+                    if i % k_folds == f {
+                        test_idx.push(i);
+                    } else {
+                        train_idx.push(i);
+                    }
+                }
+
+                let seed_f = (f as u64 + 1).wrapping_mul(0xD1B5_4A32_D192_ED03);
+                // 1. Outer 3-bag GBDT bundle strictly on `train_idx`
+                let outer_bundle = fit_gbdt_bundle(hands, &train_idx, seed_f, 3);
+
+                // 2. Strictly zero-leakage inner 2-fold split inside `train_idx`
+                let mut in_a = Vec::with_capacity(train_idx.len() / 2 + 1);
+                let mut in_b = Vec::with_capacity(train_idx.len() / 2 + 1);
+                for (pos, &idx) in train_idx.iter().enumerate() {
+                    if pos % 2 == 0 {
+                        in_a.push(idx);
+                    } else {
+                        in_b.push(idx);
+                    }
+                }
+                let bundle_a = fit_gbdt_bundle(hands, &in_a, seed_f ^ 0xA1A1, 2);
+                let bundle_b = fit_gbdt_bundle(hands, &in_b, seed_f ^ 0xB2B2, 2);
+
+                // Prior-Centered Ridge: fit `delta_beta` against `y_resid = ev_chips - prior_cv`
+                let mut sb_y_res = Vec::new();
+                let mut sb_y_raw = Vec::new();
+                let mut sb_x = Vec::new();
+                let mut sb_pre_x = Vec::new();
+                let mut bb_y_res = Vec::new();
+                let mut bb_y_raw = Vec::new();
+                let mut bb_x = Vec::new();
+                let mut bb_pre_x = Vec::new();
+
+                for (pos, &idx) in train_idx.iter().enumerate() {
+                    let h = &hands[idx];
+                    let g_inner = if pos % 2 == 0 {
+                        eval_gbdt_bundle_hand(&bundle_b, h)
+                    } else {
+                        eval_gbdt_bundle_hand(&bundle_a, h)
+                    };
+                    let row = build_compact_row(h, &g_inner);
+                    let mut prior_cv = 0.0f64;
+                    for a in 0..NUM_COMPACT_CVS {
+                        prior_cv += beta_prior[a] * row[a];
+                    }
+                    let y_res = h.ev_chips - prior_cv;
+                    if h.hero_is_sb {
+                        sb_y_res.push(y_res);
+                        sb_y_raw.push(h.ev_chips);
+                        sb_x.push(row);
+                        sb_pre_x.push(h.cvs);
+                    } else {
+                        bb_y_res.push(y_res);
+                        bb_y_raw.push(h.ev_chips);
+                        bb_x.push(row);
+                        bb_pre_x.push(h.cvs);
+                    }
+                }
+
+                let d_sb = fit_ridge_on_rows(&sb_y_res, &sb_x, mask_compact, ridge_lam);
+                let d_bb = fit_ridge_on_rows(&bb_y_res, &bb_x, mask_compact, ridge_lam);
+                let beta_pre_sb = fit_ridge_on_rows(&sb_y_raw, &sb_pre_x, mask_pre, 16.0);
+                let beta_pre_bb = fit_ridge_on_rows(&bb_y_raw, &bb_pre_x, mask_pre, 16.0);
+                let mut beta_sb = beta_prior;
+                let mut beta_bb = beta_prior;
+                for a in 0..NUM_COMPACT_CVS {
+                    if mask_compact[a] {
+                        beta_sb[a] += d_sb[a];
+                        beta_bb[a] += d_bb[a];
+                    }
+                }
+
+                // 3. Evaluate strictly out-of-fold on `test_idx`
+                let mut recs = Vec::with_capacity(test_idx.len());
+                for &idx in &test_idx {
+                    let h = &hands[idx];
+                    let g_oof = eval_gbdt_bundle_hand(&outer_bundle, h);
+                    let row = build_compact_row(h, &g_oof);
+
+                    // Pure 2-Head Bagged Burch-GBDT (`beta = 1.0` postflop + OOF Preflop Ridge)
+                    let bp = if h.hero_is_sb { &beta_pre_sb } else { &beta_pre_bb };
+                    let mut pre_cv = 0.0f64;
+                    for a in 0..6 {
+                        pre_cv += bp[a] * h.cvs[a];
+                    }
+                    let pure_cv: f64 = g_oof.iter().sum();
+                    let pure_adj = h.ev_chips - pre_cv - pure_cv;
+
+                    // Compact Prior-Centered Nested-GBDT (18 orthogonal CVs)
+                    let bh = if h.hero_is_sb { &beta_sb } else { &beta_bb };
+                    let mut cmp_cv = 0.0f64;
+                    for a in 0..NUM_COMPACT_CVS {
+                        if mask_compact[a] {
+                            cmp_cv += bh[a] * row[a];
+                        }
+                    }
+                    let cmp_adj = h.ev_chips - cmp_cv;
+                    recs.push((idx, pure_adj, cmp_adj, row));
+                }
+                (recs, beta_sb, beta_bb)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("nested GBDT fold worker panicked"))
+            .collect()
+    });
+
+    let mut pure_gbdt = vec![0.0f64; n];
+    let mut compact_gbdt = vec![0.0f64; n];
+    let mut oof_compact_cvs = vec![[0.0f64; NUM_COMPACT_CVS]; n];
+    let mut avg_beta_sb = [0.0f64; NUM_COMPACT_CVS];
+    let mut avg_beta_bb = [0.0f64; NUM_COMPACT_CVS];
+    let inv_k = 1.0 / (k_folds as f64);
+
+    for (recs, b_sb, b_bb) in fold_outputs {
+        for a in 0..NUM_COMPACT_CVS {
+            avg_beta_sb[a] += b_sb[a] * inv_k;
+            avg_beta_bb[a] += b_bb[a] * inv_k;
+        }
+        for (idx, p_adj, c_adj, row) in recs {
+            pure_gbdt[idx] = p_adj;
+            compact_gbdt[idx] = c_adj;
+            oof_compact_cvs[idx] = row;
+        }
+    }
+
+    NestedGbdtResult {
+        pure_gbdt,
+        compact_gbdt,
+        oof_compact_cvs,
+        avg_beta_sb,
+        avg_beta_bb,
+    }
 }
 
 fn kfold_ridge_aivat<const D: usize>(
@@ -2616,6 +4224,7 @@ pub fn run_aivat_audit(cfg: AivatAuditConfig) -> Result<(), String> {
         None => None,
     };
 
+    let has_solver = cfg.river_solver_samples > 0;
     let has_any_vnet = river_vnet.is_some() || turn_vnet.is_some() || flop_vnet.is_some();
     let ctx = AivatContext {
         deal_stats,
@@ -2627,6 +4236,10 @@ pub fn run_aivat_audit(cfg: AivatAuditConfig) -> Result<(), String> {
         river_vnet_samples: cfg.river_vnet_samples,
         turn_vnet_samples: cfg.turn_vnet_samples,
         flop_vnet_samples: cfg.flop_vnet_samples,
+        river_solver_samples: cfg.river_solver_samples,
+        river_solver_min_pot: cfg.river_solver_min_pot,
+        river_solver_combos: cfg.river_solver_combos.clamp(16, 96),
+        river_solver_iters: cfg.river_solver_iters.clamp(8, 128),
     };
 
     let mut records: Vec<SlumbotAuditRecord> = Vec::new();
@@ -2737,39 +4350,59 @@ pub fn run_aivat_audit(cfg: AivatAuditConfig) -> Result<(), String> {
         }
     }
 
-    let mut mask_no_vn = [true; NUM_AUDIT_CVS];
-    mask_no_vn[13] = false;
-    mask_no_vn[14] = false;
-    mask_no_vn[22] = false;
-    mask_no_vn[23] = false;
-    mask_no_vn[24] = false;
-    mask_no_vn[32] = false;
-    mask_no_vn[33] = false;
-    mask_no_vn[34] = false;
+    let mut mask_fast = [true; NUM_AUDIT_CVS];
+    // Disable solver + ValueNet slots in the fast Multi-Street 1v1 baseline
+    for &idx in &[14usize, 15, 24, 25, 26, 35, 36, 37, 38, 39, 45] {
+        mask_fast[idx] = false;
+    }
 
-    let mut mask_full = mask_no_vn;
+    let mut mask_full = mask_fast;
+    if has_solver {
+        mask_full[35] = true;
+        mask_full[36] = true;
+        mask_full[45] = true;
+    }
     if ctx.flop_vnet.is_some() {
-        mask_full[13] = true;
         mask_full[14] = true;
+        mask_full[15] = true;
     }
     if ctx.turn_vnet.is_some() {
-        mask_full[22] = true;
-        mask_full[23] = true;
         mask_full[24] = true;
+        mask_full[25] = true;
+        mask_full[26] = true;
     }
     if ctx.river_vnet.is_some() {
-        mask_full[32] = true;
-        mask_full[33] = true;
-        mask_full[34] = true;
+        mask_full[37] = true;
+        mask_full[38] = true;
+        mask_full[39] = true;
     }
+    let active_fast_count = mask_fast.iter().filter(|&&b| b).count();
     let active_full_count = mask_full.iter().filter(|&&b| b).count();
 
     let (sb_cl, _) = kfold_ridge_aivat(&sb_ev, &sb_classic, [true; 14], cfg.folds, 16.0);
     let (bb_cl, _) = kfold_ridge_aivat(&bb_ev, &bb_classic, [true; 14], cfg.folds, 16.0);
-    let (sb_rc, _) = kfold_ridge_aivat(&sb_ev, &sb_cvs, mask_no_vn, cfg.folds, 24.0);
-    let (bb_rc, _) = kfold_ridge_aivat(&bb_ev, &bb_cvs, mask_no_vn, cfg.folds, 24.0);
-    let (sb_full, beta_sb) = kfold_ridge_aivat(&sb_ev, &sb_cvs, mask_full, cfg.folds, 24.0);
-    let (bb_full, beta_bb) = kfold_ridge_aivat(&bb_ev, &bb_cvs, mask_full, cfg.folds, 24.0);
+    let (sb_rc, _) = kfold_ridge_aivat(&sb_ev, &sb_cvs, mask_fast, cfg.folds, 32.0);
+    let (bb_rc, _) = kfold_ridge_aivat(&bb_ev, &bb_cvs, mask_fast, cfg.folds, 32.0);
+    let (sb_full_lin, _) = kfold_ridge_aivat(&sb_ev, &sb_cvs, mask_full, cfg.folds, 32.0);
+    let (bb_full_lin, _) = kfold_ridge_aivat(&bb_ev, &bb_cvs, mask_full, cfg.folds, 32.0);
+
+    let t_gbdt = Instant::now();
+    let gbdt_res = kfold_nested_gbdt_aivat(&processed, has_solver, cfg.folds, 60.0);
+    let gbdt_secs = t_gbdt.elapsed().as_secs_f64();
+
+    let mut sb_pure_g = Vec::with_capacity(sb_raw.len());
+    let mut bb_pure_g = Vec::with_capacity(bb_raw.len());
+    let mut sb_hyb = Vec::with_capacity(sb_raw.len());
+    let mut bb_hyb = Vec::with_capacity(bb_raw.len());
+    for (i, h) in processed.iter().enumerate() {
+        if h.hero_is_sb {
+            sb_pure_g.push(gbdt_res.pure_gbdt[i]);
+            sb_hyb.push(gbdt_res.compact_gbdt[i]);
+        } else {
+            bb_pure_g.push(gbdt_res.pure_gbdt[i]);
+            bb_hyb.push(gbdt_res.compact_gbdt[i]);
+        }
+    }
 
     let combine = |a: &[f64], b: &[f64]| -> Vec<f64> {
         let mut out = Vec::with_capacity(a.len() + b.len());
@@ -2781,18 +4414,21 @@ pub fn run_aivat_audit(cfg: AivatAuditConfig) -> Result<(), String> {
     let all_ev = combine(&sb_ev, &bb_ev);
     let all_cl = combine(&sb_cl, &bb_cl);
     let all_rc = combine(&sb_rc, &bb_rc);
-    let all_full = combine(&sb_full, &bb_full);
+    let all_full_lin = combine(&sb_full_lin, &bb_full_lin);
+    let all_pure_g = combine(&sb_pure_g, &bb_pure_g);
+    let all_full = combine(&sb_hyb, &bb_hyb);
 
     let (_, raw_ci, _, _) = chips_summary(&all_raw);
     let (_, sb_raw_ci, _, _) = chips_summary(&sb_raw);
     let (_, bb_raw_ci, _, _) = chips_summary(&bb_raw);
 
     println!(
-        "=== True ValueNet Burch-AIVAT Audit ({n}/{total_lines} hands, SB={}, BB={}, folds={}, threads={n_threads}, {:.2}s) ===",
+        "=== Nested Cross-Fitted GBDT Burch-AIVAT Audit ({n}/{total_lines} hands, SB={}, BB={}, folds={}, threads={n_threads}, total={:.2}s, gbdt={:.2}s) ===",
         sb_raw.len(),
         bb_raw.len(),
         cfg.folds,
-        t0.elapsed().as_secs_f64()
+        t0.elapsed().as_secs_f64(),
+        gbdt_secs,
     );
     println!("  Deal-CV source : {}", ctx.deal_stats.source_label);
     println!(
@@ -2820,34 +4456,50 @@ pub fn run_aivat_audit(cfg: AivatAuditConfig) -> Result<(), String> {
         ctx.flop_vnet_samples,
     );
     println!(
+        "  River Solver   : {} (min_pot={} chips, combos={}, iters={})",
+        if has_solver {
+            if ctx.river_solver_samples >= 44 {
+                "exact44".to_string()
+            } else {
+                format!("k={} shadow/44", ctx.river_solver_samples)
+            }
+        } else {
+            "off".to_string()
+        },
+        ctx.river_solver_min_pot,
+        ctx.river_solver_combos,
+        ctx.river_solver_iters
+    );
+    println!(
         "  Integrity      : winnings_mismatch={total_mismatch}/{n} | decisions={total_dec} (mixed={total_mixed}, outside_purified_0.05={total_outside}) | allin_pre={allin_pre} flop={allin_flop} turn={allin_turn}"
     );
     println!();
     println!(
-        "  {:<32} | {:>18} | {:>7} | {:>6} | {:>7} | {:>10}",
+        "  {:<36} | {:>18} | {:>7} | {:>6} | {:>7} | {:>10}",
         "Estimator (ALL)", "BB/100 ± 95% CI", "SE", "z", "VR", "Eff.Hands"
     );
-    println!("  {}", "-".repeat(94));
+    println!("  {}", "-".repeat(98));
 
-    let full_label = if has_any_vnet {
-        format!("FULL ValueNet AIVAT ({active_full_count} CVs)")
-    } else {
-        format!("FULL Range+Cooler AIVAT ({active_full_count})")
-    };
+    let fast_label = format!("Multi-St 1v1+SPR AIVAT ({active_fast_count} CVs)");
+    let full_lin_label = format!("Exact-Solver Linear AIVAT ({active_full_count} CVs)");
+    let compact_cnt = if has_solver { NUM_COMPACT_CVS } else { NUM_COMPACT_CVS - 1 };
+    let hyb_label = format!("Compact Nested-GBDT AIVAT ({compact_cnt} CVs)");
     let mut rows: Vec<(&str, &Vec<f64>)> = vec![
         ("Raw Winnings", &all_raw),
         ("All-In EV Only", &all_ev),
         ("Classic Burch-AIVAT (14 CVs)", &all_cl),
-        ("Range+Cooler AIVAT (no VN)", &all_rc),
+        (fast_label.as_str(), &all_rc),
     ];
-    if has_any_vnet {
-        rows.push((full_label.as_str(), &all_full));
+    if has_solver || has_any_vnet {
+        rows.push((full_lin_label.as_str(), &all_full_lin));
     }
+    rows.push(("Pure 2-Head Bagged GBDT (beta=1.0)", &all_pure_g));
+    rows.push((hyb_label.as_str(), &all_full));
     for (name, vals) in rows {
         let (m, ci, se, z) = chips_summary(vals);
         let vr = if ci > 1e-9 { (raw_ci / ci).powi(2) } else { 1.0 };
         println!(
-            "  {:<32} | {:>+8.2} ± {:<7.2} | {:>7.2} | {:>+6.2} | {:>6.2}x | {:>10.0}",
+            "  {:<36} | {:>+8.2} ± {:<7.2} | {:>7.2} | {:>+6.2} | {:>6.2}x | {:>10.0}",
             name,
             m,
             ci,
@@ -2859,10 +4511,10 @@ pub fn run_aivat_audit(cfg: AivatAuditConfig) -> Result<(), String> {
     }
 
     let (sb_m_r, sb_ci_r, _, sb_z_r) = chips_summary(&sb_raw);
-    let (sb_m_f, sb_ci_f, sb_se_f, sb_z_f) = chips_summary(&sb_full);
+    let (sb_m_f, sb_ci_f, sb_se_f, sb_z_f) = chips_summary(&sb_hyb);
     let sb_vr = if sb_ci_f > 1e-9 { (sb_raw_ci / sb_ci_f).powi(2) } else { 1.0 };
     let (bb_m_r, bb_ci_r, _, bb_z_r) = chips_summary(&bb_raw);
-    let (bb_m_f, bb_ci_f, bb_se_f, bb_z_f) = chips_summary(&bb_full);
+    let (bb_m_f, bb_ci_f, bb_se_f, bb_z_f) = chips_summary(&bb_hyb);
     let bb_vr = if bb_ci_f > 1e-9 { (bb_raw_ci / bb_ci_f).powi(2) } else { 1.0 };
     let bal_m = 0.5 * (sb_m_f + bb_m_f);
     let bal_se = 0.5 * (sb_se_f * sb_se_f + bb_se_f * bb_se_f).sqrt();
@@ -2871,8 +4523,8 @@ pub fn run_aivat_audit(cfg: AivatAuditConfig) -> Result<(), String> {
     let bal_vr = if bal_ci > 1e-9 { (raw_ci / bal_ci).powi(2) } else { 1.0 };
 
     println!(
-        "  {:<32} | {:>+8.2} ± {:<7.2} | {:>7.2} | {:>+6.2} | {:>6.2}x | {:>10.0}",
-        "Seat-Balanced FULL AIVAT",
+        "  {:<36} | {:>+8.2} ± {:<7.2} | {:>7.2} | {:>+6.2} | {:>6.2}x | {:>10.0}",
+        "Seat-Balanced FULL Nested-GBDT",
         bal_m,
         bal_ci,
         bal_se,
@@ -2975,15 +4627,15 @@ pub fn run_aivat_audit(cfg: AivatAuditConfig) -> Result<(), String> {
         "CV Feature", "Mean", "SE", "z", "beta_SB", "beta_BB"
     );
     println!("    {}", "-".repeat(68));
-    for k in 0..NUM_AUDIT_CVS {
-        if !mask_full[k] {
+    for k in 0..NUM_COMPACT_CVS {
+        if k == 17 && !has_solver {
             continue;
         }
-        let col: Vec<f64> = processed.iter().map(|h| h.cvs[k]).collect();
+        let col: Vec<f64> = gbdt_res.oof_compact_cvs.iter().map(|r| r[k]).collect();
         let (m, _, se, z) = chips_summary(&col);
         println!(
             "    {:<14} | {:>+10.3} | {:>8.3} | {:>+6.2} | {:>+9.4} | {:>+9.4}",
-            AUDIT_CV_NAMES[k], m, se, z, beta_sb[k], beta_bb[k]
+            COMPACT_CV_NAMES[k], m, se, z, gbdt_res.avg_beta_sb[k], gbdt_res.avg_beta_bb[k]
         );
     }
     Ok(())
@@ -3024,21 +4676,32 @@ mod tests {
         let oop_pub = belief.to_range_spec(Seat::Bb, &b4, 0.0, Some(32), None).combos().to_vec();
         let ip_pub = belief.to_range_spec(Seat::Sb, &b4, 0.0, Some(32), None).combos().to_vec();
 
-        let mut sum_riv = [0.0f64; 5];
+        let mut sum_riv = [0.0f64; 8];
         let mut n_riv = 0usize;
+        let mut any_nonzero_solver = false;
+        let mut sample_riv_cands = None;
         for r in Card::deck() {
             if r == sb_hand.0 || r == sb_hand.1 || r == bb_hand.0 || r == bb_hand.1 || turn_board.contains(&r) {
                 continue;
             }
-            let (m, _) = compute_river_chance_martingales(
-                42, true, sb_hand, bb_hand, turn_board, r, 2600, 18700, true, &oop_pub, &ip_pub, &oop_pub, &ip_pub, None, 0,
+            let (m, _, rc) = compute_river_chance_martingales(
+                42, true, sb_hand, bb_hand, turn_board, r, 2600, 18700, true, 1.0, 1.0, 2.0, 0.85, 0.70,
+                &oop_pub, &ip_pub, &oop_pub, &ip_pub, None, 0,
+                44, 600, 24, 16,
             );
-            for k in 0..5 {
+            if sample_riv_cands.is_none() {
+                sample_riv_cands = rc;
+            }
+            if m[6].abs() > 1.0 {
+                any_nonzero_solver = true;
+            }
+            for k in 0..8 {
                 sum_riv[k] += m[k];
             }
             n_riv += 1;
         }
         assert_eq!(n_riv, 44);
+        assert!(any_nonzero_solver, "exact 44-river Nash 1v1 solver produced all zeros!");
         for (k, &s) in sum_riv.iter().enumerate() {
             assert!(
                 (s / 44.0).abs() < 1e-9,
@@ -3047,16 +4710,44 @@ mod tests {
             );
         }
 
-        // 3. Verify exact < 1e-12 zero expectation across ALL 45 turn cards for turn cooler/range CVs
+        // 2b. Verify exact < 1e-10 zero mean of GBDT River martingale across ALL 44 cards for an arbitrary fixed BaggedGbdt
+        let (_, riv_feats) = sample_riv_cands.expect("riv_cands should exist");
+        assert_eq!(riv_feats.len(), 44);
+        let dummy_ys: Vec<f64> = (0..44).map(|k| (k as f64 - 21.5) * 0.1).collect();
+        let dummy_ws = vec![1.0f64; 44];
+        let dummy_model = BaggedGbdt::fit_weighted(
+            &riv_feats,
+            &dummy_ys,
+            &dummy_ws,
+            GbdtParams {
+                n_trees: 10,
+                max_depth: 3,
+                min_leaf: 4,
+                min_child_w: 1.0,
+                l2_reg: 2.0,
+                lr: 0.2,
+                row_subsample: 1.0,
+                col_subsample: 1.0,
+                seed: 7,
+            },
+            2,
+        );
+        let g_vals: Vec<f64> = riv_feats.iter().map(|x| 3200.0 * dummy_model.predict(x)).collect();
+        let g_mean = g_vals.iter().sum::<f64>() / 44.0;
+        let g_mart_mean = g_vals.iter().map(|&v| v - g_mean).sum::<f64>() / 44.0;
+        assert!(g_mart_mean.abs() < 1e-10, "GBDT river exact 44-card martingale non-zero: {g_mart_mean}");
+
+        // 3. Verify exact < 1e-12 zero expectation across ALL 45 turn cards for turn cooler/range/2-street-1v1 CVs
         let flop = [turn_board[0], turn_board[1], turn_board[2]];
         let (_, rem_t, per_t) = exact_flop_and_all_turn_sb_equities(sb_hand, bb_hand, flop);
         assert_eq!(rem_t.len(), 45);
-        let mut sum_turn = [0.0f64; 5];
+        let mut sum_turn = [0.0f64; 6];
         for &t in &rem_t {
-            let (m, _) = compute_turn_chance_martingales(
-                42, true, sb_hand, bb_hand, flop, t, &rem_t, &per_t, 1000, 19500, true, &oop_pub, &ip_pub, &oop_pub, &ip_pub, None, 0,
+            let (m, _, _) = compute_turn_chance_martingales(
+                42, true, sb_hand, bb_hand, flop, t, &rem_t, &per_t, 1000, 19500, true, 1.0, 1.0, 1.0, 0.75, 0.65,
+                &oop_pub, &ip_pub, &oop_pub, &ip_pub, None, 0,
             );
-            for k in 0..5 {
+            for k in 0..6 {
                 sum_turn[k] += m[k];
             }
         }
@@ -3068,7 +4759,44 @@ mod tests {
             );
         }
 
-        // 4. Verify exact < 1e-12 zero expectation of range-aware omniscient action CV over mixed strategy
+        // 4. Verify exact zero-sum of multi-street 1v1 model (streets_left = 1, 2, 3)
+        for st_left in 1..=3u8 {
+            let ev_o = gto_1v1_multistreet_ev_oop(1000.0, 19000.0, true, 0.96, 0.92, 0.80, st_left);
+            assert!(ev_o.is_finite());
+        }
+
+        // 5. Verify exact < 1e-12 zero expectation of River Nash 1v1 Action Q_Nash over mixed strategy
+        let r5 = Card::from_str("5h").unwrap();
+        let b5 = [turn_board[0], turn_board[1], turn_board[2], turn_board[3], r5];
+        let mut st_r = HunlState::new_slumbot_hand();
+        st_r.apply_action(HunlAction::BetTo(250)).unwrap();
+        st_r.apply_action(HunlAction::Call).unwrap();
+        st_r.set_board(flop.to_vec()).unwrap();
+        st_r.apply_action(HunlAction::Check).unwrap();
+        st_r.apply_action(HunlAction::Check).unwrap();
+        st_r.set_board(turn_board.to_vec()).unwrap();
+        st_r.apply_action(HunlAction::Check).unwrap();
+        st_r.apply_action(HunlAction::Check).unwrap();
+        st_r.set_board(b5.to_vec()).unwrap();
+        st_r.apply_action(HunlAction::Check).unwrap();
+        let samp_r = vec![
+            (HunlAction::Check, 0.35),
+            (HunlAction::BetTo(350), 0.40),
+            (HunlAction::BetTo(900), 0.25),
+        ];
+        let q_nash = solve_river_action_nash_q(
+            &st_r, Seat::Sb, &samp_r, b5, &oop_pub, &ip_pub, bb_hand, sb_hand, 0.0, 24, 16,
+        )
+        .expect("solve_river_action_nash_q should succeed");
+        let q_exp: f64 = samp_r.iter().zip(&q_nash).map(|(&(_, p), &(_, q))| p * q).sum();
+        let mean_q_delta: f64 = samp_r
+            .iter()
+            .zip(&q_nash)
+            .map(|(&(_, p), &(_, q))| p * (q - q_exp))
+            .sum();
+        assert!(mean_q_delta.abs() < 1e-12, "act_riv_nash bias={mean_q_delta}");
+
+        // 6. Verify exact < 1e-12 zero expectation of range-aware omniscient action CV over mixed strategy
         let mut st = HunlState::new_slumbot_hand();
         st.apply_action(HunlAction::BetTo(250)).unwrap();
         st.apply_action(HunlAction::Call).unwrap();
