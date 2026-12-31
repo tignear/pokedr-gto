@@ -40,6 +40,49 @@ impl SplitMix64 {
 }
 
 #[derive(Debug, Clone)]
+pub enum ExecutedPublicPolicy {
+    /// Preflop exact 169-class purified matrix (`probs_169.len() == actions.len() * 169`).
+    Preflop169 {
+        actions: Vec<HunlAction>,
+        probs_169: Vec<f32>,
+    },
+    /// Postflop exact 1,326-combo purified matrix (`probs_1326.len() == actions.len() * 1326`; board-blocked combos are 0).
+    Postflop1326 {
+        actions: Vec<HunlAction>,
+        probs_1326: Vec<f32>,
+    },
+}
+
+impl ExecutedPublicPolicy {
+    pub fn actions(&self) -> &[HunlAction] {
+        match self {
+            Self::Preflop169 { actions, .. } => actions,
+            Self::Postflop1326 { actions, .. } => actions,
+        }
+    }
+
+    /// Expand to full action-major `[n_act * 1326]` matrix (Preflop 169 -> 1326 via `class169_from_cards`).
+    pub fn to_matrix_1326(&self) -> (Vec<HunlAction>, Vec<f32>) {
+        match self {
+            Self::Postflop1326 { actions, probs_1326 } => (actions.clone(), probs_1326.clone()),
+            Self::Preflop169 { actions, probs_169 } => {
+                let all_combos = all_1326_combos();
+                let n_act = actions.len();
+                let mut out = vec![0.0f32; n_act * NUM_PRIVATE_COMBOS];
+                for (idx, &(c1, c2)) in all_combos.iter().enumerate() {
+                    let ci = class169_from_cards(c1, c2);
+                    for ai in 0..n_act {
+                        out[ai * NUM_PRIVATE_COMBOS + idx] =
+                            probs_169[ai * NUM_CLASSES_169 + ci];
+                    }
+                }
+                (actions.clone(), out)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct AgentDecision {
     pub action: HunlAction,
     pub distribution: Vec<(HunlAction, f32)>,
@@ -123,6 +166,9 @@ pub struct HunlAgent {
     /// exact multiway-to-HU handoffs (e.g., 3-max/6-max MTT preflop reaching a HU Flop) so
     /// postflop subgame solving preserves the exact preflop aggressor, `can_donk`, and ranges!
     custom_preflop_ranges: Option<([f32; 169], [f32; 169], bool)>,
+    /// Last live preflop `(actions, probs_169)` purified policy executed by `act_slumbot`
+    /// (strictly public, `hero_hand`-independent) for exact Range-Marginal Burch-AIVAT.
+    last_preflop_policy: Option<(Vec<HunlAction>, Vec<f32>)>,
     /// Last live postflop `(state, SolvedSubgameRoot)` executed by `act_slumbot` (strictly public,
     /// `hero_hand`-independent) so zero-leak evaluators can extract the EXACT executed 1326 policy
     /// matrix without re-solving or wall-clock jitter.
@@ -234,6 +280,7 @@ impl HunlAgent {
             icm_preflop_cache: HashMap::new(),
             probe_icm_preflop_cache: HashMap::new(),
             custom_preflop_ranges: None,
+            last_preflop_policy: None,
             last_postflop_root: None,
             last_query_used_fallback: false,
             last_hand_key: None,
@@ -333,6 +380,7 @@ impl HunlAgent {
         self.turn_game_plan_cache.clear();
         self.solved_cache.clear();
         self.executed_hero_policy.clear();
+        self.last_preflop_policy = None;
         self.last_postflop_root = None;
         self.last_query_used_fallback = false;
         self.last_hand_key = None;
@@ -343,11 +391,31 @@ impl HunlAgent {
         self.last_query_used_fallback
     }
 
-    /// Return the exact public 1,326-combo purified policy matrix of the last postflop decision
-    /// executed by `act_slumbot` (strictly public, `hero_hand`-independent, zero re-solve drift).
+    /// Return the exact public compact purified policy of the last decision executed by
+    /// `act_slumbot` (Preflop 169-class OR Postflop 1,326-combo; strictly `hero_hand`-independent,
+    /// zero re-solve drift, bit-exact parity with `AgentDecision::sampling_distribution`).
+    pub fn last_executed_public_strategy_compact(&self) -> Option<ExecutedPublicPolicy> {
+        if let Some((st, solved)) = self.last_postflop_root.as_ref() {
+            let (actions, probs_1326) = purified_policy_matrix_1326(solved, st, 0.05);
+            return Some(ExecutedPublicPolicy::Postflop1326 {
+                actions,
+                probs_1326,
+            });
+        }
+        if let Some((actions, probs_169)) = self.last_preflop_policy.as_ref() {
+            return Some(ExecutedPublicPolicy::Preflop169 {
+                actions: actions.clone(),
+                probs_169: probs_169.clone(),
+            });
+        }
+        None
+    }
+
+    /// Return the exact public 1,326-combo purified policy matrix of the last decision (Preflop
+    /// or Postflop) executed by `act_slumbot` (strictly public, `hero_hand`-independent, zero re-solve drift).
     pub fn last_executed_public_strategy_1326(&self) -> Option<(Vec<HunlAction>, Vec<f32>)> {
-        let (st, solved) = self.last_postflop_root.as_ref()?;
-        Some(purified_policy_matrix_1326(solved, st, 0.05))
+        self.last_executed_public_strategy_compact()
+            .map(|p| p.to_matrix_1326())
     }
 
     /// Inspect the number of cached live Flop Game Plans in the current hand (excludes probes).
@@ -667,6 +735,7 @@ impl HunlAgent {
             self.turn_game_plan_cache.clear();
             self.solved_cache.clear();
             self.executed_hero_policy.clear();
+            self.last_preflop_policy = None;
             self.last_postflop_root = None;
             self.last_hand_key = hand_id.map(str::to_string);
         }
@@ -690,81 +759,103 @@ impl HunlAgent {
         }
         if state.street == HandStreet::Preflop {
             let preflop_prefix = action_str.split('/').next().unwrap_or("");
-            let decision = if let Some(icm_sol) = self.get_or_solve_icm_preflop(false)? {
+            let icm_live_opt = if let Some(icm_sol) = self.get_or_solve_icm_preflop(false)? {
                 let parsed_pf = parse_slumbot_action_string(preflop_prefix)?
                     .into_iter()
                     .next()
                     .unwrap_or_default();
                 let (_, _, live) =
                     icm_sol.replay_hu_preflop(&self.config.initial_hand_state(), &parsed_pf);
-                if let Some((actor, act_probs)) = live {
-                    if actor == hero_seat && !act_probs.is_empty() {
-                        let c_idx = class169_from_cards(hole_cards.0, hole_cards.1);
-                        let dist: Vec<(HunlAction, f32)> = act_probs
-                            .iter()
-                            .map(|(a, p)| (state.clamp_action(*a), p[c_idx]))
-                            .collect();
-                        PreflopDecision::normalize(dist)
-                    } else {
-                        preflop_strategy_with_blueprint(
-                            &state,
-                            preflop_prefix,
-                            hole_cards.0,
-                            hole_cards.1,
-                            self.config.preflop_blueprint.as_deref(),
-                        )
+                live.filter(|(actor, acts)| *actor == hero_seat && !acts.is_empty())
+            } else {
+                None
+            };
+            let live_node_opt = if icm_live_opt.is_none() {
+                if let Some(ref pvn) = self.config.preflop_vnet {
+                    if self.preflop_offtree_cache.len() > 512 {
+                        self.preflop_offtree_cache.clear();
                     }
-                } else {
-                    preflop_strategy_with_blueprint(
-                        &state,
+                    let trace = replay_preflop_with_realtime_solver_for_root(
+                        self.config.initial_hand_state(),
                         preflop_prefix,
-                        hole_cards.0,
-                        hole_cards.1,
                         self.config.preflop_blueprint.as_deref(),
-                    )
-                }
-            } else if let Some(ref pvn) = self.config.preflop_vnet {
-                if self.preflop_offtree_cache.len() > 512 {
-                    self.preflop_offtree_cache.clear();
-                }
-                let trace = replay_preflop_with_realtime_solver_for_root(
-                    self.config.initial_hand_state(),
-                    preflop_prefix,
-                    self.config.preflop_blueprint.as_deref(),
-                    pvn.as_ref(),
-                    &mut self.preflop_offtree_cache,
-                    Some(hero_seat),
-                )?;
-                if let Some((actor, actions, strat)) = trace.live_node {
-                    if actor == hero_seat && !actions.is_empty() {
-                        let c_idx = class169_from_cards(hole_cards.0, hole_cards.1);
-                        let mut dist = Vec::with_capacity(actions.len());
-                        for (a_idx, &act) in actions.iter().enumerate() {
-                            dist.push((
-                                state.clamp_action(act),
-                                strat[a_idx * NUM_CLASSES_169 + c_idx],
-                            ));
-                        }
-                        PreflopDecision::normalize(dist)
-                    } else {
-                        preflop_strategy_with_blueprint(
-                            &state,
-                            preflop_prefix,
-                            hole_cards.0,
-                            hole_cards.1,
-                            self.config.preflop_blueprint.as_deref(),
-                        )
-                    }
+                        pvn.as_ref(),
+                        &mut self.preflop_offtree_cache,
+                        Some(hero_seat),
+                    )?;
+                    trace
+                        .live_node
+                        .filter(|(actor, acts, _)| *actor == hero_seat && !acts.is_empty())
                 } else {
-                    preflop_strategy_with_blueprint(
-                        &state,
-                        preflop_prefix,
-                        hole_cards.0,
-                        hole_cards.1,
-                        self.config.preflop_blueprint.as_deref(),
-                    )
+                    None
                 }
             } else {
+                None
+            };
+
+            let all_combos = all_1326_combos();
+            let mut seen_class = [false; NUM_CLASSES_169];
+            let mut rep_cards = [(Card::deck()[0], Card::deck()[1]); NUM_CLASSES_169];
+            for &(c1, c2) in &all_combos {
+                let ci = class169_from_cards(c1, c2);
+                if !seen_class[ci] {
+                    seen_class[ci] = true;
+                    rep_cards[ci] = (c1, c2);
+                }
+            }
+            let hero_c_idx = class169_from_cards(hole_cards.0, hole_cards.1);
+            let mut hero_raw_decision: Option<PreflopDecision> = None;
+            let mut pf_actions: Vec<HunlAction> = Vec::new();
+            let mut class_decs: Vec<Vec<(HunlAction, f32)>> = Vec::with_capacity(NUM_CLASSES_169);
+            for (ci, &(c1, c2)) in rep_cards.iter().enumerate() {
+                let raw_dec = if let Some((_, ref act_probs)) = icm_live_opt {
+                    let dist: Vec<(HunlAction, f32)> = act_probs
+                        .iter()
+                        .map(|(a, p)| (state.clamp_action(*a), p[ci]))
+                        .collect();
+                    PreflopDecision::normalize(dist)
+                } else if let Some((_, ref live_acts, ref strat)) = live_node_opt {
+                    let mut dist = Vec::with_capacity(live_acts.len());
+                    for (a_idx, &act) in live_acts.iter().enumerate() {
+                        dist.push((
+                            state.clamp_action(act),
+                            strat[a_idx * NUM_CLASSES_169 + ci],
+                        ));
+                    }
+                    PreflopDecision::normalize(dist)
+                } else {
+                    preflop_strategy_with_blueprint(
+                        &state,
+                        preflop_prefix,
+                        c1,
+                        c2,
+                        self.config.preflop_blueprint.as_deref(),
+                    )
+                };
+                if ci == hero_c_idx {
+                    hero_raw_decision = Some(raw_dec.clone());
+                }
+                let purified = purify_distribution_for_state(&raw_dec.actions, &state, 0.05);
+                for &(a, _) in &purified {
+                    if !pf_actions.contains(&a) {
+                        pf_actions.push(a);
+                    }
+                }
+                class_decs.push(purified);
+            }
+            let n_act = pf_actions.len().max(1);
+            let mut probs_169 = vec![0.0f32; n_act * NUM_CLASSES_169];
+            for (ci, purified) in class_decs.iter().enumerate() {
+                for &(a, p) in purified {
+                    if let Some(a_idx) = pf_actions.iter().position(|&x| x == a) {
+                        probs_169[a_idx * NUM_CLASSES_169 + ci] += p;
+                    }
+                }
+            }
+            self.last_postflop_root = None;
+            self.last_preflop_policy = Some((pf_actions, probs_169));
+
+            let decision = hero_raw_decision.unwrap_or_else(|| {
                 preflop_strategy_with_blueprint(
                     &state,
                     preflop_prefix,
@@ -772,7 +863,7 @@ impl HunlAgent {
                     hole_cards.1,
                     self.config.preflop_blueprint.as_deref(),
                 )
-            };
+            });
             let (chosen, sampling_distribution) =
                 self.sample_action_purified(&decision.actions, &state, 0.05);
             return Ok(AgentDecision {
@@ -812,6 +903,7 @@ impl HunlAgent {
             .retain(|k, _| !(k.is_probe && k.board_cards.len() >= cur_blen));
         self.turn_game_plan_cache
             .retain(|k, _| !(k.is_probe && k.board_cards.len() >= cur_blen));
+        self.last_preflop_policy = None;
         self.last_postflop_root = Some((state.clone(), solved.clone()));
         Ok(AgentDecision {
             action: chosen,
@@ -3553,5 +3645,88 @@ mod tests {
             l1 < 1e-5,
             "Turn Game-Plan violated cross-agent off-board suit symmetry / non-leakage: L1={l1:.6}"
         );
+    }
+
+    #[test]
+    fn executed_public_strategy_is_hole_card_blind_and_bit_exact_all_streets() {
+        let make_agent = || {
+            let mut cfg = SubgameConfig::for_mode(AgentMode::FastEval);
+            cfg.flop_iterations = 24;
+            cfg.turn_iterations = 24;
+            cfg.river_iterations = 40;
+            cfg.flop_budget_ms = 60_000;
+            cfg.turn_budget_ms = 60_000;
+            cfg.river_budget_ms = 60_000;
+            cfg.decision_budget_ms = 180_000;
+            HunlAgent::with_config(cfg, 777)
+        };
+        let hand_a = (Card::from_str("As").unwrap(), Card::from_str("Ks").unwrap());
+        let hand_b = (Card::from_str("7c").unwrap(), Card::from_str("2d").unwrap());
+        let idx_a = combo_index_1326(hand_a.0, hand_a.1).unwrap();
+        let idx_b = combo_index_1326(hand_b.0, hand_b.1).unwrap();
+        let board5 = vec![
+            Card::from_str("Ah").unwrap(),
+            Card::from_str("9d").unwrap(),
+            Card::from_str("4c").unwrap(),
+            Card::from_str("Js").unwrap(),
+            Card::from_str("3h").unwrap(),
+        ];
+
+        let spots: Vec<(u8, &[Card], &str)> = vec![
+            (1, &[], ""),
+            (0, &[], "b250"),
+            (1, &board5[..3], "b250c/k"),
+            (1, &board5[..4], "b250c/kk/k"),
+            (1, &board5[..5], "b250c/kk/kk/b400"),
+        ];
+
+        for (si, (pos, brd, act_str)) in spots.iter().enumerate() {
+            let mut a1 = make_agent();
+            let mut a2 = make_agent();
+            let d1 = a1
+                .act_slumbot(*pos, hand_a, brd, act_str, Some(&format!("sp_{si}_a")))
+                .unwrap();
+            let (acts1, m1) = a1.last_executed_public_strategy_1326().unwrap();
+            let d2 = a2
+                .act_slumbot(*pos, hand_b, brd, act_str, Some(&format!("sp_{si}_b")))
+                .unwrap();
+            let (acts2, m2) = a2.last_executed_public_strategy_1326().unwrap();
+
+            // 1. Strict hole-card non-leakage: entire 1,326-combo policy matrix is bit-identical!
+            assert_eq!(acts1, acts2, "spot {si} ({act_str}) action list differed by hero hand");
+            assert_eq!(m1.len(), m2.len());
+            let max_diff = m1
+                .iter()
+                .zip(m2.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-6,
+                "spot {si} ({act_str}) leaked hero_hand into public policy matrix: max_diff={max_diff}"
+            );
+
+            // 2. Bit-exact parity between exported 1,326 matrix and sampled purified distribution!
+            for (label, d, c_idx) in [("hand_a", &d1, idx_a), ("hand_b", &d2, idx_b)] {
+                let mut sum_p = 0.0f32;
+                for (ai, &act) in acts1.iter().enumerate() {
+                    let p_mat = m1[ai * NUM_PRIVATE_COMBOS + c_idx];
+                    sum_p += p_mat;
+                    let p_samp = d
+                        .sampling_distribution
+                        .iter()
+                        .find(|&&(sa, _)| sa == act)
+                        .map(|&(_, p)| p)
+                        .unwrap_or(0.0);
+                    assert!(
+                        (p_mat - p_samp).abs() < 1e-6,
+                        "spot {si} {label} act={act:?}: mat={p_mat} != samp={p_samp}"
+                    );
+                }
+                assert!(
+                    (sum_p - 1.0).abs() < 1e-5,
+                    "spot {si} {label}: row sum={sum_p} != 1.0"
+                );
+            }
+        }
     }
 }

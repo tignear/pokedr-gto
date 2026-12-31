@@ -49,6 +49,8 @@ struct StdioRequest {
     icm_payouts: Option<Vec<f64>>,
     #[serde(default)]
     fgs_depth: Option<u8>,
+    #[serde(default)]
+    export_range_policy: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -58,6 +60,8 @@ struct StdioResponse {
     iterations: u32,
     elapsed_ms: f64,
     distribution: Vec<(String, f32)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    range_policy: Option<crate::range_aivat::RangePolicyWire>,
 }
 
 #[derive(Debug, Serialize)]
@@ -504,6 +508,7 @@ pub fn run_agent_stdio(
     online_size_pruning: bool,
     flop_game_plan: bool,
     turn_game_plan: bool,
+    export_range_policy: bool,
 ) -> Result<(), String> {
     let mut cfg = build_agent_config(
         mode,
@@ -587,7 +592,8 @@ pub fn run_agent_stdio(
         if trimmed.is_empty() {
             continue;
         }
-        let response_json = match handle_stdio_line(&mut agent, trimmed, &default_cfg) {
+        let response_json =
+            match handle_stdio_line(&mut agent, trimmed, &default_cfg, export_range_policy) {
             Ok(resp) => serde_json::to_string(&resp)
                 .map_err(|e| format!("failed to serialize response: {e}"))?,
             Err(err) => serde_json::to_string(&StdioError { error: err })
@@ -612,6 +618,7 @@ fn handle_stdio_line(
         Option<pokedr_agent::TournamentIcmSpec>,
         u8,
     ),
+    default_export_range_policy: bool,
 ) -> Result<StdioResponse, String> {
     let (
         default_stack,
@@ -675,6 +682,16 @@ fn handle_stdio_line(
         &req.action,
         req.hand_id.as_deref(),
     )?;
+    let want_range_policy = req
+        .export_range_policy
+        .unwrap_or(default_export_range_policy);
+    let range_policy = if want_range_policy {
+        agent
+            .last_executed_public_strategy_compact()
+            .map(|p| crate::range_aivat::RangePolicyWire::from_executed(&p))
+    } else {
+        None
+    };
     Ok(StdioResponse {
         incr: decision.action.to_slumbot_incr(),
         street: format!("{:?}", decision.street).to_ascii_lowercase(),
@@ -685,6 +702,7 @@ fn handle_stdio_line(
             .into_iter()
             .map(|(a, p)| (a.to_slumbot_incr(), p))
             .collect(),
+        range_policy,
     })
 }
 

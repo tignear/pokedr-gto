@@ -26,7 +26,7 @@ pub mod tourney_sizing;
 pub mod turn_game_plan;
 pub mod value_net;
 
-pub use agent::{AgentDecision, HunlAgent};
+pub use agent::{AgentDecision, ExecutedPublicPolicy, HunlAgent};
 pub use lbr::{
     LbrEstimator, LbrMode, LbrOptions, LbrReport, evaluate_lbr, evaluate_lbr_with_hard_pbs,
     evaluate_lbr_with_options,

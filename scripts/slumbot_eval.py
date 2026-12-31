@@ -206,6 +206,7 @@ def main() -> int:
     parser.add_argument("--flop-sizing-prior", type=Path, default=None, help="Optional Flop Plan Critic (.pdrcr2) for Mode C <1ms Flop Game-Plan")
     parser.add_argument("--turn-sizing-prior", type=Path, default=None, help="Optional Turn Plan Critic (.pdrcr2) for Mode C <1ms Turn Game-Plan")
     parser.add_argument("--budget-ms", type=int, default=None, help="Optional Flop/Turn per-street budget override in ms (POKEDR_DIAG_BUDGET_MS)")
+    parser.add_argument("--log-range-policy", action="store_true", help="Export Hero's bit-exact 169/1326 public policy matrix in hand logs for True Range-Marginal Burch-AIVAT")
     args = parser.parse_args()
 
     if not args.binary.exists():
@@ -233,6 +234,8 @@ def main() -> int:
         extra_args.append("--flop-game-plan")
     if args.turn_game_plan:
         extra_args.append("--turn-game-plan")
+    if args.log_range_policy:
+        extra_args.append("--export-range-policy")
     if args.flop_sizing_prior is not None:
         extra_env["POKEDR_FLOP_SIZING_PRIOR"] = str(args.flop_sizing_prior)
     if args.turn_sizing_prior is not None:
@@ -296,17 +299,18 @@ def main() -> int:
                     wall_ms = (time.monotonic() - t0) * 1000.0
                     st = decision.get("street", "unknown")
                     incr = decision["incr"]
-                    hand_decisions.append(
-                        {
-                            "action_before": action,
-                            "board": board,
-                            "incr": incr,
-                            "street": st,
-                            "ms": round(wall_ms, 2),
-                            "iters": decision.get("iterations", 0),
-                            "dist": decision.get("distribution"),
-                        }
-                    )
+                    dec_entry: dict[str, Any] = {
+                        "action_before": action,
+                        "board": board,
+                        "incr": incr,
+                        "street": st,
+                        "ms": round(wall_ms, 2),
+                        "iters": decision.get("iterations", 0),
+                        "dist": decision.get("distribution"),
+                    }
+                    if decision.get("range_policy") is not None:
+                        dec_entry["range_policy"] = decision["range_policy"]
+                    hand_decisions.append(dec_entry)
                     act_resp = post_json(
                         f"{SLUMBOT_BASE}/api/act",
                         {"token": token, "incr": incr},

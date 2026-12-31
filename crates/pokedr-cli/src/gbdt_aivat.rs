@@ -402,6 +402,12 @@ pub struct BaggedGbdt {
 }
 
 impl BaggedGbdt {
+    pub fn constant(v: f64) -> Self {
+        Self {
+            models: vec![HistGbdt::constant(v)],
+        }
+    }
+
     pub fn fit_weighted<const D: usize>(
         xs: &[[f32; D]],
         ys: &[f64],

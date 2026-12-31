@@ -2,6 +2,7 @@ mod agent_cli;
 mod aivat_audit;
 mod gbdt_aivat;
 mod policy_tree_aivat;
+mod range_aivat;
 
 use axum::{
     Json, Router,
@@ -335,6 +336,8 @@ enum Command {
         flop_game_plan: bool,
         #[arg(long, default_value_t = false, help = "Enable Mode B Live Turn Continuous Sizing + Micro-Turn-Lead Game-Plan optimization")]
         turn_game_plan: bool,
+        #[arg(long, default_value_t = false, help = "Export Hero's bit-exact executed public policy matrix (169 preflop / 1326 postflop) for Range-Marginal Burch-AIVAT")]
+        export_range_policy: bool,
     },
     #[command(about = "Run a local duplicate HUNL 200BB match arena with BB/100, All-In EV, and 95% CI")]
     Arena {
@@ -619,6 +622,54 @@ enum Command {
         river_solver_iters: u32,
         #[arg(long, default_value_t = 0, help = "Print top N largest residual hands for forensic variance diagnosis")]
         top_residuals: usize,
+    },
+    #[command(about = "Strictly Zero-Bias True Range-Marginal (Chance-Reordered) Burch-AIVAT Audit on JSONL Logs with Hero Public Policy Matrices")]
+    RangeAivatAudit {
+        #[arg(long, required = true, num_args = 1.., help = "Slumbot/Arena JSONL log file(s) with range_policy fields")]
+        jsonl: Vec<PathBuf>,
+        #[arg(long, help = "Optional PreflopBlueprint (.pdrpf) for exact zero-mean root Villain deal prior")]
+        preflop_bp: Option<PathBuf>,
+        #[arg(long, default_value_t = 10, help = "Out-of-fold cross-fitting folds")]
+        folds: usize,
+        #[arg(long, default_value_t = 0, help = "Print top N largest residual hands")]
+        top_residuals: usize,
+    },
+    #[command(about = "Run a multi-threaded local black-box HUNL benchmark logging Hero range_policy and audit Range-Marginal Burch-AIVAT VR")]
+    RangeAivatBench {
+        #[arg(long, default_value_t = 2000, help = "Total number of hands to simulate")]
+        hands: usize,
+        #[arg(long, default_value_t = 8, help = "Parallel worker threads")]
+        threads: usize,
+        #[arg(long, default_value = "fast", help = "Hero agent mode (fast or match)")]
+        mode: String,
+        #[arg(long, default_value = "mixed", help = "Opaque black-box opponent: mixed, maniac, nit, or selfplay")]
+        villain: String,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long, help = "Output JSONL path for simulated hands")]
+        out: PathBuf,
+        #[arg(long)]
+        preflop_bp: Option<PathBuf>,
+        #[arg(long)]
+        preflop_vnet: Option<PathBuf>,
+        #[arg(long)]
+        turn_vnet: Option<PathBuf>,
+        #[arg(long)]
+        flop_vnet: Option<PathBuf>,
+        #[arg(long)]
+        safe_turn_vnet: Option<PathBuf>,
+        #[arg(long)]
+        safe_river_vnet: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        flop_game_plan: bool,
+        #[arg(long, default_value_t = false)]
+        turn_game_plan: bool,
+        #[arg(long, help = "Optional fixed postflop iterations cap for fast local VR benchmark")]
+        fast_iters: Option<u32>,
+        #[arg(long, help = "Optional Flop/Turn max_range_combos cap for fast local VR benchmark")]
+        max_combos: Option<usize>,
+        #[arg(long, default_value_t = 10)]
+        folds: usize,
     },
     #[command(about = "Non-Circular Rich 49x48 Full-Tree Oracle Benchmark: Frequency-Free Asymmetric Minimax Flop Game-Plan vs Fixed & Frequency-Pruned Trees")]
     BenchFlopGameplan {
@@ -1488,6 +1539,7 @@ fn main() -> Result<(), String> {
             online_size_pruning,
             flop_game_plan,
             turn_game_plan,
+            export_range_policy,
         } => {
             agent_cli::run_agent_stdio(
                 &mode,
@@ -1512,6 +1564,7 @@ fn main() -> Result<(), String> {
                 online_size_pruning,
                 flop_game_plan,
                 turn_game_plan,
+                export_range_policy,
             )?;
         }
         Command::Arena {
@@ -1795,6 +1848,58 @@ fn main() -> Result<(), String> {
                 river_solver_iters,
                 top_residuals,
             })?;
+        }
+        Command::RangeAivatAudit {
+            jsonl,
+            preflop_bp,
+            folds,
+            top_residuals,
+        } => {
+            range_aivat::run_range_aivat_audit(range_aivat::RangeAivatConfig {
+                jsonl_paths: jsonl,
+                preflop_bp,
+                folds,
+                top_residuals,
+            })?;
+        }
+        Command::RangeAivatBench {
+            hands,
+            threads,
+            mode,
+            villain,
+            seed,
+            out,
+            preflop_bp,
+            preflop_vnet,
+            turn_vnet,
+            flop_vnet,
+            safe_turn_vnet,
+            safe_river_vnet,
+            flop_game_plan,
+            turn_game_plan,
+            fast_iters,
+            max_combos,
+            folds,
+        } => {
+            range_aivat::run_range_aivat_bench(
+                hands,
+                threads,
+                &mode,
+                &villain,
+                seed,
+                out,
+                preflop_bp,
+                preflop_vnet,
+                turn_vnet,
+                flop_vnet,
+                safe_turn_vnet,
+                safe_river_vnet,
+                flop_game_plan,
+                turn_game_plan,
+                fast_iters,
+                max_combos,
+                folds,
+            )?;
         }
         Command::BenchFlopGameplan {
             flop_vnet,
