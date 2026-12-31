@@ -1244,6 +1244,15 @@ pub fn evaluate_6_cards(cards: [Card; 6]) -> u64 {
     acc.rank()
 }
 
+/// Evaluate the exact 5-card Texas Hold'em hand strength (higher is stronger).
+pub fn evaluate_5_cards(cards: [Card; 5]) -> u64 {
+    let mut acc = SevenCardAccum::new();
+    for c in cards {
+        acc.add(c);
+    }
+    acc.rank()
+}
+
 /// Batch-evaluate exact 7-card strengths for many hole-card pairs against a fixed 5-card board
 /// (pre-accumulating the 5 board cards once; ~3x faster than calling `evaluate_7_cards` per combo).
 /// Writes `0` for any hole-card pair that collides with `board5`.
@@ -1274,6 +1283,28 @@ pub fn evaluate_6_cards_batch(board4: [Card; 4], holes: &[(Card, Card)], out: &m
     let mut board_acc = SevenCardAccum::new();
     let mut board_mask = 0u64;
     for c in board4 {
+        board_acc.add(c);
+        board_mask |= 1u64 << c.index();
+    }
+    for (dst, &(c1, c2)) in out.iter_mut().zip(holes) {
+        if (board_mask & ((1u64 << c1.index()) | (1u64 << c2.index()))) != 0 {
+            *dst = 0;
+            continue;
+        }
+        let mut acc = board_acc;
+        acc.add(c1);
+        acc.add(c2);
+        *dst = acc.rank() as u32;
+    }
+}
+
+/// Batch-evaluate exact 5-card strengths for many hole-card pairs against a fixed 3-card flop.
+/// Writes `0` for any hole-card pair that collides with `board3`.
+pub fn evaluate_5_cards_batch(board3: [Card; 3], holes: &[(Card, Card)], out: &mut [u32]) {
+    debug_assert_eq!(holes.len(), out.len());
+    let mut board_acc = SevenCardAccum::new();
+    let mut board_mask = 0u64;
+    for c in board3 {
         board_acc.add(c);
         board_mask |= 1u64 << c.index();
     }
@@ -1838,5 +1869,31 @@ mod tests {
             return pack_masks(1, pairs, rank_mask & !pairs, 3);
         }
         pack_mask(0, rank_mask, 5)
+    }
+
+    #[test]
+    fn evaluate_5_cards_and_batch_match_slow_rank_5() {
+        let deck = Card::deck();
+        let b3 = [deck[0], deck[14], deck[28]];
+        let mut holes = Vec::new();
+        for i in 0..deck.len() {
+            for j in (i + 1)..deck.len() {
+                if (i + j) % 17 == 0 {
+                    holes.push((deck[i], deck[j]));
+                }
+            }
+        }
+        let mut batch = vec![0u32; holes.len()];
+        evaluate_5_cards_batch(b3, &holes, &mut batch);
+        for (&(c1, c2), &got) in holes.iter().zip(&batch) {
+            if b3.contains(&c1) || b3.contains(&c2) {
+                assert_eq!(got, 0);
+            } else {
+                let single = evaluate_5_cards([c1, c2, b3[0], b3[1], b3[2]]);
+                let slow = slow_rank_5([c1, c2, b3[0], b3[1], b3[2]]);
+                assert_eq!(single, slow);
+                assert_eq!(got as u64, slow);
+            }
+        }
     }
 }

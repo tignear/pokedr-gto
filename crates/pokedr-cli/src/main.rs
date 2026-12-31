@@ -1,4 +1,5 @@
 mod agent_cli;
+mod aivat_audit;
 
 use axum::{
     Json, Router,
@@ -584,14 +585,30 @@ enum Command {
         #[arg(long, default_value_t = 20261599)]
         seed: u64,
     },
-    #[command(about = "Strictly Unbiased Burch et al. (AAAI 2018) Full-Street Martingale + Preflop-Deal AIVAT Audit on Slumbot JSONL Logs")]
+    #[command(about = "Strictly Unbiased Burch et al. (AAAI 2018) ValueNet + Range-Cooler + Preflop-Deal AIVAT Audit on Slumbot JSONL Logs")]
     AivatAudit {
         #[arg(long, required = true, num_args = 1.., help = "Slumbot JSONL log file(s)")]
         jsonl: Vec<PathBuf>,
-        #[arg(long, help = "Optional PreflopBlueprint (.pdrpf, PDRPF002/003) for exact zero-mean root CFV deal CVs")]
+        #[arg(long, help = "Optional PreflopBlueprint (.pdrpf, PDRPF002/003) for exact zero-mean root CFV & 169x169 tree deal CVs")]
         preflop_bp: Option<PathBuf>,
+        #[arg(long, help = "Optional River-Root ValueNet (.pdrvn, tag=5) for exact 44-river ValueNet chance martingales")]
+        river_vnet: Option<PathBuf>,
+        #[arg(long, help = "Optional Turn-Root ValueNet (.pdrvn, tag=4) for unbiased Turn ValueNet chance martingales")]
+        turn_vnet: Option<PathBuf>,
+        #[arg(long, help = "Optional Flop ValueNet (.pdrvn, tag=3/30) for unbiased Flop ValueNet chance martingales")]
+        flop_vnet: Option<PathBuf>,
         #[arg(long, default_value_t = 10, help = "Out-of-fold CV folds")]
         folds: usize,
+        #[arg(long, default_value_t = 48, help = "Stratified public range combos per seat for ValueNet & range-strength evaluation")]
+        vnet_combos: usize,
+        #[arg(long, default_value_t = 0, help = "River ValueNet shadow cards (0 = exact all 44 remaining cards)")]
+        river_vnet_samples: usize,
+        #[arg(long, default_value_t = 12, help = "Turn ValueNet shadow cards drawn without replacement from 45 remaining cards (0 = exact all 45)")]
+        turn_vnet_samples: usize,
+        #[arg(long, default_value_t = 12, help = "Flop ValueNet shadow flops drawn independently from 48 remaining cards")]
+        flop_vnet_samples: usize,
+        #[arg(long, default_value_t = 0, help = "Print top N largest residual hands for forensic variance diagnosis")]
+        top_residuals: usize,
     },
     #[command(about = "Non-Circular Rich 49x48 Full-Tree Oracle Benchmark: Frequency-Free Asymmetric Minimax Flop Game-Plan vs Fixed & Frequency-Pruned Trees")]
     BenchFlopGameplan {
@@ -1737,9 +1754,29 @@ fn main() -> Result<(), String> {
         Command::AivatAudit {
             jsonl,
             preflop_bp,
+            river_vnet,
+            turn_vnet,
+            flop_vnet,
             folds,
+            vnet_combos,
+            river_vnet_samples,
+            turn_vnet_samples,
+            flop_vnet_samples,
+            top_residuals,
         } => {
-            agent_cli::run_aivat_audit(jsonl, preflop_bp, folds)?;
+            aivat_audit::run_aivat_audit(aivat_audit::AivatAuditConfig {
+                jsonl_paths: jsonl,
+                preflop_bp,
+                river_vnet,
+                turn_vnet,
+                flop_vnet,
+                folds,
+                vnet_combos,
+                river_vnet_samples,
+                turn_vnet_samples,
+                flop_vnet_samples,
+                top_residuals,
+            })?;
         }
         Command::BenchFlopGameplan {
             flop_vnet,
