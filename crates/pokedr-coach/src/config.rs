@@ -54,7 +54,8 @@ impl Default for CoachConfig {
             flop_critic_path: if embedded {
                 None
             } else {
-                discover_model("flop_critic_v35_icm.pdrcr2")
+                discover_model("flop_critic_v36_icm.pdrcr2")
+                    .or_else(|| discover_model("flop_critic_v35_icm.pdrcr2"))
                     .or_else(|| discover_model("flop_critic_v34_icm.pdrcr2"))
                     .or_else(|| discover_model("flop_critic_v33_icm.pdrcr2"))
                     .or_else(|| discover_model("flop_critic_v31.pdrcr2"))
@@ -62,7 +63,8 @@ impl Default for CoachConfig {
             turn_critic_path: if embedded {
                 None
             } else {
-                discover_model("turn_critic_v35_icm.pdrcr2")
+                discover_model("turn_critic_v36_icm.pdrcr2")
+                    .or_else(|| discover_model("turn_critic_v35_icm.pdrcr2"))
                     .or_else(|| discover_model("turn_critic_v34_icm.pdrcr2"))
                     .or_else(|| discover_model("turn_critic_v33_icm.pdrcr2"))
                     .or_else(|| discover_model("turn_critic_v31.pdrcr2"))

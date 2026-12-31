@@ -29,6 +29,9 @@ PDRCR2_MAGIC = b"PDRCR002"
 
 def load_pdrcrd(
     path: Path,
+    rescore_old_kappa_slot: float | None = None,
+    rescore_new_kappa_slot: float | None = None,
+    rescore_new_donk_kappa_slot: float | None = None,
 ) -> tuple[bool, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     raw = path.read_bytes()
     if raw[:8] == PDRCRD_MAGIC:
@@ -58,8 +61,26 @@ def load_pdrcrd(
         row_stride = cand_dim + 2
         block = np.frombuffer(raw, dtype="<f4", count=nc * row_stride, offset=off).reshape(nc, row_stride)
         off += nc * row_stride * 4
-        cands_list.append(block[:, :cand_dim].copy())
-        scores_list.append(block[:, cand_dim + 1].copy())  # exact Bilevel score `ev - kappa*leaves`
+        cf = block[:, :cand_dim].copy()
+        ev = block[:, cand_dim].copy()
+        sc = block[:, cand_dim + 1].copy()
+        if (
+            is_v2
+            and rescore_old_kappa_slot is not None
+            and rescore_new_kappa_slot is not None
+        ):
+            nb = np.round(cf[:, 14] * 4.0)
+            nr = np.maximum(1.0, np.round(cf[:, 16] * 6.0) - nb)
+            slots = nb + 0.5 * np.maximum(0.0, nr - 1.0)
+            ob_pen = np.maximum(0.0, (ev - sc) - rescore_old_kappa_slot * slots)
+            if rescore_new_donk_kappa_slot is not None:
+                is_donk = cf[:, 15] > 0.5
+                new_ks = np.where(is_donk, rescore_new_donk_kappa_slot, rescore_new_kappa_slot)
+            else:
+                new_ks = rescore_new_kappa_slot
+            sc = (ev - new_ks * slots - ob_pen).astype(np.float32)
+        cands_list.append(cf)
+        scores_list.append(sc)
 
     cands = np.zeros((n_groups, max_c, cand_dim), dtype=np.float32)
     scores = np.zeros((n_groups, max_c), dtype=np.float32)
@@ -74,8 +95,19 @@ def load_pdrcrd(
 
 def load_pdrcrd_many(
     paths: list[Path],
+    rescore_old_kappa_slot: float | None = None,
+    rescore_new_kappa_slot: float | None = None,
+    rescore_new_donk_kappa_slot: float | None = None,
 ) -> tuple[bool, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    parts = [load_pdrcrd(p) for p in paths]
+    parts = [
+        load_pdrcrd(
+            p,
+            rescore_old_kappa_slot,
+            rescore_new_kappa_slot,
+            rescore_new_donk_kappa_slot,
+        )
+        for p in paths
+    ]
     is_v2 = parts[0][0]
     feat_dim = parts[0][1].shape[1]
     cand_dim = parts[0][4].shape[2]
@@ -171,12 +203,14 @@ def critic_loss(
     kl_elem = torch.where(valid, target_probs * (torch.log(target_probs.clamp_min(1e-9)) - log_pred_probs), torch.zeros_like(q))
     loss_kl = kl_elem.sum(dim=-1).mean()
 
-    # 2. Within-Spot Mean-Centered Relative Score Huber Loss (exact mPot EV calibration!)
+    # 2. Within-Spot Mean-Centered Relative Score Huber Loss (tau-calibrated scale so small
+    #    envelope-theorem Flop margins receive crisp, well-conditioned regression gradients!)
     vf = valid.float()
     cnt = vf.sum(dim=-1, keepdim=True).clamp_min(1.0)
     q_rel = q - (q * vf).sum(dim=-1, keepdim=True) / cnt
     s_rel = scores - (scores * vf).sum(dim=-1, keepdim=True) / cnt
-    rel_err = F.huber_loss(q_rel * 100.0, s_rel * 100.0, reduction="none", delta=1.0)
+    rel_scale = max(100.0, 0.25 / max(tau, 1e-5))
+    rel_err = F.huber_loss(q_rel * rel_scale, s_rel * rel_scale, reduction="none", delta=1.0)
     loss_rel = (rel_err * vf).sum() / vf.sum().clamp_min(1.0)
 
     # 3. Aux Villain small-bet counter-raise BCE
@@ -251,6 +285,10 @@ def main() -> None:
     ap.add_argument("--inter-h", type=int, default=64)
     ap.add_argument("--dropout", type=float, default=0.15)
     ap.add_argument("--tau", type=float, default=0.0025)
+    ap.add_argument("--rescore-old-kappa-slot", type=float, default=None)
+    ap.add_argument("--rescore-new-kappa-slot", type=float, default=None)
+    ap.add_argument("--rescore-new-donk-kappa-slot", type=float, default=None)
+    ap.add_argument("--select-by", choices=["regret", "loss"], default="regret")
     ap.add_argument("--epochs", type=int, default=100)
     ap.add_argument("--batch-size", type=int, default=128)
     ap.add_argument("--lr", type=float, default=1.5e-3)
@@ -266,7 +304,12 @@ def main() -> None:
         if args.device == "auto"
         else torch.device(args.device)
     )
-    is_v2, states, streets, vc_flags, cands, scores, valid, shard_ids = load_pdrcrd_many(args.data)
+    is_v2, states, streets, vc_flags, cands, scores, valid, shard_ids = load_pdrcrd_many(
+        args.data,
+        rescore_old_kappa_slot=args.rescore_old_kappa_slot,
+        rescore_new_kappa_slot=args.rescore_new_kappa_slot,
+        rescore_new_donk_kappa_slot=args.rescore_new_donk_kappa_slot,
+    )
     if args.street == "flop":
         keep = streets < 0.5
         states, streets, vc_flags, cands, scores, valid, shard_ids = (
@@ -343,8 +386,9 @@ def main() -> None:
         with torch.no_grad():
             q_va, vc_l_va = model(s_va, c_va)
             _, vm = critic_loss(q_va, vc_l_va, y_va, v_va, vc_va, tau=args.tau)
-        if vm["regret_mpot"] < best_regret:
-            best_regret = vm["regret_mpot"]
+        metric = vm["loss"] if args.select_by == "loss" else vm["regret_mpot"]
+        if metric < best_regret:
+            best_regret = metric
             best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
         if ep % 10 == 0 or ep == 1 or ep == args.epochs:
             print(

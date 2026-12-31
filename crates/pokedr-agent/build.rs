@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 const EMBED_SPECS: &[(&str, &str)] = &[
     ("PFVN", "preflop_flop_avg_v3_icm_gen3.pdrpfvn"),
     ("FLOP_VNET", "flop_end_v161_gen1_opt.pdrvn"),
-    ("FLOP_CRITIC", "flop_critic_v35_icm.pdrcr2"),
-    ("TURN_CRITIC", "turn_critic_v35_icm.pdrcr2"),
+    ("FLOP_CRITIC", "flop_critic_v36_icm.pdrcr2"),
+    ("TURN_CRITIC", "turn_critic_v36_icm.pdrcr2"),
     ("SAFE_TURN_VNET", "turn_root_v9_cont_c48_r2.pdrvn"),
     ("SAFE_RIVER_VNET", "river_v6_r2_100k_c48.pdrvn"),
     ("PREFLOP_BP_200BB", "preflop_200bb_pdrpf3_v5b.pdrpf"),
