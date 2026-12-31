@@ -5,6 +5,9 @@ use std::time::UNIX_EPOCH;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoachConfig {
     pub pfvn_path: Option<PathBuf>,
+    pub pfvn_3w_path: Option<PathBuf>,
+    pub preflop_pack_path: Option<PathBuf>,
+    pub preflop_policy_path: Option<PathBuf>,
     pub flop_vnet_path: Option<PathBuf>,
     pub flop_critic_path: Option<PathBuf>,
     pub turn_critic_path: Option<PathBuf>,
@@ -19,6 +22,9 @@ pub struct CoachConfig {
 #[derive(Debug, Default, Deserialize)]
 struct TomlConfigFile {
     pfvn_path: Option<PathBuf>,
+    pfvn_3w_path: Option<PathBuf>,
+    preflop_pack_path: Option<PathBuf>,
+    preflop_policy_path: Option<PathBuf>,
     flop_vnet_path: Option<PathBuf>,
     flop_critic_path: Option<PathBuf>,
     turn_critic_path: Option<PathBuf>,
@@ -42,6 +48,9 @@ impl Default for CoachConfig {
                     .or_else(|| discover_model("preflop_flop_avg_v3_icm.pdrpfvn"))
                     .or_else(|| discover_model("preflop_flop_avg_v4.pdrpfvn"))
             },
+            pfvn_3w_path: discover_model("preflop_3way_v1.pdrpf3w"),
+            preflop_pack_path: discover_model("preflop_pack_6max_v1.pdrmpb"),
+            preflop_policy_path: discover_model("preflop_policy_v1.pdrpfm"),
             flop_vnet_path: if embedded {
                 None
             } else {
@@ -109,6 +118,15 @@ impl CoachConfig {
             if parsed.pfvn_path.is_some() {
                 cfg.pfvn_path = parsed.pfvn_path;
             }
+            if parsed.pfvn_3w_path.is_some() {
+                cfg.pfvn_3w_path = parsed.pfvn_3w_path;
+            }
+            if parsed.preflop_pack_path.is_some() {
+                cfg.preflop_pack_path = parsed.preflop_pack_path;
+            }
+            if parsed.preflop_policy_path.is_some() {
+                cfg.preflop_policy_path = parsed.preflop_policy_path;
+            }
             if parsed.flop_vnet_path.is_some() {
                 cfg.flop_vnet_path = parsed.flop_vnet_path;
             }
@@ -147,6 +165,21 @@ impl CoachConfig {
         if let Ok(v) = std::env::var("POKEDR_COACH_PFVN") {
             if !v.trim().is_empty() {
                 cfg.pfvn_path = Some(PathBuf::from(v));
+            }
+        }
+        if let Ok(v) = std::env::var("POKEDR_COACH_PFVN_3W") {
+            if !v.trim().is_empty() {
+                cfg.pfvn_3w_path = Some(PathBuf::from(v));
+            }
+        }
+        if let Ok(v) = std::env::var("POKEDR_COACH_PREFLOP_PACK") {
+            if !v.trim().is_empty() {
+                cfg.preflop_pack_path = Some(PathBuf::from(v));
+            }
+        }
+        if let Ok(v) = std::env::var("POKEDR_COACH_PREFLOP_POLICY") {
+            if !v.trim().is_empty() {
+                cfg.preflop_policy_path = Some(PathBuf::from(v));
             }
         }
         if let Ok(v) = std::env::var("POKEDR_COACH_FLOP_VNET") {
@@ -214,9 +247,12 @@ impl CoachConfig {
             }
         };
         // Bump cache schema version when solver normalization / depth semantics change.
-        mix(&mut h, b"coach_scale_v5_conv_stop");
-        let slots: [(&str, &Option<PathBuf>, Option<(&'static str, &'static [u8])>); 6] = [
+        mix(&mut h, b"coach_scale_v7_pf_pack_and_policy");
+        let slots: [(&str, &Option<PathBuf>, Option<(&'static str, &'static [u8])>); 9] = [
             ("pfvn", &self.pfvn_path, pokedr_agent::embedded_models::pfvn_bytes()),
+            ("pfvn3w", &self.pfvn_3w_path, None),
+            ("pfpack", &self.preflop_pack_path, None),
+            ("pfpol", &self.preflop_policy_path, None),
             ("flop", &self.flop_vnet_path, pokedr_agent::embedded_models::flop_vnet_bytes()),
             ("fcrit", &self.flop_critic_path, pokedr_agent::embedded_models::flop_critic_bytes()),
             ("tcrit", &self.turn_critic_path, pokedr_agent::embedded_models::turn_critic_bytes()),

@@ -84,11 +84,14 @@ class AgentClient:
         seed: int,
         extra_args: list[str] | None = None,
         rayon_threads: int | None = None,
+        extra_env: dict[str, str] | None = None,
     ) -> None:
         cmd = [str(binary), "agent-stdio", "--mode", mode, "--seed", str(seed)]
         if extra_args:
             cmd.extend(extra_args)
         env = os.environ.copy()
+        if extra_env:
+            env.update(extra_env)
         if rayon_threads is not None and "RAYON_NUM_THREADS" not in env:
             env["RAYON_NUM_THREADS"] = str(max(1, rayon_threads))
         self.proc = subprocess.Popen(
@@ -199,6 +202,10 @@ def main() -> int:
     parser.add_argument("--safe-turn-vnet", type=Path, default=None, help="Optional Turn-Root Safe Re-Solving ValueNet (.pdrvn, tag=4)")
     parser.add_argument("--safe-river-vnet", type=Path, default=None, help="Optional River-Root Safe Re-Solving ValueNet (.pdrvn, tag=5)")
     parser.add_argument("--flop-game-plan", action="store_true", help="Enable strictly frequency-free Asymmetric Minimax Flop Game-Plan optimization")
+    parser.add_argument("--turn-game-plan", action="store_true", help="Enable Mode B/C Turn Game-Plan continuous sizing & Micro-Turn-Lead optimization")
+    parser.add_argument("--flop-sizing-prior", type=Path, default=None, help="Optional Flop Plan Critic (.pdrcr2) for Mode C <1ms Flop Game-Plan")
+    parser.add_argument("--turn-sizing-prior", type=Path, default=None, help="Optional Turn Plan Critic (.pdrcr2) for Mode C <1ms Turn Game-Plan")
+    parser.add_argument("--budget-ms", type=int, default=None, help="Optional Flop/Turn per-street budget override in ms (POKEDR_DIAG_BUDGET_MS)")
     args = parser.parse_args()
 
     if not args.binary.exists():
@@ -209,6 +216,7 @@ def main() -> int:
         return 1
 
     extra_args: list[str] = []
+    extra_env: dict[str, str] = {}
     if args.preflop_bp is not None:
         extra_args.extend(["--preflop-bp", str(args.preflop_bp)])
     if args.preflop_vnet is not None:
@@ -223,6 +231,14 @@ def main() -> int:
         extra_args.extend(["--safe-river-vnet", str(args.safe_river_vnet)])
     if args.flop_game_plan:
         extra_args.append("--flop-game-plan")
+    if args.turn_game_plan:
+        extra_args.append("--turn-game-plan")
+    if args.flop_sizing_prior is not None:
+        extra_env["POKEDR_FLOP_SIZING_PRIOR"] = str(args.flop_sizing_prior)
+    if args.turn_sizing_prior is not None:
+        extra_env["POKEDR_TURN_SIZING_PRIOR"] = str(args.turn_sizing_prior)
+    if args.budget_ms is not None and args.budget_ms > 0:
+        extra_env["POKEDR_DIAG_BUDGET_MS"] = str(args.budget_ms)
 
     log_file = None
     if args.hand_log is not None:
@@ -250,6 +266,7 @@ def main() -> int:
             args.seed + worker_id * 10_007,
             extra_args,
             rayon_threads=rayon_per_worker,
+            extra_env=extra_env,
         )
         token: str | None = None
         try:

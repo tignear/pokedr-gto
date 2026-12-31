@@ -885,15 +885,19 @@ fn build_preflop_tree(nodes: &mut Vec<PfNode>, state: &HunlState, key: String) -
                         }
                     }
                 }
-                // Facing 3-bet
+                // Facing 3-bet: dual 2.5x & 3.0x on deep 200BB (>60BB) so standard 3.0x 4-bets
+                // (`b1800`, `b2400`, `b2250`, `b3000`) are solved directly in-tree at full accuracy.
                 2 => {
-                    let r = ((opp_commit as f32 * 2.5).round() as u32)
-                        .max(min_raise)
-                        .min(max_to);
-                    if r as f32 >= max_to as f32 * 0.45 {
-                        push_unique(&mut actions, HunlAction::BetTo(max_to));
-                    } else {
-                        push_unique(&mut actions, HunlAction::BetTo(r));
+                    let mults: &[f32] = if eff_bb > 60.0 { &[2.5, 3.0] } else { &[2.5] };
+                    for &mult in mults {
+                        let r = ((opp_commit as f32 * mult).round() as u32)
+                            .max(min_raise)
+                            .min(max_to);
+                        if r as f32 >= max_to as f32 * 0.45 {
+                            push_unique(&mut actions, HunlAction::BetTo(max_to));
+                        } else {
+                            push_unique(&mut actions, HunlAction::BetTo(r));
+                        }
                     }
                 }
                 // Facing 4-bet
@@ -3494,6 +3498,18 @@ fn estimate_villain_offtree_preflop_likelihood_169(
                 let mut lower: Option<(u32, usize)> = None;
                 let mut upper: Option<(u32, usize)> = None;
                 for &(v, idx) in &bets {
+                    // Do not bracket a moderate non-jam raise (`target < 0.30 * jam_to`, e.g. a
+                    // 3.0x 4-bet `b1800` at 9% of stack) against `AllIn` (`b20000`) when a nearby
+                    // non-jam raise (`b1500`) already exists in-tree. For large committed raises
+                    // (`>= 30%` of stack, e.g. 90BB-120BB 5-bets between 43BB and 200BB AllIn),
+                    // interpolating toward `AllIn` is geometrically and strategically required!
+                    if target < jam_to
+                        && v >= jam_to
+                        && (target as f32) < 0.30 * (jam_to as f32)
+                        && !nonjam_nearby.is_empty()
+                    {
+                        continue;
+                    }
                     if v <= target {
                         lower = Some((v, idx));
                     }

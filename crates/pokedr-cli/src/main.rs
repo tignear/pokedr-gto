@@ -726,6 +726,59 @@ enum Command {
         #[arg(long)]
         parity_dump: Option<PathBuf>,
     },
+    #[command(about = "Generate converged 6-regime preflop policy dataset (PDRPFMD1) for Amortized Preflop Model (PDRPFM01)")]
+    GenPreflopPolicyData {
+        #[arg(long, default_value = "work/models/preflop_flop_avg_v3_icm_gen3.pdrpfvn")]
+        pfvn: PathBuf,
+        #[arg(long, default_value = "work/models/preflop_3way_v1.pdrpf3w")]
+        pfvn_3w: PathBuf,
+        #[arg(long, default_value_t = 100)]
+        spots: usize,
+        #[arg(long, default_value_t = 20261231)]
+        seed: u64,
+        #[arg(long, default_value_t = 400)]
+        max_iters: u32,
+        #[arg(long, default_value_t = 0.008)]
+        target_exp: f64,
+        #[arg(long, default_value_t = 1e-4)]
+        min_reach: f64,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    #[command(about = "Verify trained PDRPFM01 Amortized Preflop Model on Gates P1 (scale/affine), P2 (held-out TV & EV regret), P3 (warm-start speedup), and PyTorch parity")]
+    VerifyPreflopPolicy {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long, default_value = "work/models/preflop_flop_avg_v3_icm_gen3.pdrpfvn")]
+        pfvn: PathBuf,
+        #[arg(long, default_value = "work/models/preflop_3way_v1.pdrpf3w")]
+        pfvn_3w: PathBuf,
+        #[arg(long, default_value_t = 8)]
+        eval_spots: usize,
+        #[arg(long, default_value_t = 99991)]
+        seed: u64,
+        #[arg(long, help = "Optional PyTorch parity binary dump to check < 1e-5 max diff")]
+        parity_dump: Option<PathBuf>,
+    },
+    #[command(about = "Build or merge a precomputed 6-max multi-position preflop blueprint pack (PDRMPB01)")]
+    BuildPreflopPack {
+        #[arg(long, default_value = "work/models/preflop_flop_avg_v3_icm_gen3.pdrpfvn")]
+        pfvn: PathBuf,
+        #[arg(long, default_value = "work/models/preflop_3way_v1.pdrpf3w")]
+        pfvn_3w: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 600)]
+        iterations: u32,
+        #[arg(long, default_value_t = 0.002)]
+        target_exp: f64,
+        #[arg(long, default_value_t = 0)]
+        shard_index: usize,
+        #[arg(long, default_value_t = 1)]
+        num_shards: usize,
+        #[arg(long, help = "Merge existing .pdrmpb shard files into --out instead of solving")]
+        merge_inputs: Vec<PathBuf>,
+    },
     #[command(about = "Generate Stage 2 3-way Preflop training (.pdrpf3d + .pdrtc3) or Gate M4 neural-free exact oracle dataset")]
     GenMwPreflopData {
         #[arg(long, default_value = "work/models/flop_end_v161_gen1_opt.pdrvn")]
@@ -1825,6 +1878,65 @@ fn main() -> Result<(), String> {
             parity_dump,
         } => {
             agent_cli::run_verify_mw_flop_end(&model, &data, &tc3, parity_dump.as_deref())?;
+        }
+        Command::GenPreflopPolicyData {
+            pfvn,
+            pfvn_3w,
+            spots,
+            seed,
+            max_iters,
+            target_exp,
+            min_reach,
+            out,
+        } => {
+            agent_cli::run_gen_preflop_policy_data(
+                &pfvn,
+                &pfvn_3w,
+                spots,
+                seed,
+                max_iters,
+                target_exp,
+                min_reach,
+                &out,
+            )?;
+        }
+        Command::VerifyPreflopPolicy {
+            model,
+            pfvn,
+            pfvn_3w,
+            eval_spots,
+            seed,
+            parity_dump,
+        } => {
+            agent_cli::run_verify_preflop_policy(
+                &model,
+                &pfvn,
+                &pfvn_3w,
+                eval_spots,
+                seed,
+                parity_dump.as_deref(),
+            )?;
+        }
+        Command::BuildPreflopPack {
+            pfvn,
+            pfvn_3w,
+            out,
+            iterations,
+            target_exp,
+            shard_index,
+            num_shards,
+            merge_inputs,
+        } => {
+            agent_cli::run_build_preflop_pack(
+                &pfvn,
+                &pfvn_3w,
+                &out,
+                iterations,
+                target_exp,
+                shard_index,
+                num_shards,
+                &merge_inputs,
+            )?;
         }
         Command::GenMwPreflopData {
             v161,

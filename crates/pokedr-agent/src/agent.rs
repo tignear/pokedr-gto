@@ -868,7 +868,7 @@ impl HunlAgent {
         board_cards: &[Card],
         hero_opt: Option<(Seat, (Card, Card))>,
         compute_exploitability: bool,
-        deadline: Option<std::time::Instant>,
+        mut deadline: Option<std::time::Instant>,
         is_probe: bool,
     ) -> Result<(HunlState, Option<SolvedSubgameRoot>), String> {
         let hero_seat = hero_opt.map(|(s, _)| s);
@@ -898,6 +898,7 @@ impl HunlAgent {
             }
 
             if street_idx == 0 {
+                let pf_started = std::time::Instant::now();
                 if let Some((oop_169, ip_169, can_donk_ov)) = self.custom_preflop_ranges {
                     belief = BeliefState::from_preflop_reaches_169(&ip_169, &oop_169);
                     for &act in street_actions {
@@ -962,6 +963,13 @@ impl HunlAgent {
                         prefix.push_str(&act.to_slumbot_incr());
                         state.apply_action(act)?;
                     }
+                }
+                // Do not let one-time cross-hand cold off-tree preflop cache population consume
+                // the live postflop street's DecisionBudget (which otherwise starved Flop CFR to
+                // `hard_floor = 8` iters on the first appearance of an off-tree 3B/4B size!).
+                if n_streets > 1 {
+                    let pf_elapsed = pf_started.elapsed();
+                    deadline = deadline.map(|dl| dl + pf_elapsed);
                 }
                 continue;
             }
@@ -1205,6 +1213,87 @@ impl HunlAgent {
                     hero_seat,
                     is_probe,
                 )?;
+                // Exact zero-approximation fast-path: when `FlopGamePlan` / `TurnGamePlan` prunes
+                // OOP donk betting (`hero_bets.is_empty() && hero_apply_on_donk`) at a street root
+                // (`street_actions.is_empty()`), `Check` is literally the ONLY legal edge in the
+                // street tree for 100% of OOP's range. Skipping the throwaway root solve saves
+                // ~950ms on every BB SRP Flop check with bit-for-bit identical strategies, while
+                // keeping full solves whenever `compute_exploitability` or `export_action_evs` is on.
+                let is_forced_nodonk_root = is_last_street
+                    && street_actions.is_empty()
+                    && !compute_exploitability
+                    && !self.config.export_action_evs
+                    && state.can_donk
+                    && state.to_act.postflop_player() == pokedr_core::Player::Oop
+                    && state.to_call() == 0
+                    && ((state.street == HandStreet::Flop
+                        && precomputed_flop_plan.as_ref().is_some_and(|p| {
+                            p.hero == pokedr_core::Player::Oop
+                                && p.hero_apply_on_donk
+                                && p.hero_flop_bets.is_empty()
+                        }))
+                        || (state.street == HandStreet::Turn
+                            && precomputed_turn_plan.as_ref().is_some_and(|p| {
+                                p.hero == pokedr_core::Player::Oop
+                                    && p.hero_apply_on_donk
+                                    && p.hero_turn_bets.is_empty()
+                            })));
+                if is_forced_nodonk_root {
+                    let oop_combos = belief
+                        .to_range_spec(
+                            Seat::Bb,
+                            &state.board,
+                            self.config.min_relative_weight,
+                            None,
+                            None,
+                        )
+                        .combos()
+                        .to_vec();
+                    let ip_combos = belief
+                        .to_range_spec(
+                            Seat::Sb,
+                            &state.board,
+                            self.config.min_relative_weight,
+                            None,
+                            None,
+                        )
+                        .combos()
+                        .to_vec();
+                    let n_oop = oop_combos.len();
+                    let n_ip = ip_combos.len();
+                    let core_street = match state.street {
+                        HandStreet::Flop => pokedr_core::Street::Flop,
+                        HandStreet::Turn => pokedr_core::Street::Turn,
+                        _ => pokedr_core::Street::River,
+                    };
+                    let root = SolvedSubgameRoot {
+                        street: core_street,
+                        actor: state.to_act,
+                        actions: vec![HunlAction::Check],
+                        combos: oop_combos.clone(),
+                        strategy: pokedr_core::NodeLocalStrategySnapshot {
+                            player: pokedr_core::Player::Oop,
+                            combos: n_oop,
+                            actions: 1,
+                            action_major: vec![1.0f32; n_oop],
+                        },
+                        oop_combos,
+                        ip_combos,
+                        root_oop_cfv: vec![0.0f32; n_oop],
+                        root_ip_cfv: vec![0.0f32; n_ip],
+                        pot_at_root: state.pot,
+                        iterations: 1,
+                        elapsed_ms: (fresh_flop_ms.saturating_add(fresh_turn_ms)) as f64,
+                        exploitability_bb100: None,
+                        cond_exploitability_bb100: None,
+                        opp_reach_mass: 1.0,
+                        is_fallback: false,
+                        node_action_evs: None,
+                        diag_oop_reach: Vec::new(),
+                        diag_ip_reach: Vec::new(),
+                    };
+                    return Ok((state, Some(root)));
+                }
                 let st = solve_street_anchored_subgame_with_plan_and_deadline(
                     &state,
                     &belief,
@@ -1267,7 +1356,7 @@ impl HunlAgent {
                             );
                         }
                     } else {
-                        let p = step.combo_probs_for_observed_action(act);
+                        let p = step.combo_probs_for_observed_villain_action(act, &end_state);
                         let lam = match act {
                             HunlAction::BetTo(_) => 0.015,
                             HunlAction::Call => 0.03,
@@ -1472,6 +1561,81 @@ impl HunlAgent {
                     hero_seat,
                     is_probe,
                 )?;
+                // Exact zero-approximation fast-path at brand-new street root (`&[]`): when
+                // `FlopGamePlan` / `TurnGamePlan` prunes OOP donking (`hero_bets.is_empty()`),
+                // `Check` is literally the ONLY legal edge in the tree for 100% of OOP's range.
+                let is_forced_nodonk_root = !self.config.export_action_evs
+                    && state.can_donk
+                    && state.to_act.postflop_player() == pokedr_core::Player::Oop
+                    && state.to_call() == 0
+                    && ((state.street == HandStreet::Flop
+                        && precomputed_flop_plan.as_ref().is_some_and(|p| {
+                            p.hero == pokedr_core::Player::Oop
+                                && p.hero_apply_on_donk
+                                && p.hero_flop_bets.is_empty()
+                        }))
+                        || (state.street == HandStreet::Turn
+                            && precomputed_turn_plan.as_ref().is_some_and(|p| {
+                                p.hero == pokedr_core::Player::Oop
+                                    && p.hero_apply_on_donk
+                                    && p.hero_turn_bets.is_empty()
+                            })));
+                if is_forced_nodonk_root {
+                    let oop_combos = belief
+                        .to_range_spec(
+                            Seat::Bb,
+                            &state.board,
+                            self.config.min_relative_weight,
+                            None,
+                            None,
+                        )
+                        .combos()
+                        .to_vec();
+                    let ip_combos = belief
+                        .to_range_spec(
+                            Seat::Sb,
+                            &state.board,
+                            self.config.min_relative_weight,
+                            None,
+                            None,
+                        )
+                        .combos()
+                        .to_vec();
+                    let n_oop = oop_combos.len();
+                    let n_ip = ip_combos.len();
+                    let core_street = match state.street {
+                        HandStreet::Flop => pokedr_core::Street::Flop,
+                        HandStreet::Turn => pokedr_core::Street::Turn,
+                        _ => pokedr_core::Street::River,
+                    };
+                    let root = SolvedSubgameRoot {
+                        street: core_street,
+                        actor: state.to_act,
+                        actions: vec![HunlAction::Check],
+                        combos: oop_combos.clone(),
+                        strategy: pokedr_core::NodeLocalStrategySnapshot {
+                            player: pokedr_core::Player::Oop,
+                            combos: n_oop,
+                            actions: 1,
+                            action_major: vec![1.0f32; n_oop],
+                        },
+                        oop_combos,
+                        ip_combos,
+                        root_oop_cfv: vec![0.0f32; n_oop],
+                        root_ip_cfv: vec![0.0f32; n_ip],
+                        pot_at_root: state.pot,
+                        iterations: 1,
+                        elapsed_ms: (fresh_flop_ms.saturating_add(fresh_turn_ms)) as f64,
+                        exploitability_bb100: None,
+                        cond_exploitability_bb100: None,
+                        opp_reach_mass: 1.0,
+                        is_fallback: false,
+                        node_action_evs: None,
+                        diag_oop_reach: Vec::new(),
+                        diag_ip_reach: Vec::new(),
+                    };
+                    return Ok((state, Some(root)));
+                }
                 let st = solve_street_anchored_subgame_with_plan_and_deadline(
                     &state,
                     &belief,

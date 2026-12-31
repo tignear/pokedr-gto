@@ -12,6 +12,8 @@ pub mod mtt_preflop;
 pub mod multiway_flop_vnet;
 pub mod multiway_preflop_vnet;
 pub mod preflop;
+pub mod preflop_blueprint_pack;
+pub mod preflop_policy_net;
 pub mod preflop_solver;
 pub mod preflop_vnet;
 pub mod selfplay;
@@ -69,11 +71,23 @@ pub use icm_preflop::{
     solve_icm_push_fold, solve_icm_push_fold_with_table,
 };
 pub use mtt_preflop::{
-    MttDecisionSummary, MttNodeLock, MttPreflopAction, MttPreflopSolution, MttPreflopSpot,
-    MttPreflopStopConfig, MttReachedFlop3Leaf, MttReachedFlopLeaf, audit_mtt_leaf_g6_backup,
-    audit_mtt_leaf_g6_backup_with_3way_net, postflop_order_index, solve_mtt_preflop,
+    MttDecisionNodeContext, MttDecisionSummary, MttNodeLock, MttPreflopAction, MttPreflopSolution,
+    MttPreflopSpot, MttPreflopStopConfig, MttPreflopWarmStart, MttReachedFlop3Leaf,
+    MttReachedFlopLeaf, audit_mtt_leaf_g6_backup, audit_mtt_leaf_g6_backup_with_3way_net,
+    extract_mtt_decision_contexts, postflop_order_index, solve_mtt_preflop,
     solve_mtt_preflop_locked, solve_mtt_preflop_locked_with_3way_net,
     solve_mtt_preflop_with_3way_net, solve_mtt_preflop_with_stop,
+    solve_mtt_preflop_with_stop_and_warm_start,
+};
+pub use preflop_blueprint_pack::{
+    BlueprintPackIndexEntry, PACK_NORM_BB, PDRMPB_MAGIC, PDRMPB_VERSION, PreflopBlueprintPack,
+    canonical_6max_blueprint_catalog, canonical_preflop_pack_key, slice_after_leading_folds,
+};
+pub use preflop_policy_net::{
+    EncodedPreflopDecision, PDRPFM_MAGIC, PDRPFMD_MAGIC, PFM_ACT_DIM, PFM_GLOBAL_DIM,
+    PFM_SEAT_DIM, PreflopPolicyGenConfig, PreflopPolicyNet, TableRootIcmCache,
+    encode_preflop_decision_node, generate_preflop_policy_dataset,
+    sample_diverse_preflop_policy_spot,
 };
 pub use multiway_flop_vnet::{
     EncodedMwFlopEnd, Flop3WAnchorBoard, Flop3WAnchorCache, MWF_COMBO_DIM, MWF_GLOBAL_DIM,

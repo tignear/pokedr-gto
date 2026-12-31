@@ -467,6 +467,15 @@ impl SolvedPathStep {
         tmp.combo_probs_for_observed_action(observed)
     }
 
+    pub fn combo_probs_for_observed_villain_action(
+        &self,
+        observed: HunlAction,
+        state_before: &HunlState,
+    ) -> Vec<f32> {
+        let tmp = self.to_solved_root(Street::River, 0, 0, 0.0, None);
+        tmp.combo_probs_for_observed_villain_action(observed, state_before)
+    }
+
     pub fn combo_probs_for_observed_action_purified(
         &self,
         observed: HunlAction,
@@ -875,6 +884,70 @@ impl SolvedSubgameRoot {
             }
         }
         raw_probs
+    }
+
+    /// Sizing-abstraction-robust Bayesian observation likelihood for a Villain postflop action.
+    ///
+    /// When our subgame tree gives Villain multiple non-AllIn bet sizes (e.g. Flop/Turn `T_V^det`
+    /// `[0.50p, 0.75p, 1.35p]`) while an opponent uses a narrower or shifted sizing grid (e.g. a
+    /// single `0.50p` c-bet), exact single-branch lookup `p(b_k)` can siphon 65%–99% of Villain's
+    /// sets/overpairs/TPTK into `0.75p`/`1.35p` (measured `As8d`: `0.010 @ 0.50p` vs `0.919 @ 1.35p`
+    /// on `8h6d4c`!). Pooling neighboring non-AllIn `BetTo` branches via a dimensionless log-size
+    /// kernel `w_j = mix * exp(-beta * |ln(target / b_j)|)` preserves:
+    /// - ZERO trash injection (pure-check hands with `p(b_j) == 0` for all `j` stay exact `0.0`);
+    /// - Exact invariance on single-bet nodes and exact suit-symmetry / chip-scale invariance;
+    /// - Sharp polarization on large overbets / AllIn jams (`target < jam_to` excludes `AllIn`).
+    pub fn combo_probs_for_observed_villain_action(
+        &self,
+        observed: HunlAction,
+        state_before: &HunlState,
+    ) -> Vec<f32> {
+        let mut out = self.combo_probs_for_observed_action(observed);
+        let HunlAction::BetTo(target) = observed else {
+            return out;
+        };
+        let jam_to = state_before.max_street_commit(state_before.to_act);
+        if target >= jam_to || target == 0 {
+            return out;
+        }
+        let nonjam_bets: Vec<(u32, usize)> = self
+            .actions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| match *a {
+                HunlAction::BetTo(b) if b > 0 && b < jam_to => Some((b, i)),
+                _ => None,
+            })
+            .collect();
+        if nonjam_bets.len() < 2 {
+            return out;
+        }
+        let n_combos = self.combos.len();
+        let t_f = target as f32;
+        const MIX: f32 = 0.55;
+        const BETA: f32 = 0.90;
+        let mut any_neighbor = false;
+        for &(b, idx) in &nonjam_bets {
+            if b == target {
+                continue;
+            }
+            let d = (t_f / (b as f32)).ln().abs();
+            let kw = MIX * (-BETA * d).exp();
+            if kw <= 1e-4 {
+                continue;
+            }
+            any_neighbor = true;
+            let row = &self.strategy.action_major[idx * n_combos..(idx + 1) * n_combos];
+            for c in 0..n_combos {
+                out[c] += kw * row[c];
+            }
+        }
+        if any_neighbor {
+            for p in &mut out {
+                *p = p.clamp(0.0, 1.0);
+            }
+        }
+        out
     }
 }
 
@@ -2998,4 +3071,92 @@ pub fn is_aggressive(action: ActionKind) -> bool {
         action,
         ActionKind::Bet { .. } | ActionKind::Raise { .. } | ActionKind::AllIn { .. }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    #[test]
+    fn villain_multisize_kernel_pooling_preserves_nuts_without_check_contamination() {
+        let combos = vec![
+            ComboWeight {
+                first: Card::from_str("As").unwrap(),
+                second: Card::from_str("8d").unwrap(),
+                weight: 1.0,
+            },
+            ComboWeight {
+                first: Card::from_str("7h").unwrap(),
+                second: Card::from_str("2c").unwrap(),
+                weight: 1.0,
+            },
+            ComboWeight {
+                first: Card::from_str("Kd").unwrap(),
+                second: Card::from_str("Qs").unwrap(),
+                weight: 1.0,
+            },
+        ];
+        // Actions: Check, 0.50p (200), 0.75p (300), 1.35p (540), AllIn (19800)
+        // Combo 0 (TPTK): 0% Check, 1% b200, 7% b300, 92% b540, 0% Jam
+        // Combo 1 (Pure Check): 100% Check, 0% all bets
+        // Combo 2 (Jam-only): 0% Check, 0% non-jam bets, 100% Jam
+        let action_major = vec![
+            0.00, 1.00, 0.00, // Check
+            0.02, 0.00, 0.00, // BetTo(200)
+            0.07, 0.00, 0.00, // BetTo(300)
+            0.91, 0.00, 0.00, // BetTo(540)
+            0.00, 0.00, 1.00, // BetTo(19800) AllIn
+        ];
+        let root = SolvedSubgameRoot {
+            street: Street::Flop,
+            actor: Seat::Sb,
+            actions: vec![
+                HunlAction::Check,
+                HunlAction::BetTo(200),
+                HunlAction::BetTo(300),
+                HunlAction::BetTo(540),
+                HunlAction::BetTo(19_800),
+            ],
+            combos,
+            strategy: NodeLocalStrategySnapshot {
+                player: Player::Ip,
+                combos: 3,
+                actions: 5,
+                action_major,
+            },
+            oop_combos: Vec::new(),
+            ip_combos: Vec::new(),
+            root_oop_cfv: Vec::new(),
+            root_ip_cfv: Vec::new(),
+            pot_at_root: 400,
+            iterations: 64,
+            elapsed_ms: 1.0,
+            exploitability_bb100: None,
+            cond_exploitability_bb100: None,
+            opp_reach_mass: 1.0,
+            is_fallback: false,
+            node_action_evs: None,
+            diag_oop_reach: Vec::new(),
+            diag_ip_reach: Vec::new(),
+        };
+        let mut st = HunlState::new_slumbot_hand();
+        st.apply_action(HunlAction::BetTo(200)).unwrap();
+        st.apply_action(HunlAction::Call).unwrap();
+        st.set_board(vec![
+            Card::from_str("8h").unwrap(),
+            Card::from_str("6d").unwrap(),
+            Card::from_str("4c").unwrap(),
+        ])
+        .unwrap();
+        st.apply_action(HunlAction::Check).unwrap();
+
+        let p = root.combo_probs_for_observed_villain_action(HunlAction::BetTo(200), &st);
+        // Combo 0 (TPTK) lifted ~24x from 0.01 -> ~0.24
+        assert!(p[0] > 0.20, "expected TPTK restored > 0.20, got {}", p[0]);
+        // Combo 1 (Pure Check) strictly 0.0 (zero trash injection!)
+        assert_eq!(p[1], 0.0, "pure-check combo must stay exact 0.0");
+        // Combo 2 (AllIn-only) strictly 0.0 (non-jam bet must NOT pool from AllIn!)
+        assert_eq!(p[2], 0.0, "AllIn-only combo must not bleed into 0.50p bet");
+    }
 }

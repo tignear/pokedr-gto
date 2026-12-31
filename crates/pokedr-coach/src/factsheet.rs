@@ -20,7 +20,7 @@ use pokedr_agent::{
     MttPreflopAction, MttPreflopSolution, MttReachedFlopLeaf, NUM_CLASSES_169, NUM_PRIVATE_COMBOS,
     OpponentRemovalStats, PostflopNodeLockSpec, Seat, SubgameConfig, TournamentIcmSpec,
     cached_flop_draw_table, class169_combo_count, class169_label, combo_index_1326,
-    compute_exact_equity_features, solve_mtt_preflop_locked,
+    compute_exact_equity_features,
     subgame::solve_street_anchored_subgame_with_plan_and_deadline,
 };
 use pokedr_core::{Board, Card, Street};
@@ -618,12 +618,16 @@ fn analyze_preflop(
         let eq_table = rt.eq_table()?;
         let pvn = rt.pfvn()?;
         let lk = build_preflop_node_lock(canonical, &base_gto, lk_spec, &pvn, &eq_table, iters)?;
-        Arc::new(solve_mtt_preflop_locked(
+        let ws = pokedr_agent::MttPreflopWarmStart::from_solution(&base_gto)
+            .with_tremble_iters(4);
+        Arc::new(pokedr_agent::solve_mtt_preflop_with_stop_and_warm_start(
             canonical.build_mtt_spot(None, None, Some(2)),
             &pvn,
+            None,
             Some(&eq_table),
-            iters.clamp(35, 80),
+            pokedr_agent::MttPreflopStopConfig::fixed(iters.clamp(35, 80)),
             Some(&lk),
+            Some(&ws),
         )?)
     } else {
         Arc::clone(&base_gto)

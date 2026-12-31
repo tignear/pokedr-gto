@@ -4,9 +4,10 @@ use crate::spot::CanonicalSpot;
 use crate::store::{CoachStore, DbStats};
 use pokedr_agent::{
     AcmSizingPriorNet, ExactEquityFeatures, FlopDrawTable, FlopGamePlan, HunlState,
-    MttPreflopSolution, MttPreflopSpot, MttPreflopStopConfig, PreflopEquityTable,
-    PreflopFlopAvgNet, SolvedSubgameRoot, TurnGamePlan, compute_preflop_equity_table,
-    load_leaf_evaluator, prewarm_icm_tables, solve_mtt_preflop_with_stop,
+    MttPreflopSolution, MttPreflopSpot, MttPreflopStopConfig, MultiwayPreflopFlopAvgNet,
+    PreflopBlueprintPack, PreflopEquityTable, PreflopFlopAvgNet, PreflopPolicyNet,
+    SolvedSubgameRoot, TurnGamePlan, compute_preflop_equity_table, load_leaf_evaluator,
+    prewarm_icm_tables, solve_mtt_preflop_with_stop_and_warm_start,
 };
 use pokedr_core::{IcmConfig, LeafValueEvaluator};
 use serde::{Deserialize, Serialize};
@@ -182,6 +183,9 @@ pub struct RuntimeStatus {
 pub struct WarmupStatusMap {
     pub preflop_tables: SlotStatus,
     pub pfvn: SlotStatus,
+    pub pfvn_3w: SlotStatus,
+    pub preflop_pack: SlotStatus,
+    pub preflop_policy: SlotStatus,
     pub flop_vnet: SlotStatus,
     pub flop_critic: SlotStatus,
     pub turn_critic: SlotStatus,
@@ -192,6 +196,9 @@ pub struct WarmupStatusMap {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfiguredModelsMap {
     pub pfvn: Option<String>,
+    pub pfvn_3w: Option<String>,
+    pub preflop_pack: Option<String>,
+    pub preflop_policy: Option<String>,
     pub flop_vnet: Option<String>,
     pub flop_critic: Option<String>,
     pub turn_critic: Option<String>,
@@ -212,6 +219,9 @@ pub struct CoachRuntime {
     pub store: Arc<CoachStore>,
     eq_table: Arc<WarmSlot<PreflopEquityTable>>,
     pfvn: Arc<WarmSlot<PreflopFlopAvgNet>>,
+    pfvn_3w: Arc<WarmSlot<MultiwayPreflopFlopAvgNet>>,
+    preflop_pack: Arc<WarmSlot<PreflopBlueprintPack>>,
+    preflop_policy: Arc<WarmSlot<PreflopPolicyNet>>,
     flop_vnet: Arc<WarmSlot<dyn LeafValueEvaluator>>,
     flop_critic: Arc<WarmSlot<AcmSizingPriorNet>>,
     turn_critic: Arc<WarmSlot<AcmSizingPriorNet>>,
@@ -233,6 +243,9 @@ impl CoachRuntime {
             store: Arc::new(store),
             eq_table: Arc::new(WarmSlot::new_loading()),
             pfvn: Arc::new(WarmSlot::new_loading()),
+            pfvn_3w: Arc::new(WarmSlot::new_loading()),
+            preflop_pack: Arc::new(WarmSlot::new_loading()),
+            preflop_policy: Arc::new(WarmSlot::new_loading()),
             flop_vnet: Arc::new(WarmSlot::new_loading()),
             flop_critic: Arc::new(WarmSlot::new_loading()),
             turn_critic: Arc::new(WarmSlot::new_loading()),
@@ -266,6 +279,27 @@ impl CoachRuntime {
                 &rt_m.pfvn,
                 |p| PreflopFlopAvgNet::load_file(p).map(Arc::new),
                 |b| PreflopFlopAvgNet::load_bytes(b).map(Arc::new),
+            );
+            load_opt_slot(
+                &rt_m.config.pfvn_3w_path,
+                None,
+                &rt_m.pfvn_3w,
+                |p| MultiwayPreflopFlopAvgNet::load(p).map(Arc::new),
+                |_| Err("no embedded pfvn_3w".to_string()),
+            );
+            load_opt_slot(
+                &rt_m.config.preflop_pack_path,
+                None,
+                &rt_m.preflop_pack,
+                |p| PreflopBlueprintPack::open_file(p).map(Arc::new),
+                |_| Err("no embedded preflop_pack".to_string()),
+            );
+            load_opt_slot(
+                &rt_m.config.preflop_policy_path,
+                None,
+                &rt_m.preflop_policy,
+                |p| PreflopPolicyNet::load_file(p).map(Arc::new),
+                |_| Err("no embedded preflop_policy".to_string()),
             );
             load_opt_dyn_slot(
                 &rt_m.config.flop_vnet_path,
@@ -328,6 +362,9 @@ impl CoachRuntime {
             warmup: WarmupStatusMap {
                 preflop_tables: self.eq_table.status(),
                 pfvn: self.pfvn.status(),
+                pfvn_3w: self.pfvn_3w.status(),
+                preflop_pack: self.preflop_pack.status(),
+                preflop_policy: self.preflop_policy.status(),
                 flop_vnet: self.flop_vnet.status(),
                 flop_critic: self.flop_critic.status(),
                 turn_critic: self.turn_critic.status(),
@@ -336,6 +373,9 @@ impl CoachRuntime {
             },
             models: ConfiguredModelsMap {
                 pfvn: name_of(&self.config.pfvn_path, pokedr_agent::embedded_models::pfvn_bytes()),
+                pfvn_3w: name_of(&self.config.pfvn_3w_path, None),
+                preflop_pack: name_of(&self.config.preflop_pack_path, None),
+                preflop_policy: name_of(&self.config.preflop_policy_path, None),
                 flop_vnet: name_of(
                     &self.config.flop_vnet_path,
                     pokedr_agent::embedded_models::flop_vnet_bytes(),
@@ -379,6 +419,18 @@ impl CoachRuntime {
             "PreflopFlopAvgNet (.pdrpfvn) not configured; pass --pfvn or set POKEDR_COACH_PFVN"
                 .to_string()
         })
+    }
+
+    pub fn pfvn_3w(&self) -> Result<Option<Arc<MultiwayPreflopFlopAvgNet>>, String> {
+        self.pfvn_3w.wait_get()
+    }
+
+    pub fn preflop_pack(&self) -> Result<Option<Arc<PreflopBlueprintPack>>, String> {
+        self.preflop_pack.wait_get()
+    }
+
+    pub fn preflop_policy(&self) -> Result<Option<Arc<PreflopPolicyNet>>, String> {
+        self.preflop_policy.wait_get()
     }
 
     pub fn flop_vnet(&self) -> Result<Option<Arc<dyn LeafValueEvaluator>>, String> {
@@ -449,15 +501,52 @@ impl CoachRuntime {
                 }
             }
         }
+        // 1. `< 1 ms` exact lookup in precomputed cluster-converged `PDRMPB01` Blueprint Pack!
+        //    Automatically handles chip-unit rescaling, affine payout rescaling, leading-fold
+        //    subtree slicing, AND seamless upgrade to 600-iter `max_flop = 3` multiway equilibria.
+        let pack_opt = self.preflop_pack().ok().flatten();
+        if let Some(ref pack) = pack_opt {
+            if let Ok(Some(bp_sol)) = pack.lookup_exact(&spot, true) {
+                let converged = stop
+                    .target_exploitability_pct
+                    .is_some_and(|t| bp_sol.total_exploitability_pct <= t);
+                if converged || bp_sol.iterations >= stop.max_iterations || bp_sol.iterations >= 200
+                {
+                    let arc = Arc::new(bp_sol);
+                    if let Ok(mut g) = self.preflop_tree_cache.lock() {
+                        g.insert(key, Arc::clone(&arc));
+                    }
+                    return Ok(arc);
+                }
+            }
+        }
         let eq_table = self.eq_table()?;
         let pvn = self.pfvn()?;
-        let sol = Arc::new(solve_mtt_preflop_with_stop(
+        let pvn_3w = if spot.max_flop_players >= 3 {
+            self.pfvn_3w().ok().flatten()
+        } else {
+            None
+        };
+        // 2. Fallback: warm-start OMWU from Amortized Preflop Policy (`PDRPFM01`, `< 5 ms`
+        //    arbitrary stacks/ICM/sizing!) or nearest `PDRMPB01` blueprint for rapid convergence!
+        let ws = self
+            .preflop_policy()
+            .ok()
+            .flatten()
+            .and_then(|net| net.predict_warm_start(&spot).ok())
+            .or_else(|| {
+                pack_opt
+                    .as_ref()
+                    .and_then(|pack| pack.nearest_warm_start(&spot).ok().flatten())
+            });
+        let sol = Arc::new(solve_mtt_preflop_with_stop_and_warm_start(
             spot,
             &pvn,
-            None,
+            pvn_3w.as_deref(),
             Some(&eq_table),
             stop,
             None,
+            ws.as_ref(),
         )?);
         if let Ok(mut g) = self.preflop_tree_cache.lock() {
             g.insert(key, Arc::clone(&sol));
@@ -478,7 +567,7 @@ impl CoachRuntime {
 
 fn preflop_tree_cache_key(s: &MttPreflopSpot) -> String {
     format!(
-        "st={:?}|b={},{},{},{},{}|f={},d={}|p={:?}|fgs={}|o={:x}|os={:?}|mos={:?}|3b={:x},{:x},{:?}|4b={:x}|l={},{},{},ma={}|rk={:x},{:x},{}",
+        "st={:?}|b={},{},{},{},{}|f={},d={}|p={:?}|fgs={}|o={:x}|os={:?}|mos={:?}|3b={:x},{:x},{:?}|4b={:x}|l={},{},{},ma={},mf={}|rk={:x},{:x},{}",
         s.stacks,
         s.small_blind,
         s.big_blind,
@@ -506,6 +595,7 @@ fn preflop_tree_cache_key(s: &MttPreflopSpot) -> String {
         s.allow_any_seat_limp as u8,
         s.stack_adaptive_3bet as u8,
         s.max_allin_players,
+        s.max_flop_players,
         s.rake.rate.to_bits(),
         s.rake.cap.to_bits(),
         s.rake.no_flop_no_drop as u8,
@@ -559,5 +649,108 @@ fn load_opt_dyn_slot<F, B>(
             },
             None => slot.set_missing(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spot::{HeroSpec, PreflopActionInput, SpotInput, SpotStreet, TableSpec};
+
+    #[test]
+    fn real_pack_6max_presets_exact_and_leading_fold_lookup() {
+        let pack_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../work/models/preflop_pack_6max_v1.pdrmpb");
+        if !pack_path.exists() {
+            return;
+        }
+        let t_open = std::time::Instant::now();
+        let pack = PreflopBlueprintPack::open_file(&pack_path).expect("open real pack");
+        let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(pack.len(), 35);
+        assert!(open_ms < 25.0, "lazy pack open took {open_ms:.2} ms");
+
+        // Verify exact hits across Coach presets + leading-fold slicing (`UTG/HJ/CO Fold -> BTN`)
+        let cases: &[(&str, Option<u8>, Option<Vec<f64>>, Option<Vec<u32>>, Vec<(&str, &str)>)] = &[
+            ("t4_normal", None, Some(vec![100.0; 6]), None, vec![]),
+            ("t4_expert", None, Some(vec![100.0; 6]), None, vec![]),
+            ("cash_nl500", None, Some(vec![100.0; 6]), None, vec![]),
+            ("cash_nl50", None, Some(vec![100.0; 6]), None, vec![]),
+            ("chipev", None, Some(vec![100.0; 6]), None, vec![]),
+            ("legend_base", Some(1), None, Some(vec![20_000; 6]), vec![]),
+            ("legend_base", Some(4), None, Some(vec![20_000; 6]), vec![]),
+            ("legend_season", Some(1), None, Some(vec![20_000; 6]), vec![]),
+            ("legend_season", Some(4), None, Some(vec![20_000; 6]), vec![]),
+            (
+                "legend_season",
+                Some(4),
+                None,
+                Some(vec![20_000; 6]),
+                vec![("UTG", "fold"), ("HJ", "fold"), ("CO", "fold")],
+            ),
+            (
+                "t4_normal",
+                None,
+                Some(vec![100.0; 6]),
+                None,
+                vec![("UTG", "fold"), ("HJ", "fold"), ("CO", "fold")],
+            ),
+        ];
+        for (preset, lv, stacks_bb, stacks, hist) in cases {
+            let mut tbl = TableSpec::default();
+            tbl.level = *lv;
+            tbl.stacks_bb = stacks_bb.clone();
+            tbl.stacks = stacks.clone();
+            let input = SpotInput {
+                preset: (*preset).to_string(),
+                custom_payouts: None,
+                table: tbl,
+                hero: HeroSpec {
+                    seat: if hist.is_empty() { "UTG" } else { "BTN" }.to_string(),
+                    hand: "AKs".to_string(),
+                },
+                street: SpotStreet::Preflop,
+                preflop_history: hist
+                    .iter()
+                    .map(|(s, a)| PreflopActionInput {
+                        seat: Some((*s).to_string()),
+                        action: (*a).to_string(),
+                        to_bb: None,
+                        to_chips: None,
+                    })
+                    .collect(),
+                postflop: None,
+            };
+            let canonical = CanonicalSpot::from_input(input).expect("parse spot");
+            let mtt = canonical.build_mtt_spot(None, None, None);
+            let t0 = std::time::Instant::now();
+            let hit = pack
+                .lookup_exact(&mtt, true)
+                .expect("lookup io")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "MISS on preset={preset} lv={lv:?} hist_len={} key={}",
+                        hist.len(),
+                        pokedr_agent::canonical_preflop_pack_key(&mtt)
+                    )
+                });
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "  HIT preset={preset:13} lv={lv:?} folds={} ms={ms:.2} it={} exp={:.5}%",
+                hist.len(),
+                hit.iterations,
+                hit.total_exploitability_pct
+            );
+            assert!(
+                hit.total_exploitability_pct < 0.15,
+                "preset={preset} lv={lv:?} exp={:.5}%",
+                hit.total_exploitability_pct
+            );
+            assert!(hit.decision("").is_some(), "missing root decision");
+            assert!(
+                ms < 500.0,
+                "lookup preset={preset} lv={lv:?} took {ms:.2} ms (cold page-cache ceiling 500ms)"
+            );
+        }
     }
 }

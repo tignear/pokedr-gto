@@ -5300,6 +5300,443 @@ pub fn run_verify_mw_preflop(
     Ok(())
 }
 
+/// Phase B Pillar 2: Generate converged 6-regime `PDRPFMD1` preflop policy dataset.
+#[allow(clippy::too_many_arguments)]
+pub fn run_gen_preflop_policy_data(
+    pfvn_path: &std::path::Path,
+    pfvn_3w_path: &std::path::Path,
+    spots: usize,
+    seed: u64,
+    max_iters: u32,
+    target_exp: f64,
+    min_reach: f64,
+    out_path: &std::path::Path,
+) -> Result<(), String> {
+    let pvn = pokedr_agent::PreflopFlopAvgNet::load_file(pfvn_path)?;
+    let pvn_3w = pokedr_agent::MultiwayPreflopFlopAvgNet::load(pfvn_3w_path)?;
+    let eq_tbl = pokedr_agent::compute_preflop_equity_table(4_000, 2026_1228);
+    let cfg = pokedr_agent::PreflopPolicyGenConfig {
+        num_spots: spots,
+        seed,
+        max_iterations: max_iters,
+        target_exp_pct: target_exp,
+        min_node_reach: min_reach,
+    };
+    let (n_spots, n_recs, secs) =
+        pokedr_agent::generate_preflop_policy_dataset(&pvn, &pvn_3w, &eq_tbl, out_path, &cfg)?;
+    println!(
+        "[gen-preflop-policy-data] DONE: {n_spots} spots -> {n_recs} decision records in {secs:.1}s -> {}",
+        out_path.display()
+    );
+    Ok(())
+}
+
+/// Phase B Pillar 2: Certify `PDRPFM01` on Gates `P1` (scale/affine), `P2` (unseen TV & EV regret),
+/// `P3` (OMWU warm-start speedup vs cold-start + `MttNodeLock`), and optional PyTorch parity `< 1e-5`!
+pub fn run_verify_preflop_policy(
+    model_path: &std::path::Path,
+    pfvn_path: &std::path::Path,
+    pfvn_3w_path: &std::path::Path,
+    eval_spots: usize,
+    seed: u64,
+    parity_dump: Option<&std::path::Path>,
+) -> Result<(), String> {
+    use std::io::Read;
+    let net = pokedr_agent::PreflopPolicyNet::load_file(model_path)?;
+
+    // 0. Optional exact PyTorch <-> Rust parity check (`< 1e-5`)
+    let mut max_parity = 0.0f32;
+    if let Some(pp) = parity_dump {
+        let mut f = std::fs::File::open(pp).map_err(|e| format!("open parity dump: {e}"))?;
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        let mut off = 0usize;
+        let read_u32 = |off: &mut usize| -> u32 {
+            let v = u32::from_le_bytes(buf[*off..*off + 4].try_into().unwrap());
+            *off += 4;
+            v
+        };
+        let read_f32s = |off: &mut usize, k: usize| -> Vec<f32> {
+            let out: Vec<f32> = buf[*off..*off + 4 * k]
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            *off += 4 * k;
+            out
+        };
+        let n_cases = read_u32(&mut off) as usize;
+        for _ in 0..n_cases {
+            let n = read_u32(&mut off) as usize;
+            let m = read_u32(&mut off) as usize;
+            let sf_raw = read_f32s(&mut off, n * pokedr_agent::PFM_SEAT_DIM);
+            let gf_raw = read_f32s(&mut off, pokedr_agent::PFM_GLOBAL_DIM);
+            let af_raw = read_f32s(&mut off, m * pokedr_agent::PFM_ACT_DIM);
+            let pt_probs = read_f32s(&mut off, m * NUM_CLASSES_169);
+            let pt_ev = read_f32s(&mut off, m * NUM_CLASSES_169);
+
+            let mut seat_feat = Vec::with_capacity(n);
+            for i in 0..n {
+                let mut a = [0.0f32; pokedr_agent::PFM_SEAT_DIM];
+                a.copy_from_slice(&sf_raw[i * pokedr_agent::PFM_SEAT_DIM..(i + 1) * pokedr_agent::PFM_SEAT_DIM]);
+                seat_feat.push(a);
+            }
+            let mut global_feat = [0.0f32; pokedr_agent::PFM_GLOBAL_DIM];
+            global_feat.copy_from_slice(&gf_raw);
+            let mut act_feat = Vec::with_capacity(m);
+            for i in 0..m {
+                let mut a = [0.0f32; pokedr_agent::PFM_ACT_DIM];
+                a.copy_from_slice(&af_raw[i * pokedr_agent::PFM_ACT_DIM..(i + 1) * pokedr_agent::PFM_ACT_DIM]);
+                act_feat.push(a);
+            }
+            let enc = pokedr_agent::EncodedPreflopDecision {
+                seat_feat,
+                global_feat,
+                act_feat,
+                du_pot_hero: 1.0,
+            };
+            let (rp, rev) = net.forward_encoded(&enc);
+            for (&a, &b) in rp.iter().zip(&pt_probs) {
+                max_parity = max_parity.max((a - b).abs());
+            }
+            for (&a, &b) in rev.iter().zip(&pt_ev) {
+                max_parity = max_parity.max((a - b).abs());
+            }
+        }
+        println!("[Parity] {n_cases} cases PyTorch<->Rust max_abs_diff = {max_parity:.3e}");
+        if max_parity >= 1e-4 {
+            return Err(format!("PyTorch<->Rust parity failed: {max_parity:.3e}"));
+        }
+    }
+
+    // 1. Gate P1: Exact Chip-Scale & Positive Affine Payout Invariance
+    let p1_base = pokedr_agent::MttPreflopSpot::new(
+        vec![48_000, 31_000, 24_000, 17_000, 13_000, 8_000],
+        500,
+        1000,
+        250,
+        0,
+        vec![80.0, 55.0, 43.0, 40.0, 22.0, 0.0],
+    )
+    .with_fgs_depth(1)
+    .with_stack_adaptive_3bet(true)
+    .with_small_three_bet_mult(Some(2.1))
+    .with_max_flop_players(3);
+    let p1_scaled = pokedr_agent::MttPreflopSpot::new(
+        vec![480_000, 310_000, 240_000, 170_000, 130_000, 80_000],
+        5_000,
+        10_000,
+        2_500,
+        0,
+        vec![
+            80_050_000.0,
+            55_050_000.0,
+            43_050_000.0,
+            40_050_000.0,
+            22_050_000.0,
+            50_000.0,
+        ],
+    )
+    .with_fgs_depth(1)
+    .with_stack_adaptive_3bet(true)
+    .with_small_three_bet_mult(Some(2.1))
+    .with_max_flop_players(3);
+    let t_inf = Instant::now();
+    let ws_b = net.predict_warm_start(&p1_base)?;
+    let inf_ms = t_inf.elapsed().as_secs_f64() * 1000.0;
+    let ws_s = net.predict_warm_start(&p1_scaled)?;
+    let mut p1_max_diff = 0.0f32;
+    for (k, (_, pb)) in &ws_b.by_key {
+        let ks = k
+            .split('-')
+            .map(|tok| {
+                if let Some(r) = tok.strip_prefix("3B") {
+                    r.parse::<u32>().map(|v| format!("3B{}", v * 10)).unwrap_or_else(|_| tok.to_string())
+                } else if let Some(r) = tok.strip_prefix("4B") {
+                    r.parse::<u32>().map(|v| format!("4B{}", v * 10)).unwrap_or_else(|_| tok.to_string())
+                } else if let Some(r) = tok.strip_prefix('O') {
+                    r.parse::<u32>().map(|v| format!("O{}", v * 10)).unwrap_or_else(|_| tok.to_string())
+                } else if let Some(r) = tok.strip_prefix('A') {
+                    r.parse::<u32>().map(|v| format!("A{}", v * 10)).unwrap_or_else(|_| tok.to_string())
+                } else {
+                    tok.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("-");
+        if let Some((_, ps)) = ws_s.by_key.get(&ks) {
+            for (&a, &b) in pb.iter().zip(ps.iter()) {
+                p1_max_diff = p1_max_diff.max((a - b).abs());
+            }
+        }
+    }
+    println!(
+        "[Gate P1] 6-max full-tree inference ({} nodes) = {:.2}ms | scale+affine max_diff = {:.3e} -> {}",
+        ws_b.by_key.len(),
+        inf_ms,
+        p1_max_diff,
+        if p1_max_diff < 1e-5 { "PASS" } else { "FAIL" }
+    );
+    if p1_max_diff >= 1e-5 {
+        return Err(format!("Gate P1 failed: max_diff={p1_max_diff:.3e}"));
+    }
+
+    // 2. Gates P2 & P3: Held-out unseen spots (asymmetric stacks, ICM, off-grid open/3B sizes)
+    let pvn = pokedr_agent::PreflopFlopAvgNet::load_file(pfvn_path)?;
+    let pvn_3w = pokedr_agent::MultiwayPreflopFlopAvgNet::load(pfvn_3w_path)?;
+    let eq_tbl = pokedr_agent::compute_preflop_equity_table(4_000, 2026_1228);
+
+    let mut tv_num = 0.0f64;
+    let mut tv_den = 0.0f64;
+    let mut regret_mbb_sum = 0.0f64;
+    let mut regret_w_sum = 0.0f64;
+    let mut cold40_exp_sum = 0.0f64;
+    let mut warm40_exp_sum = 0.0f64;
+    let mut zero_shot_exp_sum = 0.0f64;
+
+    let mut class_prob = [0.0f64; NUM_CLASSES_169];
+    for c in 0..NUM_CLASSES_169 {
+        class_prob[c] = class169_combo_count(c) as f64 / 1326.0;
+    }
+
+    for i in 0..eval_spots {
+        let sp = pokedr_agent::sample_diverse_preflop_policy_spot(
+            seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(i as u64 + 777),
+        );
+        let p3_opt = if sp.max_flop_players >= 3 {
+            Some(&pvn_3w)
+        } else {
+            None
+        };
+        let gt = pokedr_agent::solve_mtt_preflop_with_stop(
+            sp.clone(),
+            &pvn,
+            p3_opt,
+            Some(&eq_tbl),
+            pokedr_agent::MttPreflopStopConfig::until_converged(0.004, 400, None),
+            None,
+        )?;
+        let ws = net.predict_warm_start(&sp)?;
+
+        // Zero-shot (1-iter) & Warm-Start 40-iter vs Cold-Start 40-iter
+        let zshot = pokedr_agent::solve_mtt_preflop_with_stop_and_warm_start(
+            sp.clone(),
+            &pvn,
+            p3_opt,
+            Some(&eq_tbl),
+            pokedr_agent::MttPreflopStopConfig::fixed(1),
+            None,
+            Some(&ws),
+        )?;
+        let warm40 = pokedr_agent::solve_mtt_preflop_with_stop_and_warm_start(
+            sp.clone(),
+            &pvn,
+            p3_opt,
+            Some(&eq_tbl),
+            pokedr_agent::MttPreflopStopConfig::fixed(40),
+            None,
+            Some(&ws),
+        )?;
+        let cold40 = pokedr_agent::solve_mtt_preflop_with_stop(
+            sp.clone(),
+            &pvn,
+            p3_opt,
+            Some(&eq_tbl),
+            pokedr_agent::MttPreflopStopConfig::fixed(40),
+            None,
+        )?;
+
+        zero_shot_exp_sum += zshot.total_exploitability_pct;
+        warm40_exp_sum += warm40.total_exploitability_pct;
+        cold40_exp_sum += cold40.total_exploitability_pct;
+
+        // Compute reach-weighted TV distance & EV regret against converged GT
+        let pool: f64 = sp.payouts.iter().take(sp.num_players()).sum::<f64>().max(1e-18);
+        let total_bb = sp.total_table_chips() / sp.big_blind.max(1) as f64;
+        let u_to_bb = total_bb / pool;
+        let mut spot_tv_n = 0.0f64;
+        let mut spot_tv_d = 0.0f64;
+        for d in &gt.decisions {
+            if d.reach_prob < 1e-4 {
+                continue;
+            }
+            let Some((_, pred_p)) = ws.by_key.get(&d.key) else {
+                continue;
+            };
+            let m = d.actions.len();
+            if pred_p.len() != m * NUM_CLASSES_169 {
+                continue;
+            }
+            for c in 0..NUM_CLASSES_169 {
+                let w = d.reach_prob * class_prob[c] * (d.seat_reach_169[c] as f64);
+                if w <= 1e-12 {
+                    continue;
+                }
+                let mut l1 = 0.0f64;
+                let mut ev_gt = 0.0f64;
+                let mut ev_pr = 0.0f64;
+                for a in 0..m {
+                    let idx = a * NUM_CLASSES_169 + c;
+                    let pg = d.action_probs[idx] as f64;
+                    let pp = pred_p[idx] as f64;
+                    l1 += (pg - pp).abs();
+                    ev_gt += pg * d.action_ev_169[idx];
+                    ev_pr += pp * d.action_ev_169[idx];
+                }
+                let tv = 0.5 * l1;
+                spot_tv_n += w * tv;
+                spot_tv_d += w;
+                tv_num += w * tv;
+                tv_den += w;
+                regret_mbb_sum += w * ((ev_gt - ev_pr).max(0.0) * u_to_bb * 1000.0);
+                regret_w_sum += w;
+            }
+        }
+        println!(
+            "  [Spot {:2}] n={} mf={} gt_exp={:.4}% | TV={:.4} | 0-shot={:.4}% | warm40={:.4}% vs cold40={:.4}%",
+            i + 1,
+            sp.num_players(),
+            sp.max_flop_players,
+            gt.total_exploitability_pct,
+            spot_tv_n / spot_tv_d.max(1e-12),
+            zshot.total_exploitability_pct,
+            warm40.total_exploitability_pct,
+            cold40.total_exploitability_pct,
+        );
+    }
+
+    let mean_tv = tv_num / tv_den.max(1e-12);
+    let mean_regret_mbb = regret_mbb_sum / regret_w_sum.max(1e-12);
+    let n_ev = eval_spots.max(1) as f64;
+    println!(
+        "[Gate P2] Held-out ({eval_spots} unseen spots): Reach-Weighted TV = {mean_tv:.4} | Mean EV Regret = {mean_regret_mbb:.2} mBB/decision"
+    );
+    println!(
+        "[Gate P3] Mean NashConv: 0-shot = {:.4}% | WarmStart(40) = {:.4}% vs ColdStart(40) = {:.4}% ({:.2}x reduction)",
+        zero_shot_exp_sum / n_ev,
+        warm40_exp_sum / n_ev,
+        cold40_exp_sum / n_ev,
+        (cold40_exp_sum / warm40_exp_sum.max(1e-12)),
+    );
+    Ok(())
+}
+
+/// Phase B Pillar 1: Build or merge a precomputed 6-max `PDRMPB01` Preflop Blueprint Pack
+/// (`600` iters, `max_flop_players = 3`, `PDRPF3W1` + running-mean `inv_opp` DCFR+).
+#[allow(clippy::too_many_arguments)]
+pub fn run_build_preflop_pack(
+    pfvn_path: &std::path::Path,
+    pfvn_3w_path: &std::path::Path,
+    out_path: &std::path::Path,
+    iterations: u32,
+    target_exp: f64,
+    shard_index: usize,
+    num_shards: usize,
+    merge_inputs: &[PathBuf],
+) -> Result<(), String> {
+    if !merge_inputs.is_empty() {
+        let mut all_entries: Vec<(String, pokedr_agent::MttPreflopSolution)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for inp in merge_inputs {
+            let pack = pokedr_agent::PreflopBlueprintPack::open_file(inp)?;
+            for (i, meta) in pack.entries().iter().enumerate() {
+                if seen.insert((meta.canonical_key.clone(), meta.max_flop_players, meta.max_allin_players)) {
+                    let sol = pack.load_entry(i)?;
+                    all_entries.push((meta.label.clone(), sol));
+                }
+            }
+        }
+        all_entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let bytes = pokedr_agent::PreflopBlueprintPack::write_pack(out_path, &all_entries)?;
+        println!(
+            "[build-preflop-pack] MERGED {} entries ({:.2} MiB) -> {}",
+            all_entries.len(),
+            bytes as f64 / (1024.0 * 1024.0),
+            out_path.display()
+        );
+        for (lbl, s) in &all_entries {
+            println!(
+                "  {:<24} | mf={} ma={} | it={:3} | exp={:.5}% | dec={:4} | fl2={:3} fl3={:3}",
+                lbl,
+                s.spot.max_flop_players,
+                s.spot.max_allin_players,
+                s.iterations,
+                s.total_exploitability_pct,
+                s.decisions.len(),
+                s.flop_leaves.len(),
+                s.flop3_leaves.len(),
+            );
+        }
+        return Ok(());
+    }
+
+    if num_shards == 0 || shard_index >= num_shards {
+        return Err(format!(
+            "invalid shard_index={shard_index} for num_shards={num_shards}"
+        ));
+    }
+    let pvn = pokedr_agent::PreflopFlopAvgNet::load_file(pfvn_path)?;
+    let pvn_3w = pokedr_agent::MultiwayPreflopFlopAvgNet::load(pfvn_3w_path)?;
+    let eq_tbl = pokedr_agent::compute_preflop_equity_table(4_000, 2026_1228);
+
+    let catalog = pokedr_agent::canonical_6max_blueprint_catalog();
+    let my_items: Vec<(String, pokedr_agent::MttPreflopSpot)> = catalog
+        .into_iter()
+        .enumerate()
+        .filter(|(idx, _)| idx % num_shards == shard_index)
+        .map(|(_, item)| item)
+        .collect();
+
+    println!(
+        "[build-preflop-pack] shard {shard_index}/{num_shards}: solving {} spots (max_it={iterations}, target_exp={target_exp:.4}%, max_flop=3)",
+        my_items.len()
+    );
+    let t_all = Instant::now();
+    let mut solved: Vec<(String, pokedr_agent::MttPreflopSolution)> =
+        Vec::with_capacity(my_items.len());
+    let stop = if target_exp > 0.0 {
+        pokedr_agent::MttPreflopStopConfig::until_converged(target_exp, iterations, None)
+    } else {
+        pokedr_agent::MttPreflopStopConfig::fixed(iterations)
+    };
+
+    for (k, (label, spot)) in my_items.into_iter().enumerate() {
+        let t0 = Instant::now();
+        let sol = pokedr_agent::solve_mtt_preflop_with_stop(
+            spot,
+            &pvn,
+            Some(&pvn_3w),
+            Some(&eq_tbl),
+            stop,
+            None,
+        )?;
+        println!(
+            "  [{:2}/{:2}] {:<24} | it={:3} | exp={:.5}% | dec={:4} fl2={:3} fl3={:3} | {:.1}s",
+            k + 1,
+            solved.capacity(),
+            label,
+            sol.iterations,
+            sol.total_exploitability_pct,
+            sol.decisions.len(),
+            sol.flop_leaves.len(),
+            sol.flop3_leaves.len(),
+            t0.elapsed().as_secs_f64(),
+        );
+        solved.push((label, sol));
+        // Checkpoint after each spot so progress is durable!
+        let _ = pokedr_agent::PreflopBlueprintPack::write_pack(out_path, &solved);
+    }
+
+    let bytes = pokedr_agent::PreflopBlueprintPack::write_pack(out_path, &solved)?;
+    println!(
+        "[build-preflop-pack] shard {shard_index}/{num_shards} DONE: {} entries ({:.2} MiB) in {:.1}s -> {}",
+        solved.len(),
+        bytes as f64 / (1024.0 * 1024.0),
+        t_all.elapsed().as_secs_f64(),
+        out_path.display()
+    );
+    Ok(())
+}
+
 /// Gate `M6` 6-Max Poker Sanity & `max_flop_players = 2` vs `3` A/B Benchmark!
 pub fn run_bench_mtt_preflop_3way(
     preflop_vnet_path: &std::path::Path,

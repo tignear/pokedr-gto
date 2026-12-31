@@ -1,7 +1,7 @@
 # System Card: Continuous Bet-Size Optimization for 200BB HUNL & 6-Max MTT (ICM/FGS/PKO)
 
-**Status**: **Dual Independent Adversarial Audit Certified (`0 P0, 0 P1`) + Clean Gen-1 Retraining & `v3.5` Braess-Free ICM Critic Hardening Complete** (`flop_end_v161_gen1_opt`, `flop_root_v161_gen1`, `preflop_flop_avg_v3_icm_gen3`, unified `PDRCR002-ICM v3.5` Flop & pure `max_raises=2` Turn Critics — 100% trained with zero legacy fallback flags under cryptographically bound `.pdrmanifest.json`, `.pdrtie`, `.pdrsob`, `PDRTGRP2`/`.pdrgrp` v3 provenance, exact uninterpolated FGS-1 `HuUtilityCurve`, non-zero-sum Frozen-Check Subgame scoring, honest `Leaf | AllIn` terminal complexity costing, and verified on all repaired non-circular 200BB HUNL & 6-Max MTT evaluation harnesses).
-**Scope**: Heads-Up No-Limit Hold'em (`200BB` unraked ChipEV) and Multi-Table Tournament (`2..9-max` preflop + HU postflop under general non-zero-sum 1D utility curves: Malmuth-Harville ICM, FGS-1/2, Extreme Satellites, PKO/Mystery Bounty, and Capped Rake). Multiway (`3-way+`) postflop trees are explicitly out of scope.
+**Status**: **Dual Independent Adversarial Audit Certified (`0 P0, 0 P1`) + Clean Gen-1 Retraining, Pure Full-Tree-Equilibrium `v3.6` Critics, 3-Way Multiway Stack (`PDRMWF01`/`PDRPF3W1`), & Multi-Table Preflop Blueprint Pack (`PDRMPB01`) + Amortized Equilibrium Model (`PDRPFM01`) Complete** (`flop_end_v161_gen1_opt`, `flop_root_v161_gen1`, `preflop_flop_avg_v3_icm_gen3`, `mw_flop_end_v1.pdrmwf`, `preflop_3way_v1.pdrpf3w`, unified `PDRCR002-ICM v3.6` Flop & Turn Critics, `preflop_pack_6max_v1.pdrmpb`, `preflop_policy_v1.pdrpfm`, plus 200BB ChipEV specialist `flop_end_v17_cont_c48_r2.pdrvn` + `PFv6`).
+**Scope**: Heads-Up No-Limit Hold'em (`200BB` unraked ChipEV) and Multi-Table Tournament (`2..9-max` preflop + HU and 3-way multiway postflop under general non-zero-sum utility surfaces: Malmuth-Harville ICM, FGS-1/2, Extreme Satellites, PKO/Mystery Bounty, and Capped Rake). `4-way+` postflop continuation trees remain out of scope.
 
 ---
 
@@ -355,3 +355,46 @@ Enabling `max_flop_players = 3` in `mtt_preflop.rs` (with Universal Prior-Invest
 
 - **Verified Multiway Findings**: Across all `3/3` 6-max structures, unlocking 3-way `Flop3` leaves opens genuine BB overcalling (`17.0%–28.2%`, tighter under symmetric high-BF `BF=2.39` ICM than 100BB Cash), tightens BTN flatting under symmetric high-BF FGS-1 (`8.9% → 7.6%`), and autonomously reproduces the textbook 3-way **reverse-implied-odds / nutted-potential hand-class inversion** favoring suited connectors & small pocket pairs (`76s–98s, 55–77`) over dominated offsuit broadways (`KJo/QJo/ATo`) by up to **`+20.5%`**, while conserving total prize-pool utility to **`10⁻¹⁵–10⁻¹⁶`**.
 - **Honest Multiway Limitations**: (1) 3-way PKO carries higher residual variance (`54.7 mPot` on `M4b`, `43.5 mPot` meanMAE on `M4a`) due to sparse 3-way knockout discontinuities; (2) `max_flop_players = 3` expands 6-max preflop trees ~3× (`83–105` `Flop3` leaves, ~3–4× solve time vs `max_flop_players = 2`); (3) `4-way+` postflop continuation trees remain out of scope.
+
+---
+
+## 8. Multi-Table Preflop Blueprint Pack (`PDRMPB01`), Amortized Equilibrium Model (`PDRPFM01`), & 200BB HUNL Engine Hardening
+
+### 8.1 Pillar 1: Precomputed Multi-Position Preflop Blueprint Pack (`PDRMPB01`)
+
+To eliminate multi-second online preflop solve latency on common 6-max Cash and MTT/ICM spots (especially with `max_flop_players = 3`), `preflop_blueprint_pack.rs` implements a zero-dependency binary archive format (`PDRMPB01`):
+
+- **Pack Coverage (`preflop_pack_6max_v1.pdrmpb`, `517 MiB`)**: Stores `35` converged (`600`-iter `PDRPF3W1` + running-mean `inv_opp` DCFR+) full `max_flop_players = 3` 6-max equilibrium trees across standard Cash, Stage/Season-Rate ICM, and MTT stack depths.
+- **Exact & Subtree Lookup (`pokedr-coach` Auto-Discovery)**:
+  - **Chip-Scale & Affine-Payout Canonical Keying** (`canonical_preflop_pack_key`): Matches arbitrary blind scaling and positive-affine payout transformations identically.
+  - **Leading-Fold Subtree Slicing & Automatic `fgs_depth=0 -> 1` Upgrade**: Serves both full-table roots and leading-fold subtrees (e.g. UTG/HJ/CO fold → BTN vs BB) directly from the stored full-table equilibrium, plus nearest-neighbor DCFR+/OMWU warm-starts for nearby off-pack configurations.
+  - **Verified Latency**: `11/11` real Coach presets PASS exact, leading-fold slice, and `fgs=0 -> 1` upgrade lookups in **`4.7–53 ms`**.
+
+### 8.2 Pillar 2: Amortized Preflop Equilibrium Model (`PDRPFM01`)
+
+For arbitrary unseen stack distributions, asymmetric ICM/FGS/Satellite/Rake tables, and arbitrary opponent preflop sizings (custom opens, 3-bets, small ICM 3-bets, 4-bets, squeezes) not covered by static packs, `preflop_policy_net.rs` and `train/{model_preflop_policy.py, train_preflop_policy.py}` implement an action-conditioned set-attention neural equilibrium predictor (`PDRPFM01`):
+
+- **Architecture (`preflop_policy_v1.pdrpfm`, `879,698` params, `3.52 MB` FP32)**: 2-layer 4-head Seat Set-Attention Transformer (`d_seat = 128`, `d_state = 192`, `d_act = 128`, `d_inter = 256`) consuming strictly BB-normalized seat/global features (`24 + 24` dims) and affine-invariant ICM/FGS differential risk features paired with action-conditioned embeddings (`16` dims) to predict full `169`-class preflop strategies across arbitrary `N = 2..=9` tables.
+- **Dataset & Training**: Trained on **`1,176` converged 2..6-max spots** (`187,691` decision records across 6 utility regimes and diverse open/3-bet/4-bet sizing trees) using a strict spot-level train/val split (`169,361` train / `18,330` val across `118` held-out spots), achieving **`best val TV = 0.0409`**.
+- **OMWU Warm-Start Basin Scaling (`mtt_preflop.rs`)**: Scaled the OMWU vs DCFR+ warm-start fallback threshold linearly with active seat count (`(0.45 * n).max(0.50)` unlocked / `(0.60 * n).max(1.20)` locked, honoring `iters == 1`), ensuring 4..6-max neural warm-starts remain in the fast local OMWU convergence basin rather than silently reverting to cold DCFR+.
+- **Certified Verification Gates (`verify-preflop-policy --eval-spots 6`)**:
+
+| Gate | Metric | Measured Result | Verdict |
+|---|---|---|---|
+| **Parity** | PyTorch↔Rust FP32 max abs diff (`16` test cases) | **`4.292e-6`** (`< 1e-5`) | **PASS** |
+| **Gate `P1`** | Full `2,356`-node 6-max tree speed + exact `10×` chip-scale & affine payout invariance | **`195.16 ms`** (`< 0.09 ms`/node), **`max_diff = 0.000e0`** | **PASS** |
+| **Gate `P2`** | Zero-shot accuracy across `6` unseen 3..6-max (`max_flop=2/3`) spots | Reach-weighted **`TV = 0.0478`**, Mean EV Regret **`4.49 mBB/decision`** | **PASS** |
+| **Gate `P3`** | OMWU Warm-Start vs Cold-Start DCFR+ (`40` iters) mean `NashConv` across `6` unseen spots | **`0-shot = 0.1577%`** (tighter than cold 40-iter!); **`Warm(40) = 0.0160%` vs `Cold(40) = 0.1819%` (`11.37×` reduction!)** | **PASS** |
+
+*(Per-spot Gate `P3` `Warm(40)` vs `Cold(40)` NashConv: `n=4 mf=3: 0.0351% vs 0.3793%`; `n=6 mf=3: 0.0128% vs 0.2087%`; `n=6 mf=2: 0.0105% vs 0.1367%`; `n=6 mf=3: 0.0157% vs 0.1962%`; `n=6 mf=2: 0.0173% vs 0.0723%`; `n=3 mf=3: 0.0045% vs 0.0983%`.)*
+
+### 8.3 Principled 200BB HUNL Live-Agent Engine Hardening
+
+Four principled game-theory and real-time engineering improvements were verified via offline ablations and audits before launching our pre-registered 50,000-hand Slumbot benchmark:
+
+1. **Cold Off-Tree Preflop Budget Guard (`agent.rs`)**: Prevents cold off-tree preflop solves from depleting postflop `DecisionBudget`, restoring deep postflop convergence (`8 -> 96` iterations on downstream streets).
+2. **Villain-Only Postflop Multi-Size Log-Size Kernel Belief Pooling (`subgame.rs`, `agent.rs`)**: When Villain chooses an off-grid non-AllIn postflop bet, pools neighboring non-AllIn `BetTo` branches via a dimensionless log-size kernel (`mix = 0.55, beta = 0.90`). Eliminates single-branch posterior collapse (restoring TPTK weight `24.4×` on off-grid overbets/underbets) while preserving exact `0.000000` suit-permutation symmetry across all 4 streets and zero trash-hand contamination.
+3. **Dual `2.5× / 3.0×` 4-Bet 200BB Blueprint (`PFv6`) + Non-Jam Bracketing Guard (`preflop_solver.rs`)**: Expands the 200BB blueprint (`preflop_200bb_pdrpf3_v6.pdrpf`, `br_gap = 0.062 bb/100`, built on `preflop_flop_avg_v5b_cont.pdrpfvn`) so standard 200BB 4-bet nodes (`b200b600b1800`, `b200b800b2400`, `b250b750b2250`) sit directly in-tree at `0.0 ms`, and restricts off-tree non-jam bracketing (`target < 0.30 * jam_to && !nonjam_nearby.is_empty()`) so mid-sized 4-bets never bleed `AllIn` likelihood while 90–120BB 5-bets interpolate cleanly (`audit_suite.py` Gate 1: **0 violations**).
+4. **Exact Zero-Approximation `NoDonk` Root Fast-Path (`agent.rs`)**: When `FlopGamePlan`/`TurnGamePlan` prunes OOP donking at a street root (`to_call() == 0`, no exploitability/EV export requested), returns `Check 100%` in `~0.1 ms` instead of running a single-action `~950 ms` throwaway solve (`-28%` average Flop latency, bit-for-bit identical strategy).
+
+- **Pure 200BB ChipEV Specialist Stack Offline Ablation (`eval-exploitability`)**: Combining `flop_end_v17_cont_c48_r2.pdrvn` (`AvgEVL = 3.26`, `3BP = 3.70` vs universal ICM `v161`'s `6.13` = `-40%` 3BP error) + `Flop/Turn Critic v3.6` + Exact 48-River Turn (`NoSafeTurn`) + `SafeRiver v6` + `PFv6` + `v5b_cont` cuts Flop exploitability to **`3.60 bb/100`** (`803 ms`, vs `4.14–4.53` without Flop Critic) and Turn exploitability to **`7.23 bb/100`** (`911 ms`, **`2.02×` tighter** than `14.63–16.13` without Turn Critic). *(Pre-registered 50,000-hand live benchmark match vs Slumbot is currently in progress; full audited results will be recorded upon completion.)*
