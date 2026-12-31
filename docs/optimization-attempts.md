@@ -1424,3 +1424,39 @@ retrying similar ideas, so attempts stay in chronological order.
   time moved from about `72485ms` to `57314ms`; showdown moved from about
   `49262ms` to `35595ms`; river all-in moved from about `21433ms` to
   `16572ms`; turn all-in moved from about `9349ms` to `4978ms`.
+
+## 2026-12-30: MTT/cash preflop CFR regret normalization (oscillation fix)
+
+- Spot: t4_normal 6-max cash, UTG open 2.5 / CO 3-bet 7.5 / UTG call, coach
+  preflop solve at 100 iterations (`solve_mtt_preflop_locked`).
+- Diagnosis: the regret update divided each iteration's instantaneous regret by
+  that iteration's scalar opponent reach mass `prod_{j!=seat} m[j]`. That weights
+  iterations by `1/pi_-i` instead of `pi_-i`; at CO's `O2500-F` node the mass
+  swung 0.07-0.23 every iteration, junk (72o/K5o/QJo/ATo) 3-bets swung 0-18%
+  and AA cold-called up to 37%. Exploitability at 100 iterations was 0.184%,
+  CO flop range had ~41% weight on classes Zeno never plays.
+- Fix (kept): normalize by a short running mean of the opponent mass
+  (decay `min(w_avg, 0.5)`, ~2 iterations of memory). Same 100 iterations,
+  solve 31.6s -> 28.3s (with the bystander change below): exploitability
+  0.184% -> 0.0097%; CO junk-class weight 41% -> 2.7%; L1 vs 1000-iteration
+  solve: CO 93.7 -> 39.2, UTG 38.1 -> 27.1.
+- Tried: DCFR-length memory (decay `w_avg`): 0.0124%, CO junk 13%, but it lags
+  shrinking reach, so in the neutral-model 6-max cash test HJ's 3-bet vs UTG
+  stayed at 0% even at 300 iterations. decay cap 0.3: 0.0112%, similar ranges.
+  With the 0.5 cap HJ 3-bets ~4% from ~60 iterations on (old code: 4.3% at 300);
+  the regression test now checks the coach's 100 iterations instead of 35.
+- Rejected: removing the normalization entirely (CO cold-calls 72o ~50%),
+  PCFR+ predictive regrets (L1 66/63), alpha=1.0 / alpha=1,gamma=2 / gamma=2
+  retunes (worse or no better), uniform cash prior toggle (no effect: spot does
+  not use the flat-payout prior).
+- Profiling at 100 iterations (4 cores, CPU-seconds): Deterministic terminals
+  16s (mostly per-seat `m_excl`), AllIn2 41s, HuFlop PDRPFVN 43s (~3ms/leaf).
+- Kept: AllIn2 folded-bystander kernel is linear in `(u_p0_wins, u_p1_wins,
+  u_tie)`; when the bystander utility is showdown-independent, evaluate the unit
+  kernel once per terminal and scale. Also skip unused `m_excl[p0]/m_excl[p1]`.
+  Output identical; eval_terminals 24.3s -> 22.8s.
+- Open: postflop belief replay (`advance_street_belief`, flop/turn capped at 48
+  iterations, turn replay capped at 140 combos) still swings close river
+  decisions (e.g. AhTh on 5h6h9sQd9c flips Check/All-in between 48 and 300
+  replay iterations with identical preflop ranges); an external exact river
+  solve on pokedr's river beliefs reproduces pokedr's river answer.
