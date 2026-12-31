@@ -1288,10 +1288,17 @@ fn analyze_postflop(
         }
     }
 
+    // Past-street belief replay iterations. 48 left the flop/turn replay unconverged: on close
+    // river spots the river answer flipped between 48 and 300 replay iterations with identical
+    // preflop ranges, while 160 matched 400 (ranges and EV loss) at ~+8s per decision.
+    let replay_iters = match precision {
+        Precision::Fast => 48,
+        Precision::Standard | Precision::Deep => 160,
+    };
     // Advance Flop if target street is Turn or River
     if board.cards().len() >= 4 {
         let flop_hunl = parse_street_actions(&state, &flop_acts_in, canonical.bb)?;
-        advance_street_belief(&mut state, &mut belief, &flop_hunl, &cfg, flop_iters.min(48))?;
+        advance_street_belief(&mut state, &mut belief, &flop_hunl, &cfg, replay_iters)?;
         let turn_board = Board::new(board.cards()[0..4].to_vec())?;
         state.set_board(turn_board.cards().to_vec())?;
         belief.remove_board_conflicts(&turn_board);
@@ -1299,7 +1306,7 @@ fn analyze_postflop(
     // Advance Turn if target street is River
     if board.cards().len() >= 5 {
         let turn_hunl = parse_street_actions(&state, &turn_acts_in, canonical.bb)?;
-        advance_street_belief(&mut state, &mut belief, &turn_hunl, &cfg, turn_iters.min(48))?;
+        advance_street_belief(&mut state, &mut belief, &turn_hunl, &cfg, replay_iters)?;
         state.set_board(board.cards().to_vec())?;
         belief.remove_board_conflicts(board);
     }
