@@ -152,6 +152,10 @@ pub struct TableSpec {
     /// Optional explicit preflop open size in BB (e.g. `2.5` for 100BB cash; defaults to observed open or solver default).
     #[serde(default)]
     pub open_size_bb: Option<f32>,
+    /// Optional max non-all-in players reaching the Flop (`2` = HU-only, `3` = 3-way multiway).
+    /// Defaults to `3` automatically on `>= 3`-player tables when a `.pdrpf3w` model is loaded, else `2`.
+    #[serde(default)]
+    pub max_flop_players: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -252,6 +256,7 @@ pub struct CanonicalSpot {
     pub rake_cap_bb: f32,
     pub fgs_depth: u8,
     pub allow_any_seat_limp: bool,
+    pub max_flop_players: Option<usize>,
     pub seat_names: Vec<String>,
     pub hero_seat: usize,
     pub hero_cards: (Card, Card),
@@ -348,6 +353,12 @@ impl CanonicalSpot {
             }
         });
         let allow_any_seat_limp = input.table.allow_any_seat_limp.unwrap_or(false);
+        let max_flop_players = match input.table.max_flop_players {
+            Some(m) if !(2..=3).contains(&m) => {
+                return Err(format!("table.max_flop_players must be 2 or 3, got {m}"));
+            }
+            other => other,
+        };
 
         let seat_names = seat_names_for_n(n);
         let hero_seat = parse_seat_name(&input.hero.seat, &seat_names)?;
@@ -404,6 +415,7 @@ impl CanonicalSpot {
             rake_cap_bb: if rake.is_raked() { rake_cap_bb } else { 0.0 },
             fgs_depth,
             allow_any_seat_limp,
+            max_flop_players,
             seat_names,
             hero_seat,
             hero_cards,
@@ -413,6 +425,25 @@ impl CanonicalSpot {
         };
         spot.spot_id = spot.compute_spot_id();
         Ok(spot)
+    }
+
+    /// Resolve effective `max_flop_players` (`2` or `3`): explicit `TableSpec.max_flop_players`
+    /// takes precedence (clamped to `2` on 2-player tables); otherwise automatically enables `3`
+    /// on `>= 3`-player tables whenever a `.pdrpf3w` 3-way preflop model is loaded.
+    pub fn resolved_max_flop_players(&self, has_3way_preflop_model: bool) -> usize {
+        if self.stacks.len() < 3 {
+            return 2;
+        }
+        match self.max_flop_players {
+            Some(m) => m.clamp(2, 3),
+            None => {
+                if has_3way_preflop_model {
+                    3
+                } else {
+                    2
+                }
+            }
+        }
     }
 
     /// Count leading unopened folds in `preflop_history` that can be safely folded upfront via
@@ -454,6 +485,17 @@ impl CanonicalSpot {
         preset_override: Option<&PayoutPreset>,
         fgs_override: Option<u8>,
         max_allin_override: Option<usize>,
+    ) -> MttPreflopSpot {
+        let mf = self.resolved_max_flop_players(false);
+        self.build_mtt_spot_with_max_flop(preset_override, fgs_override, max_allin_override, mf)
+    }
+
+    pub fn build_mtt_spot_with_max_flop(
+        &self,
+        preset_override: Option<&PayoutPreset>,
+        fgs_override: Option<u8>,
+        max_allin_override: Option<usize>,
+        max_flop_players: usize,
     ) -> MttPreflopSpot {
         // Normalize all preflop chip units to `PREFLOP_NORM_BB = 1000` (0.001 BB resolution),
         // eliminating integer rounding and ULP drift across arbitrary blind units (e.g. `bb=100`,
@@ -569,8 +611,16 @@ impl CanonicalSpot {
         spot.rake = effective_rake;
         spot.initial_folded_seats = k;
         spot.dead_pot = dead_pot;
+        let mf = if self.stacks.len() < 3 {
+            2
+        } else {
+            max_flop_players.clamp(2, 3)
+        };
+        spot.max_flop_players = mf;
         if let Some(ma) = max_allin_override {
-            spot.max_allin_players = ma.clamp(2, 3);
+            spot.max_allin_players = ma.clamp(2, 3).max(mf);
+        } else {
+            spot.max_allin_players = spot.max_allin_players.max(mf);
         }
         spot
     }
@@ -689,7 +739,15 @@ impl CanonicalSpot {
         mix(&mut h, &self.rake.rate.to_bits().to_le_bytes());
         mix(&mut h, &self.rake.cap.to_bits().to_le_bytes());
         mix(&mut h, &[self.rake.no_flop_no_drop as u8]);
-        mix(&mut h, &[self.fgs_depth, self.allow_any_seat_limp as u8, self.hero_seat as u8]);
+        mix(
+            &mut h,
+            &[
+                self.fgs_depth,
+                self.allow_any_seat_limp as u8,
+                self.max_flop_players.unwrap_or(0) as u8,
+                self.hero_seat as u8,
+            ],
+        );
         mix(&mut h, &[self.hero_cards.0.index() as u8, self.hero_cards.1.index() as u8]);
         mix(&mut h, self.street.as_str().as_bytes());
         if let Ok(s) = serde_json::to_string(&self.input.preflop_history) {
@@ -1147,6 +1205,7 @@ mod tests {
                     rake_cap_bb: None,
                     no_flop_no_drop: None,
                     open_size_bb: None,
+                    max_flop_players: None,
                 },
                 hero: HeroSpec {
                     seat: "SB".to_string(),
@@ -1218,6 +1277,7 @@ mod tests {
                     rake_cap_bb: None,
                     no_flop_no_drop: None,
                     open_size_bb: Some(2.5),
+                    max_flop_players: None,
                 },
                 hero: HeroSpec {
                     seat: "UTG".to_string(),

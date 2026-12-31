@@ -492,6 +492,11 @@ impl MultiwayPreflopFlopAvgNet {
         Self::read_from(&mut r)
     }
 
+    pub fn load_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let mut cur = std::io::Cursor::new(bytes);
+        Self::read_from(&mut cur)
+    }
+
     pub fn save_with_codec(&self, path: &Path, codec: WeightCodec) -> Result<(), String> {
         let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
         let mut w = BufWriter::new(f);
@@ -2691,7 +2696,10 @@ mod tests {
         let net = MultiwayPreflopFlopAvgNet::neutral_test_model(&eq);
         let mut buf = Vec::new();
         net.write_to(&mut buf, WeightCodec::F32).unwrap();
-        let net2 = MultiwayPreflopFlopAvgNet::read_from(&mut &buf[..]).unwrap();
+        let net2 = MultiwayPreflopFlopAvgNet::load_bytes(&buf).unwrap();
+        let mut buf_bf16 = Vec::new();
+        net.write_to(&mut buf_bf16, WeightCodec::Bf16).unwrap();
+        let _net_bf16 = MultiwayPreflopFlopAvgNet::load_bytes(&buf_bf16).unwrap();
 
         let mut r = [[0.0f32; NUM_CLASSES_169]; 3];
         for c in 0..45 {

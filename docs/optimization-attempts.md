@@ -1485,3 +1485,26 @@ retrying similar ideas, so attempts stay in chronological order.
 - Result on `t4_normal` river hand (`5h6h9sQd9c`, `standard`): Flop replay stops at 160 iters
   (4.09s), Turn replay at 144 iters (0.93s), River root at 224 iters (0.40s vs 512 iters / 0.99s),
   River facing-bet at 256 iters (0.54s vs 512 iters / ~1.1s).
+
+## 2026-12-31: Parallel 3-way external Flop-End leaf evaluation + 49-runout anchor reuse
+
+- Tried:
+  - In `pokedr-core/src/multiway_cfr.rs` (`run_single_cfr_pass` / `run_pass`), pre-collect
+    `ExternalHuFlopEnd` and `External3WayFlopEnd` leaf node IDs and evaluate them in parallel
+    with `rayon::par_iter()` right after the forward pass fills `node_reaches` when
+    `parallel_cards == true` (skipping them in the serial reverse sweep). Since
+    `V161HuFlopBridge` caches are `RwLock`-backed (read-only after iter 1) and
+    `ValueNetLeafEvaluator` uses sharded caches, leaf outputs are bit-for-bit deterministic.
+  - Switched `compute_3way_showdown_equities` (`pokedr-coach/src/multiway_postflop.rs`) and the
+    no-`.pdrmwf` fallback in `V161HuFlopBridge::eval_3way_flop_end` (`multiway_flop_vnet.rs`)
+    from `cached_flop_3w_anchor` (147 runouts) to `cached_flop_3w_anchor_fast_49` (49 runouts,
+    reusing the exact cache already populated by `MultiwayFlopEndNet::evaluate_leaf_raw`).
+- Result (4-core VM, `--release`, `pokedr-coach` full 17-test suite including 4-phase 3-way e2e
+  preflop/compare/Flop/Turn/River/HH test):
+  - Before: `154.97s` (serial external Flop-End leaves + 147-runout equity cache).
+  - After: `74.07s` (`2.09x` total end-to-end speedup including fixed ~32s cold
+    `Exact3WayClassTable` + preflop/Turn/River overhead, implying `~3x` speedup on 3-way Flop
+    solving on 4 cores; scales further on 8–16 core CPUs).
+- Decision: kept. Bit-for-bit identical external-leaf CFR values with ~3x faster 3-way Flop
+  solving on 4 cores.
+

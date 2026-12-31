@@ -18,9 +18,15 @@ struct Cli {
     /// PreflopFlopAvgNet (.pdrpfvn) model path (overrides embedded model)
     #[arg(long)]
     pfvn: Option<PathBuf>,
+    /// Optional 3-way PreflopFlopAvgNet (.pdrpf3w) model path (overrides embedded model)
+    #[arg(long)]
+    pfvn_3w: Option<PathBuf>,
     /// Flop-End ValueNet (.pdrvn, e.g. PDRVN016-ICM) model path (overrides embedded model)
     #[arg(long)]
     flop_vnet: Option<PathBuf>,
+    /// Optional 3-way Multiway Flop-End ValueNet (.pdrmwf) model path (overrides embedded model)
+    #[arg(long)]
+    mw_flop_vnet: Option<PathBuf>,
     /// Flop Critic (.pdrcr2) model path (overrides embedded model)
     #[arg(long)]
     flop_critic: Option<PathBuf>,
@@ -44,7 +50,9 @@ fn main() -> Result<(), String> {
         cli.config.as_deref(),
         cli.db,
         cli.pfvn,
+        cli.pfvn_3w,
         cli.flop_vnet,
+        cli.mw_flop_vnet,
         cli.flop_critic,
         cli.turn_critic,
         cli.safe_turn_vnet,

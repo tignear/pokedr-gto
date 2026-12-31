@@ -4,6 +4,8 @@
 //! are baked straight into the binary via `include_bytes!` and loaded directly from RAM with
 //! zero external files on disk. Explicit CLI/env overrides still take precedence.
 
+use crate::multiway_flop_vnet::MultiwayFlopEndNet;
+use crate::multiway_preflop_vnet::MultiwayPreflopFlopAvgNet;
 use crate::preflop_solver::PreflopBlueprint;
 use crate::preflop_vnet::PreflopFlopAvgNet;
 use crate::sizing_prior::AcmSizingPriorNet;
@@ -22,6 +24,28 @@ pub fn pfvn_bytes() -> Option<(&'static str, &'static [u8])> {
     #[cfg(feature = "embed-models")]
     {
         Some((raw::PFVN_NAME, raw::PFVN_BYTES))
+    }
+    #[cfg(not(feature = "embed-models"))]
+    {
+        None
+    }
+}
+
+pub fn pfvn_3w_bytes() -> Option<(&'static str, &'static [u8])> {
+    #[cfg(feature = "embed-models")]
+    {
+        raw::PFVN_3W
+    }
+    #[cfg(not(feature = "embed-models"))]
+    {
+        None
+    }
+}
+
+pub fn mw_flop_vnet_bytes() -> Option<(&'static str, &'static [u8])> {
+    #[cfg(feature = "embed-models")]
+    {
+        raw::MW_FLOP_VNET
     }
     #[cfg(not(feature = "embed-models"))]
     {
@@ -97,6 +121,14 @@ pub fn preflop_bp_200bb_bytes() -> Option<(&'static str, &'static [u8])> {
 
 pub fn load_embedded_pfvn() -> Option<Result<Arc<PreflopFlopAvgNet>, String>> {
     pfvn_bytes().map(|(_, b)| PreflopFlopAvgNet::load_bytes(b).map(Arc::new))
+}
+
+pub fn load_embedded_pfvn_3w() -> Option<Result<Arc<MultiwayPreflopFlopAvgNet>, String>> {
+    pfvn_3w_bytes().map(|(_, b)| MultiwayPreflopFlopAvgNet::load_bytes(b).map(Arc::new))
+}
+
+pub fn load_embedded_mw_flop_vnet() -> Option<Result<Arc<MultiwayFlopEndNet>, String>> {
+    mw_flop_vnet_bytes().map(|(_, b)| MultiwayFlopEndNet::load_bytes(b).map(Arc::new))
 }
 
 pub fn load_embedded_flop_vnet() -> Option<Result<Arc<ValueNetLeafEvaluator>, String>> {

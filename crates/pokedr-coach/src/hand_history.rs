@@ -1106,6 +1106,7 @@ fn build_hh_spot_input(
             rake_cap_bb: rake_cap_bb_ov,
             no_flop_no_drop: nfnd_ov,
             open_size_bb,
+            max_flop_players: None,
         },
         hero: HeroSpec {
             seat: hero_seat.to_string(),
@@ -1241,10 +1242,15 @@ pub fn import_and_review_hh(
         }
         let mut rev_decs = Vec::with_capacity(hand.decisions.len());
 
+        let can_solve_3way_postflop =
+            rt.has_3way_preflop_model() || rt.has_3way_postflop_model();
         for dec in hand.decisions {
             decisions_total += 1;
 
-            if dec.multiway_postflop {
+            let skip_multiway = dec.multiway_postflop
+                && (dec.contenders_at_street > 3
+                    || (dec.contenders_at_street == 3 && !can_solve_3way_postflop));
+            if skip_multiway {
                 decisions_skipped_multiway += 1;
                 rev_decs.push(ReviewedDecision {
                     hand_id: hand.hand_id.clone(),
@@ -1429,8 +1435,8 @@ pub fn import_and_review_hh(
                     });
                 }
                 Err(err) => {
-                    // Check if Hero made a non-all-in preflop overcall into a 3-way+ flop
-                    // (preflop tree intentionally allows squeeze/fold/allin rather than 3-way non-all-in flops).
+                    // Check if Hero made a non-all-in preflop overcall into an unsupported multiway flop
+                    // (3-way+ when no 3-way preflop model is loaded, or 4-way+ when 3-way is enabled).
                     let has_prior_caller = dec
                         .spot_input
                         .preflop_history
@@ -1443,6 +1449,11 @@ pub fn import_and_review_hh(
                     if is_multiway_overcall {
                         decisions_skipped_multiway += 1;
                     }
+                    let overcall_scope = if rt.has_3way_preflop_model() {
+                        "4-way+ flop"
+                    } else {
+                        "3-way+ flop"
+                    };
                     rev_decs.push(ReviewedDecision {
                         hand_id: hand.hand_id.clone(),
                         decision_index: dec.decision_index,
@@ -1462,7 +1473,7 @@ pub fn import_and_review_hh(
                         severity: None,
                         actions: None,
                         skipped_reason: if is_multiway_overcall {
-                            Some("multiway_preflop_overcall_out_of_scope (3-way+ flop)".to_string())
+                            Some(format!("multiway_preflop_overcall_out_of_scope ({overcall_scope})"))
                         } else {
                             None
                         },

@@ -9,6 +9,7 @@ pub struct CoachConfig {
     pub preflop_pack_path: Option<PathBuf>,
     pub preflop_policy_path: Option<PathBuf>,
     pub flop_vnet_path: Option<PathBuf>,
+    pub mw_flop_vnet_path: Option<PathBuf>,
     pub flop_critic_path: Option<PathBuf>,
     pub turn_critic_path: Option<PathBuf>,
     pub safe_turn_vnet_path: Option<PathBuf>,
@@ -26,6 +27,7 @@ struct TomlConfigFile {
     preflop_pack_path: Option<PathBuf>,
     preflop_policy_path: Option<PathBuf>,
     flop_vnet_path: Option<PathBuf>,
+    mw_flop_vnet_path: Option<PathBuf>,
     flop_critic_path: Option<PathBuf>,
     turn_critic_path: Option<PathBuf>,
     safe_turn_vnet_path: Option<PathBuf>,
@@ -48,7 +50,13 @@ impl Default for CoachConfig {
                     .or_else(|| discover_model("preflop_flop_avg_v3_icm.pdrpfvn"))
                     .or_else(|| discover_model("preflop_flop_avg_v4.pdrpfvn"))
             },
-            pfvn_3w_path: discover_model("preflop_3way_v1.pdrpf3w"),
+            pfvn_3w_path: if pokedr_agent::embedded_models::pfvn_3w_bytes().is_some() {
+                None
+            } else {
+                discover_model("preflop_3way_v1.pdrpf3w")
+                    .or_else(|| discover_model("preflop_3way_v1_bf16.pdrpf3w"))
+                    .or_else(|| discover_model("preflop_3way_v1_int8.pdrpf3w"))
+            },
             preflop_pack_path: discover_model("preflop_pack_6max_v1.pdrmpb"),
             preflop_policy_path: discover_model("preflop_policy_v1.pdrpfm"),
             flop_vnet_path: if embedded {
@@ -59,6 +67,13 @@ impl Default for CoachConfig {
                     .or_else(|| discover_model("flop_end_v16_icm_v2_ef.pdrvn"))
                     .or_else(|| discover_model("flop_end_v16_icm_c48_r2.pdrvn"))
                     .or_else(|| discover_model("flop_end_v14u_c48_r2.pdrvn"))
+            },
+            mw_flop_vnet_path: if pokedr_agent::embedded_models::mw_flop_vnet_bytes().is_some() {
+                None
+            } else {
+                discover_model("mw_flop_end_v1.pdrmwf")
+                    .or_else(|| discover_model("mw_flop_end_v1_bf16.pdrmwf"))
+                    .or_else(|| discover_model("mw_flop_end_v1_int8.pdrmwf"))
             },
             flop_critic_path: if embedded {
                 None
@@ -97,11 +112,14 @@ impl Default for CoachConfig {
 }
 
 impl CoachConfig {
+    #[allow(clippy::too_many_arguments)]
     pub fn load_with_overrides(
         toml_path: Option<&Path>,
         db_override: Option<PathBuf>,
         pfvn_override: Option<PathBuf>,
+        pfvn_3w_override: Option<PathBuf>,
         flop_vnet_override: Option<PathBuf>,
+        mw_flop_vnet_override: Option<PathBuf>,
         flop_critic_override: Option<PathBuf>,
         turn_critic_override: Option<PathBuf>,
         safe_turn_vnet_override: Option<PathBuf>,
@@ -129,6 +147,9 @@ impl CoachConfig {
             }
             if parsed.flop_vnet_path.is_some() {
                 cfg.flop_vnet_path = parsed.flop_vnet_path;
+            }
+            if parsed.mw_flop_vnet_path.is_some() {
+                cfg.mw_flop_vnet_path = parsed.mw_flop_vnet_path;
             }
             if parsed.flop_critic_path.is_some() {
                 cfg.flop_critic_path = parsed.flop_critic_path;
@@ -187,6 +208,11 @@ impl CoachConfig {
                 cfg.flop_vnet_path = Some(PathBuf::from(v));
             }
         }
+        if let Ok(v) = std::env::var("POKEDR_COACH_MW_FLOP_VNET") {
+            if !v.trim().is_empty() {
+                cfg.mw_flop_vnet_path = Some(PathBuf::from(v));
+            }
+        }
         if let Ok(v) = std::env::var("POKEDR_COACH_FLOP_CRITIC") {
             if !v.trim().is_empty() {
                 cfg.flop_critic_path = Some(PathBuf::from(v));
@@ -215,8 +241,14 @@ impl CoachConfig {
         if pfvn_override.is_some() {
             cfg.pfvn_path = pfvn_override;
         }
+        if pfvn_3w_override.is_some() {
+            cfg.pfvn_3w_path = pfvn_3w_override;
+        }
         if flop_vnet_override.is_some() {
             cfg.flop_vnet_path = flop_vnet_override;
+        }
+        if mw_flop_vnet_override.is_some() {
+            cfg.mw_flop_vnet_path = mw_flop_vnet_override;
         }
         if flop_critic_override.is_some() {
             cfg.flop_critic_path = flop_critic_override;
@@ -246,14 +278,15 @@ impl CoachConfig {
                 *h = h.wrapping_mul(0x100000001b3);
             }
         };
-        // Bump cache schema version when solver normalization / depth semantics change.
-        mix(&mut h, b"coach_scale_v7_pf_pack_and_policy");
-        let slots: [(&str, &Option<PathBuf>, Option<(&'static str, &'static [u8])>); 9] = [
+        // Bump cache schema version when solver normalization / depth / 3-way semantics change.
+        mix(&mut h, b"coach_scale_v8_pf_pack_policy_3way");
+        let slots: [(&str, &Option<PathBuf>, Option<(&'static str, &'static [u8])>); 10] = [
             ("pfvn", &self.pfvn_path, pokedr_agent::embedded_models::pfvn_bytes()),
-            ("pfvn3w", &self.pfvn_3w_path, None),
+            ("pfvn3w", &self.pfvn_3w_path, pokedr_agent::embedded_models::pfvn_3w_bytes()),
             ("pfpack", &self.preflop_pack_path, None),
             ("pfpol", &self.preflop_policy_path, None),
             ("flop", &self.flop_vnet_path, pokedr_agent::embedded_models::flop_vnet_bytes()),
+            ("mwflop", &self.mw_flop_vnet_path, pokedr_agent::embedded_models::mw_flop_vnet_bytes()),
             ("fcrit", &self.flop_critic_path, pokedr_agent::embedded_models::flop_critic_bytes()),
             ("tcrit", &self.turn_critic_path, pokedr_agent::embedded_models::turn_critic_bytes()),
             ("sturn", &self.safe_turn_vnet_path, pokedr_agent::embedded_models::safe_turn_vnet_bytes()),
@@ -352,4 +385,28 @@ pub fn discover_model(filename: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_fingerprint_changes_with_3way_models() {
+        let mut base = CoachConfig::default();
+        base.pfvn_3w_path = None;
+        base.mw_flop_vnet_path = None;
+        let fp_base = base.model_fingerprint();
+
+        let mut with_pf3w = base.clone();
+        with_pf3w.pfvn_3w_path = Some(PathBuf::from("nonexistent_pf3w.pdrpf3w"));
+        let fp_pf3w = with_pf3w.model_fingerprint();
+        assert_ne!(fp_base, fp_pf3w);
+
+        let mut with_mwf = base.clone();
+        with_mwf.mw_flop_vnet_path = Some(PathBuf::from("nonexistent_mwf.pdrmwf"));
+        let fp_mwf = with_mwf.model_fingerprint();
+        assert_ne!(fp_base, fp_mwf);
+        assert_ne!(fp_pf3w, fp_mwf);
+    }
 }

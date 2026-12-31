@@ -319,7 +319,9 @@ pub fn start_spar_hand(
                 suppress_raises: false,
             },
             &pvn,
+            None,
             &eq_table,
+            2,
             60,
         )?;
         Arc::new(solve_mtt_preflop_locked(
@@ -437,6 +439,7 @@ pub fn step_spar_hand(
                 preflop_solution: Some(Arc::clone(&hand.pf_sol)),
                 preflop_node_key: Some(hand.pf_key.clone()),
                 postflop: None,
+                multiway_postflop: None,
             },
         );
         hand.decisions_audit.push(HeroDecisionAudit {

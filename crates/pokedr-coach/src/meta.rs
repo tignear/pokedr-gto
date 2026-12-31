@@ -1,11 +1,13 @@
 use crate::preset::PayoutPreset;
 use crate::spot::{CanonicalSpot, format_mtt_action};
 use pokedr_agent::{
-    MttDecisionSummary, MttNodeLock, MttPreflopSolution, NUM_CLASSES_169, PreflopEquityTable,
-    PreflopFlopAvgNet, solve_mtt_preflop, solve_mtt_preflop_locked,
+    MttDecisionSummary, MttNodeLock, MttPreflopSolution, MttPreflopStopConfig,
+    MultiwayPreflopFlopAvgNet, NUM_CLASSES_169, PreflopEquityTable, PreflopFlopAvgNet,
+    solve_mtt_preflop_with_stop,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeLockOverride {
@@ -84,12 +86,15 @@ pub fn overfold_reg_payout_preset(base: &PayoutPreset, n_players: usize) -> Payo
 }
 
 /// Build a preflop `MttNodeLock` representing non-Hero opponents under the requested `NodeLockOverride`.
+#[allow(clippy::too_many_arguments)]
 pub fn build_preflop_node_lock(
     canonical: &CanonicalSpot,
     base_gto_sol: &MttPreflopSolution,
     spec: &NodeLockOverride,
     pvn: &PreflopFlopAvgNet,
+    pvn_3w: Option<&MultiwayPreflopFlopAvgNet>,
     eq_table: &PreflopEquityTable,
+    max_flop_players: usize,
     iters: u32,
 ) -> Result<MttNodeLock, String> {
     let has_shift = spec.fold_delta.abs() > 1e-6 || spec.call_delta.abs() > 1e-6 || spec.suppress_raises;
@@ -107,24 +112,66 @@ pub fn build_preflop_node_lock(
             MttNodeLock::from_solution_excluding_seat(sol, Some(canonical.hero_seat))
         }
     };
+    let fast_stop = MttPreflopStopConfig::until_converged(
+        0.03,
+        iters.min(80),
+        Some(Duration::from_secs(15)),
+    );
+    let max_allin = max_flop_players.clamp(2, 3);
     let profile = spec.opponent_profile.trim().to_ascii_lowercase();
     match profile.as_str() {
         "chipev" | "chipev_fish" | "fish" => {
             let cev = PayoutPreset::chipev();
-            let cev_spot = canonical.build_mtt_spot(Some(&cev), Some(0), Some(2));
-            let cev_sol = solve_mtt_preflop(cev_spot, pvn, Some(eq_table), iters.min(80))?;
+            let cev_spot = canonical.build_mtt_spot_with_max_flop(
+                Some(&cev),
+                Some(0),
+                Some(max_allin),
+                max_flop_players,
+            );
+            let cev_sol = solve_mtt_preflop_with_stop(
+                cev_spot,
+                pvn,
+                pvn_3w,
+                Some(eq_table),
+                fast_stop,
+                None,
+            )?;
             Ok(apply_on(&cev_sol))
         }
         "overfold" | "overfold_reg" | "survival_reg" | "nit" => {
             let warped = overfold_reg_payout_preset(&canonical.preset, canonical.stacks.len());
-            let ov_spot = canonical.build_mtt_spot(Some(&warped), Some(canonical.fgs_depth), Some(2));
-            let ov_sol = solve_mtt_preflop(ov_spot, pvn, Some(eq_table), iters.min(80))?;
+            let ov_spot = canonical.build_mtt_spot_with_max_flop(
+                Some(&warped),
+                Some(canonical.fgs_depth),
+                Some(max_allin),
+                max_flop_players,
+            );
+            let ov_sol = solve_mtt_preflop_with_stop(
+                ov_spot,
+                pvn,
+                pvn_3w,
+                Some(eq_table),
+                fast_stop,
+                None,
+            )?;
             Ok(apply_on(&ov_sol))
         }
         "mixed" | "mixed_2600" => {
             let cev = PayoutPreset::chipev();
-            let cev_spot = canonical.build_mtt_spot(Some(&cev), Some(0), Some(2));
-            let cev_sol = solve_mtt_preflop(cev_spot, pvn, Some(eq_table), iters.min(80))?;
+            let cev_spot = canonical.build_mtt_spot_with_max_flop(
+                Some(&cev),
+                Some(0),
+                Some(max_allin),
+                max_flop_players,
+            );
+            let cev_sol = solve_mtt_preflop_with_stop(
+                cev_spot,
+                pvn,
+                pvn_3w,
+                Some(eq_table),
+                fast_stop,
+                None,
+            )?;
             let lk_gto = apply_on(base_gto_sol);
             let lk_cev = apply_on(&cev_sol);
             Ok(MttNodeLock::blend(&lk_gto, &lk_cev, 0.50))
@@ -142,7 +189,9 @@ pub fn compute_preflop_meta_matrix(
     chipev_sol_opt: Option<&MttPreflopSolution>,
     node_key: &str,
     pvn: &PreflopFlopAvgNet,
+    pvn_3w: Option<&MultiwayPreflopFlopAvgNet>,
     eq_table: &PreflopEquityTable,
+    max_flop_players: usize,
     fast_iters: u32,
 ) -> Result<Option<MetaPayoffMatrix>, String> {
     if canonical.preset.is_chipev {
@@ -152,14 +201,33 @@ pub fn compute_preflop_meta_matrix(
         return Ok(None);
     };
 
+    let fast_stop = MttPreflopStopConfig::until_converged(
+        0.03,
+        fast_iters.min(80),
+        Some(Duration::from_secs(15)),
+    );
+    let max_allin = max_flop_players.clamp(2, 3);
+
     // 1. Obtain opponent strategies under ChipEV (reuse already-computed `vs_chipev` if available!)
     let owned_cev;
     let cev_sol = match chipev_sol_opt {
         Some(s) => s,
         None => {
             let cev = PayoutPreset::chipev();
-            let cev_spot = canonical.build_mtt_spot(Some(&cev), Some(0), Some(2));
-            owned_cev = solve_mtt_preflop(cev_spot, pvn, Some(eq_table), fast_iters.min(80))?;
+            let cev_spot = canonical.build_mtt_spot_with_max_flop(
+                Some(&cev),
+                Some(0),
+                Some(max_allin),
+                max_flop_players,
+            );
+            owned_cev = solve_mtt_preflop_with_stop(
+                cev_spot,
+                pvn,
+                pvn_3w,
+                Some(eq_table),
+                fast_stop,
+                None,
+            )?;
             &owned_cev
         }
     };
@@ -167,19 +235,57 @@ pub fn compute_preflop_meta_matrix(
 
     // 2. Obtain opponent strategies under survival-paranoid 2600 reg (`overfold_reg`)
     let warped = overfold_reg_payout_preset(&canonical.preset, canonical.stacks.len());
-    let ov_spot = canonical.build_mtt_spot(Some(&warped), Some(canonical.fgs_depth), Some(2));
-    let ov_sol = solve_mtt_preflop(ov_spot, pvn, Some(eq_table), fast_iters.min(80))?;
+    let ov_spot = canonical.build_mtt_spot_with_max_flop(
+        Some(&warped),
+        Some(canonical.fgs_depth),
+        Some(max_allin),
+        max_flop_players,
+    );
+    let ov_sol = solve_mtt_preflop_with_stop(
+        ov_spot,
+        pvn,
+        pvn_3w,
+        Some(eq_table),
+        fast_stop,
+        None,
+    )?;
     let lk_ov = MttNodeLock::from_solution_excluding_seat(&ov_sol, Some(canonical.hero_seat));
 
     // 3. Evaluate Hero's TRUE Poker Chase (`canonical.preset` + FGS) Best Response & per-action RP-EV
     // against each locked opponent meta profile! (Only Hero nodes update -> converges in ~30 iters!)
-    let br_iters = fast_iters.clamp(30, 60);
-    let true_spot_cev = canonical.build_mtt_spot(None, None, Some(2));
-    let hero_vs_cev =
-        solve_mtt_preflop_locked(true_spot_cev, pvn, Some(eq_table), br_iters, Some(&lk_cev))?;
-    let true_spot_ov = canonical.build_mtt_spot(None, None, Some(2));
-    let hero_vs_ov =
-        solve_mtt_preflop_locked(true_spot_ov, pvn, Some(eq_table), br_iters, Some(&lk_ov))?;
+    let br_stop = MttPreflopStopConfig::until_converged(
+        0.02,
+        fast_iters.clamp(30, 60),
+        Some(Duration::from_secs(15)),
+    );
+    let true_spot_cev = canonical.build_mtt_spot_with_max_flop(
+        None,
+        None,
+        Some(max_allin),
+        max_flop_players,
+    );
+    let hero_vs_cev = solve_mtt_preflop_with_stop(
+        true_spot_cev,
+        pvn,
+        pvn_3w,
+        Some(eq_table),
+        br_stop,
+        Some(&lk_cev),
+    )?;
+    let true_spot_ov = canonical.build_mtt_spot_with_max_flop(
+        None,
+        None,
+        Some(max_allin),
+        max_flop_players,
+    );
+    let hero_vs_ov = solve_mtt_preflop_with_stop(
+        true_spot_ov,
+        pvn,
+        pvn_3w,
+        Some(eq_table),
+        br_stop,
+        Some(&lk_ov),
+    )?;
 
     let (Some(dec_cev), Some(dec_ov)) = (hero_vs_cev.decision(node_key), hero_vs_ov.decision(node_key)) else {
         return Ok(None);

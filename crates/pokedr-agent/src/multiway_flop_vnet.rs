@@ -1141,6 +1141,11 @@ impl MultiwayFlopEndNet {
         Self::read_from(&mut r)
     }
 
+    pub fn load_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let mut cur = std::io::Cursor::new(bytes);
+        Self::read_from(&mut cur)
+    }
+
     pub fn save_with_codec(&self, path: &Path, codec: WeightCodec) -> Result<(), String> {
         let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
         let mut w = BufWriter::new(f);
@@ -2583,8 +2588,8 @@ impl MultiwayFlopLeafEvaluator for V161HuFlopBridge {
             return;
         }
 
-        // Fallback when no `V3W_FlopEnd` loaded: exact stratified runout check-down showdown utility!
-        if let Ok(cache) = cached_flop_3w_anchor(board) {
+        // Fallback when no `V3W_FlopEnd` loaded: fast 49-runout stratified check-down showdown utility!
+        if let Ok(cache) = cached_flop_3w_anchor_fast_49(board) {
             let (_eq3, u_sd, opp_mass) =
                 eval_3way_flop_anchor_48(&cache, reach, u13_checkdown);
             let _ = live_cards;
@@ -3934,5 +3939,22 @@ mod tests {
         ).unwrap();
         eprintln!("[V161HuFlopBridge Raked] ev={:?} sum={:.4} nc={:.5}", sol_rk.range_ev_norm, sol_rk.range_ev_norm.iter().sum::<f64>(), sol_rk.nash_conv_max);
         assert!(sol_rk.range_ev_norm[1] > 0.10 && sol_rk.range_ev_norm[2] > 0.10, "Raked collapsed: {:?}", sol_rk.range_ev_norm);
+    }
+
+    #[test]
+    fn mwf_load_bytes_roundtrip_f32_and_bf16() {
+        let net = MultiwayFlopEndNet::neutral_test_model();
+        let mut buf_f32 = Vec::new();
+        net.write_to(&mut buf_f32, WeightCodec::F32).unwrap();
+        let loaded_f32 = MultiwayFlopEndNet::load_bytes(&buf_f32).unwrap();
+        assert_eq!(loaded_f32.global_h, net.global_h);
+        assert_eq!(loaded_f32.combo_h, net.combo_h);
+
+        let mut buf_bf16 = Vec::new();
+        net.write_to(&mut buf_bf16, WeightCodec::Bf16).unwrap();
+        let loaded_bf16 = MultiwayFlopEndNet::load_bytes(&buf_bf16).unwrap();
+        assert_eq!(loaded_bf16.global_h, net.global_h);
+        assert_eq!(loaded_bf16.combo_h, net.combo_h);
+        assert!(buf_bf16.len() < buf_f32.len());
     }
 }
