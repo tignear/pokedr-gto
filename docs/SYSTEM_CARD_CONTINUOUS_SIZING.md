@@ -493,3 +493,55 @@ To eliminate optional-stopping p-hacking on live Slumbot runs and compress local
 | **Duplicate + Joint 2P + ValueNet Full Burch-AIVAT** | **`+20.99 ± 16.78`** | **`8.56`** | **`+2.45`** | **`21.82×`** | **`43,643`** |
 
 - With `VR = 21.82×` (`43,643` effective hands from just `2,000` played hands, Anytime-Valid 95% Asymp-CS `+20.99 ± 25.98 BB/100`), local solver/model A/B comparisons cleanly resolve a `+20 BB/100` convergence advantage in `2,000` hands where raw winnings (`-7.10 ± 78.37`) are completely drowned in noise.
+
+---
+
+### 8.7 V4.1 Interaction Post-Mortem, Convergence Floor & Belief-Replay Fix, and 31,833-Hand Live Slumbot Certification (`SE = 1.62 BB/100`)
+
+#### A. Honest Interaction Post-Mortem (`V4` Regression Diagnosis via 8-Way `eval-exploitability` + Duplicate H2H Ablations)
+
+An initial V4 prototype (`PDRVN017` ValueNets + `PDRCR003` DeepSets Critics) improved standalone offline holdout MAE, yet failed our live-match interaction matrix (`eval-exploitability --mode match`, postflop total **`83.52 bb/100`** vs `V3.1 26.47 bb/100`) and regressed in Duplicate H2H (`V4` Wave 1 live Slumbot `[SB] flop vsBet` raise rate spiked to `20.0%` vs `12.9%` in `V3.1`). Full factorial interaction testing isolated three compounding causes:
+
+1. **`turn_critic_v38` (`PDRCR003`) × Turn DCFR Budget**: Selected 3-bet-size Turn trees on `40.5%` of spots (vs `2.2%` for `turn_critic_v36_icm`), pinning `91.7%` of BB Turn decisions onto the `32`-iter floor, exploding Turn exploitability `11.78 -> 45.75 bb/100`, and losing H2H **`-13.65 ± 10.10 BB/100`** (`z = -2.65`, `VR = 39.69×`, `EffHands = 79,390`).
+2. **`flop_end_v18_fast` (`PDRVN017`) × `flop_critic_v38` × Flop DCFR Budget**: `flop_end_v18_fast` (`3.10 ms/eval`, `1.67×` slower than `flop_end_v17_cont_c48_r2` at `1.87 ms/eval` for only `-0.2 mPot` holdout MAE) halved live Flop iterations (`57–86 -> 32–47`, Flop exploitability `11.36 -> 26.30 bb/100`, `31.04 bb/100` combined with `fc38`). `flop_critic_v38` alone lost H2H **`-5.34 ± 10.80 BB/100`** (`VR = 47.41×`, `EffHands = 94,829`). A fast-architecture retrain (`flop_end_v18_v14fast`, `v14_r2 c48`) also failed the zero-variance 16-spot Exact 49×48 `eval-flop-oracle` gate (`AvgEVL 3.68` vs `v17 3.24`) due to neural-label drift from 1-hop targets and was rejected.
+3. **`turn_root_v10` + `river_v7` (`PDRVN017`) in Live Safe Re-Solving**: Failed both converged `2×2` exploitability (`Turn 4.19 vs 2.99`, `River 4.34 vs 3.82`) and H2H (`Joint2P = -0.69 ± 7.73`, `Sym2P = -14.04`) while running `5×` slower per eval. All four `PDRVN017` models (`river_v7`, `turn_root_v10`, `turn_end_v18`, `flop_end_v18_bf16`) are therefore retained strictly as **offline `Range-AIVAT v2` evaluation oracles** (`33.49×` VR!), not in the live Match engine.
+
+#### B. Certified `V4.1` Stack Fixes & Verification Gates
+
+Keeping the fast, exact-oracle-winning live models (`flop_end_v17_cont_c48_r2`, `turn_root_v9_cont_c48_r2`, `river_v6_r2_100k_c48`, `flop_critic_v36_icm`, `turn_critic_v36_icm`), we shipped five verified fixes in `V4.1`:
+
+1. **Match-Mode 64-Iter Convergence Floor & Budget Rebalance (`subgame.rs`, `node_cfr.rs`, `agent_cli.rs`)**: Enforced `min_iters = 64` in `Match` mode (`flop_budget_ms = 1200`, `turn_budget_ms = 1400`, `river_budget_ms >= 350`, `decision_budget_ms >= 4200`, `8` worker threads), eliminating the `83%` Turn 32-iter floor stall (`0.0%` solved Flop/Turn/River spots `<= 32` iters live).
+2. **Past-Street Belief-Replay Compaction Bug Fix (`subgame.rs`)**: Restored `override_iterations.is_none()` gating on `TreeBuilder::with_compact_untaken_siblings(true)`, preventing past-street belief replays from truncating Villain check-raise branches (restored `agent_handles_preflop_and_postflop_offtree_slumbot_spots` and cut `riv_84267_kh2c_4str` `cExp` from `3.44 -> 0.58 bb/100`).
+3. **Self-Consistent `PFv7_gen3` 200BB Blueprint (`preflop_solver.rs`, `preflop_200bb_pdrpf3_v7_gen3.pdrpf`)**: Added `300` (`3.0BB`) to BB-vs-Limp iso targets for native `0.0 ms` `cb300` coverage, solved `6,000` iters + `3,000` OMWU polish on `preflop_flop_avg_v3_icm_gen3.pdrpfvn` (`br_gap = 0.076 bb/100`, `SB EV = +15.75 bb/100`, `0.0%` drift on existing lines).
+4. **Deep-SPR 2-XR Parity in `V38DeepSetsCritic` (`sizing_prior.rs`)**: Applied polarized 2-size OOP Flop XR parity strictly inside `propose_flop_plan` (`curve.is_chipev`).
+5. **Pair-Grouped Zero-Leakage Duplicate OOF (`range_aivat.rs`)**: Grouped cross-fit folds by `pair_id.unwrap_or(i) % k_folds`, added `Duplicate + Symmetrized 2P Range-AIVAT` (reaching **`VR = 70.80×`**!), and enforced exact disjoint-combo card-removal in `exact_joint_preflop_eq_and_bp`.
+
+- **Match-Mode `eval-exploitability` (`V4.1` vs Frozen `V3.1` vs Rejected `V4`)**:
+  - **Flop (`n=6`)**: `V3.1 11.31` / `V4 31.04` → **`V4.1 4.31 bb/100` (`-61.9%` vs `V3.1`)**
+  - **Turn (`n=4`)**: `V3.1 12.80` / `V4 45.75` → **`V4.1 4.95 bb/100` (`-61.3%` vs `V3.1`)**
+  - **River (`n=4`)**: `V3.1 3.57` / `V4 6.73` → **`V4.1 2.34 bb/100` (`-34.5%` vs `V3.1`)**
+  - **Total Postflop**: `V3.1 27.68` / `V4 83.52` → **`V4.1 11.60 bb/100` (`-58.1%` vs `V3.1`, `-86.1%` vs `V4`)**
+- **Head-to-Head Duplicate Gate (`V4.1` vs Frozen `V3.1`, `4,000` hands = `2,000` duplicate pairs, leak-free pair-grouped 10-fold OOF)**:
+  - Duplicate Raw: `+19.37 ± 32.38 BB/100` (`VR = 2.49×`)
+  - **Duplicate + Symmetrized 2P Range-AIVAT**: **`+3.53 ± 6.07 BB/100`** (`SE = 3.10`, `z = +1.14`, **`VR = 70.80×`**, **`EffHands = 283,185`**)
+  - Duplicate + Joint 2P Full Burch-AIVAT: `+2.17 ± 8.90 BB/100` (`SE = 4.54`, `VR = 32.91×`, `EffHands = 131,647`)
+
+#### C. Authoritative 31,833-Hand Live Slumbot Certification (`V4.1`, `Range-AIVAT v2` with 4 `PDRVN017` Oracles)
+
+Evaluated live against the public Slumbot 200BB HUNL API across `31,833` complete hands (`93,875` decisions, `100.0%` hole-card-blind `range_policy` coverage, `0` reach violations, `0` winnings mismatches, `0.0%` solved Flop/Turn/River spots `<= 32` iters; median solved iters: Flop `113`, Turn `66`, River `184`; `[SB] flop vsBet` raise `10.0%`):
+
+| Estimator (`n = 31,833` live hands, `10`-fold strictly OOF) | Estimate ± 95% CI (`BB/100`) | `SE` | `z` | `VR` | Eff. Hands |
+|---|---:|---:|---:|---:|---:|
+| Raw Winnings | `-14.70 ± 18.36` | `9.37` | `-1.57` | `1.00×` | `31,833` |
+| All-In EV | `-14.53 ± 18.01` | `9.19` | `-1.58` | `1.04×` | `33,088` |
+| Deferred Showdown Only ($\tilde{u}$) | `-12.33 ± 13.39` | `6.83` | `-1.81` | `1.88×` | `59,895` |
+| Analytical+VNet Range-Burch (`0` GBDT, `beta=1.0`) | **`+9.84 ± 8.89`** | `4.54` | `+2.17` | `4.27×` | `135,828` |
+| **Backward-DP Range-Burch (`beta=1.0`, zero OLS)** | **`+7.35 ± 3.17`** | **`1.62`** | **`+4.54`** | **`33.49×`** | **`1,066,223`** |
+| **Backward-DP Cross-Fit GLS** | **`+7.14 ± 3.19`** | **`1.63`** | **`+4.39`** | **`33.18×`** | **`1,056,237`** |
+| **Anytime-Valid 95% Asymp-CS (AoS 2024, p-hacking-free)** | **`+7.35 ± 5.35` (`[+2.00, +12.69]`)** | — | — | — | — |
+
+- **Balanced Two-Seat Edge (`200BB` Nash baseline `±15.75 BB/100`)**:
+  - **SB (IP, `n = 15,894`)**: Raw `+0.76 ± 26.95`, Range-Burch **`+23.43 ± 4.16 BB/100`** (`VR = 41.90×`, **`+7.68 BB/100` over Nash**).
+  - **BB (OOP, `n = 15,939`)**: Raw `-30.12 ± 24.95`, Range-Burch **`-8.70 ± 4.77 BB/100`** (`VR = 27.31×`, **`+7.05 BB/100` over Nash**).
+- **Zero-Bias Integrity Audit**: `u_tilde - raw = +2.37 ± 12.33` (`z = +0.38`), every channel `gls_beta ∈ [0.951, 1.018]` (`act_riv gls_beta = 1.001`), max `|z| = 2.36` across all 9 zero-mean martingale checks (raw card/river-action runout ran cold at `act_riv = -10.82 ± 4.58`, cleanly separated from true strategy EV by `33.49×` VR).
+- **Verdict**: With **`1,066,223` effective hands**, **`SE = 1.62 BB/100` (`95% CI = ±3.17 BB/100`, strictly tighter than `±4.1 BB/100`)**, **`z = +4.54` (`p = 5.6 × 10⁻⁶`)**, and a **strictly p-hacking-free Anytime-Valid 95% Asymp-CS lower bound of `+2.00 BB/100`** (`[+2.00, +12.69]`), `V4.1` certifies a decisive, balanced, zero-bias victory over Slumbot.

@@ -266,10 +266,11 @@ pub fn build_agent_config(
                 };
                 cfg.flop_budget_ms = match agent_mode {
                     AgentMode::FastEval => 400,
-                    AgentMode::Match => 900,
+                    AgentMode::Match => 1_200,
                 };
                 if matches!(agent_mode, AgentMode::Match) {
-                    cfg.decision_budget_ms = cfg.decision_budget_ms.max(2_800);
+                    cfg.decision_budget_ms = cfg.decision_budget_ms.max(4_200);
+                    cfg.river_budget_ms = cfg.river_budget_ms.max(350);
                 }
                 // Exact Explicit Turn -> River (`DepthLimit::None`, ZERO Turn ValueNet bias!):
                 // When `--turn-vnet` is omitted, Match mode solves all 48 Rivers explicitly over
@@ -282,7 +283,7 @@ pub fn build_agent_config(
                     };
                     cfg.turn_budget_ms = match agent_mode {
                         AgentMode::FastEval => 360,
-                        AgentMode::Match => 900,
+                        AgentMode::Match => 1_400,
                     };
                     cfg.max_range_combos_turn = match agent_mode {
                         AgentMode::FastEval => Some(300),

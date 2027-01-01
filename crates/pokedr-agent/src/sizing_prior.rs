@@ -1969,6 +1969,27 @@ impl AcmSizingPriorNet {
                     }
                 }
                 let (nm, hb, _, hr) = menu.into_iter().nth(best_idx).unwrap();
+                // Restore polarized 2-size XR on deep-SPR ChipEV NoDonk OOP Flops (same parity as
+                // `V31Critic` so 24-iter scout-labeled critics never starve BB OOP XR frequency).
+                let (nm, hr) = if hero == Player::Oop
+                    && pub_state.can_donk
+                    && hb.is_empty()
+                    && spr > 5.0
+                    && curve.is_chipev
+                    && hr.len() == 1
+                    && std::env::var("POKEDR_DISABLE_2XR_UPGRADE").ok().as_deref() != Some("1")
+                {
+                    let big_r = if spr > 8.0 { 1.25 } else { 1.00 };
+                    (
+                        format!("OOP-Q3:NoDonk+XR(0.50,{big_r:.2})"),
+                        vec![
+                            RaiseSizeSpec::PotFraction(0.50),
+                            RaiseSizeSpec::PotFraction(big_r),
+                        ],
+                    )
+                } else {
+                    (nm, hr)
+                };
                 (nm, hb, hr, p_vc)
             }
             Self::V31Critic(critic) => {

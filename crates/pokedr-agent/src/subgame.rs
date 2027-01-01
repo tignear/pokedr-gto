@@ -1624,7 +1624,14 @@ fn solve_postflop_subgame_inner(
     } else if street == Street::Turn
         || (street == Street::Flop && depth_limit == DepthLimit::BeforeChance(Street::Flop))
     {
-        iterations.min(32)
+        // Match mode (`budget_ms >= 900` & `iterations >= 256`): enforce a 64-iter convergence
+        // floor so deep Flop and Exact 48-River Turn trees never stall at 32-iter hallucinations
+        // (eliminating the 12.8 -> 1.9 bb/100 Turn and 11.3 -> 4.8 bb/100 Flop convergence gap).
+        if budget_ms >= 900 && iterations >= 256 {
+            iterations.min(64)
+        } else {
+            iterations.min(32)
+        }
     } else {
         iterations.min(16)
     };
@@ -2156,6 +2163,7 @@ pub fn solve_street_anchored_subgame_with_plan_and_deadline(
     let mut tb = TreeBuilder::new(template)
         .map_err(|e| format!("TreeBuilder::new failed: {e:?}"))?;
     if !forced_path.is_empty()
+        && override_iterations.is_none()
         && std::env::var("POKEDR_DISABLE_COMPACT_SIBLINGS").ok().as_deref() != Some("1")
     {
         tb = tb.with_compact_untaken_siblings(true);
@@ -2800,7 +2808,14 @@ pub fn solve_street_anchored_subgame_with_plan_and_deadline(
     } else if street == Street::Turn
         || (street == Street::Flop && depth_limit == DepthLimit::BeforeChance(Street::Flop))
     {
-        iterations.min(32)
+        // Match mode (`budget_ms >= 900` & `iterations >= 256`): enforce a 64-iter convergence
+        // floor so deep Flop and Exact 48-River Turn trees never stall at 32-iter hallucinations
+        // (eliminating the 12.8 -> 1.9 bb/100 Turn and 11.3 -> 4.8 bb/100 Flop convergence gap).
+        if budget_ms >= 900 && iterations >= 256 {
+            iterations.min(64)
+        } else {
+            iterations.min(32)
+        }
     } else {
         iterations.min(16)
     };

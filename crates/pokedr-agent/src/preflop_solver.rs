@@ -836,7 +836,7 @@ fn build_preflop_tree(nodes: &mut Vec<PfNode>, state: &HunlState, key: String) -
         actions.push(HunlAction::Check);
         let bb = state.big_blind;
         let iso_targets: &[u32] = if eff_bb > 60.0 {
-            &[350, 450]
+            &[300, 350, 450]
         } else {
             &[3 * bb, 4 * bb]
         };

@@ -2875,6 +2875,7 @@ fn eval_board_node_with_model(node: &RangeBoardNode, model: &TwoHeadBoardModel) 
 /// uses models trained STRICTLY on `fold != fold(i)` -> EXACT `< 1e-12` zero conditional mean!
 fn fit_and_eval_oof_backward_dp(
     hands: &[ProcessedRangeHand],
+    fold_keys: &[usize],
     tbl: &RangePreTables,
     folds: usize,
 ) -> Vec<[f64; NUM_CHANNELS]> {
@@ -2886,7 +2887,7 @@ fn fit_and_eval_oof_backward_dp(
         let mut train_idxs = Vec::with_capacity(n);
         let mut val_idxs = Vec::with_capacity(n / k_folds + 1);
         for i in 0..n {
-            if (i % k_folds) == f {
+            if (fold_keys[i] % k_folds) == f {
                 val_idxs.push(i);
             } else {
                 train_idxs.push(i);
@@ -3007,6 +3008,7 @@ fn fit_and_eval_oof_backward_dp(
 fn crossfit_prior_centered_gls(
     u_tilde: &[f64],
     ch: &[[f64; NUM_CHANNELS]],
+    fold_keys: &[usize],
     folds: usize,
 ) -> (Vec<f64>, [f64; NUM_CHANNELS]) {
     let n = u_tilde.len();
@@ -3019,7 +3021,7 @@ fn crossfit_prior_centered_gls(
         let mut xty = [0.0f64; NUM_CHANNELS];
         let mut diag_scale = [0.0f64; NUM_CHANNELS];
         for i in 0..n {
-            if (i % k_folds) == f {
+            if (fold_keys[i] % k_folds) == f {
                 continue;
             }
             let c = &ch[i];
@@ -3046,7 +3048,7 @@ fn crossfit_prior_centered_gls(
             avg_beta[a] += beta[a] / (k_folds as f64);
         }
         for i in 0..n {
-            if (i % k_folds) == f {
+            if (fold_keys[i] % k_folds) == f {
                 let mut sub = 0.0;
                 for a in 0..NUM_CHANNELS {
                     sub += beta[a] * ch[i][a];
@@ -3248,13 +3250,18 @@ pub fn run_range_aivat_audit(cfg: RangeAivatConfig) -> Result<(), String> {
         .map(|(h, c)| h.u_tilde - c.iter().sum::<f64>())
         .collect();
 
-    let oof_ch = fit_and_eval_oof_backward_dp(&hands, &tbl, cfg.folds);
+    let fold_keys: Vec<usize> = records
+        .iter()
+        .enumerate()
+        .map(|(i, r)| r.pair_id.unwrap_or(i))
+        .collect();
+    let oof_ch = fit_and_eval_oof_backward_dp(&hands, &fold_keys, &tbl, cfg.folds);
     let dp_direct_v: Vec<f64> = hands
         .iter()
         .zip(oof_ch.iter())
         .map(|(h, c)| h.u_tilde - c.iter().sum::<f64>())
         .collect();
-    let (dp_gls_v, gls_beta) = crossfit_prior_centered_gls(&utilde_v, &oof_ch, cfg.folds);
+    let (dp_gls_v, gls_beta) = crossfit_prior_centered_gls(&utilde_v, &oof_ch, &fold_keys, cfg.folds);
 
     let (_, raw_se, _, _) = mean_se_ci_bb100(&raw_v);
     let raw_var = raw_se * raw_se;
@@ -3411,9 +3418,15 @@ pub fn run_dup_aivat_audit(cfg: RangeAivatConfig) -> Result<(), String> {
     let records = load_jsonl_records(&cfg.jsonl_paths)?;
     let n = records.len();
 
+    let fold_keys: Vec<usize> = records
+        .iter()
+        .enumerate()
+        .map(|(i, r)| r.pair_id.unwrap_or(i))
+        .collect();
+
     // 1. Perspective A (Hero)
     let hands_a = process_range_hands_parallel(&records, &tbl, &oracles)?;
-    let oof_a = fit_and_eval_oof_backward_dp(&hands_a, &tbl, cfg.folds);
+    let oof_a = fit_and_eval_oof_backward_dp(&hands_a, &fold_keys, &tbl, cfg.folds);
     let raw_v: Vec<f64> = hands_a.iter().map(|h| h.raw_chips).collect();
     let y_a: Vec<f64> = hands_a
         .iter()
@@ -3429,7 +3442,7 @@ pub fn run_dup_aivat_audit(cfg: RangeAivatConfig) -> Result<(), String> {
             .map(|r| r.flipped_perspective())
             .collect::<Result<Vec<_>, _>>()?;
         let hands_b = process_range_hands_parallel(&flipped, &tbl, &oracles)?;
-        let oof_b = fit_and_eval_oof_backward_dp(&hands_b, &tbl, cfg.folds);
+        let oof_b = fit_and_eval_oof_backward_dp(&hands_b, &fold_keys, &tbl, cfg.folds);
         let y_b: Vec<f64> = hands_b
             .iter()
             .zip(oof_b.iter())
@@ -3447,7 +3460,13 @@ pub fn run_dup_aivat_audit(cfg: RangeAivatConfig) -> Result<(), String> {
     // 2b. Joint Double-Marginal (Both-Hidden-Until-Showdown) 2-Player Public-Belief Burch-AIVAT!
     // Cancels Deal A, Deal B, ALL A actions, ALL B actions, ALL board runouts, AND Double Showdown!
     let y_joint_opt: Option<Vec<f64>> = if has_opp_pol {
-        Some(eval_joint_2p_double_marginal_aivat(&records, &tbl, &oracles, cfg.folds)?)
+        Some(eval_joint_2p_double_marginal_aivat(
+            &records,
+            &fold_keys,
+            &tbl,
+            &oracles,
+            cfg.folds,
+        )?)
     } else {
         None
     };
@@ -3493,7 +3512,19 @@ pub fn run_dup_aivat_audit(cfg: RangeAivatConfig) -> Result<(), String> {
     }
     print_row("3. 1-Player Range-AIVAT (Hero only)", &y_a);
     if has_opp_pol {
-        print_row("4. Symmetrized 2P Range-AIVAT (0.5*(A-B))", &y_2p);
+        print_row("4. Symmetrized 2P Range-AIVAT (unpaired)", &y_2p);
+        if !complete_pairs.is_empty() {
+            let z_2p_pair: Vec<f64> = complete_pairs
+                .iter()
+                .map(|&(i0, i1)| 0.5 * (y_2p[i0] + y_2p[i1]))
+                .collect();
+            print_row("4b. Duplicate + Symmetrized 2P Range-AIVAT", &z_2p_pair);
+            let (ac_m, ac_hw, ac_lo, ac_hi) =
+                anytime_valid_asymp_cs_bb100(&z_2p_pair, 0.05, complete_pairs.len().max(100) as f64);
+            println!(
+                "  Anytime-Valid 95% Asymp-CS (Sym2P paired) : {ac_m:+8.2} ± {ac_hw:6.2} BB/100 [{ac_lo:+8.2}, {ac_hi:+8.2}] (p-hacking-free!)"
+            );
+        }
     }
     if let Some(ref y_j) = y_joint_opt {
         print_row("5. Joint Double-Marginal 2P AIVAT (unpaired)", y_j);
@@ -3506,15 +3537,9 @@ pub fn run_dup_aivat_audit(cfg: RangeAivatConfig) -> Result<(), String> {
             let (ac_m, ac_hw, ac_lo, ac_hi) =
                 anytime_valid_asymp_cs_bb100(&z_j_pair, 0.05, complete_pairs.len().max(100) as f64);
             println!(
-                "  Anytime-Valid 95% Asymp-CS (paired)       : {ac_m:+8.2} ± {ac_hw:6.2} BB/100 [{ac_lo:+8.2}, {ac_hi:+8.2}] (p-hacking-free!)"
+                "  Anytime-Valid 95% Asymp-CS (Joint paired) : {ac_m:+8.2} ± {ac_hw:6.2} BB/100 [{ac_lo:+8.2}, {ac_hi:+8.2}] (p-hacking-free!)"
             );
         }
-    } else if !complete_pairs.is_empty() {
-        let z_pair: Vec<f64> = complete_pairs
-            .iter()
-            .map(|&(i0, i1)| 0.5 * (y_2p[i0] + y_2p[i1]))
-            .collect();
-        print_row("5. Duplicate + 2-Player Full Burch-AIVAT", &z_pair);
     }
     Ok(())
 }
@@ -3758,12 +3783,53 @@ fn exact_joint_preflop_eq_and_bp(
     hero_is_sb: bool,
     tbl: &RangePreTables,
 ) -> (f64, f64) {
-    // Fast exact 169x169 aggregation over disjoint combo pairs? Use exact combo sum grouped by 169!
+    // Exact disjoint-pair card-removal weighting for preflop all-in / narrow ranges!
+    let mut act_a: Vec<(u64, usize, f64)> = Vec::new();
+    let mut act_b: Vec<(u64, usize, f64)> = Vec::new();
+    for i in 0..NUM_PRIVATE_COMBOS {
+        if r_a[i] > 1e-12 {
+            act_a.push((tbl.combo_masks[i], tbl.combo_class169[i], r_a[i]));
+        }
+        if r_b[i] > 1e-12 {
+            act_b.push((tbl.combo_masks[i], tbl.combo_class169[i], r_b[i]));
+        }
+    }
+    if act_a.is_empty() || act_b.is_empty() {
+        return (0.5, 0.0);
+    }
+    if act_a.len() * act_b.len() <= 200_000 {
+        let mut z = 0.0f64;
+        let mut eq_num = 0.0f64;
+        let mut bp_num = 0.0f64;
+        for &(ma, ca, wa) in &act_a {
+            let row = ca * NUM_CLASSES_169;
+            for &(mb, cb, wb) in &act_b {
+                if (ma & mb) != 0 {
+                    continue;
+                }
+                let w = wa * wb;
+                z += w;
+                eq_num += w * tbl.eq_169[row + cb];
+                let bp = if hero_is_sb {
+                    tbl.bp_pair_sb_ev[row + cb]
+                } else {
+                    -tbl.bp_pair_sb_ev[cb * NUM_CLASSES_169 + ca]
+                };
+                bp_num += w * bp;
+            }
+        }
+        if z <= 1e-15 {
+            return (0.5, 0.0);
+        }
+        return (eq_num / z, bp_num / z);
+    }
     let mut cls_a = [0.0f64; NUM_CLASSES_169];
     let mut cls_b = [0.0f64; NUM_CLASSES_169];
-    for i in 0..NUM_PRIVATE_COMBOS {
-        cls_a[tbl.combo_class169[i]] += r_a[i];
-        cls_b[tbl.combo_class169[i]] += r_b[i];
+    for &(_, ca, wa) in &act_a {
+        cls_a[ca] += wa;
+    }
+    for &(_, cb, wb) in &act_b {
+        cls_b[cb] += wb;
     }
     let mut z = 0.0f64;
     let mut eq_num = 0.0f64;
@@ -4694,6 +4760,7 @@ fn process_joint_hand(
 
 fn eval_joint_2p_double_marginal_aivat(
     records: &[RangeLogRecord],
+    fold_keys: &[usize],
     tbl: &RangePreTables,
     oracles: &ValueNetAivatOracles,
     folds: usize,
@@ -4777,7 +4844,7 @@ fn eval_joint_2p_double_marginal_aivat(
         let mut train_idxs = Vec::with_capacity(n);
         let mut val_idxs = Vec::with_capacity(n / k_folds + 1);
         for i in 0..n {
-            if (i % k_folds) == f {
+            if (fold_keys[i] % k_folds) == f {
                 val_idxs.push(i);
             } else {
                 train_idxs.push(i);
