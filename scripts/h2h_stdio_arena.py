@@ -145,6 +145,7 @@ def play_hand(
     full_board: list[str],
     hand_id: str,
     hero_pos: int,
+    pair_id: int | None = None,
 ) -> dict[str, Any]:
     """Play one 200BB HUNL hand (`pos=1` SB/BTN, `pos=0` BB). Returns Slumbot-compatible log record from Hero's perspective."""
     stacks = [19900, 19950]  # [BB, SB]
@@ -175,6 +176,8 @@ def play_hand(
             "ms": float(resp.get("elapsed_ms", 0.0)),
             "iters": int(resp.get("iterations", 0)),
         }
+        if "range_policy" in resp and resp["range_policy"] is not None:
+            dec_rec["range_policy"] = resp["range_policy"]
         if actor == hero_pos:
             hero_decisions.append(dec_rec)
         else:
@@ -193,6 +196,7 @@ def play_hand(
             hero_win = float(net[hero_pos])
             return {
                 "hand": hand_id,
+                "pair_id": pair_id,
                 "client_pos": hero_pos,
                 "hole_cards": list(sb_hole if hero_pos == 1 else bb_hole),
                 "bot_hole_cards": list(bb_hole if hero_pos == 1 else sb_hole),
@@ -201,6 +205,7 @@ def play_hand(
                 "terminal_street": terminal_street_name,
                 "winnings": hero_win,
                 "decisions": hero_decisions,
+                "opp_decisions": villain_decisions,
                 "villain_decisions": villain_decisions,
             }
 
@@ -255,6 +260,7 @@ def play_hand(
                 net = [half - total_commit[0], half - total_commit[1]]
             return {
                 "hand": hand_id,
+                "pair_id": pair_id,
                 "client_pos": hero_pos,
                 "hole_cards": list(sb_hole if hero_pos == 1 else bb_hole),
                 "bot_hole_cards": list(bb_hole if hero_pos == 1 else sb_hole),
@@ -263,6 +269,7 @@ def play_hand(
                 "terminal_street": "river",
                 "winnings": float(net[hero_pos]),
                 "decisions": hero_decisions,
+                "opp_decisions": villain_decisions,
                 "villain_decisions": villain_decisions,
             }
 
@@ -357,9 +364,9 @@ def main() -> int:
         try:
             for p_idx, h1, h2, board in shard:
                 # Hand A: Hero=SB (h1), Villain=BB (h2)
-                rec_a = play_hand(hero, villain, h1, h2, board, f"p{p_idx}a", hero_pos=1)
+                rec_a = play_hand(hero, villain, h1, h2, board, f"p{p_idx}a", hero_pos=1, pair_id=p_idx)
                 # Hand B: Villain=SB (h1), Hero=BB (h2)
-                rec_b = play_hand(villain, hero, h1, h2, board, f"p{p_idx}b", hero_pos=0)
+                rec_b = play_hand(villain, hero, h1, h2, board, f"p{p_idx}b", hero_pos=0, pair_id=p_idx)
                 pair_avg_bb = ((rec_a["winnings"] + rec_b["winnings"]) / 2.0) / 100.0
                 with lock:
                     pair_bb_per_hand.append(pair_avg_bb)

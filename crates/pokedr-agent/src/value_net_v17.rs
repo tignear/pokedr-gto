@@ -190,6 +190,16 @@ struct V17Scratch {
     pred_o_rep: Vec<f32>,
     pred_i_rep: Vec<f32>,
 
+    card_sum: Vec<f32>,
+    lane_proj_tmp: Vec<f32>,
+    gh_uo: Vec<f32>,
+    gh_vi: Vec<f32>,
+    gh_w_mat: Vec<f32>,
+    gh_lo: Vec<f32>,
+    gh_li: Vec<f32>,
+    gh_dtmp: Vec<f32>,
+    gh_g_mat: Vec<f32>,
+
     state16: Vec<[f32; 16]>,
     buf1_16: Vec<[f32; 16]>,
     buf2_16: Vec<[f32; 16]>,
@@ -893,6 +903,7 @@ impl TokenWideValueNetModel {
                     ctx.oop_combos,
                     &sc.oop_rep_pos,
                     &mut sc.blk_o,
+                    &mut sc.card_sum,
                     &mut sc.state2_16,
                     &mut sc.buf2_1_16,
                     &mut sc.buf2_16,
@@ -907,6 +918,7 @@ impl TokenWideValueNetModel {
                     ctx.ip_combos,
                     &sc.ip_rep_pos,
                     &mut sc.blk_i,
+                    &mut sc.card_sum,
                     &mut sc.state2_16,
                     &mut sc.buf2_1_16,
                     &mut sc.buf2_16,
@@ -983,17 +995,7 @@ impl TokenWideValueNetModel {
                 &mut sc.buf2_16,
             );
 
-            self.forward_game_head_v17(
-                &sc.last_curve_o,
-                &sc.last_curve_i,
-                &sc.jn,
-                &sc.jn_row,
-                &sc.jn_col,
-                spr,
-                phi_s,
-                &mut sc.g_bin_o,
-                &mut sc.g_bin_i,
-            );
+            self.forward_game_head_v17(spr, phi_s, sc);
             add_interp_lanes_scalar(
                 &sc.g_bin_o,
                 &sc.eq_o,
@@ -1165,13 +1167,15 @@ impl TokenWideValueNetModel {
         own_combos: &[ComboWeight],
         own_rep_pos: &[(usize, usize)],
         out_blk: &mut Vec<f32>,
+        card_sum: &mut Vec<f32>,
         state2: &mut Vec<[f32; 16]>,
         buf2_1: &mut Vec<[f32; 16]>,
         buf2: &mut Vec<[f32; 16]>,
     ) {
         let ch = self.combo_h;
         let mut card_mass = [0.0f32; 52];
-        let mut card_sum = vec![0.0f32; 52 * ch];
+        card_sum.clear();
+        card_sum.resize(52 * ch, 0.0);
         let mut opp_slot = [-1i32; NUM_PRIVATE_COMBOS];
         let mut tot_r = 0.0f32;
         for &(_, idx) in opp_full_pos {
@@ -1470,7 +1474,7 @@ impl TokenWideValueNetModel {
         let max_b = (be - 2) as f32;
 
         sc.tokens.resize(n_tok * th, 0.0);
-        sc.bin_in_tmp.resize(ch + 2, 0.0);
+        sc.bin_in_tmp.resize(nb * (ch + 2), 0.0);
 
         // Pool OOP -> tokens[0..nb]
         pool_side_into_tokens(
@@ -1492,6 +1496,8 @@ impl TokenWideValueNetModel {
             &mut sc.bin_sum,
             &mut sc.bin_in_tmp,
             &mut sc.tokens[..nb * th],
+            &mut sc.state16,
+            &mut sc.buf1_16,
         );
         // Pool IP -> tokens[nb..2*nb]
         pool_side_into_tokens(
@@ -1513,6 +1519,8 @@ impl TokenWideValueNetModel {
             &mut sc.bin_sum,
             &mut sc.bin_in_tmp,
             &mut sc.tokens[nb * th..n_tok * th],
+            &mut sc.state16,
+            &mut sc.buf1_16,
         );
         for (t, &p) in sc.tokens.iter_mut().zip(dm.bin_pos.iter()) {
             *t += p;
@@ -1522,13 +1530,15 @@ impl TokenWideValueNetModel {
         sc.tok_cn.resize(n_tok * th, 0.0);
         sc.tok_cv.resize(n_tok * th, 0.0);
         sc.tok_tmp.resize(th, 0.0);
-        for t in 0..n_tok {
-            layer_norm_into(
-                &dm.conv_norm,
-                &sc.tokens[t * th..(t + 1) * th],
-                &mut sc.tok_cn[t * th..(t + 1) * th],
-            );
-        }
+        rows_ln_batch16(
+            &dm.conv_norm,
+            &sc.tokens,
+            n_tok,
+            th,
+            &mut sc.tok_cn,
+            &mut sc.state16,
+            &mut sc.buf1_16,
+        );
         let n_sides_lanes = 2 * nl;
         for lane in 0..n_sides_lanes {
             let base = lane * be;
@@ -1709,7 +1719,7 @@ impl TokenWideValueNetModel {
         // 3. Fused opponent lane curves: read_ln_tmp holds [opp_for_o (be*ch), opp_for_i (be*ch)]
         sc.read_ln_tmp.clear();
         sc.read_ln_tmp.resize(2 * be * ch, 0.0);
-        let mut lane_proj_tmp = vec![0.0f32; be * ch];
+        sc.lane_proj_tmp.resize(be * ch, 0.0);
         for l in 0..nl {
             let proj = &dm.read_opp_projs[l];
             // norm_i[l*be..(l+1)*be] -> opp_for_o
@@ -1719,12 +1729,12 @@ impl TokenWideValueNetModel {
                 be,
                 th,
                 ch,
-                &mut lane_proj_tmp,
+                &mut sc.lane_proj_tmp,
                 &mut sc.state16,
                 &mut sc.buf1_16,
             );
             for idx in 0..(be * ch) {
-                sc.read_ln_tmp[idx] += lane_proj_tmp[idx];
+                sc.read_ln_tmp[idx] += sc.lane_proj_tmp[idx];
             }
             // norm_o[l*be..(l+1)*be] -> opp_for_i
             rows_linear_batch16(
@@ -1733,12 +1743,12 @@ impl TokenWideValueNetModel {
                 be,
                 th,
                 ch,
-                &mut lane_proj_tmp,
+                &mut sc.lane_proj_tmp,
                 &mut sc.state16,
                 &mut sc.buf1_16,
             );
             for idx in 0..(be * ch) {
-                sc.read_ln_tmp[be * ch + idx] += lane_proj_tmp[idx];
+                sc.read_ln_tmp[be * ch + idx] += sc.lane_proj_tmp[idx];
             }
         }
 
@@ -1796,28 +1806,33 @@ impl TokenWideValueNetModel {
                 }
             }
         }
-        let curve_o = &sc.tok_cn[..nb * th];
-        let curve_i = &sc.tok_cn[nb * th..n_tok * th];
-
-        // Exact M-basis legal-pair zero-sum anti-symmetric transfer
+        // Exact M-basis legal-pair zero-sum anti-symmetric transfer (SIMD batch16!)
         let m_basis = self.spr_basis_raw.len();
         let rm = TRANSFER_RANK_PER_BASIS_V17;
         let tr = dm.transfer_rank;
         let inv_sqrt_rm = 1.0 / (rm as f32).sqrt();
         sc.uo_tr.resize(nb * tr, 0.0);
         sc.vi_tr.resize(nb * tr, 0.0);
-        for k in 0..nb {
-            linear_forward(
-                &dm.transfer_u,
-                &curve_o[k * th..(k + 1) * th],
-                &mut sc.uo_tr[k * tr..(k + 1) * tr],
-            );
-            linear_forward(
-                &dm.transfer_v,
-                &curve_i[k * th..(k + 1) * th],
-                &mut sc.vi_tr[k * tr..(k + 1) * tr],
-            );
-        }
+        rows_linear_batch16(
+            &dm.transfer_u,
+            &sc.tok_cn[..nb * th],
+            nb,
+            th,
+            tr,
+            &mut sc.uo_tr,
+            &mut sc.state16,
+            &mut sc.buf1_16,
+        );
+        rows_linear_batch16(
+            &dm.transfer_v,
+            &sc.tok_cn[nb * th..n_tok * th],
+            nb,
+            th,
+            tr,
+            &mut sc.vi_tr,
+            &mut sc.state16,
+            &mut sc.buf1_16,
+        );
         sc.t_bin_o.clear();
         sc.t_bin_o.resize(nb * m_basis, 0.0);
         sc.t_bin_i.clear();
@@ -2015,18 +2030,11 @@ impl TokenWideValueNetModel {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn forward_game_head_v17(
         &self,
-        curve_o: &[f32],
-        curve_i: &[f32],
-        jn: &[f32],
-        jn_row: &[f32],
-        jn_col: &[f32],
         spr: f32,
         phi: &[f32],
-        g_bin_o: &mut Vec<f32>,
-        g_bin_i: &mut Vec<f32>,
+        sc: &mut V17Scratch,
     ) {
         let gh = &self.game_head;
         let nb = self.num_bins;
@@ -2038,39 +2046,55 @@ impl TokenWideValueNetModel {
         let na = GAME_NUM_BETS_V17;
         let s = spr.max(0.0);
 
-        g_bin_o.clear();
-        g_bin_o.resize(nb, 0.0);
-        g_bin_i.clear();
-        g_bin_i.resize(nb, 0.0);
+        sc.g_bin_o.clear();
+        sc.g_bin_o.resize(nb, 0.0);
+        sc.g_bin_i.clear();
+        sc.g_bin_i.resize(nb, 0.0);
         if s <= 0.0 {
             return;
         }
 
-        // 1. Showdown matrix W[nb, nb]
-        let mut uo = vec![0.0f32; nb * sr];
-        let mut vi = vec![0.0f32; nb * sr];
-        for k in 0..nb {
-            linear_forward(&gh.skew_u, &curve_o[k * th..(k + 1) * th], &mut uo[k * sr..(k + 1) * sr]);
-            linear_forward(&gh.skew_v, &curve_i[k * th..(k + 1) * th], &mut vi[k * sr..(k + 1) * sr]);
-        }
+        // 1. Showdown matrix W[nb, nb] (SIMD batch16 + zero heap allocs!)
+        sc.gh_uo.resize(nb * sr, 0.0);
+        sc.gh_vi.resize(nb * sr, 0.0);
+        rows_linear_batch16(
+            &gh.skew_u,
+            &sc.last_curve_o,
+            nb,
+            th,
+            sr,
+            &mut sc.gh_uo,
+            &mut sc.state16,
+            &mut sc.buf1_16,
+        );
+        rows_linear_batch16(
+            &gh.skew_v,
+            &sc.last_curve_i,
+            nb,
+            th,
+            sr,
+            &mut sc.gh_vi,
+            &mut sc.state16,
+            &mut sc.buf1_16,
+        );
         let inv_sqrt_sr = 1.0 / (sr as f32).sqrt();
-        let mut w_mat = vec![0.0f32; nb * nb];
+        sc.gh_w_mat.resize(nb * nb, 0.0);
         let inv_be1 = 1.0 / (be - 1) as f32;
         for k in 0..nb {
             let ek = (k % be) as f32 * inv_be1;
-            let uk = &uo[k * sr..(k + 1) * sr];
+            let uk = &sc.gh_uo[k * sr..(k + 1) * sr];
             for l in 0..nb {
                 let el = (l % be) as f32 * inv_be1;
-                let vl = &vi[l * sr..(l + 1) * sr];
+                let vl = &sc.gh_vi[l * sr..(l + 1) * sr];
                 let mut dot = 0.0f32;
                 for r in 0..sr {
                     dot += uk[r] * vl[r];
                 }
-                w_mat[k * nb + l] = sigmoid_f32(6.0 * (ek - el) + dot * inv_sqrt_sr);
+                sc.gh_w_mat[k * nb + l] = sigmoid_f32(6.0 * (ek - el) + dot * inv_sqrt_sr);
             }
         }
 
-        // 2. SPR-modulated strategy logits [nb, 21]
+        // 2. SPR-modulated strategy logits [nb, 21] (SIMD batch16!)
         let mut psi = [0.0f32; 8];
         for r in 0..sm {
             let mut acc = 0.0f32;
@@ -2079,29 +2103,81 @@ impl TokenWideValueNetModel {
             }
             psi[r] = acc;
         }
-        let mut lo = vec![0.0f32; nb * GAME_STRAT_DIM_V17];
-        let mut li = vec![0.0f32; nb * GAME_STRAT_DIM_V17];
-        let mut dtmp = vec![0.0f32; sm * GAME_STRAT_DIM_V17];
+        sc.gh_lo.resize(nb * GAME_STRAT_DIM_V17, 0.0);
+        sc.gh_li.resize(nb * GAME_STRAT_DIM_V17, 0.0);
+        let delta_dim = sm * GAME_STRAT_DIM_V17;
+        sc.gh_dtmp.resize(nb * delta_dim, 0.0);
+
+        rows_linear_batch16(
+            &gh.oop_strat,
+            &sc.last_curve_o,
+            nb,
+            th,
+            GAME_STRAT_DIM_V17,
+            &mut sc.gh_lo,
+            &mut sc.state16,
+            &mut sc.buf1_16,
+        );
+        rows_linear_batch16(
+            &gh.oop_strat_delta,
+            &sc.last_curve_o,
+            nb,
+            th,
+            delta_dim,
+            &mut sc.gh_dtmp,
+            &mut sc.state16,
+            &mut sc.buf1_16,
+        );
         for k in 0..nb {
-            let row_o = &mut lo[k * GAME_STRAT_DIM_V17..(k + 1) * GAME_STRAT_DIM_V17];
-            linear_forward(&gh.oop_strat, &curve_o[k * th..(k + 1) * th], row_o);
-            linear_forward(&gh.oop_strat_delta, &curve_o[k * th..(k + 1) * th], &mut dtmp);
+            let row_o = &mut sc.gh_lo[k * GAME_STRAT_DIM_V17..(k + 1) * GAME_STRAT_DIM_V17];
+            let drow = &sc.gh_dtmp[k * delta_dim..(k + 1) * delta_dim];
             for r in 0..sm {
                 let pr = psi[r];
                 for j in 0..GAME_STRAT_DIM_V17 {
-                    row_o[j] += pr * dtmp[r * GAME_STRAT_DIM_V17 + j];
-                }
-            }
-            let row_i = &mut li[k * GAME_STRAT_DIM_V17..(k + 1) * GAME_STRAT_DIM_V17];
-            linear_forward(&gh.ip_strat, &curve_i[k * th..(k + 1) * th], row_i);
-            linear_forward(&gh.ip_strat_delta, &curve_i[k * th..(k + 1) * th], &mut dtmp);
-            for r in 0..sm {
-                let pr = psi[r];
-                for j in 0..GAME_STRAT_DIM_V17 {
-                    row_i[j] += pr * dtmp[r * GAME_STRAT_DIM_V17 + j];
+                    row_o[j] += pr * drow[r * GAME_STRAT_DIM_V17 + j];
                 }
             }
         }
+        rows_linear_batch16(
+            &gh.ip_strat,
+            &sc.last_curve_i,
+            nb,
+            th,
+            GAME_STRAT_DIM_V17,
+            &mut sc.gh_li,
+            &mut sc.state16,
+            &mut sc.buf1_16,
+        );
+        rows_linear_batch16(
+            &gh.ip_strat_delta,
+            &sc.last_curve_i,
+            nb,
+            th,
+            delta_dim,
+            &mut sc.gh_dtmp,
+            &mut sc.state16,
+            &mut sc.buf1_16,
+        );
+        for k in 0..nb {
+            let row_i = &mut sc.gh_li[k * GAME_STRAT_DIM_V17..(k + 1) * GAME_STRAT_DIM_V17];
+            let drow = &sc.gh_dtmp[k * delta_dim..(k + 1) * delta_dim];
+            for r in 0..sm {
+                let pr = psi[r];
+                for j in 0..GAME_STRAT_DIM_V17 {
+                    row_i[j] += pr * drow[r * GAME_STRAT_DIM_V17 + j];
+                }
+            }
+        }
+        let lo = &sc.gh_lo;
+        let li = &sc.gh_li;
+        let w_mat = &sc.gh_w_mat;
+        let jn = &sc.jn;
+        let jn_row = &sc.jn_row;
+        let jn_col = &sc.jn_col;
+        sc.gh_g_mat.resize(nb * nb, 0.0);
+        let g_mat = &mut sc.gh_g_mat;
+        let g_bin_o = &mut sc.g_bin_o;
+        let g_bin_i = &mut sc.g_bin_i;
 
         // 3. p=4 smooth-min bet & raise sizes
         let mut b_sz = [0.0f32; GAME_NUM_BETS_V17];
@@ -2168,7 +2244,6 @@ impl TokenWideValueNetModel {
         let g_scale = softplus_f32(gh.game_scale);
 
         // 4. Accumulate extensive-form payoff matrix G[k, l]
-        let mut g_mat = vec![0.0f32; nb * nb];
         for k in 0..nb {
             let pco = pi_o_chk[k];
             for l in 0..nb {
@@ -2644,6 +2719,8 @@ fn pool_side_into_tokens(
     bin_sum: &mut Vec<f32>,
     bin_in_tmp: &mut Vec<f32>,
     out_tokens: &mut [f32],
+    in16: &mut Vec<[f32; 16]>,
+    out16: &mut Vec<[f32; 16]>,
 ) {
     let nb = be * nl;
     let max_b = (be - 2) as f32;
@@ -2695,22 +2772,30 @@ fn pool_side_into_tokens(
         }
     }
 
+    let in_dim = ch + 2;
+    bin_in_tmp.resize(nb * in_dim, 0.0);
     for b in 0..nb {
         let m = bin_mass[b];
         let valid = if m > 1e-6 { 1.0 } else { 0.0 };
         let inv_m = if m > 1e-6 { 1.0 / m } else { 0.0 };
         let src = &bin_sum[b * ch..(b + 1) * ch];
+        let dst = &mut bin_in_tmp[b * in_dim..(b + 1) * in_dim];
         for d in 0..ch {
-            bin_in_tmp[d] = src[d] * inv_m;
+            dst[d] = src[d] * inv_m;
         }
-        bin_in_tmp[ch] = (m * nb as f32).ln_1p() / 3.0;
-        bin_in_tmp[ch + 1] = valid;
-        linear_forward(
-            &dm.bin_in_proj,
-            &bin_in_tmp[..ch + 2],
-            &mut out_tokens[b * th..(b + 1) * th],
-        );
+        dst[ch] = (m * nb as f32).ln_1p() / 3.0;
+        dst[ch + 1] = valid;
     }
+    rows_linear_batch16(
+        &dm.bin_in_proj,
+        &bin_in_tmp[..nb * in_dim],
+        nb,
+        in_dim,
+        th,
+        out_tokens,
+        in16,
+        out16,
+    );
 }
 
 #[cfg(test)]

@@ -206,6 +206,7 @@ def main() -> int:
     parser.add_argument("--flop-sizing-prior", type=Path, default=None, help="Optional Flop Plan Critic (.pdrcr2) for Mode C <1ms Flop Game-Plan")
     parser.add_argument("--turn-sizing-prior", type=Path, default=None, help="Optional Turn Plan Critic (.pdrcr2) for Mode C <1ms Turn Game-Plan")
     parser.add_argument("--budget-ms", type=int, default=None, help="Optional Flop/Turn per-street budget override in ms (POKEDR_DIAG_BUDGET_MS)")
+    parser.add_argument("--rayon-threads", type=int, default=None, help="Optional explicit RAYON_NUM_THREADS per worker subprocess")
     parser.add_argument("--log-range-policy", action="store_true", help="Export Hero's bit-exact 169/1326 public policy matrix in hand logs for True Range-Marginal Burch-AIVAT")
     args = parser.parse_args()
 
@@ -260,7 +261,16 @@ def main() -> int:
     total_decisions = [0]
     started = time.monotonic()
 
-    rayon_per_worker = max(1, (os.cpu_count() or 8) // workers) if workers > 1 else None
+    avail_cpus = int(os.environ.get("SLURM_CPUS_PER_TASK") or 0)
+    if avail_cpus <= 0:
+        try:
+            avail_cpus = len(os.sched_getaffinity(0))
+        except AttributeError:
+            avail_cpus = os.cpu_count() or 8
+    if args.rayon_threads is not None and args.rayon_threads > 0:
+        rayon_per_worker: int | None = args.rayon_threads
+    else:
+        rayon_per_worker = max(1, avail_cpus // workers) if workers > 1 else avail_cpus
 
     def run_worker(worker_id: int, n_hands: int) -> None:
         agent = AgentClient(

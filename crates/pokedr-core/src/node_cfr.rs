@@ -3780,11 +3780,13 @@ impl NodeLocalCfrSolver {
             if let Some(dl) = hard_deadline {
                 let is_fast_exact_river = !has_chance && self.leaf_evaluator.is_none();
                 let is_small_neural_fb =
-                    !has_chance && self.leaf_evaluator.is_some() && self.nodes.len() <= 16;
+                    !has_chance && self.leaf_evaluator.is_some() && self.nodes.len() <= 24;
                 let hard_floor = if is_fast_exact_river || is_small_neural_fb {
                     min_iterations.clamp(1, 64)
+                } else if min_iterations >= 32 {
+                    min_iterations.clamp(1, 32)
                 } else {
-                    min_iterations.clamp(1, 8)
+                    min_iterations.clamp(1, 16)
                 };
                 if iteration >= hard_floor && Instant::now() >= dl {
                     break;

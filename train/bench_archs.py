@@ -530,7 +530,7 @@ def main() -> int:
                     if unobs.any():
                         meta_b = meta_b.clone()
                         meta_b[:, 5] = torch.where(unobs, torch.zeros_like(meta_b[:, 5]), meta_b[:, 5])
-                if is_v14:
+                if use_v14_feats:
                     g_in, f_oop, f_ip, m_ip, m_oop, pm = compute_eqv2_features_v14_gpu(
                         meta_b, boards_b, oop_r, ip_r, eq_oop, eq_ip, eq6_oop, eq6_ip,
                         std_oop, std_ip, nut_oop, nut_ip, combo_cards,
