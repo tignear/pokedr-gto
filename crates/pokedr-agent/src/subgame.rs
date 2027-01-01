@@ -1608,7 +1608,7 @@ fn solve_postflop_subgame_inner(
         0
     };
     let min_iters = if pure_exact_safe_fb {
-        iterations.min(256)
+        iterations.min(128)
     } else if override_iterations.is_some() {
         // Past-street replay only needs enough iterations for accurate belief filtering and must
         // never burn through the live decision street's remaining DecisionBudget!
@@ -2068,14 +2068,20 @@ pub fn solve_street_anchored_subgame_with_plan_and_deadline(
     // Astra R4 P0 fix: Public subgame range MUST depend ONLY on public state & public belief,
     // NEVER on Hero's private hand (`must_include = None` always!).
     let _ = hero_hand;
-    // For cold-cache past-street replay of an exact 48-card Turn->River tree (no Turn ValueNet),
-    // cap replay combos to <=140 so Turn belief replay stays fast (~100ms) and never starves
-    // the live River decision's DecisionBudget.
+    // For cold-cache past-street belief replays, cap replay combos cleanly (`<=140` on exact
+    // 48-River Turn; `<=260` on BeforeChance Flop after OOP `NoDonk` fast-path -> Flop `kk`)
+    // so belief replay finishes in ~100-150ms (preserving exact `G`-suit symmetry via
+    // `belief::to_range_spec`) and never starves the live Turn/River DecisionBudget.
     let max_combos = if override_iterations.is_some()
         && street == Street::Turn
         && depth_limit == DepthLimit::None
     {
         max_combos.map(|m| m.min(140)).or(Some(140))
+    } else if override_iterations.is_some()
+        && street == Street::Flop
+        && depth_limit == DepthLimit::BeforeChance(Street::Flop)
+    {
+        max_combos.map(|m| m.min(260)).or(Some(260))
     } else {
         max_combos
     };
@@ -2150,7 +2156,6 @@ pub fn solve_street_anchored_subgame_with_plan_and_deadline(
     let mut tb = TreeBuilder::new(template)
         .map_err(|e| format!("TreeBuilder::new failed: {e:?}"))?;
     if !forced_path.is_empty()
-        && override_iterations.is_none()
         && std::env::var("POKEDR_DISABLE_COMPACT_SIBLINGS").ok().as_deref() != Some("1")
     {
         tb = tb.with_compact_untaken_siblings(true);
@@ -2778,7 +2783,14 @@ pub fn solve_street_anchored_subgame_with_plan_and_deadline(
         0
     };
     let min_iters = if pure_exact_safe_fb {
-        iterations.min(256)
+        if street_actions.is_empty() {
+            // Wide street-root River trees (e.g. `Turn kk -> River`, ~800x800 combos x 5-bet/3-raise):
+            // keep `min_iters = 96` so River respects `river_budget_ms` (~600ms) instead of stalling
+            // past 1100-2059ms; narrow pots still naturally reach 300-1024 iters within budget.
+            iterations.min(96)
+        } else {
+            iterations.min(128)
+        }
     } else if override_iterations.is_some() {
         // Past-street replay only needs enough iterations for accurate belief filtering and must
         // never burn through the live decision street's remaining DecisionBudget!
@@ -3114,6 +3126,7 @@ pub fn solve_street_anchored_subgame_with_plan_and_deadline(
             .unwrap_or(-1.0);
         let plan_nm = precomputed_flop_plan
             .map(|p| p.name.as_str())
+            .or_else(|| precomputed_turn_plan.map(|p| p.name.as_str()))
             .unwrap_or("none");
         eprintln!(
             "  PROFILE_ANCHORED plan={plan_nm} tgt_orm={tgt_orm:.5} parent_safe={} steps={}",

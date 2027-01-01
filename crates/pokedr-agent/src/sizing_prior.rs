@@ -1837,6 +1837,31 @@ impl AcmSizingPriorNet {
                     }
                 }
                 let (nm, hb, _, hr) = menu.into_iter().nth(best_idx).unwrap();
+                // PDRCR002's candidate feature `c[13]` only encodes `hero_raises[0]` while
+                // `c[16..18]` purely penalize `hero_raises.len() == 2`, making
+                // `OOP-Q:NoDonk+XR(0.50,1.25)` structurally unselectable (0/8,891 in live 200BB
+                // SRP -> 3.7% BB XR with oversized single 0.85p). On deep-SPR ChipEV `NoDonk` OOP
+                // Flops (compact tree with zero donk bets), restore polarized 2-size XR matching
+                // online Mode B `FlopGamePlan`.
+                let (nm, hr) = if hero == Player::Oop
+                    && pub_state.can_donk
+                    && hb.is_empty()
+                    && spr > 5.0
+                    && curve.is_chipev
+                    && hr.len() == 1
+                    && std::env::var("POKEDR_DISABLE_2XR_UPGRADE").ok().as_deref() != Some("1")
+                {
+                    let big_r = if spr > 8.0 { 1.25 } else { 1.00 };
+                    (
+                        format!("OOP-Q:NoDonk+XR(0.50,{big_r:.2})"),
+                        vec![
+                            RaiseSizeSpec::PotFraction(0.50),
+                            RaiseSizeSpec::PotFraction(big_r),
+                        ],
+                    )
+                } else {
+                    (nm, hr)
+                };
                 (nm, hb, hr, p_vc)
             }
             Self::V1(m) => {

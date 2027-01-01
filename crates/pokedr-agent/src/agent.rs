@@ -1255,9 +1255,16 @@ impl HunlAgent {
                     let now = std::time::Instant::now();
                     let rem = dl.saturating_duration_since(now);
                     if !is_last_street {
-                        let replay_cap = rem
-                            .mul_f32(0.50)
+                        // Past-street belief replay (e.g. cold Flop `kk` replay after OOP `NoDonk`
+                        // fast-path) must stay compact (~100-450ms) so it never starves the live
+                        // Turn/River decision's convergence budget. Keep uncapped when tests pass
+                        // large diagnostic budgets (>10s).
+                        let mut replay_cap = rem
+                            .mul_f32(0.30)
                             .min(rem.saturating_sub(std::time::Duration::from_millis(400)));
+                        if rem <= std::time::Duration::from_secs(10) {
+                            replay_cap = replay_cap.min(std::time::Duration::from_millis(450));
+                        }
                         (now + replay_cap).min(dl)
                     } else if street_actions.len() >= 2 {
                         let reserve = std::time::Duration::from_millis(60);
