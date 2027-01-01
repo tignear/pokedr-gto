@@ -12,6 +12,25 @@ const EMBED_SPECS: &[(&str, &str)] = &[
     ("PREFLOP_BP_200BB", "preflop_200bb_pdrpf3_v5b.pdrpf"),
 ];
 
+const OPTIONAL_EMBED_SPECS: &[(&str, &[&str])] = &[
+    (
+        "PFVN_3W",
+        &[
+            "preflop_3way_v1.pdrpf3w",
+            "preflop_3way_v1_bf16.pdrpf3w",
+            "preflop_3way_v1_int8.pdrpf3w",
+        ],
+    ),
+    (
+        "MW_FLOP_VNET",
+        &[
+            "mw_flop_end_v1.pdrmwf",
+            "mw_flop_end_v1_bf16.pdrmwf",
+            "mw_flop_end_v1_int8.pdrmwf",
+        ],
+    ),
+];
+
 fn find_models_dir(manifest_dir: &Path) -> Option<PathBuf> {
     if let Ok(dir) = env::var("POKEDR_EMBED_MODELS_DIR") {
         let trimmed = dir.trim();
@@ -63,6 +82,11 @@ fn main() {
             EMBED_SPECS[0].1
         )
     });
+    if let Ok(canon_dir) = fs::canonicalize(&models_dir) {
+        let dir_str = canon_dir.to_string_lossy().to_string();
+        let clean_dir = dir_str.strip_prefix(r"\\?\").unwrap_or(&dir_str);
+        println!("cargo:rerun-if-changed={clean_dir}");
+    }
 
     let mut code = String::new();
     for &(const_name, filename) in EMBED_SPECS {
@@ -84,6 +108,31 @@ fn main() {
         code.push_str(&format!(
             "pub static {const_name}_BYTES: &[u8] = include_bytes!(r#\"{clean_path}\"#);\n"
         ));
+    }
+
+    for &(const_name, candidates) in OPTIONAL_EMBED_SPECS {
+        let mut found: Option<(&str, String)> = None;
+        for &filename in candidates {
+            let full = models_dir.join(filename);
+            if full.is_file() {
+                if let Ok(canon) = fs::canonicalize(&full) {
+                    let path_str = canon.to_string_lossy().to_string();
+                    let clean_path = path_str.strip_prefix(r"\\?\").unwrap_or(&path_str).to_string();
+                    println!("cargo:rerun-if-changed={clean_path}");
+                    found = Some((filename, clean_path));
+                    break;
+                }
+            }
+        }
+        if let Some((filename, clean_path)) = found {
+            code.push_str(&format!(
+                "pub static {const_name}: Option<(&str, &[u8])> = Some((\"{filename}\", include_bytes!(r#\"{clean_path}\"#)));\n"
+            ));
+        } else {
+            code.push_str(&format!(
+                "pub static {const_name}: Option<(&str, &[u8])> = None;\n"
+            ));
+        }
     }
 
     fs::write(&gen_path, code).expect("write embedded_models_gen.rs");

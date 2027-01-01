@@ -345,7 +345,7 @@ fn tools_catalog() -> Value {
         }),
         json!({
             "name": "coach_analyze",
-            "description": "Solve a 2..9-max preflop or HU postflop spot across Cash/Fast-Fold (Ten-Four Normal 5%/4bb, Ten-Four Expert 5%/0.6bb, NL50, NL500, GGPoker, Unraked ChipEV) or ICM/FGS tournaments (Poker Chase Legend Base/Season or custom payouts) and return a grounded Fact Sheet JSON with EV, EV loss, physical EV decomposition, BF matrix, neighbor thresholds, range buckets, blocker/draw anatomy, and contrastive diffs.",
+            "description": "Solve a 2..9-max preflop (including 3-way flops when preflop_3way_v1.pdrpf3w is loaded) or HU / 3-way postflop spot across Cash/Fast-Fold (Ten-Four Normal 5%/4bb, Ten-Four Expert 5%/0.6bb, NL50, NL500, GGPoker, Unraked ChipEV) or ICM/FGS tournaments (Poker Chase Legend Base/Season or custom payouts) and return a grounded Fact Sheet JSON with EV, EV loss, physical EV decomposition, BF matrix, neighbor thresholds, range buckets, blocker/draw anatomy, and contrastive diffs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -372,6 +372,7 @@ fn tools_catalog() -> Value {
                                     "bb_ante": { "type": "integer" },
                                     "fgs_depth": { "type": "integer", "minimum": 0, "maximum": 2 },
                                     "allow_any_seat_limp": { "type": "boolean" },
+                                    "max_flop_players": { "type": "integer", "minimum": 2, "maximum": 3, "description": "Max non-all-in players allowed to see a flop (2=HU, 3=3-way when 3-way model is loaded; auto-enabled on 3+ player tables when preflop_3way_v1.pdrpf3w is available)." },
                                     "rake_rate": { "type": "number", "description": "Fractional cash rake rate in [0.0, 1.0), e.g. 0.05 for 5%." },
                                     "rake_cap_bb": { "type": "number", "description": "Cash rake cap in BB, e.g. 4.0 (T4 Normal) or 0.6 (T4 Expert / NL500)." },
                                     "no_flop_no_drop": { "type": "boolean", "default": true },
@@ -455,7 +456,7 @@ fn tools_catalog() -> Value {
         }),
         json!({
             "name": "coach_compare",
-            "description": "What-if contrastive comparison and Node-Locking: re-solve a cached spot with overridden preset, fgs_depth, stacks_bb, board, hero_hand, allow_any_seat_limp, or opponent node_lock (gto_icm / overfold_reg / chipev_fish / mixed_2600 / custom fold_delta, call_delta, suppress_raises).",
+            "description": "What-if contrastive comparison and Node-Locking: re-solve a cached spot with overridden preset, fgs_depth, stacks_bb, board, hero_hand, allow_any_seat_limp, max_flop_players (2 vs 3), or opponent node_lock (gto_icm / overfold_reg / chipev_fish / mixed_2600 / custom fold_delta, call_delta, suppress_raises).",
             "inputSchema": {
                 "type": "object",
                 "required": ["base_spot_id", "overrides"],
@@ -471,6 +472,7 @@ fn tools_catalog() -> Value {
                             "hero_hand": { "type": "string" },
                             "hero_seat": { "type": "string" },
                             "allow_any_seat_limp": { "type": "boolean" },
+                            "max_flop_players": { "type": "integer", "minimum": 2, "maximum": 3 },
                             "rake_rate": { "type": "number" },
                             "rake_cap_bb": { "type": "number" },
                             "no_flop_no_drop": { "type": "boolean" },
@@ -556,7 +558,7 @@ fn tools_catalog() -> Value {
         }),
         json!({
             "name": "coach_import_hh",
-            "description": "Import and batch-review online poker hand histories (Ten-Four / T4, PokerStars Cash/Zoom/MTT, GGPoker Rush & Cash, KKPoker, PokerTracker/HM3 text exports) from raw text or a file/directory path. Extracts every Hero decision point across Preflop/Flop/Turn/River, solves with exact NFND capped rake or ICM/FGS, flags 3-way+ postflop spots honestly, and returns EV loss summary, top mistakes (with spot_id for coach_inspect/coach_compare), and optional SQLite leak logging.",
+            "description": "Import and batch-review online poker hand histories (Ten-Four / T4, PokerStars Cash/Zoom/MTT, GGPoker Rush & Cash, KKPoker, PokerTracker/HM3 text exports) from raw text or a file/directory path. Extracts every Hero decision point across Preflop/Flop/Turn/River, solves HU and (when 3-way models are loaded) 3-way spots with exact NFND capped rake or ICM/FGS, flags 4-way+ (or unsupported 3-way) postflop spots honestly, and returns EV loss summary, top mistakes (with spot_id for coach_inspect/coach_compare), and optional SQLite leak logging.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -596,11 +598,15 @@ mod tests {
     fn mcp_initialize_and_tools_list_return_immediately_without_blocking() {
         let mut cfg = CoachConfig::default();
         cfg.pfvn_path = None;
+        cfg.pfvn_3w_path = None;
         cfg.flop_vnet_path = None;
+        cfg.mw_flop_vnet_path = None;
         cfg.flop_critic_path = None;
         cfg.turn_critic_path = None;
         cfg.safe_turn_vnet_path = None;
         cfg.safe_river_vnet_path = None;
+        cfg.preflop_pack_path = None;
+        cfg.preflop_policy_path = None;
         let store = CoachStore::open_in_memory().unwrap();
         let rt = CoachRuntime::start(cfg, store);
 

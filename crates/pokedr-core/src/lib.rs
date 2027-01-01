@@ -30,11 +30,12 @@ pub use icm::{
 pub use multiway_cfr::{
     BoardComboSummary, MultiwayAction, MultiwayCfrConfig, MultiwayCfrSolution,
     MultiwayFlopLeafEvaluator, MultiwayGameTree, MultiwayPayoffModel, MultiwayTreeConfig,
-    MwLeafKind, MwNode, MwNodeKind, MwStreetTree, PrecomputedRiverTiers, Showdown3WScratch,
-    board_combos_and_live, eval_2opp_disj_board_raw, eval_2opp_disj_board_raw_ex,
-    eval_3way_river_showdown_dual_with_mass, eval_3way_river_showdown_exact,
-    eval_3way_river_showdown_exact_ex, eval_hu_river_with_folded_3rd_exact,
-    eval_hu_river_with_folded_3rd_exact_ex, solve_flop_exact_3street_oracle, solve_multiway_cfr,
+    MwDecisionNodeSummary, MwLeafKind, MwNode, MwNodeKind, MwStreetTree, PrecomputedRiverTiers,
+    Showdown3WScratch, board_combos_and_live, eval_2opp_disj_board_raw,
+    eval_2opp_disj_board_raw_ex, eval_3way_river_showdown_dual_with_mass,
+    eval_3way_river_showdown_exact, eval_3way_river_showdown_exact_ex,
+    eval_hu_river_with_folded_3rd_exact, eval_hu_river_with_folded_3rd_exact_ex,
+    solve_flop_exact_3street_oracle, solve_multiway_cfr,
 };
 pub use multiway_icm::{
     Hull3DProjection, KAPPA_3W_DIM, MAX_HULL_3D_FACES, MultiwayBountyJumps3,

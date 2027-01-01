@@ -432,6 +432,16 @@ pub fn run_quantize_model(
         model.save_quantized_file(output, codec)?;
         let _verified = pokedr_agent::PreflopFlopAvgNet::load_file(output)?;
         "PreflopFlopAvgNet"
+    } else if &magic == pokedr_agent::PDRPF3W_MAGIC || &magic == pokedr_agent::PDRPF3WQ_MAGIC {
+        let model = pokedr_agent::MultiwayPreflopFlopAvgNet::load(input)?;
+        model.save_with_codec(output, codec)?;
+        let _verified = pokedr_agent::MultiwayPreflopFlopAvgNet::load(output)?;
+        "MultiwayPreflopFlopAvgNet"
+    } else if &magic == pokedr_agent::PDRMWF_MAGIC || &magic == pokedr_agent::PDRMWFQ_MAGIC {
+        let model = pokedr_agent::MultiwayFlopEndNet::load(input)?;
+        model.save_with_codec(output, codec)?;
+        let _verified = pokedr_agent::MultiwayFlopEndNet::load(output)?;
+        "MultiwayFlopEndNet"
     } else {
         let eval = pokedr_agent::ValueNetLeafEvaluator::load_file(input)?;
         eval.save_quantized_file(output, codec)?;
@@ -4272,10 +4282,16 @@ pub fn run_solve_mtt_preflop(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let pvn = pokedr_agent::PreflopFlopAvgNet::load_file(preflop_vnet_path)?;
-    let pvn_3w = match preflop_3way_vnet_path {
-        Some(p) => Some(pokedr_agent::MultiwayPreflopFlopAvgNet::load(p)?),
-        None => None,
-    };
+    let pvn_3w: Option<std::sync::Arc<pokedr_agent::MultiwayPreflopFlopAvgNet>> =
+        match preflop_3way_vnet_path {
+            Some(p) => Some(std::sync::Arc::new(
+                pokedr_agent::MultiwayPreflopFlopAvgNet::load(p)?,
+            )),
+            None if max_flop_players >= 3 => {
+                pokedr_agent::embedded_models::load_embedded_pfvn_3w().transpose()?
+            }
+            None => None,
+        };
     let spot = pokedr_agent::MttPreflopSpot::new(stacks, sb, bb, ante, bb_ante, payouts)
         .with_fgs_depth(fgs_depth)
         .with_small_three_bet_mult(small_3bet_mult)
@@ -4283,7 +4299,7 @@ pub fn run_solve_mtt_preflop(
     let sol = pokedr_agent::solve_mtt_preflop_with_3way_net(
         spot,
         &pvn,
-        pvn_3w.as_ref(),
+        pvn_3w.as_deref(),
         None,
         iterations,
     )?;

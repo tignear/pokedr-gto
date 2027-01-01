@@ -4,12 +4,15 @@ use crate::spot::CanonicalSpot;
 use crate::store::{CoachStore, DbStats};
 use pokedr_agent::{
     AcmSizingPriorNet, ExactEquityFeatures, FlopDrawTable, FlopGamePlan, HunlState,
-    MttPreflopSolution, MttPreflopSpot, MttPreflopStopConfig, MultiwayPreflopFlopAvgNet,
-    PreflopBlueprintPack, PreflopEquityTable, PreflopFlopAvgNet, PreflopPolicyNet,
-    SolvedSubgameRoot, TurnGamePlan, compute_preflop_equity_table, load_leaf_evaluator,
-    prewarm_icm_tables, solve_mtt_preflop_with_stop_and_warm_start,
+    MttPreflopSolution, MttPreflopSpot, MttPreflopStopConfig, MultiwayFlopEndNet,
+    MultiwayPreflopFlopAvgNet, PreflopBlueprintPack, PreflopEquityTable, PreflopFlopAvgNet,
+    PreflopPolicyNet, SolvedSubgameRoot, TurnGamePlan, ValueNetLeafEvaluator,
+    compute_preflop_equity_table, load_leaf_evaluator, prewarm_icm_tables,
+    solve_mtt_preflop_with_stop_and_warm_start,
 };
-use pokedr_core::{IcmConfig, LeafValueEvaluator};
+use pokedr_core::{
+    Board, IcmConfig, LeafValueEvaluator, MultiwayUtilitySurface3, MwDecisionNodeSummary,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -120,11 +123,45 @@ pub struct CachedPostflopSolve {
 }
 
 #[derive(Clone)]
+pub struct CachedMultiwayPostflopSolve {
+    pub board: Board,
+    /// Active 3 table seat indices in strict postflop order `[OOP, MID, IP]`.
+    pub seats: [usize; 3],
+    pub seat_names: [String; 3],
+    /// Hero's postflop slot (`0 = OOP`, `1 = MID`, `2 = IP`).
+    pub hero_slot: usize,
+    /// Street-start pot in normalized postflop chip units (`norm_bb = 100`).
+    pub street_pot: u32,
+    /// Pot at the target decision node in normalized postflop chip units.
+    pub target_pot: u32,
+    /// Normalized postflop BB (`100`).
+    pub norm_bb: u32,
+    /// Scale factor `norm_bb / canonical.bb`.
+    pub norm_scale: f64,
+    /// Chips to call at the target decision node (in normalized units).
+    pub to_call: u32,
+    /// Maximum street commitment at the target decision node (in normalized units).
+    pub max_to: u32,
+    /// Effective remaining stack of Hero against remaining opponents at the target node (normalized).
+    pub eff_post: u32,
+    /// Total table chips in normalized units (for ChipEV/Rake BB conversion).
+    pub total_table_chips_norm: f64,
+    pub surface: MultiwayUtilitySurface3,
+    pub root_combos: Vec<(u8, u8)>,
+    pub target_node: MwDecisionNodeSummary,
+    pub flop_draws: Option<Arc<FlopDrawTable>>,
+    pub iterations: u32,
+    pub elapsed_ms: f64,
+    pub nash_conv_max: f64,
+}
+
+#[derive(Clone)]
 pub struct CachedSolve {
     pub canonical: CanonicalSpot,
     pub preflop_solution: Option<Arc<MttPreflopSolution>>,
     pub preflop_node_key: Option<String>,
     pub postflop: Option<Arc<CachedPostflopSolve>>,
+    pub multiway_postflop: Option<Arc<CachedMultiwayPostflopSolve>>,
 }
 
 struct LruMap<V> {
@@ -187,6 +224,7 @@ pub struct WarmupStatusMap {
     pub preflop_pack: SlotStatus,
     pub preflop_policy: SlotStatus,
     pub flop_vnet: SlotStatus,
+    pub mw_flop_vnet: SlotStatus,
     pub flop_critic: SlotStatus,
     pub turn_critic: SlotStatus,
     pub safe_turn_vnet: SlotStatus,
@@ -200,6 +238,7 @@ pub struct ConfiguredModelsMap {
     pub preflop_pack: Option<String>,
     pub preflop_policy: Option<String>,
     pub flop_vnet: Option<String>,
+    pub mw_flop_vnet: Option<String>,
     pub flop_critic: Option<String>,
     pub turn_critic: Option<String>,
     pub safe_turn_vnet: Option<String>,
@@ -222,7 +261,8 @@ pub struct CoachRuntime {
     pfvn_3w: Arc<WarmSlot<MultiwayPreflopFlopAvgNet>>,
     preflop_pack: Arc<WarmSlot<PreflopBlueprintPack>>,
     preflop_policy: Arc<WarmSlot<PreflopPolicyNet>>,
-    flop_vnet: Arc<WarmSlot<dyn LeafValueEvaluator>>,
+    flop_vnet: Arc<WarmSlot<ValueNetLeafEvaluator>>,
+    mw_flop_vnet: Arc<WarmSlot<MultiwayFlopEndNet>>,
     flop_critic: Arc<WarmSlot<AcmSizingPriorNet>>,
     turn_critic: Arc<WarmSlot<AcmSizingPriorNet>>,
     safe_turn_vnet: Arc<WarmSlot<dyn LeafValueEvaluator>>,
@@ -247,6 +287,7 @@ impl CoachRuntime {
             preflop_pack: Arc::new(WarmSlot::new_loading()),
             preflop_policy: Arc::new(WarmSlot::new_loading()),
             flop_vnet: Arc::new(WarmSlot::new_loading()),
+            mw_flop_vnet: Arc::new(WarmSlot::new_loading()),
             flop_critic: Arc::new(WarmSlot::new_loading()),
             turn_critic: Arc::new(WarmSlot::new_loading()),
             safe_turn_vnet: Arc::new(WarmSlot::new_loading()),
@@ -282,10 +323,10 @@ impl CoachRuntime {
             );
             load_opt_slot(
                 &rt_m.config.pfvn_3w_path,
-                None,
+                pokedr_agent::embedded_models::pfvn_3w_bytes(),
                 &rt_m.pfvn_3w,
                 |p| MultiwayPreflopFlopAvgNet::load(p).map(Arc::new),
-                |_| Err("no embedded pfvn_3w".to_string()),
+                |b| MultiwayPreflopFlopAvgNet::load_bytes(b).map(Arc::new),
             );
             load_opt_slot(
                 &rt_m.config.preflop_pack_path,
@@ -301,15 +342,19 @@ impl CoachRuntime {
                 |p| PreflopPolicyNet::load_file(p).map(Arc::new),
                 |_| Err("no embedded preflop_policy".to_string()),
             );
-            load_opt_dyn_slot(
+            load_opt_slot(
                 &rt_m.config.flop_vnet_path,
                 pokedr_agent::embedded_models::flop_vnet_bytes(),
                 &rt_m.flop_vnet,
-                |p| load_leaf_evaluator(p),
-                |b| {
-                    pokedr_agent::ValueNetLeafEvaluator::load_bytes(b)
-                        .map(|v| Arc::new(v) as Arc<dyn LeafValueEvaluator>)
-                },
+                |p| ValueNetLeafEvaluator::load_file(p).map(Arc::new),
+                |b| ValueNetLeafEvaluator::load_bytes(b).map(Arc::new),
+            );
+            load_opt_slot(
+                &rt_m.config.mw_flop_vnet_path,
+                pokedr_agent::embedded_models::mw_flop_vnet_bytes(),
+                &rt_m.mw_flop_vnet,
+                |p| MultiwayFlopEndNet::load(p).map(Arc::new),
+                |b| MultiwayFlopEndNet::load_bytes(b).map(Arc::new),
             );
             load_opt_slot(
                 &rt_m.config.flop_critic_path,
@@ -366,6 +411,7 @@ impl CoachRuntime {
                 preflop_pack: self.preflop_pack.status(),
                 preflop_policy: self.preflop_policy.status(),
                 flop_vnet: self.flop_vnet.status(),
+                mw_flop_vnet: self.mw_flop_vnet.status(),
                 flop_critic: self.flop_critic.status(),
                 turn_critic: self.turn_critic.status(),
                 safe_turn_vnet: self.safe_turn_vnet.status(),
@@ -373,12 +419,19 @@ impl CoachRuntime {
             },
             models: ConfiguredModelsMap {
                 pfvn: name_of(&self.config.pfvn_path, pokedr_agent::embedded_models::pfvn_bytes()),
-                pfvn_3w: name_of(&self.config.pfvn_3w_path, None),
+                pfvn_3w: name_of(
+                    &self.config.pfvn_3w_path,
+                    pokedr_agent::embedded_models::pfvn_3w_bytes(),
+                ),
                 preflop_pack: name_of(&self.config.preflop_pack_path, None),
                 preflop_policy: name_of(&self.config.preflop_policy_path, None),
                 flop_vnet: name_of(
                     &self.config.flop_vnet_path,
                     pokedr_agent::embedded_models::flop_vnet_bytes(),
+                ),
+                mw_flop_vnet: name_of(
+                    &self.config.mw_flop_vnet_path,
+                    pokedr_agent::embedded_models::mw_flop_vnet_bytes(),
                 ),
                 flop_critic: name_of(
                     &self.config.flop_critic_path,
@@ -433,8 +486,27 @@ impl CoachRuntime {
         self.preflop_policy.wait_get()
     }
 
-    pub fn flop_vnet(&self) -> Result<Option<Arc<dyn LeafValueEvaluator>>, String> {
+    pub fn has_3way_preflop_model(&self) -> bool {
+        self.pfvn_3w.wait_get().ok().flatten().is_some()
+    }
+
+    pub fn flop_vnet_eval(&self) -> Result<Option<Arc<ValueNetLeafEvaluator>>, String> {
         self.flop_vnet.wait_get()
+    }
+
+    pub fn flop_vnet(&self) -> Result<Option<Arc<dyn LeafValueEvaluator>>, String> {
+        Ok(self
+            .flop_vnet
+            .wait_get()?
+            .map(|v| v as Arc<dyn LeafValueEvaluator>))
+    }
+
+    pub fn mw_flop_vnet(&self) -> Result<Option<Arc<MultiwayFlopEndNet>>, String> {
+        self.mw_flop_vnet.wait_get()
+    }
+
+    pub fn has_3way_postflop_model(&self) -> bool {
+        self.mw_flop_vnet.wait_get().ok().flatten().is_some()
     }
 
     pub fn flop_critic(&self) -> Result<Option<Arc<AcmSizingPriorNet>>, String> {
@@ -490,7 +562,13 @@ impl CoachRuntime {
         spot: MttPreflopSpot,
         stop: MttPreflopStopConfig,
     ) -> Result<Arc<MttPreflopSolution>, String> {
-        let key = preflop_tree_cache_key(&spot);
+        let pvn_3w = self.pfvn_3w()?;
+        let pvn_3w_for_solve = if spot.max_flop_players >= 3 {
+            pvn_3w.as_deref()
+        } else {
+            None
+        };
+        let key = preflop_tree_cache_key(&spot, pvn_3w_for_solve.is_some());
         if let Ok(mut g) = self.preflop_tree_cache.lock() {
             if let Some(cached) = g.get(&key) {
                 let converged = stop
@@ -504,9 +582,13 @@ impl CoachRuntime {
         // 1. `< 1 ms` exact lookup in precomputed cluster-converged `PDRMPB01` Blueprint Pack!
         //    Automatically handles chip-unit rescaling, affine payout rescaling, leading-fold
         //    subtree slicing, AND seamless upgrade to 600-iter `max_flop = 3` multiway equilibria.
+        //    When a local 3-way preflop net is loaded and the caller explicitly requested a
+        //    2-way tree (`max_flop_players < 3`, e.g., `coach_compare`), do not silently upgrade
+        //    to a 3-way pack entry.
         let pack_opt = self.preflop_pack().ok().flatten();
+        let allow_pack_upgrade = spot.max_flop_players >= 3 || pvn_3w.is_none();
         if let Some(ref pack) = pack_opt {
-            if let Ok(Some(bp_sol)) = pack.lookup_exact(&spot, true) {
+            if let Ok(Some(bp_sol)) = pack.lookup_exact(&spot, allow_pack_upgrade) {
                 let converged = stop
                     .target_exploitability_pct
                     .is_some_and(|t| bp_sol.total_exploitability_pct <= t);
@@ -522,11 +604,6 @@ impl CoachRuntime {
         }
         let eq_table = self.eq_table()?;
         let pvn = self.pfvn()?;
-        let pvn_3w = if spot.max_flop_players >= 3 {
-            self.pfvn_3w().ok().flatten()
-        } else {
-            None
-        };
         // 2. Fallback: warm-start OMWU from Amortized Preflop Policy (`PDRPFM01`, `< 5 ms`
         //    arbitrary stacks/ICM/sizing!) or nearest `PDRMPB01` blueprint for rapid convergence!
         let ws = self
@@ -542,7 +619,7 @@ impl CoachRuntime {
         let sol = Arc::new(solve_mtt_preflop_with_stop_and_warm_start(
             spot,
             &pvn,
-            pvn_3w.as_deref(),
+            pvn_3w_for_solve,
             Some(&eq_table),
             stop,
             None,
@@ -565,9 +642,9 @@ impl CoachRuntime {
     }
 }
 
-fn preflop_tree_cache_key(s: &MttPreflopSpot) -> String {
+pub(crate) fn preflop_tree_cache_key(s: &MttPreflopSpot, has_3way_net: bool) -> String {
     format!(
-        "st={:?}|b={},{},{},{},{}|f={},d={}|p={:?}|fgs={}|o={:x}|os={:?}|mos={:?}|3b={:x},{:x},{:?}|4b={:x}|l={},{},{},ma={},mf={}|rk={:x},{:x},{}",
+        "st={:?}|b={},{},{},{},{}|f={},d={}|p={:?}|fgs={}|o={:x}|os={:?}|mos={:?}|3b={:x},{:x},{:?}|4b={:x}|l={},{},{},ma={},mf={},3w={}|rk={:x},{:x},{}",
         s.stacks,
         s.small_blind,
         s.big_blind,
@@ -596,6 +673,7 @@ fn preflop_tree_cache_key(s: &MttPreflopSpot) -> String {
         s.stack_adaptive_3bet as u8,
         s.max_allin_players,
         s.max_flop_players,
+        has_3way_net as u8,
         s.rake.rate.to_bits(),
         s.rake.cap.to_bits(),
         s.rake.no_flop_no_drop as u8,

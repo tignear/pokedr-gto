@@ -225,9 +225,9 @@ enum Command {
         #[arg(long)]
         chunk_mib: Option<u32>,
     },
-    #[command(about = "Quantize a .pdrvn or .pdrpfvn ValueNet into compact BF16 or per-row INT8 format")]
+    #[command(about = "Quantize a .pdrvn, .pdrpfvn, .pdrpf3w, or .pdrmwf ValueNet into compact BF16 or per-row INT8 format")]
     QuantizeModel {
-        #[arg(long, help = "Input FP32/quantized .pdrvn or .pdrpfvn model path")]
+        #[arg(long, help = "Input FP32/quantized .pdrvn, .pdrpfvn, .pdrpf3w, or .pdrmwf model path")]
         input: PathBuf,
         #[arg(long, help = "Output compact model path")]
         output: PathBuf,
@@ -242,8 +242,12 @@ enum Command {
         db: Option<PathBuf>,
         #[arg(long, help = "PreflopFlopAvgNet (.pdrpfvn) model path (overrides embedded model)")]
         pfvn: Option<PathBuf>,
+        #[arg(long, help = "Optional 3-way PreflopFlopAvgNet (.pdrpf3w) model path (overrides embedded model)")]
+        pfvn_3w: Option<PathBuf>,
         #[arg(long, help = "Flop-End ValueNet (.pdrvn) model path (overrides embedded model)")]
         flop_vnet: Option<PathBuf>,
+        #[arg(long, help = "Optional 3-way Multiway Flop-End ValueNet (.pdrmwf) model path (overrides embedded model)")]
+        mw_flop_vnet: Option<PathBuf>,
         #[arg(long, help = "Flop Critic (.pdrcr2) model path (overrides embedded model)")]
         flop_critic: Option<PathBuf>,
         #[arg(long, help = "Turn Critic (.pdrcr2) model path (overrides embedded model)")]
@@ -287,6 +291,10 @@ enum Command {
         config: Option<PathBuf>,
         #[arg(long, help = "SQLite database path")]
         db: Option<PathBuf>,
+        #[arg(long, help = "Optional 3-way PreflopFlopAvgNet (.pdrpf3w) model path")]
+        pfvn_3w: Option<PathBuf>,
+        #[arg(long, help = "Optional 3-way Multiway Flop-End ValueNet (.pdrmwf) model path")]
+        mw_flop_vnet: Option<PathBuf>,
         #[arg(long, help = "Rayon worker thread count")]
         threads: Option<usize>,
     },
@@ -1488,7 +1496,9 @@ fn main() -> Result<(), String> {
             config,
             db,
             pfvn,
+            pfvn_3w,
             flop_vnet,
+            mw_flop_vnet,
             flop_critic,
             turn_critic,
             safe_turn_vnet,
@@ -1499,7 +1509,9 @@ fn main() -> Result<(), String> {
                 config.as_deref(),
                 db,
                 pfvn,
+                pfvn_3w,
                 flop_vnet,
+                mw_flop_vnet,
                 flop_critic,
                 turn_critic,
                 safe_turn_vnet,
@@ -1524,6 +1536,8 @@ fn main() -> Result<(), String> {
             json,
             config,
             db,
+            pfvn_3w,
+            mw_flop_vnet,
             threads,
         } => {
             use std::io::Read;
@@ -1531,7 +1545,9 @@ fn main() -> Result<(), String> {
                 config.as_deref(),
                 db,
                 None,
+                pfvn_3w,
                 None,
+                mw_flop_vnet,
                 None,
                 None,
                 None,

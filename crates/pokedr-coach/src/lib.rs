@@ -4,6 +4,7 @@ pub mod factsheet;
 pub mod hand_history;
 pub mod mcp;
 pub mod meta;
+pub mod multiway_postflop;
 pub mod preset;
 pub mod runtime;
 pub mod simplify;
@@ -31,6 +32,15 @@ pub fn run_mcp_stdio(cfg: config::CoachConfig) -> Result<(), String> {
         .or_else(|| {
             pokedr_agent::embedded_models::pfvn_bytes().map(|(n, _)| format!("embedded:{n}"))
         });
+    let pfvn_3w_lbl = cfg
+        .pfvn_3w_path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .map(str::to_string)
+        .or_else(|| {
+            pokedr_agent::embedded_models::pfvn_3w_bytes().map(|(n, _)| format!("embedded:{n}"))
+        });
     let flop_lbl = cfg
         .flop_vnet_path
         .as_ref()
@@ -40,11 +50,23 @@ pub fn run_mcp_stdio(cfg: config::CoachConfig) -> Result<(), String> {
         .or_else(|| {
             pokedr_agent::embedded_models::flop_vnet_bytes().map(|(n, _)| format!("embedded:{n}"))
         });
+    let mw_flop_lbl = cfg
+        .mw_flop_vnet_path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .map(str::to_string)
+        .or_else(|| {
+            pokedr_agent::embedded_models::mw_flop_vnet_bytes()
+                .map(|(n, _)| format!("embedded:{n}"))
+        });
     eprintln!(
-        "[pokedr-mcp] starting stdio MCP server (db={}, pfvn={:?}, flop_vnet={:?}, embedded={})",
+        "[pokedr-mcp] starting stdio MCP server (db={}, pfvn={:?}, pfvn_3w={:?}, flop_vnet={:?}, mw_flop_vnet={:?}, embedded={})",
         cfg.db_path.display(),
         pfvn_lbl,
+        pfvn_3w_lbl,
         flop_lbl,
+        mw_flop_lbl,
         pokedr_agent::embedded_models::IS_EMBEDDED,
     );
 

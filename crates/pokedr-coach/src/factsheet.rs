@@ -17,16 +17,17 @@ use crate::spot::{
 };
 use pokedr_agent::{
     AgentMode, BeliefState, FlopDrawTable, HandStreet, HunlAction, HunlState, MttDecisionSummary,
-    MttPreflopAction, MttPreflopSolution, MttReachedFlopLeaf, NUM_CLASSES_169, NUM_PRIVATE_COMBOS,
-    OpponentRemovalStats, PostflopNodeLockSpec, Seat, SubgameConfig, TournamentIcmSpec,
-    cached_flop_draw_table, class169_combo_count, class169_label, combo_index_1326,
-    compute_exact_equity_features,
+    MttPreflopAction, MttPreflopSolution, MttPreflopStopConfig, MttReachedFlopLeaf,
+    NUM_CLASSES_169, NUM_PRIVATE_COMBOS, OpponentRemovalStats, PostflopNodeLockSpec, Seat,
+    SubgameConfig, TournamentIcmSpec, cached_flop_draw_table, class169_combo_count, class169_label,
+    combo_index_1326, compute_exact_equity_features,
     subgame::solve_street_anchored_subgame_with_plan_and_deadline,
 };
 use pokedr_core::{Board, Card, Street};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnalyzeRequest {
@@ -250,7 +251,7 @@ pub struct InspectQuery {
     pub action_taken: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CompareOverrides {
     #[serde(default)]
     pub preset: Option<String>,
@@ -272,6 +273,8 @@ pub struct CompareOverrides {
     pub rake_cap_bb: Option<f32>,
     #[serde(default)]
     pub no_flop_no_drop: Option<bool>,
+    #[serde(default)]
+    pub max_flop_players: Option<usize>,
     #[serde(default)]
     pub node_lock: Option<NodeLockOverride>,
 }
@@ -368,7 +371,7 @@ fn resolve_canonical_spot(
     Err("either `spot_id` or `spot` must be provided".to_string())
 }
 
-fn build_table_dynamics(
+pub(crate) fn build_table_dynamics(
     canonical: &CanonicalSpot,
     pot_chips: u32,
     eff_chips: u32,
@@ -582,9 +585,11 @@ fn analyze_preflop(
     include_meta_matrix: bool,
     node_lock_override: Option<&NodeLockOverride>,
 ) -> Result<FactSheet, String> {
+    let pvn_3w = rt.pfvn_3w()?;
+    let max_flop = canonical.resolved_max_flop_players(pvn_3w.is_some());
     let pf_stop = precision.preflop_stop_config();
     let iters = pf_stop.max_iterations;
-    let max_allin = precision.preflop_max_allin();
+    let max_allin = precision.preflop_max_allin().max(max_flop);
 
     // Reuse cached GTO solve if already converged to target (or solved to max_iterations)
     let base_gto: Arc<MttPreflopSolution> =
@@ -593,23 +598,31 @@ fn analyze_preflop(
                 let converged = pf_stop
                     .target_exploitability_pct
                     .is_some_and(|t| s.total_exploitability_pct <= t);
-                if (converged || s.iterations >= iters) && s.spot.max_allin_players >= max_allin {
+                if (converged || s.iterations >= iters)
+                    && s.spot.max_allin_players >= max_allin
+                    && s.spot.max_flop_players == max_flop
+                {
                     s
                 } else {
                     rt.solve_or_get_preflop_tree_with_stop(
-                        canonical.build_mtt_spot(None, None, Some(max_allin)),
+                        canonical.build_mtt_spot_with_max_flop(
+                            None,
+                            None,
+                            Some(max_allin),
+                            max_flop,
+                        ),
                         pf_stop,
                     )?
                 }
             } else {
                 rt.solve_or_get_preflop_tree_with_stop(
-                    canonical.build_mtt_spot(None, None, Some(max_allin)),
+                    canonical.build_mtt_spot_with_max_flop(None, None, Some(max_allin), max_flop),
                     pf_stop,
                 )?
             }
         } else {
             rt.solve_or_get_preflop_tree_with_stop(
-                canonical.build_mtt_spot(None, None, Some(max_allin)),
+                canonical.build_mtt_spot_with_max_flop(None, None, Some(max_allin), max_flop),
                 pf_stop,
             )?
         };
@@ -617,15 +630,29 @@ fn analyze_preflop(
     let sol: Arc<MttPreflopSolution> = if let Some(lk_spec) = node_lock_override {
         let eq_table = rt.eq_table()?;
         let pvn = rt.pfvn()?;
-        let lk = build_preflop_node_lock(canonical, &base_gto, lk_spec, &pvn, &eq_table, iters)?;
+        let lk = build_preflop_node_lock(
+            canonical,
+            &base_gto,
+            lk_spec,
+            &pvn,
+            pvn_3w.as_deref(),
+            &eq_table,
+            max_flop,
+            iters,
+        )?;
         let ws = pokedr_agent::MttPreflopWarmStart::from_solution(&base_gto)
             .with_tremble_iters(4);
+        let br_stop = MttPreflopStopConfig::until_converged(
+            0.015,
+            iters.clamp(35, 80),
+            Some(Duration::from_secs(20)),
+        );
         Arc::new(pokedr_agent::solve_mtt_preflop_with_stop_and_warm_start(
-            canonical.build_mtt_spot(None, None, Some(2)),
+            canonical.build_mtt_spot_with_max_flop(None, None, Some(max_allin), max_flop),
             &pvn,
-            None,
+            pvn_3w.as_deref(),
             Some(&eq_table),
-            pokedr_agent::MttPreflopStopConfig::fixed(iters.clamp(35, 80)),
+            br_stop,
             Some(&lk),
             Some(&ws),
         )?)
@@ -657,6 +684,7 @@ fn analyze_preflop(
                 preflop_solution: Some(Arc::clone(&sol)),
                 preflop_node_key: Some(node_key.clone()),
                 postflop: None,
+                multiway_postflop: None,
             },
         );
     }
@@ -826,11 +854,17 @@ fn analyze_preflop(
     // Contrastive diffs (compare ICM OR raked cash against unraked ChipEV baseline)
     let diff_iters = iters.min(80);
     let diff_stop = Precision::Fast.preflop_stop_config();
+    let diff_max_allin = max_flop;
     let cev_sol_opt = if (include_chipev_diff || include_meta_matrix)
         && (!canonical.preset.is_chipev || canonical.rake.is_raked())
     {
         let cev_preset = PayoutPreset::chipev();
-        let cev_spot = canonical.build_mtt_spot(Some(&cev_preset), Some(0), Some(2));
+        let cev_spot = canonical.build_mtt_spot_with_max_flop(
+            Some(&cev_preset),
+            Some(0),
+            Some(diff_max_allin),
+            max_flop,
+        );
         rt.solve_or_get_preflop_tree_with_stop(cev_spot, diff_stop).ok()
     } else {
         None
@@ -862,7 +896,9 @@ fn analyze_preflop(
             cev_sol_opt.as_deref(),
             &node_key,
             &pvn,
+            pvn_3w.as_deref(),
             &eq_table,
+            max_flop,
             diff_iters,
         )
         .ok()
@@ -872,7 +908,12 @@ fn analyze_preflop(
     };
 
     let vs_static_icm = if include_static_icm_diff && !canonical.preset.is_chipev && canonical.fgs_depth > 0 {
-        let static_spot = canonical.build_mtt_spot(None, Some(0), Some(2));
+        let static_spot = canonical.build_mtt_spot_with_max_flop(
+            None,
+            Some(0),
+            Some(diff_max_allin),
+            max_flop,
+        );
         if let Ok(st_sol) = rt.solve_or_get_preflop_tree_with_stop(static_spot, diff_stop) {
             st_sol.decision(&node_key).map(|sd| {
                 build_preflop_contrastive_diff(
@@ -896,6 +937,32 @@ fn analyze_preflop(
     if sol.num_hu_flop_leaves > 0 {
         caveats.push("Non-all-in HU flop leaves evaluated via loaded PreflopFlopAvgNet.".into());
     }
+    if sol.num_flop3_leaves > 0 {
+        if pvn_3w.is_some() {
+            caveats.push(
+                "Non-all-in 3-way flop leaves evaluated via loaded MultiwayPreflopFlopAvgNet (max_flop_players=3)."
+                    .into(),
+            );
+        } else {
+            caveats.push(
+                "3-way preflop model (.pdrpf3w) not loaded; Flop3 leaves evaluated via exact 3-way checkdown anchor."
+                    .into(),
+            );
+        }
+    } else if canonical.stacks.len() >= 3 && max_flop == 2 && pvn_3w.is_none() {
+        caveats.push(
+            "3-way preflop model (.pdrpf3w) not loaded; preflop tree limited to HU flops (max_flop_players=2)."
+                .into(),
+        );
+    }
+
+    let confidence_tier = if sol.num_hu_flop_leaves == 0 && sol.num_flop3_leaves == 0 {
+        "exact_push_fold".to_string()
+    } else if sol.num_flop3_leaves > 0 && pvn_3w.is_some() {
+        "neural_leaf_pfvn_3way".to_string()
+    } else {
+        "neural_leaf_pfvn".to_string()
+    };
 
     Ok(FactSheet {
         spot_id: canonical.spot_id.clone(),
@@ -906,11 +973,7 @@ fn analyze_preflop(
             iterations: sol.iterations,
             exploitability: Some(round4(sol.total_exploitability_pct)),
             exploitability_unit: "pct_prize_pool".to_string(),
-            confidence_tier: if sol.num_hu_flop_leaves == 0 {
-                "exact_push_fold".to_string()
-            } else {
-                "neural_leaf_pfvn".to_string()
-            },
+            confidence_tier,
             caveats,
         },
         table_dynamics,
@@ -1084,12 +1147,43 @@ fn analyze_postflop(
         .as_ref()
         .ok_or_else(|| "postflop analysis requires postflop spec".to_string())?;
 
-    // Step 1: Solve (or reuse cached) preflop tree to convergence to obtain HU Flop leaf ranges!
+    // Step 1: Solve (or reuse cached) preflop tree to convergence to obtain HU or 3-way Flop leaf ranges!
+    let preflop_looks_3way = canonical.stacks.len() >= 3
+        && canonical
+            .input
+            .preflop_history
+            .iter()
+            .filter(|s| {
+                let a = s.action.trim().to_ascii_lowercase();
+                a == "c" || a.starts_with("call") || a.starts_with("limp") || a.starts_with("flat")
+            })
+            .count()
+            >= 2;
+    let max_flop = if canonical.max_flop_players.is_some() {
+        canonical.resolved_max_flop_players(rt.has_3way_preflop_model())
+    } else if preflop_looks_3way {
+        3
+    } else {
+        canonical.resolved_max_flop_players(rt.has_3way_preflop_model())
+    };
     let pf_sol = rt.solve_or_get_preflop_tree_with_stop(
-        canonical.build_mtt_spot(None, None, Some(2)),
+        canonical.build_mtt_spot_with_max_flop(None, None, Some(max_flop), max_flop),
         precision.preflop_stop_config(),
     )?;
     let (pf_key, _, _) = walk_preflop_history(&pf_sol, canonical)?;
+    if let Some(leaf3) = pf_sol.flop3_leaves.iter().find(|l| l.key == pf_key) {
+        return crate::multiway_postflop::analyze_postflop_3way(
+            rt,
+            canonical,
+            &pf_sol,
+            pf_key,
+            leaf3,
+            hero_action_raw,
+            precision,
+            include_chipev_diff,
+            node_lock_override,
+        );
+    }
     let leaf: &MttReachedFlopLeaf = pf_sol
         .flop_leaves
         .iter()
@@ -1101,8 +1195,14 @@ fn analyze_postflop(
                 .take(8)
                 .map(|l| l.key.as_str())
                 .collect();
+            let sample_3w: Vec<&str> = pf_sol
+                .flop3_leaves
+                .iter()
+                .take(6)
+                .map(|l| l.key.as_str())
+                .collect();
             format!(
-                "preflop_history (key={pf_key:?}) did not end at a HU Flop leaf (sample reached flop keys: {sample_keys:?})"
+                "preflop_history (key={pf_key:?}) did not end at a HU or 3-way Flop leaf (sample HU keys: {sample_keys:?}, sample 3-way keys: {sample_3w:?})"
             )
         })?;
 
@@ -1373,6 +1473,7 @@ fn analyze_postflop(
                 preflop_solution: Some(Arc::clone(&pf_sol)),
                 preflop_node_key: Some(pf_key),
                 postflop: Some(Arc::clone(&cached_pf)),
+                multiway_postflop: None,
             },
         );
     }
@@ -2350,7 +2451,7 @@ fn build_postflop_chipev_diff(
 }
 
 /// Classify a concrete 2-card holding on a concrete 3..5-card board into a human-readable category.
-fn classify_postflop_hand(
+pub(crate) fn classify_postflop_hand(
     board: &Board,
     c1: Card,
     c2: Card,
@@ -2499,7 +2600,14 @@ pub fn inspect_cached_spot(
                 .hand
                 .as_deref()
                 .ok_or_else(|| "`hand` is required when query.kind == 'hand'".to_string())?;
-            if let Some(ref pf) = cached.postflop {
+            if let Some(ref mw) = cached.multiway_postflop {
+                crate::multiway_postflop::inspect_multiway_postflop_hand(
+                    &cached.canonical,
+                    mw,
+                    spot_id,
+                    hand_str,
+                )
+            } else if let Some(ref pf) = cached.postflop {
                 let (c1, c2) = parse_hero_hand(hand_str, Some(&pf.target_state.board))?;
                 let st = &pf.target_state;
                 let to_call = st.to_call();
@@ -2670,7 +2778,13 @@ pub fn inspect_cached_spot(
                 .bucket
                 .as_deref()
                 .ok_or_else(|| "`bucket` is required when query.kind == 'bucket_detail'".to_string())?;
-            if let Some(ref pf) = cached.postflop {
+            if let Some(ref mw) = cached.multiway_postflop {
+                Ok(crate::multiway_postflop::inspect_multiway_postflop_bucket(
+                    mw,
+                    spot_id,
+                    target,
+                ))
+            } else if let Some(ref pf) = cached.postflop {
                 let root = &pf.solved_root;
                 let st = &pf.target_state;
                 let to_call = st.to_call();
@@ -2779,6 +2893,9 @@ pub fn compare_spots(
     }
     if let Some(limp) = overrides.allow_any_seat_limp {
         var_input.table.allow_any_seat_limp = Some(limp);
+    }
+    if overrides.max_flop_players.is_some() {
+        var_input.table.max_flop_players = overrides.max_flop_players;
     }
     if overrides.rake_rate.is_some() {
         var_input.table.rake_rate = overrides.rake_rate;

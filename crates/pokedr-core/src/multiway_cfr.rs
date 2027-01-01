@@ -23,6 +23,7 @@ use crate::multiway_icm::{
 use crate::terminal_cfv::PreparedTerminalBoard;
 use rayon::prelude::*;
 use std::sync::Arc;
+use std::time::Instant;
 
 /// Exact 52-card single-player combo weight summary over a fixed board.
 #[derive(Clone)]
@@ -2221,13 +2222,27 @@ impl MultiwayGameTree {
         payoff: &MultiwayPayoffModel<'_>,
         initial_allin_mask: u8,
     ) -> Result<Self, String> {
+        Self::build_with_masks(board, cfg, payoff, 0, initial_allin_mask)
+    }
+
+    /// Build a 3-player postflop tree with explicit initial `folded_mask` and `allin_mask`
+    /// (preserving a folded 3rd player's exact card-removal reach when transitioning from a 3-way
+    /// Flop/Turn into a 2-live Turn/River street).
+    pub fn build_with_masks(
+        board: &Board,
+        cfg: &MultiwayTreeConfig,
+        payoff: &MultiwayPayoffModel<'_>,
+        initial_folded_mask: u8,
+        initial_allin_mask: u8,
+    ) -> Result<Self, String> {
         let blen = board.cards().len();
         if !(3..=5).contains(&blen) {
             return Err(format!("multiway postflop requires 3..=5 board cards, got {blen}"));
         }
-        let mut allin_mask = initial_allin_mask & 0b111;
+        let folded_mask = initial_folded_mask & 0b111;
+        let mut allin_mask = (initial_allin_mask & 0b111) & !folded_mask;
         for p in 0..3 {
-            if payoff.surface.stacks[p] == 0 {
+            if (folded_mask & (1u8 << p)) == 0 && payoff.surface.stacks[p] == 0 {
                 allin_mask |= 1u8 << p;
             }
         }
@@ -2240,7 +2255,7 @@ impl MultiwayGameTree {
             last_full_raise_bet: 0,
             last_full_raise_inc: 1,
             cannot_reopen_mask: 0,
-            folded_mask: 0,
+            folded_mask,
             allin_mask,
             acted_mask: 0,
             num_raises: 0,
@@ -2418,6 +2433,11 @@ pub struct MultiwayCfrConfig {
     /// Parallelize across the 48 River cards via rayon (`true` for single-spot solves; set `false`
     /// when an outer rayon loop already parallelizes across independent spots for max cluster throughput!).
     pub parallel_cards: bool,
+    /// Export per-node average strategies, conditional action EVs, and entering reaches for all
+    /// decision nodes on `tree.root_street_tree` (used by live coaching / multi-action postflop queries).
+    pub export_street_nodes: bool,
+    /// Optional wall-clock safety cap in milliseconds (checked after 16 iterations).
+    pub max_elapsed_ms: Option<u64>,
 }
 
 impl Default for MultiwayCfrConfig {
@@ -2431,8 +2451,25 @@ impl Default for MultiwayCfrConfig {
             target_nash_conv_max: 0.005,
             enable_retry: true,
             parallel_cards: true,
+            export_street_nodes: false,
+            max_elapsed_ms: None,
         }
     }
+}
+
+/// Solved average strategy, conditional action EVs, and entering reaches at one root-street decision node.
+#[derive(Debug, Clone)]
+pub struct MwDecisionNodeSummary {
+    pub node_id: usize,
+    pub seat: usize,
+    pub actions: Vec<MultiwayAction>,
+    pub children: Vec<usize>,
+    /// Action-major average strategy `[num_actions][num_root_combos]`.
+    pub avg_strategy: Vec<Vec<f64>>,
+    /// Action-major conditional normalized EV `E[u_tilde_seat | combo, action]` `[num_actions][num_root_combos]`.
+    pub action_cond_ev_norm: Vec<Vec<f64>>,
+    /// Entering per-seat reach weights `[3][num_root_combos]` at this decision node.
+    pub reaches: [Vec<f64>; 3],
 }
 
 /// Output of a 3-player postflop DCFR+ solve.
@@ -2456,6 +2493,8 @@ pub struct MultiwayCfrSolution {
     pub iterations_run: usize,
     /// Root decision node average strategy (if root is a Decision node): `[num_actions][num_root_combos]`.
     pub root_avg_strategy: Vec<Vec<f64>>,
+    /// All root-street decision node summaries (populated when `cfg.export_street_nodes == true`).
+    pub street_decisions: Vec<MwDecisionNodeSummary>,
 }
 
 /// Sparse regret & strategy storage for one street tree (`[node_id][act_idx * active_k + local_i]`).
@@ -2829,6 +2868,7 @@ pub fn solve_multiway_cfr(
         }
     }
 
+    let t_start = Instant::now();
     let mut sol = run_single_cfr_pass(
         tree,
         surface,
@@ -2839,10 +2879,18 @@ pub fn solve_multiway_cfr(
         cfg.gamma,
         cfg.trembling_first_half,
         cfg.parallel_cards,
+        cfg.export_street_nodes,
+        cfg.max_elapsed_ms,
         flop_eval,
     )?;
 
-    if cfg.enable_retry && sol.nash_conv_max > cfg.target_nash_conv_max {
+    let budget_exceeded = cfg
+        .max_elapsed_ms
+        .is_some_and(|lim| t_start.elapsed().as_millis() as u64 >= lim);
+    if cfg.enable_retry && !budget_exceeded && sol.nash_conv_max > cfg.target_nash_conv_max {
+        let rem_budget = cfg.max_elapsed_ms.map(|lim| {
+            lim.saturating_sub(t_start.elapsed().as_millis() as u64)
+        });
         let sol2 = run_single_cfr_pass(
             tree,
             surface,
@@ -2853,6 +2901,8 @@ pub fn solve_multiway_cfr(
             3.5,
             cfg.trembling_first_half,
             cfg.parallel_cards,
+            cfg.export_street_nodes,
+            rem_budget,
             flop_eval,
         )?;
         if sol2.nash_conv_max < sol.nash_conv_max {
@@ -2874,8 +2924,11 @@ fn run_single_cfr_pass(
     gamma: f64,
     trembling_first_half: bool,
     parallel_cards: bool,
+    export_street_nodes: bool,
+    max_elapsed_ms: Option<u64>,
     flop_eval: Option<&dyn MultiwayFlopLeafEvaluator>,
 ) -> Result<MultiwayCfrSolution, String> {
+    let pass_start = Instant::now();
     let n_root = tree.root_combos.len();
     let blen = tree.root_board.cards().len();
 
@@ -3020,6 +3073,19 @@ fn run_single_cfr_pass(
         None
     };
 
+    let external_leaf_ids: Vec<usize> = tree
+        .root_street_tree
+        .nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(nid, nd)| match nd.kind {
+            MwNodeKind::Leaf(
+                MwLeafKind::ExternalHuFlopEnd { .. } | MwLeafKind::External3WayFlopEnd { .. },
+            ) => Some(nid),
+            _ => None,
+        })
+        .collect();
+
     // Helper closure for one full tree traversal (update / avg-eval / best-response).
     // `update_mask`: bitmask of seats to update (`0` = none, `1<<s` = single seat alternating,
     // `non_flat_mask` = simultaneous all seats on 1-street external-leaf Flop trees!).
@@ -3031,7 +3097,8 @@ fn run_single_cfr_pass(
                     pos_disc: f64,
                     neg_disc: f64,
                     use_avg_strat: bool,
-                    br_seat: Option<usize>|
+                    br_seat: Option<usize>,
+                    export_nodes_out: Option<&mut Vec<MwDecisionNodeSummary>>|
      -> [Vec<f64>; 3] {
         let root_tree = &tree.root_street_tree;
         let n_nodes = root_tree.nodes.len();
@@ -3109,6 +3176,74 @@ fn run_single_cfr_pass(
             vec![[Vec::new(), Vec::new(), Vec::new()]; n_nodes];
         let mut tmp_mass = [Vec::new(), Vec::new(), Vec::new()];
         let mut tmp_cfv = [Vec::new(), Vec::new(), Vec::new()];
+
+        // Parallelize independent External Flop-End neural leaves (`V16.1` HU + `V3W_FlopEnd` 3-way)
+        // across rayon workers whenever `parallel_cards` is enabled (bit-for-bit deterministic).
+        if parallel_cards && !external_leaf_ids.is_empty() {
+            let ev = flop_eval
+                .expect("External Flop-End leaf requires MultiwayFlopLeafEvaluator");
+            let ra_ref = &root_active;
+            let nr_ref = &node_reaches;
+            let leaf_vals: Vec<(usize, [Vec<f64>; 3])> = external_leaf_ids
+                .par_iter()
+                .map(|&nid| {
+                    let nr = &nr_ref[nid];
+                    let n_zero = (0..3)
+                        .filter(|&p| ra_ref[p].iter().all(|&i| nr[p][i] <= 1e-18))
+                        .count();
+                    let mut v = [vec![0.0; n_root], vec![0.0; n_root], vec![0.0; n_root]];
+                    if n_zero < 2 {
+                        match &root_tree.nodes[nid].kind {
+                            MwNodeKind::Leaf(MwLeafKind::ExternalHuFlopEnd {
+                                oop,
+                                ip,
+                                folded,
+                                leaf_pot,
+                                extra_commits,
+                                rem_stacks,
+                            }) => {
+                                ev.eval_hu_flop_end(
+                                    &tree.root_board,
+                                    &tree.root_combos,
+                                    &tree.root_live_cards,
+                                    *oop,
+                                    *ip,
+                                    *folded,
+                                    *leaf_pot,
+                                    *extra_commits,
+                                    *rem_stacks,
+                                    &[&nr[0], &nr[1], &nr[2]],
+                                    &mut v,
+                                );
+                            }
+                            MwNodeKind::Leaf(MwLeafKind::External3WayFlopEnd {
+                                allin_mask,
+                                leaf_pot,
+                                extra_commits,
+                                rem_stacks,
+                            }) => {
+                                ev.eval_3way_flop_end(
+                                    &tree.root_board,
+                                    &tree.root_combos,
+                                    &tree.root_live_cards,
+                                    *allin_mask,
+                                    *leaf_pot,
+                                    *extra_commits,
+                                    *rem_stacks,
+                                    &[&nr[0], &nr[1], &nr[2]],
+                                    &mut v,
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                    (nid, v)
+                })
+                .collect();
+            for (nid, v) in leaf_vals {
+                node_vals[nid] = v;
+            }
+        }
 
         for nid in (0..n_nodes).rev() {
             match &root_tree.nodes[nid].kind {
@@ -3407,6 +3542,9 @@ fn run_single_cfr_pass(
                     extra_commits,
                     rem_stacks,
                 }) => {
+                    if parallel_cards {
+                        continue;
+                    }
                     let ev = flop_eval.expect(
                         "ExternalHuFlopEnd leaf requires MultiwayFlopLeafEvaluator",
                     );
@@ -3438,6 +3576,9 @@ fn run_single_cfr_pass(
                     extra_commits,
                     rem_stacks,
                 }) => {
+                    if parallel_cards {
+                        continue;
+                    }
                     let ev = flop_eval.expect(
                         "External3WayFlopEnd leaf requires MultiwayFlopLeafEvaluator",
                     );
@@ -3622,6 +3763,61 @@ fn run_single_cfr_pass(
                 }
             }
         }
+        if let Some(out_nodes) = export_nodes_out {
+            out_nodes.clear();
+            let mut node_opp_mass = [Vec::new(), Vec::new(), Vec::new()];
+            for nid in 0..n_nodes {
+                if let MwNodeKind::Decision {
+                    seat,
+                    actions,
+                    children,
+                } = &root_tree.nodes[nid].kind
+                {
+                    let seat = *seat;
+                    let n_acts = actions.len();
+                    let act_ids = &root_active[seat];
+                    let k = act_ids.len();
+                    let probs = &node_probs[nid];
+                    let mut avg_strategy = vec![vec![0.0f64; n_root]; n_acts];
+                    for a in 0..n_acts {
+                        let row = a * k;
+                        for (li, &ci) in act_ids.iter().enumerate() {
+                            avg_strategy[a][ci] = probs[row + li];
+                        }
+                    }
+                    let nr = &node_reaches[nid];
+                    eval_2opp_disj_board_raw_ex(
+                        &tree.root_combos,
+                        &tree.root_live_cards,
+                        &[&nr[0], &nr[1], &nr[2]],
+                        Some(seat),
+                        Some(&root_active),
+                        &mut node_opp_mass,
+                    );
+                    let mut action_cond_ev_norm = vec![vec![0.0f64; n_root]; n_acts];
+                    for (a, &cid) in children.iter().enumerate() {
+                        let cv = &node_vals[cid][seat];
+                        if cv.len() == n_root {
+                            for &ci in act_ids {
+                                let m = node_opp_mass[seat][ci];
+                                if m > 1e-18 {
+                                    action_cond_ev_norm[a][ci] = cv[ci] / m;
+                                }
+                            }
+                        }
+                    }
+                    out_nodes.push(MwDecisionNodeSummary {
+                        node_id: nid,
+                        seat,
+                        actions: actions.clone(),
+                        children: children.clone(),
+                        avg_strategy,
+                        action_cond_ev_norm,
+                        reaches: [nr[0].clone(), nr[1].clone(), nr[2].clone()],
+                    });
+                }
+            }
+        }
         std::mem::take(&mut node_vals[0])
     };
 
@@ -3633,6 +3829,7 @@ fn run_single_cfr_pass(
         if surface.flat[s as usize] { m } else { m | (1u8 << s) }
     });
     let use_simultaneous = tree.has_external_leaves && n_chances == 0;
+    let mut iters_executed = 0usize;
     for iter in 1..=iterations {
         let t = iter as f64;
         let pos_disc = if alpha > 0.0 {
@@ -3666,6 +3863,7 @@ fn run_single_cfr_pass(
                     neg_disc,
                     false,
                     None,
+                    None,
                 );
             }
         } else {
@@ -3683,12 +3881,22 @@ fn run_single_cfr_pass(
                     neg_disc,
                     false,
                     None,
+                    None,
                 );
+            }
+        }
+        iters_executed = iter;
+        if iter >= 16 {
+            if let Some(lim_ms) = max_elapsed_ms {
+                if pass_start.elapsed().as_millis() as u64 >= lim_ms {
+                    break;
+                }
             }
         }
     }
 
     // Exact evaluation of average strategy profile + exact per-seat Best Response (`NashConv_max`)!
+    let mut street_decisions = Vec::new();
     let raw_cfv_norm = run_pass(
         &mut root_storage,
         &mut child_storages,
@@ -3699,6 +3907,11 @@ fn run_single_cfr_pass(
         1.0,
         true,
         None,
+        if export_street_nodes {
+            Some(&mut street_decisions)
+        } else {
+            None
+        },
     );
 
     let mut opp_mass_raw = [Vec::new(), Vec::new(), Vec::new()];
@@ -3747,6 +3960,7 @@ fn run_single_cfr_pass(
             1.0,
             true,
             Some(seat),
+            None,
         );
         let mut br_num = 0.0f64;
         for i in 0..n_root {
@@ -3789,8 +4003,9 @@ fn run_single_cfr_pass(
         nash_gap_seat,
         nash_conv_max,
         nash_conv_sum,
-        iterations_run: iterations,
+        iterations_run: iters_executed,
         root_avg_strategy,
+        street_decisions,
     })
 }
 
@@ -5191,5 +5406,80 @@ mod tests {
                 assert!((x - y).abs() < 1e-5, "Gate M3 G1 strategy drift: {} vs {}", x, y);
             }
         }
+    }
+
+    #[test]
+    fn multiway_cfr_export_street_nodes_and_folded_mask_exact() {
+        let rboard = parse_board("Ks 8d 3c 9h 2s");
+        let (combos, _) = board_combos_and_live(&rboard);
+        let nc = combos.len();
+        let mut r = [vec![0.0; nc], vec![0.0; nc], vec![0.0; nc]];
+        for p in 0..3 {
+            for i in (p..nc).step_by(23) {
+                r[p][i] = 1.0;
+            }
+        }
+        let pot = 600u32;
+        let stacks = [1200u32, 1200, 1200];
+        let surf = MultiwayUtilitySurface3::chipev(pot, stacks);
+        let payoff = MultiwayPayoffModel::chipev(&surf);
+        let cfg = MultiwayTreeConfig::turn_river_fast();
+        let tree = MultiwayGameTree::build(&rboard, &cfg, &payoff, 0).unwrap();
+        let cfr_cfg = MultiwayCfrConfig {
+            iterations: 80,
+            enable_retry: false,
+            parallel_cards: false,
+            export_street_nodes: true,
+            ..MultiwayCfrConfig::default()
+        };
+        let sol = solve_multiway_cfr(&tree, &surf, &[&r[0], &r[1], &r[2]], &cfr_cfg, None).unwrap();
+        assert!(sol.street_decisions.len() >= 3, "expected multiple root-street decision nodes");
+        let root_node = sol.street_decisions.iter().find(|n| n.node_id == 0).unwrap();
+        assert_eq!(root_node.seat, 0);
+        for ci in 0..nc {
+            if r[0][ci] <= 0.0 || sol.opp_mass_raw[0][ci] <= 1e-12 {
+                continue;
+            }
+            let expected_ev: f64 = (0..root_node.actions.len())
+                .map(|a| root_node.avg_strategy[a][ci] * root_node.action_cond_ev_norm[a][ci])
+                .sum();
+            assert!(
+                (expected_ev - sol.cond_ev_norm[0][ci]).abs() < 1e-10,
+                "root weighted action EV mismatch at combo {ci}: {expected_ev} vs {}",
+                sol.cond_ev_norm[0][ci]
+            );
+        }
+        // Check a non-root node (after OOP Check -> MID acts) has valid probabilities & finite EVs
+        let check_idx = root_node
+            .actions
+            .iter()
+            .position(|a| *a == MultiwayAction::Check)
+            .unwrap();
+        let mid_nid = root_node.children[check_idx];
+        let mid_node = sol.street_decisions.iter().find(|n| n.node_id == mid_nid).unwrap();
+        assert_eq!(mid_node.seat, 1);
+        for ci in 0..nc {
+            if r[1][ci] > 0.0 {
+                let p_sum: f64 = (0..mid_node.actions.len())
+                    .map(|a| mid_node.avg_strategy[a][ci])
+                    .sum();
+                assert!((p_sum - 1.0).abs() < 1e-9);
+                for a in 0..mid_node.actions.len() {
+                    assert!(mid_node.action_cond_ev_norm[a][ci].is_finite());
+                }
+            }
+        }
+
+        // Verify `build_with_masks` when MID (seat 1) already folded on an earlier street:
+        // OOP (0) vs IP (2) play HU with MID's frozen card-removal reach, and ChipEV sums to 1.0!
+        let tree_f1 = MultiwayGameTree::build_with_masks(&rboard, &cfg, &payoff, 0b010, 0).unwrap();
+        let sol_f1 =
+            solve_multiway_cfr(&tree_f1, &surf, &[&r[0], &r[1], &r[2]], &cfr_cfg, None).unwrap();
+        assert!(sol_f1.range_ev_norm[1].abs() < 1e-10);
+        assert!(
+            ((sol_f1.range_ev_norm[0] + sol_f1.range_ev_norm[2]) - 1.0).abs() < 1e-6,
+            "folded-3rd ChipEV sum={}",
+            sol_f1.range_ev_norm[0] + sol_f1.range_ev_norm[2]
+        );
     }
 }
