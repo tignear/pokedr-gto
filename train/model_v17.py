@@ -220,6 +220,11 @@ class TokenAttnLayerV17(nn.Module):
         self.ffn_norm = nn.LayerNorm(token_h, eps=1e-5)
         self.ffn_fc1 = nn.Linear(token_h, token_h * 2)
         self.ffn_fc2 = nn.Linear(token_h * 2, token_h)
+        # Pre-LN Transformer residual branch scaling (prevents residual variance explosion across stacked layers)
+        nn.init.normal_(self.o_proj.weight, std=0.02)
+        nn.init.zeros_(self.o_proj.bias)
+        nn.init.normal_(self.ffn_fc2.weight, std=0.02)
+        nn.init.zeros_(self.ffn_fc2.bias)
 
     def forward(
         self,
@@ -272,6 +277,8 @@ class DominanceBlockV17(nn.Module):
         self.conv_norm = nn.LayerNorm(token_h, eps=1e-5)
         self.conv = nn.Conv1d(token_h, token_h, kernel_size=5, padding=2, groups=num_heads)
         self.conv_out = nn.Linear(token_h, token_h)
+        nn.init.normal_(self.conv_out.weight, std=0.02)
+        nn.init.zeros_(self.conv_out.bias)
 
         self.attn_blocks = nn.ModuleList(
             [TokenAttnLayerV17(token_h, num_eq_bins, num_lanes, num_heads) for _ in range(attn_layers)]
@@ -285,11 +292,13 @@ class DominanceBlockV17(nn.Module):
             [nn.Linear(token_h, combo_h, bias=False) for _ in range(num_lanes)]
         )
 
-        # Exact legal-pair zero-sum transfer computed at rich `token_h`
+        # Exact legal-pair zero-sum transfer computed at normalized `token_h`
         self.transfer_u = nn.Linear(token_h, transfer_rank)
         self.transfer_v = nn.Linear(token_h, transfer_rank)
         nn.init.zeros_(self.transfer_u.weight)
         nn.init.zeros_(self.transfer_u.bias)
+        nn.init.normal_(self.transfer_v.weight, std=0.02)
+        nn.init.zeros_(self.transfer_v.bias)
 
         n_tok = 2 * self.num_bins
         lanes = torch.arange(n_tok) // num_eq_bins
@@ -421,7 +430,7 @@ class DominanceBlockV17(nn.Module):
         dom_o = self.interp_lanes(own_tok_o, eq_oop, lane_o) + self.interp_1d(opp_for_o, eq_oop)
         dom_i = self.interp_lanes(own_tok_i, eq_ip, lane_i) + self.interp_1d(opp_for_i, eq_ip)
 
-        return dom_o, dom_i, curve_o, curve_i
+        return dom_o, dom_i, norm_o, norm_i
 
 
 class SmoothLegalRaiseGameHeadV17(nn.Module):
@@ -447,6 +456,8 @@ class SmoothLegalRaiseGameHeadV17(nn.Module):
         self.skew_v = nn.Linear(token_h, GAME_SKEW_RANK_V17)
         nn.init.zeros_(self.skew_u.weight)
         nn.init.zeros_(self.skew_u.bias)
+        nn.init.normal_(self.skew_v.weight, std=0.02)
+        nn.init.zeros_(self.skew_v.bias)
 
         self.oop_strat = nn.Linear(token_h, GAME_STRAT_DIM_V17)
         self.ip_strat = nn.Linear(token_h, GAME_STRAT_DIM_V17)

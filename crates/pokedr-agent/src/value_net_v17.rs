@@ -1677,17 +1677,8 @@ impl TokenWideValueNetModel {
             );
         }
 
-        let curve_o = &sc.tokens[..nb * th];
-        let curve_i = &sc.tokens[nb * th..n_tok * th];
-        if is_last_round {
-            sc.last_curve_o.clear();
-            sc.last_curve_o.extend_from_slice(curve_o);
-            sc.last_curve_i.clear();
-            sc.last_curve_i.extend_from_slice(curve_i);
-        }
-
         // Token-hoisted exact readout (240x fewer FLOPs than per-combo matmul!):
-        // 1. LN(token_h) on all 2*nb tokens -> tok_cn
+        // 1. LN(token_h) on all 2*nb tokens -> tok_cn (also passed cleanly into transfer_u/v & game_head!)
         rows_ln_batch16(
             &dm.read_tok_norm,
             &sc.tokens,
@@ -1697,6 +1688,12 @@ impl TokenWideValueNetModel {
             &mut sc.state16,
             &mut sc.buf1_16,
         );
+        if is_last_round {
+            sc.last_curve_o.clear();
+            sc.last_curve_o.extend_from_slice(&sc.tok_cn[..nb * th]);
+            sc.last_curve_i.clear();
+            sc.last_curve_i.extend_from_slice(&sc.tok_cn[nb * th..n_tok * th]);
+        }
         // 2. read_own_proj(th -> ch) on all 2*nb tokens -> read_in_tmp ([2*nb * ch])
         sc.read_in_tmp.resize(n_tok * ch, 0.0);
         rows_linear_batch16(
@@ -1799,8 +1796,8 @@ impl TokenWideValueNetModel {
                 }
             }
         }
-        let curve_o = &sc.tokens[..nb * th];
-        let curve_i = &sc.tokens[nb * th..n_tok * th];
+        let curve_o = &sc.tok_cn[..nb * th];
+        let curve_i = &sc.tok_cn[nb * th..n_tok * th];
 
         // Exact M-basis legal-pair zero-sum anti-symmetric transfer
         let m_basis = self.spr_basis_raw.len();
