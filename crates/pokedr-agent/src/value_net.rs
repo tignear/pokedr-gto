@@ -634,18 +634,18 @@ struct V5Scratch {
 /// Deduplicates per-combo MLP/AdaLN/blocker/readout GEMMs across suit-isomorphic orbit twins
 /// (~1.75x fewer combos on Two-Tone/Paired flops, ~3.8x fewer on Monotone/Trips flops) while
 /// keeping every 52-card removal aggregation (`card_oct`, `card_emb`, `card_mass`, `Jn`) 100% exact!
-struct LeafOrbitPlan {
-    is_nontrivial: bool,
-    oop_full_pos: Vec<(usize, usize)>,
-    ip_full_pos: Vec<(usize, usize)>,
-    oop_gen_perms: Vec<Vec<u16>>,
-    ip_gen_perms: Vec<Vec<u16>>,
-    oop_rep_pos: Vec<(usize, usize)>,
-    oop_rep_mult: Vec<f32>,
-    oop_to_rep: Vec<u16>,
-    ip_rep_pos: Vec<(usize, usize)>,
-    ip_rep_mult: Vec<f32>,
-    ip_to_rep: Vec<u16>,
+pub(crate) struct LeafOrbitPlan {
+    pub(crate) is_nontrivial: bool,
+    pub(crate) oop_full_pos: Vec<(usize, usize)>,
+    pub(crate) ip_full_pos: Vec<(usize, usize)>,
+    pub(crate) oop_gen_perms: Vec<Vec<u16>>,
+    pub(crate) ip_gen_perms: Vec<Vec<u16>>,
+    pub(crate) oop_rep_pos: Vec<(usize, usize)>,
+    pub(crate) oop_rep_mult: Vec<f32>,
+    pub(crate) oop_to_rep: Vec<u16>,
+    pub(crate) ip_rep_pos: Vec<(usize, usize)>,
+    pub(crate) ip_rep_mult: Vec<f32>,
+    pub(crate) ip_to_rep: Vec<u16>,
 }
 
 thread_local! {
@@ -796,7 +796,7 @@ fn build_leaf_orbit_plan(
     }
 }
 
-fn cached_leaf_orbit_plan(
+pub(crate) fn cached_leaf_orbit_plan(
     board: &Board,
     oop_combos: &[ComboWeight],
     ip_combos: &[ComboWeight],
@@ -823,7 +823,7 @@ fn cached_leaf_orbit_plan(
 }
 
 #[inline]
-fn leaf_orbit_matches_norms(
+pub(crate) fn leaf_orbit_matches_norms(
     plan: &LeafOrbitPlan,
     oop_norm: &[f32; NUM_PRIVATE_COMBOS],
     ip_norm: &[f32; NUM_PRIVATE_COMBOS],
@@ -2847,7 +2847,7 @@ impl TourneyAdapterV15 {
     }
 }
 
-fn read_adaln_block_coded<R: Read>(
+pub(crate) fn read_adaln_block_coded<R: Read>(
     r: &mut R,
     dim: usize,
     ctx_dim: usize,
@@ -2862,7 +2862,7 @@ fn read_adaln_block_coded<R: Read>(
     })
 }
 
-fn write_adaln_block_coded<W: Write>(
+pub(crate) fn write_adaln_block_coded<W: Write>(
     w: &mut W,
     b: &AdaLNResBlockWeights,
     codec: WeightCodec,
@@ -6581,6 +6581,7 @@ pub enum ValueNetBackend {
     TwoRoundDeepSetV3(TwoRoundDeepSetValueNetModel),
     BlockerAttnV4(BlockerAttnValueNetModel),
     EquityGridDominanceV5(EquityGridDominanceModel),
+    TokenWideV17(Box<crate::value_net_v17::TokenWideValueNetModel>),
 }
 
 /// `pokedr_core::LeafValueEvaluator` backed by a trained `.pdrvn` Value Network (`PDRVN001`..`PDRVN005`)
@@ -6612,6 +6613,10 @@ impl ValueNetLeafEvaluator {
         Self::from_backend(ValueNetBackend::EquityGridDominanceV5(model))
     }
 
+    pub fn new_v17(model: crate::value_net_v17::TokenWideValueNetModel) -> Self {
+        Self::from_backend(ValueNetBackend::TokenWideV17(Box::new(model)))
+    }
+
     pub fn from_backend(backend: ValueNetBackend) -> Self {
         let cache = (0..LEAF_CACHE_SHARDS)
             .map(|_| Mutex::new(HashMap::with_capacity(64)))
@@ -6626,6 +6631,7 @@ impl ValueNetLeafEvaluator {
             ValueNetBackend::TwoRoundDeepSetV3(m) => m.street_tag,
             ValueNetBackend::BlockerAttnV4(m) => m.street_tag,
             ValueNetBackend::EquityGridDominanceV5(m) => m.street_tag,
+            ValueNetBackend::TokenWideV17(m) => m.street_tag,
         }
     }
 
@@ -6704,9 +6710,26 @@ impl ValueNetLeafEvaluator {
         } else if magic == PDRVN16_MAGIC {
             let model = EquityGridDominanceModel::read_after_magic_v16(reader)?;
             Ok(Self::new_v5(model))
+        } else if magic == crate::value_net_v17::PDRVN17_MAGIC {
+            let model = crate::value_net_v17::TokenWideValueNetModel::read_after_magic(reader)?;
+            Ok(Self::new_v17(model))
         } else if magic == PDRVNQ_MAGIC {
-            let model = EquityGridDominanceModel::read_quantized_after_magic(reader)?;
-            Ok(Self::new_v5(model))
+            let mut hdr = [0u8; 9];
+            reader
+                .read_exact(&mut hdr)
+                .map_err(|e| format!("failed to read PDRVNQ01 header: {e}"))?;
+            let codec = WeightCodec::from_u8(hdr[0])?;
+            let inner = &hdr[1..9];
+            if inner == crate::value_net_v17::PDRVN17_MAGIC {
+                let model = crate::value_net_v17::TokenWideValueNetModel::read_after_magic_coded(
+                    reader, codec,
+                )?;
+                Ok(Self::new_v17(model))
+            } else {
+                let mut chained = std::io::Cursor::new(hdr).chain(reader);
+                let model = EquityGridDominanceModel::read_quantized_after_magic(&mut chained)?;
+                Ok(Self::new_v5(model))
+            }
         } else {
             Err(format!("unknown .pdrvn magic: {magic:?}"))
         }
@@ -6728,6 +6751,9 @@ impl ValueNetLeafEvaluator {
         let mut writer = BufWriter::new(file);
         match &self.backend {
             ValueNetBackend::EquityGridDominanceV5(model) => {
+                model.write_quantized_to(&mut writer, codec)?;
+            }
+            ValueNetBackend::TokenWideV17(model) => {
                 model.write_quantized_to(&mut writer, codec)?;
             }
             _ => {
@@ -8622,6 +8648,22 @@ impl ValueNetLeafEvaluator {
                         }
                     });
                 });
+            }
+            ValueNetBackend::TokenWideV17(model) => {
+                let (pm, eo, ei) = model.predict_raw_into(
+                    ctx,
+                    &oop_norm,
+                    &ip_norm,
+                    &oop_card_sum,
+                    &ip_card_sum,
+                    eff_stack,
+                    allow_iso,
+                    &mut pred_oop,
+                    &mut pred_ip,
+                )?;
+                total_pair_mass = pm;
+                ev_oop = eo;
+                ev_ip = ei;
             }
         }
 

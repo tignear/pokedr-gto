@@ -269,15 +269,83 @@ fn sample_pbs(
         }
         can_donk = st.can_donk;
         // Apply smooth multiplicative perturbation so postflop ranges cover wide belief variations.
-        for seat in [Seat::Bb, Seat::Sb] {
-            let sharp = 0.4 + rng.next_f32() * 2.2;
-            let drop_prob = rng.next_f32() * 0.45;
-            for w in belief.weights_mut(seat) {
-                if *w > 0.0 {
-                    if rng.next_f32() < drop_prob {
-                        *w *= 0.05 + 0.15 * rng.next_f32();
-                    } else {
-                        *w *= rng.next_f32().max(1e-3).powf(sharp);
+        // 25% of preflop-derived spots simulate realistic polarized Flop-XR / post-C-bet transitions
+        // (polarized value+draw+bluff vs condensed/capped calling range) to eliminate deep-SPR XR OOD!
+        if rng.next_f32() < 0.25 && board.cards().len() >= 3 {
+            let bcards = board.cards();
+            let mut b_rcnt = [0u8; 13];
+            let mut b_scnt = [0u8; 4];
+            let mut top_br = 0u8;
+            for &c in bcards {
+                b_rcnt[c.rank.index()] += 1;
+                b_scnt[c.suit.index()] += 1;
+                top_br = top_br.max(c.rank.index() as u8);
+            }
+            let polar_seat = if rng.next_f32() < 0.55 { Seat::Bb } else { Seat::Sb };
+            let cond_seat = polar_seat.other();
+            let all = all_1326_combos();
+            let bluff_keep = 0.08 + 0.25 * rng.next_f32();
+            let mid_keep = 0.05 + 0.20 * rng.next_f32();
+            for (k, w) in belief.weights_mut(polar_seat).iter_mut().enumerate() {
+                if *w <= 0.0 {
+                    continue;
+                }
+                let (c1, c2) = all[k];
+                let r1 = c1.rank.index() as u8;
+                let r2 = c2.rank.index() as u8;
+                let s1 = c1.suit.index();
+                let s2 = c2.suit.index();
+                let hit_top = r1 == top_br || r2 == top_br || (r1 == r2 && r1 > top_br);
+                let hit_two = b_rcnt[r1 as usize] > 0 && b_rcnt[r2 as usize] > 0;
+                let hit_set = r1 == r2 && b_rcnt[r1 as usize] > 0;
+                let is_fd = (s1 == s2 && b_scnt[s1] >= 2)
+                    || (b_scnt[s1] >= 3)
+                    || (b_scnt[s2] >= 3);
+                let is_mid_pair = (b_rcnt[r1 as usize] > 0 || b_rcnt[r2 as usize] > 0 || r1 == r2)
+                    && !hit_top
+                    && !hit_two
+                    && !hit_set;
+                if hit_top || hit_two || hit_set || is_fd {
+                    *w *= 0.65 + 0.35 * rng.next_f32();
+                } else if is_mid_pair {
+                    *w *= mid_keep * (0.5 + rng.next_f32());
+                } else {
+                    *w *= bluff_keep * (0.2 + 1.4 * rng.next_f32());
+                }
+            }
+            let top_trap = 0.10 + 0.45 * rng.next_f32();
+            for (k, w) in belief.weights_mut(cond_seat).iter_mut().enumerate() {
+                if *w <= 0.0 {
+                    continue;
+                }
+                let (c1, c2) = all[k];
+                let r1 = c1.rank.index() as u8;
+                let r2 = c2.rank.index() as u8;
+                let s1 = c1.suit.index();
+                let s2 = c2.suit.index();
+                let hit_any = b_rcnt[r1 as usize] > 0 || b_rcnt[r2 as usize] > 0 || r1 == r2;
+                let hit_strong = (r1 == r2 && b_rcnt[r1 as usize] > 0)
+                    || (b_rcnt[r1 as usize] > 0 && b_rcnt[r2 as usize] > 0);
+                let is_fd = s1 == s2 && b_scnt[s1] >= 2;
+                if hit_strong {
+                    *w *= top_trap;
+                } else if hit_any || is_fd {
+                    *w *= 0.55 + 0.45 * rng.next_f32();
+                } else {
+                    *w *= 0.08 + 0.30 * rng.next_f32();
+                }
+            }
+        } else {
+            for seat in [Seat::Bb, Seat::Sb] {
+                let sharp = 0.4 + rng.next_f32() * 2.2;
+                let drop_prob = rng.next_f32() * 0.45;
+                for w in belief.weights_mut(seat) {
+                    if *w > 0.0 {
+                        if rng.next_f32() < drop_prob {
+                            *w *= 0.05 + 0.15 * rng.next_f32();
+                        } else {
+                            *w *= rng.next_f32().max(1e-3).powf(sharp);
+                        }
                     }
                 }
             }
@@ -949,12 +1017,14 @@ fn solve_single_sample_with_harvest(
         abs.raise.max_raises_per_street = 1;
         (pot, eff_stack, abs)
     } else {
-        let abstraction_mode =
-            if is_flop_root || (cfg.street == Street::Turn && cfg.turn_leaf_evaluator.is_none()) {
-                AgentMode::Match
-            } else {
-                AgentMode::FastEval
-            };
+        let abstraction_mode = if is_flop_root
+            || cfg.street == Street::River
+            || (cfg.street == Street::Turn && cfg.turn_leaf_evaluator.is_none())
+        {
+            AgentMode::Match
+        } else {
+            AgentMode::FastEval
+        };
         (
             pot,
             eff_stack,
@@ -1026,8 +1096,21 @@ fn solve_single_sample_with_harvest(
             )?;
         }
     }
-    let tree = tb
-        .build_from_state(root_state, oop_range.clone(), ip_range.clone(), depth_limit)
+    let future_max_raises =
+        if cfg.street == Street::Turn && depth_limit == DepthLimit::None && !cfg.sobolev_tree {
+            Some(1)
+        } else {
+            None
+        };
+    let (tree, _) = tb
+        .build_from_state_with_forced_path(
+            root_state,
+            oop_range.clone(),
+            ip_range.clone(),
+            depth_limit,
+            &[],
+            future_max_raises,
+        )
         .map_err(|e| format!("TreeBuilder::build_from_state failed: {e:?}"))?;
 
     let mut solver =
@@ -1052,7 +1135,7 @@ fn solve_single_sample_with_harvest(
         },
         variant: RealCfrVariant::DcfrPlus {
             alpha: 1.5,
-            gamma: 3.5,
+            gamma: 5.0,
         },
         average_strategy: RealCfrAverageStrategy::ReachWeighted,
     };
@@ -1372,7 +1455,7 @@ pub fn solve_exact_flop_end_sobolev(
         iterations,
         variant: RealCfrVariant::DcfrPlus {
             alpha: 1.5,
-            gamma: 3.5,
+            gamma: 5.0,
         },
         average_strategy: RealCfrAverageStrategy::ReachWeighted,
     };
@@ -2069,7 +2152,7 @@ fn solve_single_exact_flop_tree(
         iterations: cfg.iterations,
         variant: RealCfrVariant::DcfrPlus {
             alpha: 1.5,
-            gamma: 3.5,
+            gamma: 5.0,
         },
         average_strategy: RealCfrAverageStrategy::ReachWeighted,
     };

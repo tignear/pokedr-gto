@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod belief;
+pub mod critic_v3;
 pub mod dataset;
 pub mod embedded_models;
 pub mod equity_features;
@@ -25,6 +26,7 @@ pub mod tourney_eval;
 pub mod tourney_sizing;
 pub mod turn_game_plan;
 pub mod value_net;
+pub mod value_net_v17;
 
 pub use agent::{AgentDecision, ExecutedPublicPolicy, HunlAgent};
 pub use lbr::{
@@ -39,14 +41,21 @@ pub use dataset::{
     save_pdrpbs_records, solve_exact_flop_end_sobolev,
 };
 pub use selfplay::{SelfPlayConfig, SelfPlayPbsBank, collect_selfplay_pbs};
+pub use critic_v3::{
+    CRITIC_V3_BET_ELEM_DIM, CRITIC_V3_CAND_FLAT_DIM, CRITIC_V3_MAX_BETS, CRITIC_V3_MAX_RAISES,
+    CRITIC_V3_META_DIM, CRITIC_V3_PROFILE_BINS, CRITIC_V3_PROFILE_CH, CRITIC_V3_PROFILE_DIM,
+    CRITIC_V3_RAISE_ELEM_DIM, CRITIC_V3_STATE_DIM, CriticV3Candidate, DeepSetsPlanCriticModel,
+    PDRCR3_MAGIC, PDRCRD3_MAGIC, encode_critic_v3_candidate,
+};
 pub use sizing_prior::{
     AcmSizingPriorNet, CAND_FEAT_DIM, CRITIC_V2_CAND_DIM, CRITIC_V2_STATE_DIM, MlpSizingPriorModel,
     PDRCR_MAGIC, PDRCR2_MAGIC, PDRCRD_MAGIC, PDRCRD2_MAGIC, PDRSP_MAGIC, PDRSP2_MAGIC,
     PDRSPD_MAGIC, PlanCriticModel, SIZING_PRIOR_FEAT_DIM, SIZING_PRIOR_OUT_DIM,
     SIZING_PRIOR_V2_OUT_DIM, SizingPriorRecord, build_curve_for_state, build_flop_critic_menu_v2,
     encode_candidate_plan_features, encode_critic_v2_candidate_features, encode_plan_targets,
-    extract_critic_v2_state_features, extract_sizing_prior_features, generate_plan_critic_dataset,
-    generate_sizing_prior_dataset,
+    extract_critic_v2_state_features, extract_critic_v3_state_features,
+    extract_sizing_prior_features, generate_plan_critic_dataset,
+    generate_plan_critic_v3_dataset, generate_sizing_prior_dataset,
 };
 pub use equity_features::{
     EQV2_COMBO_DIM, EQV2_COMBO_DIM_V14, EQV2_GLOBAL_DIM, EQV2_GLOBAL_DIM_V14, ExactEquityFeatures,
@@ -145,6 +154,7 @@ pub use tourney_eval::{
     run_layer4a_duplicate_ev_arena, run_layer4b_3max_hyper_sng_arena, run_layer5_icm_lbr_audit,
     run_layer6_ood_icm_falsification_gates,
 };
+pub use value_net_v17::{PDRVN17_MAGIC, TokenWideValueNetModel};
 pub use tourney_sizing::{
     ScreenedBetSizes, TournamentSizingProfile, TournamentSizingRole,
     apply_tournament_sizing_to_tree_builder, screen_and_prune_street_bets,

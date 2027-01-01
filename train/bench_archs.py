@@ -29,6 +29,7 @@ from model_v7 import PolarSpecNet
 from model_v8 import DiffGamePolarNet
 from model_v9 import LegalRaiseDiffGameNet
 from model_v11 import SmoothSprSobolevNet, project_box_zs_with_deriv
+from model_v17 import TokenWideValueNet
 from suit_aug import build_combo_tables
 from train_v4 import load_weighted_shards_to_gpu, weighted_eqv2_loss
 
@@ -41,6 +42,7 @@ def main() -> int:
             "v3", "v4", "v5", "v5_r2", "v5_inv", "v5_inv_r2",
             "v7", "v7_r2", "v8", "v8_r2", "v9", "v9_r2", "v10", "v10_r2",
             "v11", "v11_r2", "v12", "v12_r2", "v13", "v13_r2", "v14", "v14_r2",
+            "v17", "v17_r2", "v17_r3",
         ],
         required=True,
     )
@@ -52,6 +54,10 @@ def main() -> int:
     parser.add_argument("--global-blocks", type=int, default=4)
     parser.add_argument("--context-dim", type=int, default=192)
     parser.add_argument("--combo-h", type=int, default=64)
+    parser.add_argument("--token-h", type=int, default=160)
+    parser.add_argument("--attn-layers", type=int, default=2)
+    parser.add_argument("--num-lanes", type=int, default=0, help="0 = auto by street (Flop=3, Turn=2, River=1)")
+    parser.add_argument("--num-eq-bins", type=int, default=0, help="0 = auto by lanes (River=32, else=16)")
     parser.add_argument("--num-tokens", type=int, default=8)
     parser.add_argument("--num-bins", type=int, default=32)
     parser.add_argument("--num-heads", type=int, default=4)
@@ -90,14 +96,15 @@ def main() -> int:
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
 
     is_v14 = args.arch in ("v14", "v14_r2")
-    if is_v14 and not args.with_can_donk:
+    is_v17 = args.arch in ("v17", "v17_r2", "v17_r3")
+    if (is_v14 or is_v17) and not args.with_can_donk:
         args.with_can_donk = True
 
     street_tag, has_draw_stats, train_t, val_t, shard_val_slices = load_weighted_shards_to_gpu(
         args.dataset, args.equity, args.sample_weights, device, args.val_frac, args.exact_val_frac,
         pot_weight_power=args.pot_weight_power,
         include_can_donk=args.with_can_donk,
-        include_draw_geom=is_v14,
+        include_draw_geom=(is_v14 or is_v17),
     )
     train_n = train_t[0].shape[0]
     val_n = val_t[0].shape[0]
@@ -131,6 +138,21 @@ def main() -> int:
             num_tokens=args.num_tokens,
             num_heads=args.num_heads,
             street_tag=street_tag,
+        ).to(device)
+    elif is_v17:
+        rounds = 3 if args.arch == "v17_r3" else (2 if args.arch == "v17_r2" else 1)
+        model = TokenWideValueNet(
+            street_tag=street_tag,
+            global_h=args.global_h,
+            global_blocks=args.global_blocks,
+            context_dim=args.context_dim,
+            combo_h=args.combo_h,
+            token_h=args.token_h,
+            num_eq_bins=(args.num_eq_bins if args.num_eq_bins > 0 else None),
+            num_lanes=(args.num_lanes if args.num_lanes > 0 else None),
+            num_heads=args.num_heads,
+            attn_layers=args.attn_layers,
+            num_rounds=rounds,
         ).to(device)
     elif args.arch in ("v11", "v11_r2", "v12", "v12_r2", "v13", "v13_r2", "v14", "v14_r2"):
         rounds = 2 if args.arch in ("v11_r2", "v12_r2", "v13_r2", "v14_r2") else 1
@@ -232,8 +254,9 @@ def main() -> int:
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
 
-    is_v11 = args.arch in ("v11", "v11_r2", "v12", "v12_r2", "v13", "v13_r2", "v14", "v14_r2")
-    is_v13 = args.arch in ("v13", "v13_r2", "v14", "v14_r2")
+    is_v11 = args.arch in ("v11", "v11_r2", "v12", "v12_r2", "v13", "v13_r2", "v14", "v14_r2") or is_v17
+    is_v13 = args.arch in ("v13", "v13_r2", "v14", "v14_r2") or is_v17
+    use_v14_feats = is_v14 or (is_v17 and model.has_draw_geom)
 
     def compute_v13_fd_sobolev(
         net,
@@ -310,6 +333,8 @@ def main() -> int:
             net.export_pdrvn3(out_path)
         elif args.arch == "v4":
             net.export_pdrvn4(out_path)
+        elif is_v17:
+            net.export_pdrvn17(out_path)
         elif is_v11:
             net.export_pdrvn11(out_path)
         elif args.arch in ("v9", "v9_r2", "v10", "v10_r2"):
@@ -343,7 +368,7 @@ def main() -> int:
             nut_ip = (eq_ip >= 0.85).to(eq_ip.dtype)
         sw = split_t[11].index_select(0, idx)
         sob_y = split_t[12].index_select(0, idx)
-        if is_v14:
+        if is_v14 or is_v17:
             eq6_oop = split_t[13].index_select(0, idx)
             eq6_ip = split_t[14].index_select(0, idx)
             boards_b = split_t[15].index_select(0, idx)
@@ -379,7 +404,7 @@ def main() -> int:
                     meta_b = meta_b.clone()
                     bern = (torch.rand((meta_b.shape[0],), device=device) < 0.44).to(meta_b.dtype)
                     meta_b[:, 5] = torch.where(unobs, bern, meta_b[:, 5])
-            if is_v14:
+            if use_v14_feats:
                 g_in, f_oop, f_ip, m_ip, m_oop, pm = compute_eqv2_features_v14_gpu(
                     meta_b, boards_b, oop_r, ip_r, eq_oop, eq_ip, eq6_oop, eq6_ip,
                     std_oop, std_ip, nut_oop, nut_ip, combo_cards,

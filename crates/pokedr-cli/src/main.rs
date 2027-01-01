@@ -1151,6 +1151,10 @@ enum Command {
         flop_spots: usize,
         #[arg(long, default_value_t = 1600, help = "Number of Turn spots (x2 OOP/IP)")]
         turn_spots: usize,
+        #[arg(long, default_value_t = false, help = "Emit PDRCRD03 (DeepSets + 16-bin profile) dataset")]
+        v3: bool,
+        #[arg(long, default_value_t = false, help = "100% pure 200BB ChipEV cash spots (no ICM/Rake)")]
+        chipev_only: bool,
         #[arg(long, default_value_t = 20261230)]
         seed: u64,
         #[arg(long)]
@@ -2515,6 +2519,8 @@ fn main() -> Result<(), String> {
             preflop_bp,
             flop_spots,
             turn_spots,
+            v3,
+            chipev_only,
             seed,
             out,
         } => {
@@ -2530,14 +2536,26 @@ fn main() -> Result<(), String> {
                 )),
                 None => None,
             };
-            pokedr_agent::generate_plan_critic_dataset(
-                eval,
-                bp,
-                flop_spots,
-                turn_spots,
-                seed,
-                out,
-            )?;
+            if v3 {
+                pokedr_agent::generate_plan_critic_v3_dataset(
+                    eval,
+                    bp,
+                    flop_spots,
+                    turn_spots,
+                    chipev_only,
+                    seed,
+                    out,
+                )?;
+            } else {
+                pokedr_agent::generate_plan_critic_dataset(
+                    eval,
+                    bp,
+                    flop_spots,
+                    turn_spots,
+                    seed,
+                    out,
+                )?;
+            }
         }
     }
     Ok(())
